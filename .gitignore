@@ -1,0 +1,41 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# NSH / JS build artifacts
+.nsh/
+**/.nsh/
+app/dist/
+app/node_modules/
+
+# Local captures, replays, diagnostics, and probe outputs (privacy & repo hygiene)
+captures/
+diagnostics/
+replays/
+screenshots/
+probe-out/
+*.bmp
+*.raw
+*.mp4
+*.mkv
+
+# Exclude ad-hoc screenshots at repo root or scratch dirs while keeping tracked assets/templates/**
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+!assets/templates/**/*.png
+
+# Local model weights (copied or referenced from MaaPetit during dev; avoid bloating git history)
+models/
+assets/models/*.onnx
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
