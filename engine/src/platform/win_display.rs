@@ -19,18 +19,20 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND, LPARAM, LUID, POINT, RECT, WIN32_ERROR};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow, GetWindowRect,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, GW_HWNDPREV,
 };
 
 /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (Win11 24H2+, not yet in windows 0.61.3 enum).
@@ -92,10 +94,108 @@ pub struct DiscoveredWindow {
     pub is_game_match: bool,
     pub client_origin: [i32; 2],
     pub client_size: [u32; 2],
+    pub dpi: u32,
     pub is_16_9: bool,
     pub is_foreground: bool,
     pub is_minimized: bool,
     pub hdr: HdrStatus,
+}
+
+/// Objective OS-level window visibility classification for automated state tagging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowVisibility {
+    Foreground,
+    Occluded,
+    Background,
+    Minimized,
+    Closed,
+}
+
+pub fn query_window_dpi(hwnd_raw: isize) -> u32 {
+    if hwnd_raw == 0 {
+        return 96;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd_from_raw(hwnd_raw)) };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+/// Classify whether `hwnd_raw` is closed, minimized, foreground, occluded by another visible
+/// window overlapping >= 10% of its client area, or simply unfocused in background.
+pub fn classify_window_visibility(hwnd_raw: isize) -> WindowVisibility {
+    if !is_window_valid(hwnd_raw) {
+        return WindowVisibility::Closed;
+    }
+    if is_window_minimized(hwnd_raw) {
+        return WindowVisibility::Minimized;
+    }
+    if is_window_foreground(hwnd_raw) {
+        return WindowVisibility::Foreground;
+    }
+
+    let hwnd = hwnd_from_raw(hwnd_raw);
+    let Ok(target_geom) = query_window_geometry(hwnd) else {
+        return WindowVisibility::Background;
+    };
+    let tl = target_geom.client_origin[0];
+    let tt = target_geom.client_origin[1];
+    let tr = tl + target_geom.client_size[0];
+    let tb = tt + target_geom.client_size[1];
+    let target_area = (i64::from(target_geom.client_size[0])
+        * i64::from(target_geom.client_size[1]))
+    .max(1);
+
+    let _dpi = ThreadDpiGuard::enter_pmv2();
+    let mut cur = hwnd;
+    let mut steps = 0usize;
+    while steps < 256 {
+        steps += 1;
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.0.is_null() {
+            break;
+        }
+        cur = prev;
+        if !unsafe { IsWindowVisible(cur) }.as_bool() || unsafe { IsIconic(cur) }.as_bool() {
+            continue;
+        }
+        let mut cloaked: u32 = 0;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+            )
+        };
+        if cloaked != 0 {
+            continue;
+        }
+
+        let mut rc = RECT::default();
+        let has_rc = unsafe {
+            DwmGetWindowAttribute(
+                cur,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rc as *mut RECT as *mut c_void,
+                size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok()
+            || unsafe { GetWindowRect(cur, &mut rc) }.is_ok();
+        if !has_rc {
+            continue;
+        }
+        let ox = (tr.min(rc.right) - tl.max(rc.left)).max(0);
+        let oy = (tb.min(rc.bottom) - tt.max(rc.top)).max(0);
+        let overlap = i64::from(ox) * i64::from(oy);
+        if overlap * 10 >= target_area {
+            return WindowVisibility::Occluded;
+        }
+    }
+
+    WindowVisibility::Background
 }
 
 pub fn hwnd_from_raw(raw: isize) -> HWND {
@@ -268,6 +368,7 @@ pub fn enumerate_windows(
             is_game_match: is_game,
             client_origin,
             client_size,
+            dpi: query_window_dpi(hwnd_raw),
             is_16_9,
             is_foreground: ctx.fg == hwnd_raw,
             is_minimized,
@@ -318,6 +419,7 @@ pub fn resolve_target_hwnd(
             title,
             client_origin,
             client_size,
+            dpi: query_window_dpi(raw),
             is_16_9: is_valid_16_9(client_size[0], client_size[1]),
             is_foreground: is_window_foreground(raw),
             is_minimized,

@@ -1,23 +1,26 @@
-//! Stage 0 physical probe CLI (`petit-probe`).
+//! Stage 0 physical probe CLI (`petit-probe`) with objective OS/WGC telemetry and JSON reports.
 //!
 //! Subcommands:
-//! - `windows` : List target game windows, 16:9 geometry, and DisplayConfig HDR status.
-//! - `wgc`     : Probe 2 — WGC 8-bit SDR capture FPS, HDR fail-fast, freeze detection, UID-masked sample PNG.
-//! - `input`   : Probe 3 — SendInput absolute click error, relative 3D turn linearity, focus-loss / hotkey estop latency.
-//! - `onnx`    : Probe 4 — `ort` benchmark for `inland_seg`, `fish_det`, `reticle_cls` across thread counts or DirectML.
+//! - `windows`   : List target windows, 16:9 geometry, DPI scale, and DisplayConfig HDR status.
+//! - `nsh-watch` : Probe 1 — Objective WGC + DPI monitor for NSH window (black-screen, heartbeat repaint, recovery).
+//! - `wgc`       : Probe 2 — WGC 8-bit SDR FPS, auto OS visibility tagging (foreground/occluded/minimized), frame-diff, UID check.
+//! - `input`     : Probe 3 — SendInput abs-grid error, WGC-measured 3D rel-turn linearity & return drift, estop latency + GetAsyncKeyState check.
+//! - `onnx`      : Probe 4 — `ort` benchmark + concurrent background WGC game FPS delta measurement.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use petit_engine::vision::onnx_pool::{
-    create_ort_environment, summarize_latencies, OrtPoolConfig, PondModelPool,
+    create_ort_environment, summarize_latencies, BenchmarkStats, OrtPoolConfig, PondModelPool,
 };
-use std::path::PathBuf;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "petit-probe",
-    about = "Stage 0 physical probe toolkit for petit-kit (Windows + DesktopTwin)"
+    about = "Stage 0 objective physical probe toolkit for petit-kit (Windows + DesktopTwin)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Inspect visible 《星布谷地》 windows, 16:9 client geometry, and DisplayConfig HDR state.
+    /// Inspect visible 《星布谷地》 windows, 16:9 client geometry, DPI, and DisplayConfig HDR state.
     Windows {
         /// Optional case-insensitive title substring filter.
         #[arg(long)]
@@ -36,7 +39,26 @@ enum Commands {
         all: bool,
     },
 
-    /// Probe 2: WGC 8-bit SDR capture FPS, HDR fail-fast, freeze detection, and UID-masked sample capture.
+    /// Probe 1: Objectively monitor the NSH window via WGC + DPI (black-screen, heartbeat repaint, occlusion/minimize recovery).
+    NshWatch {
+        /// Explicit target HWND (decimal or 0x-prefixed hex).
+        #[arg(long, value_parser = parse_hwnd)]
+        hwnd: Option<isize>,
+        /// Title substring of the NSH window (default: "petit-kit").
+        #[arg(long, default_value = "petit-kit")]
+        title: String,
+        /// Optional backend label recorded in the JSON report (e.g. "win32" or "gpui").
+        #[arg(long, default_value = "win32")]
+        backend: String,
+        /// Observation duration in seconds.
+        #[arg(long, default_value_t = 25)]
+        duration: u64,
+        /// JSON report output path.
+        #[arg(long, default_value = "probe-out/probe1_nsh.json")]
+        out: PathBuf,
+    },
+
+    /// Probe 2: WGC 8-bit SDR capture FPS, auto OS visibility tagging, frame-diff, freeze detection, and UID-masked sample capture.
     Wgc {
         /// Explicit target HWND (decimal or 0x-prefixed hex).
         #[arg(long, value_parser = parse_hwnd)]
@@ -45,23 +67,26 @@ enum Commands {
         #[arg(long)]
         title: Option<String>,
         /// Total capture duration in seconds.
-        #[arg(long, default_value_t = 15)]
+        #[arg(long, default_value_t = 30)]
         duration: u64,
         /// Gap threshold (ms) considered a frozen frame stream.
         #[arg(long, default_value_t = 1500)]
         freeze_threshold_ms: u64,
-        /// Optional path to save 1 UID-masked PNG sample frame.
-        #[arg(long)]
+        /// Path to save 1 UID-masked PNG sample frame.
+        #[arg(long, default_value = "probe-out/wgc_sample.png")]
         save_sample: Option<PathBuf>,
         /// Allow probing even if DisplayConfig reports HDR (for inspection only; production fails fast).
         #[arg(long)]
         allow_hdr_probe: bool,
-        /// Skip 16:9 client aspect ratio enforcement (useful when testing on Notepad).
+        /// Skip 16:9 client aspect ratio enforcement.
         #[arg(long)]
         allow_non_16_9: bool,
+        /// JSON report output path.
+        #[arg(long, default_value = "probe-out/probe2_wgc.json")]
+        out: PathBuf,
     },
 
-    /// Probe 3: SendInput absolute UI precision, relative 3D camera turn linearity, and estop latency.
+    /// Probe 3: SendInput absolute UI precision, WGC-measured 3D turn linearity, and estop latency + OS key-up verification.
     Input {
         /// Explicit target HWND (decimal or 0x-prefixed hex).
         #[arg(long, value_parser = parse_hwnd)]
@@ -88,17 +113,26 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         dy: i32,
         /// Pause between relative steps (ms).
-        #[arg(long, default_value_t = 60)]
+        #[arg(long, default_value_t = 80)]
         interval_ms: u64,
-        /// After turning forward `steps * dx`, turn back `-steps * dx` to check drift/return-to-origin.
+        /// After turning forward `steps * dx`, turn back `-steps * dx` to measure return-to-origin residual drift.
         #[arg(long)]
         return_back: bool,
+        /// Disable WGC camera-pan measurement during rel-turn (fallback to send timing only).
+        #[arg(long)]
+        no_wgc_measure: bool,
         /// Global emergency-stop hotkey virtual key code (default 0x79 = F10).
         #[arg(long, default_value_t = 0x79, value_parser = parse_u32_hex_or_dec)]
         estop_vk: u32,
+        /// Optional label for estop report (e.g. "hotkey_f10" or "focus_loss").
+        #[arg(long)]
+        label: Option<String>,
+        /// JSON report output path (defaults to `probe-out/probe3_<mode>.json`).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
-    /// Probe 4: Benchmark `ort` inference on inland_seg + fish_det + reticle_cls.
+    /// Probe 4: Benchmark `ort` inference on inland_seg + fish_det + reticle_cls with concurrent game WGC FPS tracking.
     Onnx {
         /// Directory containing `inland/inland_seg.onnx`, `fish/fish_det.onnx`, `coastal/reticle_cls.onnx`.
         #[arg(long)]
@@ -121,6 +155,18 @@ enum Commands {
         /// Enable DirectML execution provider (requires `--features directml` build).
         #[arg(long)]
         dml: bool,
+        /// Optional explicit game HWND for concurrent WGC FPS baseline/load tracking on Windows.
+        #[arg(long, value_parser = parse_hwnd)]
+        hwnd: Option<isize>,
+        /// Disable background game WGC FPS tracking.
+        #[arg(long)]
+        no_watch_game: bool,
+        /// Baseline game FPS sampling duration (seconds) before ONNX load starts.
+        #[arg(long, default_value_t = 3)]
+        baseline_secs: u64,
+        /// JSON report output path.
+        #[arg(long, default_value = "probe-out/probe4_onnx.json")]
+        out: PathBuf,
     },
 }
 
@@ -128,9 +174,9 @@ enum Commands {
 enum InputProbeMode {
     /// Measure absolute cursor positioning accuracy across a 3x3 client grid.
     AbsGrid,
-    /// Measure relative 3D camera turn linearity (and optional symmetric return).
+    /// Measure relative 3D camera turn linearity & return-to-origin residual pixel drift via WGC.
     RelTurn,
-    /// Hold a key and measure OS hotkey / focus-loss -> emergency_release_all() latency.
+    /// Hold a key and measure OS hotkey / focus-loss -> emergency_release_all() latency + OS key-up state.
     Estop,
 }
 
@@ -158,6 +204,46 @@ fn parse_u32_hex_or_dec(s: &str) -> Result<u32, String> {
     }
 }
 
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn write_json_report<T: Serialize>(path: &Path, report: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create report dir {}: {e}", parent.display()))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| format!("serialize report {}: {e}", path.display()))?;
+    fs::write(path, json).map_err(|e| format!("write report {}: {e}", path.display()))?;
+    println!("JSON report written -> {}", path.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[cfg(windows)]
+fn mean_and_std(vals: &[f64]) -> (f64, f64) {
+    if vals.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+    (mean, var.sqrt())
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -172,6 +258,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
         Commands::Windows { title, all } => cmd_windows(title.as_deref(), all),
+        Commands::NshWatch {
+            hwnd,
+            title,
+            backend,
+            duration,
+            out,
+        } => cmd_nsh_watch(hwnd, &title, &backend, duration, &out),
         Commands::Wgc {
             hwnd,
             title,
@@ -180,6 +273,7 @@ fn main() -> ExitCode {
             save_sample,
             allow_hdr_probe,
             allow_non_16_9,
+            out,
         } => cmd_wgc(
             hwnd,
             title.as_deref(),
@@ -188,6 +282,7 @@ fn main() -> ExitCode {
             save_sample,
             allow_hdr_probe,
             allow_non_16_9,
+            &out,
         ),
         Commands::Input {
             hwnd,
@@ -200,7 +295,10 @@ fn main() -> ExitCode {
             dy,
             interval_ms,
             return_back,
+            no_wgc_measure,
             estop_vk,
+            label,
+            out,
         } => cmd_input(
             hwnd,
             title.as_deref(),
@@ -212,7 +310,10 @@ fn main() -> ExitCode {
             dy,
             interval_ms,
             return_back,
+            no_wgc_measure,
             estop_vk,
+            label.as_deref(),
+            out.as_deref(),
         ),
         Commands::Onnx {
             model_dir,
@@ -222,6 +323,10 @@ fn main() -> ExitCode {
             warmup,
             iters,
             dml,
+            hwnd,
+            no_watch_game,
+            baseline_secs,
+            out,
         } => cmd_onnx(
             &model_dir,
             ort_dylib.as_deref(),
@@ -230,6 +335,10 @@ fn main() -> ExitCode {
             warmup,
             iters,
             dml,
+            hwnd,
+            no_watch_game,
+            baseline_secs,
+            &out,
         ),
     };
 
@@ -242,14 +351,162 @@ fn main() -> ExitCode {
     }
 }
 
+// ============================================================================
+// Probe 4: ONNX (ort) Benchmark + Concurrent Game WGC FPS Impact
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct GameFpsWindowSample {
+    duration_secs: f64,
+    frames: u64,
+    fps: f64,
+    p50_gap_ms: f64,
+    p95_gap_ms: f64,
+    max_gap_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct OnnxConfigReport {
+    ep: String,
+    intra_threads: usize,
+    inter_threads: usize,
+    models: Vec<BenchmarkStats>,
+    process_cpu_secs: Option<f64>,
+    wall_secs: f64,
+    approx_cpu_cores: Option<f64>,
+    game_fps_during: Option<GameFpsWindowSample>,
+    game_fps_drop_pct: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct OnnxProbeReport {
+    probe: &'static str,
+    timestamp_ms: u64,
+    os: &'static str,
+    model_dir: String,
+    ort_dylib: Option<String>,
+    warmup_iters: usize,
+    timed_iters: usize,
+    game_fps_baseline: Option<GameFpsWindowSample>,
+    configs: Vec<OnnxConfigReport>,
+}
+
+#[cfg(windows)]
+mod game_fps_tracker {
+    use super::{percentile, GameFpsWindowSample};
+    use petit_engine::platform::win_display::resolve_target_hwnd;
+    use petit_engine::platform::win_wgc::WgcSdrCapturer;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    pub struct BackgroundGameFps {
+        stop: Arc<AtomicBool>,
+        timestamps: Arc<Mutex<Vec<Instant>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl BackgroundGameFps {
+        pub fn try_start(explicit_hwnd: Option<isize>) -> Option<Self> {
+            let target = resolve_target_hwnd(explicit_hwnd, None).ok()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let timestamps = Arc::new(Mutex::new(Vec::<Instant>::new()));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+            let t_stop = Arc::clone(&stop);
+            let t_ts = Arc::clone(&timestamps);
+            let hwnd = target.hwnd;
+            let handle = thread::Builder::new()
+                .name("petit-onnx-game-fps".into())
+                .spawn(move || {
+                    let mut cap = match WgcSdrCapturer::new(hwnd, true, false) {
+                        Ok(c) => {
+                            let _ = ready_tx.send(Ok(()));
+                            c
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    while !t_stop.load(Ordering::Relaxed) {
+                        if let Ok(Some(frame)) = cap.try_capture_next(Duration::from_millis(50)) {
+                            if let Ok(mut guard) = t_ts.lock() {
+                                guard.push(frame.captured_at);
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+
+            match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => Some(Self {
+                    stop,
+                    timestamps,
+                    handle: Some(handle),
+                }),
+                _ => {
+                    stop.store(true, Ordering::SeqCst);
+                    let _ = handle.join();
+                    None
+                }
+            }
+        }
+
+        pub fn reset_window(&self) -> Instant {
+            if let Ok(mut guard) = self.timestamps.lock() {
+                guard.clear();
+            }
+            Instant::now()
+        }
+
+        pub fn snapshot_window(&self, started_at: Instant) -> GameFpsWindowSample {
+            let elapsed = started_at.elapsed().as_secs_f64().max(1e-6);
+            let ts: Vec<Instant> = self
+                .timestamps
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let mut gaps_ms: Vec<f64> = ts
+                .windows(2)
+                .map(|w| w[1].saturating_duration_since(w[0]).as_secs_f64() * 1000.0)
+                .collect();
+            gaps_ms.sort_by(|a, b| a.total_cmp(b));
+            GameFpsWindowSample {
+                duration_secs: elapsed,
+                frames: ts.len() as u64,
+                fps: ts.len() as f64 / elapsed,
+                p50_gap_ms: percentile(&gaps_ms, 0.50),
+                p95_gap_ms: percentile(&gaps_ms, 0.95),
+                max_gap_ms: gaps_ms.last().copied().unwrap_or(0.0),
+            }
+        }
+    }
+
+    impl Drop for BackgroundGameFps {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_onnx(
     model_dir: &PathBuf,
-    ort_dylib: Option<&std::path::Path>,
+    ort_dylib: Option<&Path>,
     threads_csv: &str,
     inter_threads: usize,
     warmup: usize,
     iters: usize,
     use_directml: bool,
+    hwnd: Option<isize>,
+    no_watch_game: bool,
+    baseline_secs: u64,
+    out_path: &Path,
 ) -> Result<(), String> {
     let env = create_ort_environment(ort_dylib).map_err(|e| e.to_string())?;
     let thread_counts: Vec<usize> = if use_directml {
@@ -280,9 +537,43 @@ fn cmd_onnx(
         iters
     );
 
+    #[cfg(windows)]
+    let tracker = if no_watch_game {
+        None
+    } else {
+        let t = game_fps_tracker::BackgroundGameFps::try_start(hwnd);
+        if t.is_some() {
+            println!("Background WGC game FPS tracker active.");
+        } else {
+            println!("Background WGC game FPS tracker inactive (game window not found or unavailable).");
+        }
+        t
+    };
+    #[cfg(not(windows))]
+    let _ = (hwnd, no_watch_game, baseline_secs);
+
+    #[cfg(windows)]
+    let game_fps_baseline = if let Some(ref tr) = tracker {
+        println!("Measuring {baseline_secs}s baseline game WGC FPS before ONNX load...");
+        let t0 = tr.reset_window();
+        std::thread::sleep(Duration::from_secs(baseline_secs.max(1)));
+        let base = tr.snapshot_window(t0);
+        println!(
+            "  Baseline game WGC FPS: {:.1} fps (p95_gap={:.1}ms, max_gap={:.1}ms, frames={})",
+            base.fps, base.p95_gap_ms, base.max_gap_ms, base.frames
+        );
+        Some(base)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let game_fps_baseline: Option<GameFpsWindowSample> = None;
+
     let seg_buf = vec![0.5f32; 3 * 288 * 480];
     let fish_buf = vec![0.5f32; 3 * 384 * 640];
     let ret_buf = vec![0.5f32; 3 * 96 * 96];
+
+    let mut config_reports = Vec::new();
 
     for intra in thread_counts {
         let cfg = OrtPoolConfig {
@@ -305,31 +596,32 @@ fn cmd_onnx(
         let mut ret_samples = Vec::with_capacity(iters);
         let mut patrol_samples = Vec::with_capacity(iters);
 
+        #[cfg(windows)]
+        let game_win_t0 = tracker.as_ref().map(|tr| tr.reset_window());
         let cpu_t0 = process_cpu_time();
         let wall_t0 = Instant::now();
 
         for _ in 0..iters {
-            let d_seg = pool
-                .inland_seg
-                .run_nchw_f32(&seg_buf)
-                .map_err(|e| e.to_string())?;
-            seg_samples.push(d_seg);
+            seg_samples.push(
+                pool.inland_seg
+                    .run_nchw_f32(&seg_buf)
+                    .map_err(|e| e.to_string())?,
+            );
         }
         for _ in 0..iters {
-            let d_fish = pool
-                .fish_det
-                .run_nchw_f32(&fish_buf)
-                .map_err(|e| e.to_string())?;
-            fish_samples.push(d_fish);
+            fish_samples.push(
+                pool.fish_det
+                    .run_nchw_f32(&fish_buf)
+                    .map_err(|e| e.to_string())?,
+            );
         }
         for _ in 0..iters {
-            let d_ret = pool
-                .reticle_cls
-                .run_nchw_f32(&ret_buf)
-                .map_err(|e| e.to_string())?;
-            ret_samples.push(d_ret);
+            ret_samples.push(
+                pool.reticle_cls
+                    .run_nchw_f32(&ret_buf)
+                    .map_err(|e| e.to_string())?,
+            );
         }
-        // Combined patrol step (1x inland_seg + 1x fish_det sequentially, matching single-frame reuse)
         for _ in 0..iters {
             let t0 = Instant::now();
             pool.inland_seg
@@ -342,9 +634,24 @@ fn cmd_onnx(
         }
 
         let wall_elapsed = wall_t0.elapsed();
-        let cpu_elapsed = process_cpu_time().and_then(|c1| cpu_t0.map(|c0| c1.saturating_sub(c0)));
+        let cpu_elapsed =
+            process_cpu_time().and_then(|c1| cpu_t0.map(|c0| c1.saturating_sub(c0)));
+        #[cfg(windows)]
+        let game_fps_during = tracker
+            .as_ref()
+            .zip(game_win_t0)
+            .map(|(tr, t0)| tr.snapshot_window(t0));
+        #[cfg(not(windows))]
+        let game_fps_during: Option<GameFpsWindowSample> = None;
 
-        let rows = [
+        let game_fps_drop_pct = match (&game_fps_baseline, &game_fps_during) {
+            (Some(base), Some(cur)) if base.fps > 1.0 => {
+                Some(((base.fps - cur.fps) / base.fps) * 100.0)
+            }
+            _ => None,
+        };
+
+        let rows = vec![
             summarize_latencies(
                 "inland_seg (480x288)".into(),
                 cfg,
@@ -389,24 +696,56 @@ fn cmd_onnx(
                 r.label, r.load_ms, r.warmup_ms, r.mean_ms, r.p50_ms, r.p95_ms, r.max_ms
             );
         }
-        for r in &rows[..3] {
-            println!("  {} outputs: {:?}", r.label, r.output_shapes);
-        }
-        if let Some(cpu) = cpu_elapsed {
-            let cores = cpu.as_secs_f64() / wall_elapsed.as_secs_f64().max(1e-6);
+        let approx_cores = cpu_elapsed
+            .map(|cpu| cpu.as_secs_f64() / wall_elapsed.as_secs_f64().max(1e-6));
+        if let (Some(cpu), Some(cores)) = (cpu_elapsed, approx_cores) {
             println!(
-                "  Process CPU usage during bench: cpu={:.2}s / wall={:.2}s (~{:.2} logical cores)",
+                "  Process CPU usage: cpu={:.2}s / wall={:.2}s (~{:.2} logical cores)",
                 cpu.as_secs_f64(),
                 wall_elapsed.as_secs_f64(),
                 cores
             );
         }
+        if let Some(ref g) = game_fps_during {
+            println!(
+                "  Game WGC FPS during bench: {:.1} fps (p95_gap={:.1}ms, drop={:+.1}%)",
+                g.fps,
+                g.p95_gap_ms,
+                game_fps_drop_pct.unwrap_or(0.0)
+            );
+        }
+
+        config_reports.push(OnnxConfigReport {
+            ep: if use_directml {
+                "DirectML".into()
+            } else {
+                "CPU".into()
+            },
+            intra_threads: intra,
+            inter_threads,
+            models: rows,
+            process_cpu_secs: cpu_elapsed.map(|d| d.as_secs_f64()),
+            wall_secs: wall_elapsed.as_secs_f64(),
+            approx_cpu_cores: approx_cores,
+            game_fps_during,
+            game_fps_drop_pct,
+        });
     }
 
-    Ok(())
+    let report = OnnxProbeReport {
+        probe: "stage0_probe4_onnx",
+        timestamp_ms: unix_timestamp_ms(),
+        os: std::env::consts::OS,
+        model_dir: model_dir.display().to_string(),
+        ort_dylib: ort_dylib.map(|p| p.display().to_string()),
+        warmup_iters: warmup,
+        timed_iters: iters,
+        game_fps_baseline,
+        configs: config_reports,
+    };
+    write_json_report(out_path, &report)
 }
 
-/// Read total process CPU time (user + kernel) for approximate core-usage telemetry.
 fn process_cpu_time() -> Option<Duration> {
     #[cfg(windows)]
     {
@@ -416,7 +755,16 @@ fn process_cpu_time() -> Option<Duration> {
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        unsafe { GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) }.ok()?;
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut create,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .ok()?;
         let to_100ns = |ft: FILETIME| -> u64 {
             ((u64::from(ft.dwHighDateTime)) << 32) | u64::from(ft.dwLowDateTime)
         };
@@ -429,6 +777,10 @@ fn process_cpu_time() -> Option<Duration> {
     }
 }
 
+// ============================================================================
+// Windows-only Probes: windows, nsh-watch (Probe 1), wgc (Probe 2), input (Probe 3)
+// ============================================================================
+
 #[cfg(windows)]
 fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
     use petit_engine::platform::win_display::enumerate_windows;
@@ -439,8 +791,8 @@ fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "{:<12} {:<6} {:<16} {:<11} {:<6} {:<18} {}",
-        "HWND", "GAME", "CLIENT_SIZE", "ORIGIN", "16:9", "HDR", "TITLE (CLASS)"
+        "{:<12} {:<5} {:<12} {:<9} {:<5} {:<16} {}",
+        "HWND", "GAME", "CLIENT_SIZE", "DPI", "16:9", "HDR", "TITLE (CLASS)"
     );
     for w in wins {
         let hdr_str = if w.hdr.is_hdr {
@@ -450,14 +802,15 @@ fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
         } else {
             format!("SDR({:.0})", w.hdr.white_nits)
         };
+        let scale_pct = ((w.dpi as f64 / 96.0) * 100.0).round() as u32;
         println!(
-            "0x{:08X}   {:<6} {:>4}x{:<10} {:>4},{:<6} {:<6} {:<18} {} [{}]{}{}",
+            "0x{:08X}   {:<5} {:>4}x{:<7} {:>3}({:>3}%) {:<5} {:<16} {} [{}]{}{}",
             w.hwnd,
             if w.is_game_match { "YES" } else { "-" },
             w.client_size[0],
             w.client_size[1],
-            w.client_origin[0],
-            w.client_origin[1],
+            w.dpi,
+            scale_pct,
             if w.is_16_9 { "OK" } else { "NO" },
             hdr_str,
             w.title,
@@ -475,6 +828,204 @@ fn cmd_windows(_title: Option<&str>, _include_all: bool) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn cmd_nsh_watch(
+    hwnd: Option<isize>,
+    title: &str,
+    backend: &str,
+    duration_secs: u64,
+    out_path: &Path,
+) -> Result<(), String> {
+    use petit_engine::platform::win_display::{
+        classify_window_visibility, query_window_dpi, resolve_target_hwnd, WindowVisibility,
+    };
+    use petit_engine::platform::win_wgc::WgcSdrCapturer;
+    use petit_engine::vision::probe_metrics::{analyze_frame_luma, mean_abs_diff_bgr, FrameLumaStats};
+
+    #[derive(Debug, Serialize)]
+    struct NshSecondSample {
+        sec: f64,
+        visibility: WindowVisibility,
+        frames_arrived: u64,
+        dpi: u32,
+        dpi_scale_pct: u32,
+        luma: Option<FrameLumaStats>,
+        diff_from_prev_sec: Option<f64>,
+        repaint_detected: bool,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct NshRecoveryEvent {
+        sec: f64,
+        from: WindowVisibility,
+        to: WindowVisibility,
+        post_recovery_black_screen: Option<bool>,
+        post_recovery_repaint_detected: Option<bool>,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct NshProbeReport {
+        probe: &'static str,
+        timestamp_ms: u64,
+        backend: String,
+        hwnd_hex: String,
+        title: String,
+        class_name: String,
+        initial_client_size: [u32; 2],
+        initial_dpi: u32,
+        initial_dpi_scale_pct: u32,
+        any_foreground_black_screen: bool,
+        foreground_seconds: usize,
+        foreground_repaint_seconds: usize,
+        recoveries: Vec<NshRecoveryEvent>,
+        timeline: Vec<NshSecondSample>,
+    }
+
+    let target = resolve_target_hwnd(hwnd, Some(title))?;
+    let initial_dpi = query_window_dpi(target.hwnd);
+    let initial_scale = ((initial_dpi as f64 / 96.0) * 100.0).round() as u32;
+    println!("=== Stage 0 Probe 1: NSH Objective Monitor ({backend}) ===");
+    println!(
+        "Target: HWND=0x{:X} title='{}' class='{}' size={}x{} dpi={} ({}%)",
+        target.hwnd,
+        target.title,
+        target.class_name,
+        target.client_size[0],
+        target.client_size[1],
+        initial_dpi,
+        initial_scale
+    );
+    println!(
+        "Monitoring for {duration_secs}s. During this window, occlude NSH behind the game, minimize & restore it, and leave/re-enter DesktopTwin."
+    );
+
+    let mut cap = WgcSdrCapturer::new(target.hwnd, true, false).map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(duration_secs);
+
+    let mut timeline = Vec::new();
+    let mut recoveries: Vec<NshRecoveryEvent> = Vec::new();
+    let mut prev_sec_bgr: Option<(u32, u32, Vec<u8>)> = None;
+    let mut last_vis = classify_window_visibility(target.hwnd);
+    let mut pending_recovery_idx: Option<usize> = None;
+
+    let mut sec_start = Instant::now();
+    let mut sec_frames = 0u64;
+    let mut sec_latest_frame: Option<(u32, u32, Vec<u8>)> = None;
+
+    while Instant::now() < deadline {
+        if let Ok(Some(frame)) = cap.try_capture_next(Duration::from_millis(80)) {
+            sec_frames += 1;
+            sec_latest_frame = Some((frame.width, frame.height, frame.bgr));
+        }
+
+        if sec_start.elapsed() >= Duration::from_secs(1) {
+            let sec = start.elapsed().as_secs_f64();
+            let vis = classify_window_visibility(target.hwnd);
+            let dpi = query_window_dpi(target.hwnd);
+            let scale_pct = ((dpi as f64 / 96.0) * 100.0).round() as u32;
+
+            let luma = sec_latest_frame
+                .as_ref()
+                .map(|(w, h, bgr)| analyze_frame_luma(bgr, *w, *h));
+            let diff = match (&prev_sec_bgr, &sec_latest_frame) {
+                (Some((pw, ph, pb)), Some((cw, ch, cb))) if pw == cw && ph == ch => {
+                    mean_abs_diff_bgr(pb, cb)
+                }
+                _ => None,
+            };
+            let repaint_detected = diff.is_some_and(|d| d > 0.05);
+
+            if last_vis != WindowVisibility::Foreground && vis == WindowVisibility::Foreground {
+                recoveries.push(NshRecoveryEvent {
+                    sec,
+                    from: last_vis,
+                    to: vis,
+                    post_recovery_black_screen: luma.map(|l| l.is_black_screen),
+                    post_recovery_repaint_detected: Some(repaint_detected),
+                });
+                pending_recovery_idx = Some(recoveries.len() - 1);
+            } else if let Some(idx) = pending_recovery_idx.take() {
+                if vis == WindowVisibility::Foreground {
+                    if let Some(ev) = recoveries.get_mut(idx) {
+                        ev.post_recovery_black_screen = luma.map(|l| l.is_black_screen);
+                        ev.post_recovery_repaint_detected = Some(repaint_detected);
+                    }
+                }
+            }
+
+            println!(
+                "t={:>5.1}s | state={:<10} | frames={:>3} | dpi={:>3}% | black={} | luma={:>5.1} | diff={:>5.2} | repaint={}",
+                sec,
+                format!("{vis:?}"),
+                sec_frames,
+                scale_pct,
+                luma.map(|l| l.is_black_screen).unwrap_or(false),
+                luma.map(|l| l.mean_luma).unwrap_or(0.0),
+                diff.unwrap_or(0.0),
+                repaint_detected
+            );
+
+            timeline.push(NshSecondSample {
+                sec,
+                visibility: vis,
+                frames_arrived: sec_frames,
+                dpi,
+                dpi_scale_pct: scale_pct,
+                luma,
+                diff_from_prev_sec: diff,
+                repaint_detected,
+            });
+
+            if sec_latest_frame.is_some() {
+                prev_sec_bgr = sec_latest_frame.take();
+            }
+            last_vis = vis;
+            sec_frames = 0;
+            sec_start = Instant::now();
+        }
+    }
+
+    let fg_rows: Vec<&NshSecondSample> = timeline
+        .iter()
+        .filter(|r| r.visibility == WindowVisibility::Foreground)
+        .collect();
+    let any_fg_black = fg_rows
+        .iter()
+        .any(|r| r.luma.is_some_and(|l| l.is_black_screen));
+    let fg_repaint_secs = fg_rows.iter().filter(|r| r.repaint_detected).count();
+
+    let report = NshProbeReport {
+        probe: "stage0_probe1_nsh",
+        timestamp_ms: unix_timestamp_ms(),
+        backend: backend.to_string(),
+        hwnd_hex: format!("0x{:X}", target.hwnd),
+        title: target.title,
+        class_name: target.class_name,
+        initial_client_size: target.client_size,
+        initial_dpi,
+        initial_dpi_scale_pct: initial_scale,
+        any_foreground_black_screen: any_fg_black,
+        foreground_seconds: fg_rows.len(),
+        foreground_repaint_seconds: fg_repaint_secs,
+        recoveries,
+        timeline,
+    };
+    write_json_report(out_path, &report)
+}
+
+#[cfg(not(windows))]
+fn cmd_nsh_watch(
+    _hwnd: Option<isize>,
+    _title: &str,
+    _backend: &str,
+    _duration: u64,
+    _out_path: &Path,
+) -> Result<(), String> {
+    Err("`nsh-watch` probe requires Windows 10/11 (run on Windows inside DesktopTwin)".into())
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn cmd_wgc(
     hwnd: Option<isize>,
     title: Option<&str>,
@@ -483,36 +1034,103 @@ fn cmd_wgc(
     save_sample: Option<PathBuf>,
     allow_hdr_probe: bool,
     allow_non_16_9: bool,
+    out_path: &Path,
 ) -> Result<(), String> {
+    use petit_engine::game::ClientRect;
     use petit_engine::platform::win_display::{
-        is_window_foreground, is_window_minimized, resolve_target_hwnd,
+        classify_window_visibility, query_window_dpi, resolve_target_hwnd, WindowVisibility,
     };
     use petit_engine::platform::win_wgc::WgcSdrCapturer;
+    use petit_engine::platform::HdrStatus;
     use petit_engine::runtime::save_uid_masked_png;
+    use petit_engine::vision::probe_metrics::{
+        analyze_frame_luma, mean_abs_diff_bgr, FrameLumaStats,
+    };
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Serialize)]
+    struct WgcSecondSample {
+        sec: f64,
+        visibility: WindowVisibility,
+        fps: u64,
+        p95_gap_ms: f64,
+        max_gap_ms: f64,
+        mean_frame_diff: f64,
+        duplicate_frames: u64,
+        width: u32,
+        height: u32,
+        geometry_epoch: u64,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct WgcStateSummary {
+        seconds: usize,
+        total_frames: u64,
+        avg_fps: f64,
+        avg_frame_diff: f64,
+        duplicate_frames: u64,
+        zero_fps_seconds: usize,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct WgcSampleAudit {
+        path: String,
+        luma: FrameLumaStats,
+        uid_mask_rect: ClientRect,
+        uid_mask_verified_zero: bool,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct WgcProbeReport {
+        probe: &'static str,
+        timestamp_ms: u64,
+        hwnd_hex: String,
+        title: String,
+        class_name: String,
+        dpi: u32,
+        dpi_scale_pct: u32,
+        client_size: [u32; 2],
+        is_16_9: bool,
+        hdr: HdrStatus,
+        duration_secs: u64,
+        freeze_threshold_ms: u64,
+        total_frames: u64,
+        avg_fps: f64,
+        p50_gap_ms: f64,
+        p95_gap_ms: f64,
+        max_gap_ms: f64,
+        freeze_events: u64,
+        sample_audit: Option<WgcSampleAudit>,
+        by_state: BTreeMap<String, WgcStateSummary>,
+        timeline: Vec<WgcSecondSample>,
+    }
 
     let target = resolve_target_hwnd(hwnd, title)?;
+    let dpi = query_window_dpi(target.hwnd);
+    let dpi_scale_pct = ((dpi as f64 / 96.0) * 100.0).round() as u32;
     println!("=== Stage 0 Probe 2: WGC 8-bit SDR Capture ===");
     println!(
-        "Target: HWND=0x{:X} title='{}' class='{}' client={}x{} 16:9={} hdr={:?}",
+        "Target: HWND=0x{:X} title='{}' class='{}' client={}x{} dpi={}({}%) 16:9={} hdr={:?}",
         target.hwnd,
         target.title,
         target.class_name,
         target.client_size[0],
         target.client_size[1],
+        dpi,
+        dpi_scale_pct,
         target.is_16_9,
         target.hdr
     );
 
     let mut cap = WgcSdrCapturer::new(target.hwnd, allow_hdr_probe, !allow_non_16_9)
         .map_err(|e| e.to_string())?;
+    let hdr_status = cap.hdr_status();
     println!(
         "WGC started (BGRA8 SDR). HDR check: is_hdr={} is_acm_only={} white_nits={:.1}",
-        cap.hdr_status().is_hdr,
-        cap.hdr_status().is_acm_only,
-        cap.hdr_status().white_nits
+        hdr_status.is_hdr, hdr_status.is_acm_only, hdr_status.white_nits
     );
     println!(
-        "Sampling for {duration_secs}s (freeze_threshold={freeze_threshold_ms}ms). Test Foreground -> Occluded -> Minimized now:"
+        "Sampling for {duration_secs}s (freeze_threshold={freeze_threshold_ms}ms). Auto-tagging Foreground / Occluded / Minimized:"
     );
 
     let start = Instant::now();
@@ -522,18 +1140,22 @@ fn cmd_wgc(
     let mut total_frames: u64 = 0;
     let mut freeze_events: u64 = 0;
     let mut in_freeze = false;
-    let mut sample_saved = false;
+    let mut sample_audit: Option<WgcSampleAudit> = None;
 
     let mut last_frame_at = Instant::now();
+    let mut prev_bgr: Option<Vec<u8>> = None;
     let mut sec_start = Instant::now();
     let mut sec_frames: u64 = 0;
     let mut sec_gaps_ms: Vec<f64> = Vec::new();
+    let mut sec_diffs: Vec<f64> = Vec::new();
+    let mut sec_dup_frames: u64 = 0;
     let mut all_gaps_ms: Vec<f64> = Vec::new();
-    let mut last_dims = (0u32, 0u32);
-    let mut last_epoch = 0u64;
+    let mut last_dims = (target.client_size[0], target.client_size[1]);
+    let mut last_epoch = 1u64;
+    let mut timeline: Vec<WgcSecondSample> = Vec::new();
 
     while Instant::now() < deadline {
-        match cap.try_capture_next(Duration::from_millis(100)) {
+        match cap.try_capture_next(Duration::from_millis(80)) {
             Ok(Some(frame)) => {
                 let gap = frame.captured_at.saturating_duration_since(last_frame_at);
                 let gap_ms = gap.as_secs_f64() * 1000.0;
@@ -541,31 +1163,52 @@ fn cmd_wgc(
                     sec_gaps_ms.push(gap_ms);
                     all_gaps_ms.push(gap_ms);
                 }
+                if let Some(ref prev) = prev_bgr {
+                    if let Some(diff) = mean_abs_diff_bgr(prev, &frame.bgr) {
+                        sec_diffs.push(diff);
+                        if diff < 0.01 {
+                            sec_dup_frames += 1;
+                        }
+                    }
+                }
+
+                if sample_audit.is_none() {
+                    if let Some(ref path) = save_sample {
+                        let luma = analyze_frame_luma(&frame.bgr, frame.width, frame.height);
+                        let uid_mask_rect =
+                            save_uid_masked_png(path, &frame).map_err(|e| e.to_string())?;
+                        println!(
+                            "Saved & verified UID-masked PNG sample -> {} (black={}, mean_luma={:.1})",
+                            path.display(),
+                            luma.is_black_screen,
+                            luma.mean_luma
+                        );
+                        sample_audit = Some(WgcSampleAudit {
+                            path: path.display().to_string(),
+                            luma,
+                            uid_mask_rect,
+                            uid_mask_verified_zero: true,
+                        });
+                    }
+                }
+
                 last_frame_at = frame.captured_at;
                 last_dims = (frame.width, frame.height);
                 last_epoch = frame.geometry_epoch;
+                prev_bgr = Some(frame.bgr);
                 total_frames += 1;
                 sec_frames += 1;
                 in_freeze = false;
-
-                if !sample_saved {
-                    if let Some(ref path) = save_sample {
-                        save_uid_masked_png(path, &frame).map_err(|e| e.to_string())?;
-                        println!("Saved UID-masked PNG sample -> {}", path.display());
-                        sample_saved = true;
-                    }
-                }
             }
             Ok(None) => {
                 let gap = last_frame_at.elapsed();
                 if gap >= freeze_threshold && !in_freeze {
                     freeze_events += 1;
                     in_freeze = true;
+                    let vis = classify_window_visibility(target.hwnd);
                     println!(
-                        "  [FREEZE #{freeze_events}] no new WGC frame for {:.0}ms (fg={} iconic={})",
-                        gap.as_secs_f64() * 1000.0,
-                        is_window_foreground(target.hwnd),
-                        is_window_minimized(target.hwnd)
+                        "  [FREEZE #{freeze_events}] no new WGC frame for {:.0}ms (state={vis:?})",
+                        gap.as_secs_f64() * 1000.0
                     );
                 }
             }
@@ -574,28 +1217,80 @@ fn cmd_wgc(
 
         if sec_start.elapsed() >= Duration::from_secs(1) {
             let elapsed_s = start.elapsed().as_secs_f64();
+            let vis = classify_window_visibility(target.hwnd);
             sec_gaps_ms.sort_by(|a, b| a.total_cmp(b));
             let p95 = percentile(&sec_gaps_ms, 0.95);
             let max_gap = sec_gaps_ms
                 .last()
                 .copied()
                 .unwrap_or(last_frame_at.elapsed().as_secs_f64() * 1000.0);
+            let mean_diff = if sec_diffs.is_empty() {
+                0.0
+            } else {
+                sec_diffs.iter().sum::<f64>() / sec_diffs.len() as f64
+            };
             println!(
-                "t={:>5.1}s | fps={:>3} | p95_gap={:>6.1}ms | max_gap={:>7.1}ms | size={}x{} ep={} | fg={} min={}",
+                "t={:>5.1}s | state={:<10} | fps={:>3} | p95={:>5.1}ms | max={:>6.1}ms | diff={:>5.2} dup={:>2} | {}x{} ep={}",
                 elapsed_s,
+                format!("{vis:?}"),
                 sec_frames,
                 p95,
                 max_gap,
+                mean_diff,
+                sec_dup_frames,
                 last_dims.0,
                 last_dims.1,
                 last_epoch,
-                is_window_foreground(target.hwnd),
-                is_window_minimized(target.hwnd),
             );
+            timeline.push(WgcSecondSample {
+                sec: elapsed_s,
+                visibility: vis,
+                fps: sec_frames,
+                p95_gap_ms: p95,
+                max_gap_ms: max_gap,
+                mean_frame_diff: mean_diff,
+                duplicate_frames: sec_dup_frames,
+                width: last_dims.0,
+                height: last_dims.1,
+                geometry_epoch: last_epoch,
+            });
             sec_start = Instant::now();
             sec_frames = 0;
+            sec_dup_frames = 0;
             sec_gaps_ms.clear();
+            sec_diffs.clear();
         }
+    }
+
+    let mut by_state: BTreeMap<String, WgcStateSummary> = BTreeMap::new();
+    for state in [
+        WindowVisibility::Foreground,
+        WindowVisibility::Occluded,
+        WindowVisibility::Background,
+        WindowVisibility::Minimized,
+    ] {
+        let rows: Vec<&WgcSecondSample> =
+            timeline.iter().filter(|r| r.visibility == state).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let frames_sum: u64 = rows.iter().map(|r| r.fps).sum();
+        let dup_sum: u64 = rows.iter().map(|r| r.duplicate_frames).sum();
+        let diff_avg =
+            rows.iter().map(|r| r.mean_frame_diff).sum::<f64>() / rows.len() as f64;
+        let zero_secs = rows.iter().filter(|r| r.fps == 0).count();
+        let key = format!("{state:?}").to_lowercase();
+        by_state.insert(
+            key,
+            WgcStateSummary {
+                seconds: rows.len(),
+                total_frames: frames_sum,
+                avg_fps: frames_sum as f64 / rows.len() as f64,
+                avg_frame_diff: diff_avg,
+                duplicate_frames: dup_sum,
+                zero_fps_seconds: zero_secs,
+            },
+        );
     }
 
     all_gaps_ms.sort_by(|a, b| a.total_cmp(b));
@@ -607,10 +1302,35 @@ fn cmd_wgc(
         percentile(&all_gaps_ms, 0.95),
         all_gaps_ms.last().copied().unwrap_or(0.0),
     );
-    Ok(())
+
+    let report = WgcProbeReport {
+        probe: "stage0_probe2_wgc",
+        timestamp_ms: unix_timestamp_ms(),
+        hwnd_hex: format!("0x{:X}", target.hwnd),
+        title: target.title,
+        class_name: target.class_name,
+        dpi,
+        dpi_scale_pct,
+        client_size: target.client_size,
+        is_16_9: target.is_16_9,
+        hdr: hdr_status,
+        duration_secs,
+        freeze_threshold_ms,
+        total_frames,
+        avg_fps,
+        p50_gap_ms: percentile(&all_gaps_ms, 0.50),
+        p95_gap_ms: percentile(&all_gaps_ms, 0.95),
+        max_gap_ms: all_gaps_ms.last().copied().unwrap_or(0.0),
+        freeze_events,
+        sample_audit,
+        by_state,
+        timeline,
+    };
+    write_json_report(out_path, &report)
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn cmd_wgc(
     _hwnd: Option<isize>,
     _title: Option<&str>,
@@ -619,6 +1339,7 @@ fn cmd_wgc(
     _save_sample: Option<PathBuf>,
     _allow_hdr_probe: bool,
     _allow_non_16_9: bool,
+    _out_path: &Path,
 ) -> Result<(), String> {
     Err("`wgc` probe requires Windows 10/11 (run on Windows inside DesktopTwin)".into())
 }
@@ -636,21 +1357,31 @@ fn cmd_input(
     dy: i32,
     interval_ms: u64,
     return_back: bool,
+    no_wgc_measure: bool,
     estop_vk: u32,
+    label: Option<&str>,
+    out_override: Option<&Path>,
 ) -> Result<(), String> {
     use petit_engine::game::{ClientPoint, LogicalKey, RefPoint};
-    use petit_engine::platform::win_display::{is_window_foreground, resolve_target_hwnd};
+    use petit_engine::platform::win_display::{
+        is_window_foreground, query_window_dpi, resolve_target_hwnd,
+    };
     use petit_engine::platform::win_focus::SafetyGuard;
     use petit_engine::platform::win_input::WinInputController;
+    use petit_engine::platform::win_wgc::WgcSdrCapturer;
     use petit_engine::platform::{InputAction, InputController};
     use petit_engine::runtime::StopSignal;
+    use petit_engine::vision::probe_metrics::{
+        estimate_horizontal_camera_pan, HorizontalShiftEstimate,
+    };
     use std::sync::Arc;
     use std::thread;
 
     let target = resolve_target_hwnd(hwnd, title)?;
+    let dpi = query_window_dpi(target.hwnd);
     println!("=== Stage 0 Probe 3: SendInput ({mode:?}) ===");
     println!(
-        "Target: HWND=0x{:X} title='{}' client={}x{} origin={:?}",
+        "Target: HWND=0x{:X} title='{}' client={}x{} origin={:?} dpi={dpi}",
         target.hwnd, target.title, target.client_size[0], target.client_size[1], target.client_origin
     );
 
@@ -670,8 +1401,42 @@ fn cmd_input(
         Arc::clone(&stop),
     )?;
 
+    let default_out = match mode {
+        InputProbeMode::AbsGrid => PathBuf::from("probe-out/probe3_abs_grid.json"),
+        InputProbeMode::RelTurn => PathBuf::from("probe-out/probe3_rel_turn.json"),
+        InputProbeMode::Estop => {
+            if let Some(lbl) = label {
+                PathBuf::from(format!("probe-out/probe3_estop_{lbl}.json"))
+            } else {
+                PathBuf::from("probe-out/probe3_estop.json")
+            }
+        }
+    };
+    let out_path = out_override.unwrap_or(&default_out);
+
     match mode {
         InputProbeMode::AbsGrid => {
+            #[derive(Debug, Serialize)]
+            struct AbsGridPoint {
+                ref_xy: [u32; 2],
+                client_xy: [i32; 2],
+                expected_screen_xy: [i32; 2],
+                actual_screen_xy: [i32; 2],
+                err_xy: [i32; 2],
+            }
+            #[derive(Debug, Serialize)]
+            struct AbsGridReport {
+                probe: &'static str,
+                timestamp_ms: u64,
+                hwnd_hex: String,
+                dpi: u32,
+                client_size: [u32; 2],
+                clicked: bool,
+                aborted: bool,
+                max_err_px: i32,
+                points: Vec<AbsGridPoint>,
+            }
+
             let do_click = click && !dry_run;
             println!(
                 "Testing 3x3 client grid (dry_run={}, click={}). Press estop hotkey (0x{:X}) or switch focus to abort.",
@@ -689,6 +1454,7 @@ fn cmd_input(
                 RefPoint::new(1024, 540),
             ];
             let mut max_err = 0i32;
+            let mut points = Vec::new();
             for rp in grid_ref {
                 if stop.is_stopped() {
                     println!("Aborted by stop signal: {:?}", stop.reason());
@@ -711,14 +1477,99 @@ fn cmd_input(
                     "  ref=({:>4},{:>3}) -> client=({:>4},{:>4}) expected={:?} actual={:?} err=({:+},{:+})px",
                     rp.x, rp.y, cp.x, cp.y, expected, actual, ex, ey
                 );
+                points.push(AbsGridPoint {
+                    ref_xy: [rp.x, rp.y],
+                    client_xy: [cp.x, cp.y],
+                    expected_screen_xy: expected,
+                    actual_screen_xy: actual,
+                    err_xy: [ex, ey],
+                });
                 thread::sleep(Duration::from_millis(120));
             }
             println!("Max absolute cursor landing error: {max_err} px");
+            write_json_report(
+                out_path,
+                &AbsGridReport {
+                    probe: "stage0_probe3_abs_grid",
+                    timestamp_ms: unix_timestamp_ms(),
+                    hwnd_hex: format!("0x{:X}", target.hwnd),
+                    dpi,
+                    client_size: target.client_size,
+                    clicked: do_click,
+                    aborted: stop.is_stopped(),
+                    max_err_px: max_err,
+                    points,
+                },
+            )?;
         }
         InputProbeMode::RelTurn => {
+            #[derive(Debug, Serialize)]
+            struct RelStepSample {
+                phase: &'static str,
+                step: usize,
+                dx: i32,
+                dy: i32,
+                send_us: f64,
+                shift: Option<HorizontalShiftEstimate>,
+            }
+            #[derive(Debug, Serialize)]
+            struct RelTurnReport {
+                probe: &'static str,
+                timestamp_ms: u64,
+                hwnd_hex: String,
+                client_size: [u32; 2],
+                steps: usize,
+                dx: i32,
+                dy: i32,
+                interval_ms: u64,
+                return_back: bool,
+                wgc_measured: bool,
+                aborted: bool,
+                forward_mean_pan_px: Option<f64>,
+                forward_std_pan_px: Option<f64>,
+                forward_px_per_dx: Option<f64>,
+                reverse_mean_pan_px: Option<f64>,
+                reverse_std_pan_px: Option<f64>,
+                return_residual_shift: Option<HorizontalShiftEstimate>,
+                samples: Vec<RelStepSample>,
+            }
+
+            let mut cap = if no_wgc_measure {
+                None
+            } else {
+                match WgcSdrCapturer::new(target.hwnd, true, false) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        println!("Warning: WGC camera-pan measurement unavailable ({e}); proceeding with send timing only.");
+                        None
+                    }
+                }
+            };
+
+            let capture_settled = |cap_opt: &mut Option<WgcSdrCapturer>| -> Option<petit_engine::platform::Frame> {
+                let c = cap_opt.as_mut()?;
+                // Drain up to 400ms to get a fresh post-input frame.
+                let deadline = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < deadline {
+                    if let Ok(Some(f)) = c.try_capture_next(Duration::from_millis(80)) {
+                        return Some(f);
+                    }
+                }
+                None
+            };
+
+            let frame_origin = capture_settled(&mut cap);
+            let mut prev_frame = frame_origin.clone();
+            let mut samples = Vec::new();
+            let mut fwd_pans = Vec::new();
+            let mut rev_pans = Vec::new();
+
             println!(
-                "Sending {steps} relative steps of ({dx:+}, {dy:+}) every {interval_ms}ms (return_back={return_back})..."
+                "Sending {steps} relative steps of ({dx:+}, {dy:+}) every {interval_ms}ms (wgc_measured={}, return_back={return_back})...",
+                cap.is_some()
             );
+
+            let max_step_shift = (dx.abs() * 6).clamp(160, 400);
             for i in 1..=steps {
                 if stop.is_stopped() {
                     println!("Aborted by stop signal: {:?}", stop.reason());
@@ -728,14 +1579,38 @@ fn cmd_input(
                 input
                     .execute(InputAction::MoveRel3d { dx, dy })
                     .map_err(|e| e.to_string())?;
-                println!(
-                    "  forward step {i:>2}/{steps}: dx={dx:+} dy={dy:+} send_us={:.1}",
-                    t0.elapsed().as_secs_f64() * 1e6
-                );
+                let send_us = t0.elapsed().as_secs_f64() * 1e6;
                 thread::sleep(Duration::from_millis(interval_ms));
+                let curr_frame = capture_settled(&mut cap);
+                let shift = match (&prev_frame, &curr_frame) {
+                    (Some(p), Some(c)) if p.width == c.width && p.height == c.height => {
+                        estimate_horizontal_camera_pan(&p.bgr, &c.bgr, c.width, c.height, max_step_shift)
+                    }
+                    _ => None,
+                };
+                if let Some(s) = shift {
+                    fwd_pans.push(f64::from(s.camera_pan_px));
+                }
+                println!(
+                    "  forward step {i:>2}/{steps}: dx={dx:+} send_us={send_us:>6.1} pan_px={:?} corr={:?}",
+                    shift.map(|s| s.camera_pan_px),
+                    shift.map(|s| format!("{:.3}", s.correlation))
+                );
+                samples.push(RelStepSample {
+                    phase: "forward",
+                    step: i,
+                    dx,
+                    dy,
+                    send_us,
+                    shift,
+                });
+                if curr_frame.is_some() {
+                    prev_frame = curr_frame;
+                }
             }
+
             if return_back && !stop.is_stopped() {
-                thread::sleep(Duration::from_millis(400));
+                thread::sleep(Duration::from_millis(300));
                 println!("Reversing {steps} steps of ({:+}, {:+})...", -dx, -dy);
                 for i in 1..=steps {
                     if stop.is_stopped() {
@@ -746,42 +1621,166 @@ fn cmd_input(
                     input
                         .execute(InputAction::MoveRel3d { dx: -dx, dy: -dy })
                         .map_err(|e| e.to_string())?;
-                    println!(
-                        "  reverse step {i:>2}/{steps}: dx={:+} dy={:+} send_us={:.1}",
-                        -dx,
-                        -dy,
-                        t0.elapsed().as_secs_f64() * 1e6
-                    );
+                    let send_us = t0.elapsed().as_secs_f64() * 1e6;
                     thread::sleep(Duration::from_millis(interval_ms));
+                    let curr_frame = capture_settled(&mut cap);
+                    let shift = match (&prev_frame, &curr_frame) {
+                        (Some(p), Some(c)) if p.width == c.width && p.height == c.height => {
+                            estimate_horizontal_camera_pan(&p.bgr, &c.bgr, c.width, c.height, max_step_shift)
+                        }
+                        _ => None,
+                    };
+                    if let Some(s) = shift {
+                        rev_pans.push(f64::from(s.camera_pan_px));
+                    }
+                    println!(
+                        "  reverse step {i:>2}/{steps}: dx={:+} send_us={send_us:>6.1} pan_px={:?} corr={:?}",
+                        -dx,
+                        shift.map(|s| s.camera_pan_px),
+                        shift.map(|s| format!("{:.3}", s.correlation))
+                    );
+                    samples.push(RelStepSample {
+                        phase: "reverse",
+                        step: i,
+                        dx: -dx,
+                        dy: -dy,
+                        send_us,
+                        shift,
+                    });
+                    if curr_frame.is_some() {
+                        prev_frame = curr_frame;
+                    }
                 }
             }
-            println!("Visually inspect whether camera returned cleanly to the starting landmark.");
+
+            let return_residual_shift = if return_back && !stop.is_stopped() {
+                match (&frame_origin, &prev_frame) {
+                    (Some(orig), Some(fin)) if orig.width == fin.width && orig.height == fin.height => {
+                        estimate_horizontal_camera_pan(&orig.bgr, &fin.bgr, fin.width, fin.height, 400)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let (fwd_mean, fwd_std) = if fwd_pans.is_empty() {
+                (None, None)
+            } else {
+                let (m, s) = mean_and_std(&fwd_pans);
+                (Some(m), Some(s))
+            };
+            let (rev_mean, rev_std) = if rev_pans.is_empty() {
+                (None, None)
+            } else {
+                let (m, s) = mean_and_std(&rev_pans);
+                (Some(m), Some(s))
+            };
+            let fwd_px_per_dx = fwd_mean.and_then(|m| {
+                if dx != 0 {
+                    Some(m / f64::from(dx))
+                } else {
+                    None
+                }
+            });
+
+            println!(
+                "Rel-turn summary: fwd_mean_pan={:?}px fwd_std={:?}px px_per_dx={:?} return_residual={:?}",
+                fwd_mean, fwd_std, fwd_px_per_dx, return_residual_shift
+            );
+
+            write_json_report(
+                out_path,
+                &RelTurnReport {
+                    probe: "stage0_probe3_rel_turn",
+                    timestamp_ms: unix_timestamp_ms(),
+                    hwnd_hex: format!("0x{:X}", target.hwnd),
+                    client_size: target.client_size,
+                    steps,
+                    dx,
+                    dy,
+                    interval_ms,
+                    return_back,
+                    wgc_measured: cap.is_some(),
+                    aborted: stop.is_stopped(),
+                    forward_mean_pan_px: fwd_mean,
+                    forward_std_pan_px: fwd_std,
+                    forward_px_per_dx: fwd_px_per_dx,
+                    reverse_mean_pan_px: rev_mean,
+                    reverse_std_pan_px: rev_std,
+                    return_residual_shift,
+                    samples,
+                },
+            )?;
         }
         InputProbeMode::Estop => {
+            #[derive(Debug, Serialize)]
+            struct EstopReport {
+                probe: &'static str,
+                timestamp_ms: u64,
+                label: Option<String>,
+                hwnd_hex: String,
+                estop_vk_hex: String,
+                test_vk_hex: String,
+                triggered: bool,
+                trigger_reason: Option<String>,
+                release_latency_us: Option<f64>,
+                vk_down_while_held: bool,
+                vk_down_after_release: bool,
+            }
+
+            let test_key = LogicalKey::MoveForward;
+            let test_vk = test_key.default_vk();
             println!(
                 "Holding MoveForward (W) for up to 10s. Trigger estop by pressing hotkey 0x{:X} (default F10) OR clicking another window to lose focus!",
                 estop_vk
             );
             input
-                .execute(InputAction::KeyDown(LogicalKey::MoveForward))
+                .execute(InputAction::KeyDown(test_key))
                 .map_err(|e| e.to_string())?;
+            thread::sleep(Duration::from_millis(30));
+            let vk_down_while_held = WinInputController::is_vk_down(test_vk);
+
             let t_hold = Instant::now();
             while t_hold.elapsed() < Duration::from_secs(10) && !stop.is_stopped() {
                 thread::sleep(Duration::from_millis(10));
             }
-            if !stop.is_stopped() {
+            let release_latency_us = if !stop.is_stopped() {
                 let d = input.emergency_release_all_timed();
-                println!(
-                    "10s elapsed without external trigger; manual emergency_release_all took {:.1} us.",
-                    d.as_secs_f64() * 1e6
-                );
+                let us = d.as_secs_f64() * 1e6;
+                println!("10s elapsed without external trigger; manual release took {us:.1} us.");
+                Some(us)
             } else {
+                let us = guard.metrics().latency_us();
                 println!(
                     "Estop triggered! reason={:?}, direct HAL emergency_release_all latency={:?} us",
                     stop.reason(),
-                    guard.metrics().latency_us()
+                    us
                 );
-            }
+                us
+            };
+            thread::sleep(Duration::from_millis(20));
+            let vk_down_after_release = WinInputController::is_vk_down(test_vk);
+            println!(
+                "OS GetAsyncKeyState(W): while_held={vk_down_while_held}, after_release={vk_down_after_release}"
+            );
+
+            write_json_report(
+                out_path,
+                &EstopReport {
+                    probe: "stage0_probe3_estop",
+                    timestamp_ms: unix_timestamp_ms(),
+                    label: label.map(ToString::to_string),
+                    hwnd_hex: format!("0x{:X}", target.hwnd),
+                    estop_vk_hex: format!("0x{:X}", estop_vk),
+                    test_vk_hex: format!("0x{:X}", test_vk),
+                    triggered: stop.is_stopped(),
+                    trigger_reason: stop.reason(),
+                    release_latency_us,
+                    vk_down_while_held,
+                    vk_down_after_release,
+                },
+            )?;
         }
     }
 
@@ -803,16 +1802,10 @@ fn cmd_input(
     _dy: i32,
     _interval_ms: u64,
     _return_back: bool,
+    _no_wgc_measure: bool,
     _estop_vk: u32,
+    _label: Option<&str>,
+    _out_override: Option<&Path>,
 ) -> Result<(), String> {
     Err("`input` probe requires Windows 10/11 (run on Windows inside DesktopTwin)".into())
-}
-
-#[cfg(windows)]
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
 }

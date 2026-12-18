@@ -193,7 +193,8 @@ impl LogRing {
 }
 
 /// Persist a BGR24 `Frame` as an RGB PNG with the bottom-right player UID unconditionally blacked out.
-pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<(), RuntimeError> {
+/// Returns the masked rectangle and verifies zero non-zero bytes remain inside the UID region.
+pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<crate::game::ClientRect, RuntimeError> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .and_then(|n| n.checked_mul(3))
@@ -205,7 +206,17 @@ pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<(), RuntimeErro
     }
 
     let mut bgr_copy = frame.bgr[..expected].to_vec();
-    mask_uid_bgr24(&mut bgr_copy, frame.width, frame.height);
+    let masked_rect = mask_uid_bgr24(&mut bgr_copy, frame.width, frame.height);
+    let (_, residual) = crate::vision::probe_metrics::verify_uid_mask_zeroed(
+        &bgr_copy,
+        frame.width,
+        frame.height,
+    );
+    if residual != 0 {
+        return Err(RuntimeError::DiagnosticIo(format!(
+            "UID mask invariant violation: {residual} non-zero bytes remained"
+        )));
+    }
 
     // Convert BGR -> RGB for PNG encoder.
     for px in bgr_copy.chunks_exact_mut(3) {
@@ -230,7 +241,7 @@ pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<(), RuntimeErro
     writer
         .write_image_data(&bgr_copy)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png write: {e}")))?;
-    Ok(())
+    Ok(masked_rect)
 }
 
 #[cfg(test)]

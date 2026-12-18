@@ -22,23 +22,22 @@ petit-kit/
 详见 [docs/stage0-probes.md](docs/stage0-probes.md)。
 
 ```powershell
-# 1. NSH in DesktopTwin 渲染/缩放/后台驻留探针（在 DesktopTwin 子会话内运行）
-nsh run app
-nsh run app --target gpui
+# 1. NSH in DesktopTwin 渲染/缩放/后台驻留探针（窗口 + 客观 WGC/DPI 监测）
+nsh run app *> probe-out\nsh_win32.log
+cargo run --release --bin petit-probe -- nsh-watch --backend win32 --duration 25 --out probe-out\probe1_nsh_win32.json
 
-# 2. 列出目标窗口、16:9 几何与 HDR 状态
+# 2. 列出目标窗口、16:9 几何、DPI 与 HDR 状态
 cargo run --release --bin petit-probe -- windows
 
-# 3. WGC 8-bit 抓帧、HDR fail-fast、前台/遮挡/最小化冻帧探针
-cargo run --release --bin petit-probe -- wgc --duration 15 --save-sample probe-out/wgc_sample.png
+# 3. WGC 8-bit 抓帧、HDR fail-fast、自动状态分桶冻帧探针（输出 probe-out\probe2_wgc.json）
+cargo run --release --bin petit-probe -- wgc --duration 30 --freeze-threshold-ms 1500 --save-sample probe-out\wgc_sample.png
 
-# 4. SendInput 绝对点击精度、相对 3D 转镜线性度与失焦/热键急停耗时探针
+# 4. SendInput 绝对点击精度、WGC 量化 3D 转镜线性度与急停校验（输出 probe-out\probe3_*.json）
 cargo run --release --bin petit-probe -- input --mode abs-grid --dry-run
-cargo run --release --bin petit-probe -- input --mode rel-turn --steps 12 --dx 40 --interval-ms 60
-cargo run --release --bin petit-probe -- input --mode estop
+cargo run --release --bin petit-probe -- input --mode rel-turn --steps 12 --dx 40 --interval-ms 80 --return-back
+cargo run --release --bin petit-probe -- input --mode estop --label hotkey_f10
+cargo run --release --bin petit-probe -- input --mode estop --label focus_loss
 
-# 5. ONNX (ort) 线程数与单帧耗时基准（开着游戏实测；默认动态加载 onnxruntime.dll，可用 --ort-dylib 或 ORT_DYLIB_PATH 指定）
+# 5. ONNX (ort) 线程数基准 + 后台 WGC 游戏掉帧实测（输出 probe-out\probe4_onnx.json）
 cargo run --release --bin petit-probe -- onnx --model-dir <path-to-resource/model> --ort-dylib <path-to-onnxruntime.dll> --threads 1,2,4 --iters 40
-# 可选 DirectML 对比（需支持 DML 的 onnxruntime.dll）：
-cargo run --release --features directml --bin petit-probe -- onnx --model-dir <path-to-resource/model> --ort-dylib <path-to-dml-onnxruntime.dll> --dml --iters 40
 ```

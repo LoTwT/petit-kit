@@ -5,3 +5,4 @@
 //!   Cooking tasks do NOT load any ONNX models.
 
 pub mod onnx_pool;
+pub mod probe_metrics;
