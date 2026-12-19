@@ -3,6 +3,10 @@
 //! - `stop()`
 //! - `status_snapshot() -> EngineStatus`
 //! - `recent_logs(limit) -> Vec<LogEntry>`
+//!
+//! Each run is isolated behind an independent `Arc<RunHandle>` owning its `StopSignal`,
+//! completion `Condvar` + `StopReason`, `worker_tid`, and `JoinHandle` so cancellation,
+//! waiting, and teardown are physically isolated per generation and never self-deadlock.
 
 use crate::platform::emergency::{
     install_console_ctrl_emergency_handler, install_panic_emergency_hook,
@@ -22,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -213,24 +217,147 @@ fn default_task_runner() -> TaskRunnerFn {
     })
 }
 
-struct ActiveRunEntry {
+/// Per-run generation handle physically isolating stop tokens, completion notification,
+/// worker thread identity, and worker joining across consecutive runs.
+struct RunHandle {
     run_id: u64,
     stop: Arc<StopSignal>,
-    input: Option<Arc<dyn InputController>>,
-    worker: Option<JoinHandle<()>>,
+    input: Mutex<Option<Arc<dyn InputController>>>,
+    done_reason: Mutex<Option<StopReason>>,
+    done_cv: Condvar,
+    worker_tid: Mutex<Option<ThreadId>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RunHandle {
+    fn new(run_id: u64) -> Self {
+        Self {
+            run_id,
+            stop: Arc::new(StopSignal::new()),
+            input: Mutex::new(None),
+            done_reason: Mutex::new(None),
+            done_cv: Condvar::new(),
+            worker_tid: Mutex::new(None),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn set_input(&self, input: Arc<dyn InputController>) {
+        *self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(input);
+    }
+
+    fn take_input_clone(&self) -> Option<Arc<dyn InputController>> {
+        self.input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn register_worker(&self, handle: JoinHandle<()>) {
+        let tid = handle.thread().id();
+        *self
+            .worker_tid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tid);
+        *self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn is_current_thread_worker(&self) -> bool {
+        *self
+            .worker_tid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == Some(thread::current().id())
+    }
+
+    fn mark_done(&self, reason: StopReason) {
+        *self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let mut guard = self
+            .done_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason);
+        }
+        self.done_cv.notify_all();
+    }
+
+    fn join_worker_if_present(&self) {
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = handle {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Wait strictly for THIS `RunHandle`'s completion, joining ONLY THIS `RunHandle`'s worker.
+    /// Returns `None` immediately if invoked from this run's own worker thread (no self-deadlock)
+    /// or if `timeout` elapses before completion.
+    fn wait_done(&self, timeout: Option<Duration>) -> Option<StopReason> {
+        if self.is_current_thread_worker() {
+            return None;
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let reason = {
+            let mut guard = self
+                .done_reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if let Some(ref r) = *guard {
+                    break r.clone();
+                }
+                if self.is_current_thread_worker() {
+                    return None;
+                }
+                match deadline {
+                    None => {
+                        guard = self
+                            .done_cv
+                            .wait(guard)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return None;
+                        }
+                        let remain = dl.saturating_duration_since(now);
+                        let (new_guard, _) = self
+                            .done_cv
+                            .wait_timeout(guard, remain)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard = new_guard;
+                    }
+                }
+            }
+        };
+        self.join_worker_if_present();
+        Some(reason)
+    }
 }
 
 struct EngineLifecycle {
     phase: EnginePhase,
-    current: Option<ActiveRunEntry>,
+    current: Option<Arc<RunHandle>>,
 }
 
-/// Generation-bound engine lifecycle container: `phase`, `run_id`, `stop`, `input`, and `worker`
-/// are always mutated together under one mutex so stale `stop()` / `wait_until_stopped()` calls
-/// can never corrupt or join a subsequent run generation.
 struct EngineSharedState {
     lifecycle: Mutex<EngineLifecycle>,
-    phase_cv: Condvar,
 }
 
 impl EngineSharedState {
@@ -240,35 +367,43 @@ impl EngineSharedState {
                 phase: EnginePhase::Idle,
                 current: None,
             }),
-            phase_cv: Condvar::new(),
         }
     }
 
-    fn update_running_label(&self, run_id: u64, label: &str) {
+    fn update_running_label(&self, handle: &Arc<RunHandle>, label: &str) {
         let mut guard = self
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let EnginePhase::Running {
-            run_id: active_id,
-            phase_label,
-            ..
-        } = &mut guard.phase
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, handle))
         {
-            if *active_id == run_id {
-                *phase_label = label.to_string();
+            if let EnginePhase::Running {
+                run_id: active_id,
+                phase_label,
+                ..
+            } = &mut guard.phase
+            {
+                if *active_id == handle.run_id {
+                    *phase_label = label.to_string();
+                }
             }
         }
     }
 
-    fn set_phase_for_run(&self, run_id: u64, new_phase: EnginePhase) {
+    fn set_phase_if_current(&self, handle: &Arc<RunHandle>, new_phase: EnginePhase) {
         let mut guard = self
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.current.as_ref().is_some_and(|c| c.run_id == run_id) {
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, handle))
+        {
             guard.phase = new_phase;
-            self.phase_cv.notify_all();
         }
     }
 
@@ -341,67 +476,50 @@ impl Engine {
         &self.asset_paths
     }
 
-    /// Narrow serde API #1: start a task through atomic registration -> residual-key release ->
-    /// preflight -> focus handover -> SafetyGuard + WgcFrameSource -> conditional model load ->
-    /// `catch_unwind` worker thread.
+    /// Narrow serde API #1: start a task through atomic `RunHandle` registration -> residual-key
+    /// release -> preflight -> focus handover -> SafetyGuard + WgcFrameSource -> conditional model
+    /// load -> atomic `Preflight -> Running` transition and `catch_unwind` worker thread.
     pub fn start(&self, task: TaskConfig) -> Result<u64, EngineError> {
-        let run_guard: OwnedRunGuard = self.run_lock.try_acquire_owned().map_err(EngineError::from)?;
+        let run_guard: OwnedRunGuard = self
+            .run_lock
+            .try_acquire_owned()
+            .map_err(EngineError::from)?;
         let run_id = run_guard.run_id();
         let task_name = task_name_for(&task).to_string();
-        let stop = Arc::new(StopSignal::new());
+        let handle = Arc::new(RunHandle::new(run_id));
 
-        // Take any finished worker handle from the previous generation and atomically register
-        // `(run_id, stop, Preflight)` so a concurrent `stop()` can never miss this run.
-        let prev_worker = {
+        // Atomically install the new `Arc<RunHandle>` and publish `Preflight`, returning any
+        // previous run's handle so its already-finished worker thread can be joined outside the lock.
+        let prev_handle = {
             let mut lc = self
                 .state
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev = lc.current.as_mut().and_then(|c| c.worker.take());
-            lc.current = Some(ActiveRunEntry {
-                run_id,
-                stop: Arc::clone(&stop),
-                input: None,
-                worker: None,
-            });
+            let prev = lc.current.replace(Arc::clone(&handle));
             lc.phase = EnginePhase::Preflight;
-            self.state.phase_cv.notify_all();
             prev
         };
-        if let Some(h) = prev_worker {
-            if h.thread().id() != thread::current().id() {
-                let _ = h.join();
-            }
+        if let Some(prev) = prev_handle {
+            prev.join_worker_if_present();
         }
 
-        // Helper that preserves any already-triggered StopReason (e.g. UserRequested / FocusLost /
-        // Hotkey) while transitioning ONLY this `run_id` cleanly to `Stopped`.
         let finalize_start_abort = |err: RuntimeError| -> EngineError {
             let fallback_reason = match &err {
                 RuntimeError::Stopped(Some(r)) => r.clone(),
                 RuntimeError::Stopped(None) => StopReason::UserRequested,
                 other => StopReason::TaskError(other.to_string()),
             };
-            stop.trigger(fallback_reason.clone());
-            let final_reason = stop.reason().unwrap_or(fallback_reason);
-            {
-                let mut lc = self
-                    .state
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if lc.current.as_ref().is_some_and(|c| c.run_id == run_id) {
-                    if let Some(ref mut cur) = lc.current {
-                        cur.input = None;
-                    }
-                    lc.phase = EnginePhase::Stopped {
-                        run_id,
-                        reason: final_reason,
-                    };
-                    self.state.phase_cv.notify_all();
-                }
-            }
+            handle.stop.trigger(fallback_reason.clone());
+            let final_reason = handle.stop.reason().unwrap_or(fallback_reason);
+            self.state.set_phase_if_current(
+                &handle,
+                EnginePhase::Stopped {
+                    run_id,
+                    reason: final_reason.clone(),
+                },
+            );
+            handle.mark_done(final_reason);
             EngineError::from(err)
         };
 
@@ -411,8 +529,10 @@ impl Engine {
 
         // Always release any residual stuck keys before preflight.
         self.backend.release_residual_inputs();
-        if stop.is_stopped() {
-            return Err(finalize_start_abort(RuntimeError::Stopped(stop.reason())));
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
         }
 
         // 1. Preflight (window discovery, 16:9, DisplayConfig SDR fail-fast, UIPI fail-fast).
@@ -420,19 +540,23 @@ impl Engine {
             Ok(p) => p,
             Err(e) => return Err(finalize_start_abort(e)),
         };
-        if stop.is_stopped() {
-            return Err(finalize_start_abort(RuntimeError::Stopped(stop.reason())));
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
         }
 
         // 2. Focus handover (SetForegroundWindow, wait up to 5s without AttachThreadInput/Alt hack).
-        if let Err(e) = self
-            .backend
-            .ensure_foreground(preflight.hwnd, &stop, FOREGROUND_WAIT_TIMEOUT)
+        if let Err(e) =
+            self.backend
+                .ensure_foreground(preflight.hwnd, &handle.stop, FOREGROUND_WAIT_TIMEOUT)
         {
             return Err(finalize_start_abort(e));
         }
-        if stop.is_stopped() {
-            return Err(finalize_start_abort(RuntimeError::Stopped(stop.reason())));
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
         }
 
         // 3. After foreground confirmed: start SafetyGuard + WgcFrameSource and arm InputController.
@@ -440,40 +564,28 @@ impl Engine {
             &preflight,
             run_id,
             &self.config,
-            Arc::clone(&stop),
+            Arc::clone(&handle.stop),
         ) {
             Ok(p) => p,
             Err(e) => return Err(finalize_start_abort(e)),
         };
 
-        // Register active input into this run's lifecycle entry so `stop()` can release immediately.
-        {
-            let mut lc = self
-                .state
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(ref mut cur) = lc.current {
-                if cur.run_id == run_id {
-                    cur.input = Some(Arc::clone(&prepared.input));
-                }
-            }
-        }
-
-        // Register process-level panic/Ctrl+C callback for this controller.
+        // Attach active input to this `RunHandle` and register process-level panic/Ctrl+C callback.
+        handle.set_input(Arc::clone(&prepared.input));
         let reg_input = Arc::clone(&prepared.input);
         let emergency_reg = register_emergency_release(Arc::new(move || {
             reg_input.emergency_release_all();
         }));
 
-        // Check cancellation right after capture/safety startup before loading models.
-        if stop.is_stopped() {
+        if handle.stop.is_stopped() {
             prepared.input.emergency_release_all();
             drop(emergency_reg);
             if let Some(guards) = prepared.guards {
                 guards.shutdown();
             }
-            return Err(finalize_start_abort(RuntimeError::Stopped(stop.reason())));
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
         }
 
         // 4. Task-scoped model load (Cooking = zero load; PondFishing = intra=4, inter=1 warmup).
@@ -489,21 +601,30 @@ impl Engine {
             }
         };
 
-        // 5. Atomically check `!stop.is_stopped()`, transition to `Running`, spawn supervised
-        // worker thread, and record its `JoinHandle` under `lifecycle` lock.
+        // 5. Atomic `Preflight -> Running` transition under `lifecycle` lock:
+        //    verifies `current == handle && phase == Preflight && !handle.stop.is_stopped()`
+        //    in the exact same critical section that `stop()` uses to trigger `StopSignal`.
         let mut lc = self
             .state
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if stop.is_stopped() {
+        let can_start = lc
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &handle))
+            && lc.phase == EnginePhase::Preflight
+            && !handle.stop.is_stopped();
+        if !can_start {
             drop(lc);
             prepared.input.emergency_release_all();
             drop(emergency_reg);
             if let Some(guards) = prepared.guards {
                 guards.shutdown();
             }
-            return Err(finalize_start_abort(RuntimeError::Stopped(stop.reason())));
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
         }
 
         let started_ms = unix_timestamp_ms();
@@ -515,11 +636,12 @@ impl Engine {
         let clock = self.backend.clock();
         let runner = Arc::clone(&self.runner);
         let state = Arc::clone(&self.state);
-        let phase_state = Arc::clone(&self.state);
+        let worker_handle = Arc::clone(&handle);
+        let label_state = Arc::clone(&self.state);
+        let label_handle = Arc::clone(&handle);
         let phase_updater = Arc::new(move |label: &str| {
-            phase_state.update_running_label(run_id, label);
+            label_state.update_running_label(&label_handle, label);
         });
-        let worker_stop = Arc::clone(&stop);
 
         let spawn_res = thread::Builder::new()
             .name(format!("petit-task-{run_id}"))
@@ -536,80 +658,77 @@ impl Engine {
                     run_id,
                     frames,
                     Arc::clone(&input),
-                    Arc::clone(&worker_stop),
+                    Arc::clone(&worker_handle.stop),
                     clock,
                     diagnostics,
                     Some(phase_updater),
                 );
 
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    runner(&task, &ctx, model_pool.as_mut())
-                }));
+                // Re-check cancellation right before invoking the user runner in case an OS
+                // safety guard fired between `spawn` and the worker's first instruction.
+                if !worker_handle.stop.is_stopped() {
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        runner(&task, &ctx, model_pool.as_mut())
+                    }));
 
-                match outcome {
-                    Ok(Ok(())) => {
-                        worker_stop.trigger(StopReason::Completed);
-                    }
-                    Ok(Err(RuntimeError::Stopped(_))) => {
-                        worker_stop.trigger(StopReason::UserRequested);
-                    }
-                    Ok(Err(err)) => {
-                        input.emergency_release_all();
-                        tracing::error!("task error in run_id={run_id}: {err}");
-                        worker_stop.trigger(StopReason::TaskError(err.to_string()));
-                    }
-                    Err(panic_payload) => {
-                        input.emergency_release_all();
-                        let msg = extract_panic_message(&panic_payload);
-                        tracing::error!("task panicked in run_id={run_id}: {msg}");
-                        worker_stop.trigger(StopReason::Panic(msg));
+                    match outcome {
+                        Ok(Ok(())) => {
+                            worker_handle.stop.trigger(StopReason::Completed);
+                        }
+                        Ok(Err(RuntimeError::Stopped(_))) => {
+                            worker_handle.stop.trigger(StopReason::UserRequested);
+                        }
+                        Ok(Err(err)) => {
+                            input.emergency_release_all();
+                            tracing::error!("task error in run_id={run_id}: {err}");
+                            worker_handle.stop.trigger(StopReason::TaskError(err.to_string()));
+                        }
+                        Err(panic_payload) => {
+                            input.emergency_release_all();
+                            let msg = extract_panic_message(&panic_payload);
+                            tracing::error!("task panicked in run_id={run_id}: {msg}");
+                            worker_handle.stop.trigger(StopReason::Panic(msg));
+                        }
                     }
                 }
 
-                // Unified teardown path (SafetyGuard & WgcFrameSource are always joined from here,
-                // never from inside their own threads).
-                state.set_phase_for_run(run_id, EnginePhase::Stopping);
+                // Unified teardown path (SafetyGuard & WgcFrameSource are always shut down here,
+                // never self-joined by watcher/capture threads).
+                state.set_phase_if_current(&worker_handle, EnginePhase::Stopping);
                 input.emergency_release_all();
                 drop(ctx);
                 if let Some(g) = guards {
                     g.shutdown();
                 }
 
-                let final_reason = worker_stop.reason().unwrap_or(StopReason::Completed);
+                let final_reason = worker_handle
+                    .stop
+                    .reason()
+                    .unwrap_or(StopReason::Completed);
                 tracing::info!("engine stopped run_id={run_id} reason={final_reason}");
-                {
-                    let mut lc = state
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if lc.current.as_ref().is_some_and(|c| c.run_id == run_id) {
-                        if let Some(ref mut cur) = lc.current {
-                            cur.input = None;
-                        }
-                        lc.phase = EnginePhase::Stopped {
-                            run_id,
-                            reason: final_reason,
-                        };
-                        state.phase_cv.notify_all();
-                    }
-                }
-                // `_emergency_reg` and `_run_guard` drop last after all resources are torn down.
+                state.set_phase_if_current(
+                    &worker_handle,
+                    EnginePhase::Stopped {
+                        run_id,
+                        reason: final_reason.clone(),
+                    },
+                );
+                // Publish completion strictly on this `RunHandle` before dropping `_run_guard`.
+                worker_handle.mark_done(final_reason);
             });
 
         match spawn_res {
-            Ok(handle) => {
-                if let Some(ref mut cur) = lc.current {
-                    if cur.run_id == run_id {
-                        cur.worker = Some(handle);
-                    }
-                }
+            Ok(join_handle) => {
+                // Record `worker_tid` and `JoinHandle` BEFORE releasing `lifecycle` lock so any
+                // subsequent `stop()` (including self-stop from inside the runner!) immediately
+                // observes the exact worker thread ID.
+                handle.register_worker(join_handle);
                 lc.phase = EnginePhase::Running {
                     run_id,
                     task_name: task_name.clone(),
                     phase_label: "running".into(),
                     started_ms,
                 };
-                self.state.phase_cv.notify_all();
                 drop(lc);
                 tracing::info!("engine started run_id={run_id} task={task_name}");
                 Ok(run_id)
@@ -623,101 +742,41 @@ impl Engine {
         }
     }
 
-    /// Narrow serde API #2: request immediate stop for the current run generation, release inputs,
-    /// and wait cleanly for ONLY that run generation to settle (never mutating or joining a newer run).
+    /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
+    /// lock, release inputs, and wait strictly for THAT `RunHandle` to complete.
+    ///
+    /// If invoked from inside the active run's own worker thread (e.g., task runner calling
+    /// `engine.stop()`), triggers stop + emergency release and returns immediately without
+    /// self-waiting or self-joining.
     pub fn stop(&self) {
-        let target = {
+        let (handle, input) = {
             let mut lc = self
                 .state
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let EngineLifecycle { phase, current } = &mut *lc;
-            let Some(cur) = current.as_mut() else {
+            let Some(cur) = lc.current.as_ref() else {
                 return;
             };
-            let run_id = cur.run_id;
-            let stop = Arc::clone(&cur.stop);
-            let input = cur.input.clone();
-            match phase {
-                EnginePhase::Preflight => {
-                    *phase = EnginePhase::Stopping;
-                    self.state.phase_cv.notify_all();
-                    Some((run_id, stop, input, None))
-                }
-                EnginePhase::Running {
-                    run_id: active_id, ..
-                } if *active_id == run_id => {
-                    *phase = EnginePhase::Stopping;
-                    self.state.phase_cv.notify_all();
-                    Some((run_id, stop, input, None))
-                }
-                EnginePhase::Stopping => Some((run_id, stop, input, None)),
-                EnginePhase::Stopped {
-                    run_id: stopped_id, ..
-                } if *stopped_id == run_id => {
-                    let worker = cur.worker.take();
-                    Some((run_id, stop, input, worker))
-                }
-                EnginePhase::Idle | EnginePhase::Running { .. } | EnginePhase::Stopped { .. } => {
-                    None
-                }
+            let handle = Arc::clone(cur);
+            // Trigger `StopSignal` INSIDE the lifecycle lock BEFORE updating `phase` so
+            // `start()`'s `Preflight -> Running` transition can never observe an untriggered signal.
+            handle.stop.trigger(StopReason::UserRequested);
+            if matches!(lc.phase, EnginePhase::Preflight | EnginePhase::Running { .. }) {
+                lc.phase = EnginePhase::Stopping;
             }
-        };
-
-        let Some((target_run_id, stop, input, already_stopped_worker)) = target else {
-            return;
+            let input = handle.take_input_clone();
+            (handle, input)
         };
 
         if let Some(inp) = input {
             inp.emergency_release_all();
         }
-        stop.trigger(StopReason::UserRequested);
-
-        if let Some(h) = already_stopped_worker {
-            if h.thread().id() != thread::current().id() {
-                let _ = h.join();
-            }
+        // Self-stop guard BEFORE waiting on `done_cv`: never block the worker thread on itself.
+        if handle.is_current_thread_worker() {
             return;
         }
-
-        // Wait until `target_run_id` reaches `Stopped` (or is superseded by a newer run),
-        // then take and join ONLY `target_run_id`'s worker handle.
-        let worker_to_join = {
-            let mut lc = self
-                .state
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            loop {
-                let same_gen = lc
-                    .current
-                    .as_ref()
-                    .is_some_and(|c| c.run_id == target_run_id);
-                if !same_gen {
-                    break None;
-                }
-                if matches!(lc.phase, EnginePhase::Stopped { run_id, .. } if run_id == target_run_id)
-                {
-                    break lc.current.as_mut().and_then(|c| c.worker.take());
-                }
-                // Release any newly attached input handle if `start()` attached one during preflight.
-                if let Some(ref inp) = lc.current.as_ref().and_then(|c| c.input.clone()) {
-                    inp.emergency_release_all();
-                }
-                lc = self
-                    .state
-                    .phase_cv
-                    .wait(lc)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        };
-
-        if let Some(h) = worker_to_join {
-            if h.thread().id() != thread::current().id() {
-                let _ = h.join();
-            }
-        }
+        let _ = handle.wait_done(None);
     }
 
     /// Narrow serde API #3: serializable engine status snapshot.
@@ -734,73 +793,60 @@ impl Engine {
         self.log_ring.recent(limit)
     }
 
-    /// Wait until the observed run generation enters `EnginePhase::Stopped` (or `Idle`),
-    /// joining ONLY that stopped generation's worker thread.
+    /// Wait strictly for the currently registered `RunHandle` to finish, joining ONLY that
+    /// generation's worker and returning that generation's `Stopped { run_id, reason }`.
+    /// Never observes or joins a subsequent run generation.
     pub fn wait_until_stopped(&self, timeout: Duration) -> Option<EngineStatus> {
-        let deadline = Instant::now() + timeout;
-        let mut lc = self
-            .state
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let observed_run_id = lc.current.as_ref().map(|c| c.run_id);
-
-        loop {
-            match &lc.phase {
-                EnginePhase::Idle => {
-                    return Some(EngineStatus {
-                        phase: EnginePhase::Idle,
-                        estop_vk: self.config.estop_vk,
-                        freeze_threshold_ms: self.config.freeze_threshold_ms,
-                    });
-                }
-                EnginePhase::Stopped { run_id, .. } => {
-                    let stopped_id = *run_id;
-                    let phase = lc.phase.clone();
-                    let worker = if lc.current.as_ref().is_some_and(|c| c.run_id == stopped_id) {
-                        lc.current.as_mut().and_then(|c| c.worker.take())
-                    } else {
-                        None
-                    };
-                    drop(lc);
-                    if let Some(h) = worker {
-                        if h.thread().id() != thread::current().id() {
-                            let _ = h.join();
-                        }
-                    }
-                    return Some(EngineStatus {
-                        phase,
-                        estop_vk: self.config.estop_vk,
-                        freeze_threshold_ms: self.config.freeze_threshold_ms,
-                    });
-                }
-                _ => {
-                    // If the run we started waiting on has already finished and a newer run began,
-                    // do not block on or join the newer generation.
-                    if let Some(orig) = observed_run_id {
-                        if lc.current.as_ref().map(|c| c.run_id) != Some(orig) {
-                            return Some(EngineStatus {
-                                phase: lc.phase.clone(),
-                                estop_vk: self.config.estop_vk,
-                                freeze_threshold_ms: self.config.freeze_threshold_ms,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let remain = deadline.saturating_duration_since(now);
-            let (new_lc, _) = self
+        let handle = {
+            let lc = self
                 .state
-                .phase_cv
-                .wait_timeout(lc, remain)
+                .lifecycle
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            lc = new_lc;
-        }
+            if lc.phase == EnginePhase::Idle && lc.current.is_none() {
+                return Some(EngineStatus {
+                    phase: EnginePhase::Idle,
+                    estop_vk: self.config.estop_vk,
+                    freeze_threshold_ms: self.config.freeze_threshold_ms,
+                });
+            }
+            lc.current.clone()?
+        };
+
+        let reason = handle.wait_done(Some(timeout))?;
+        Some(EngineStatus {
+            phase: EnginePhase::Stopped {
+                run_id: handle.run_id,
+                reason,
+            },
+            estop_vk: self.config.estop_vk,
+            freeze_threshold_ms: self.config.freeze_threshold_ms,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_run_handle_waiter(&self) -> Option<impl FnOnce(Duration) -> Option<EngineStatus>> {
+        let handle = {
+            let lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lc.current.clone()?
+        };
+        let estop_vk = self.config.estop_vk;
+        let freeze_threshold_ms = self.config.freeze_threshold_ms;
+        Some(move |timeout: Duration| {
+            let reason = handle.wait_done(Some(timeout))?;
+            Some(EngineStatus {
+                phase: EnginePhase::Stopped {
+                    run_id: handle.run_id,
+                    reason,
+                },
+                estop_vk,
+                freeze_threshold_ms,
+            })
+        })
     }
 }
 

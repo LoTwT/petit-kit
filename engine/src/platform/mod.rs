@@ -23,11 +23,12 @@ pub mod win_wgc;
 use crate::game::{ClientPoint, LogicalKey};
 use crate::runtime::{StopReason, StopSignal};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -35,6 +36,12 @@ use thiserror::Error;
 
 /// Minimum key/click hold pulse duration (70 ms ≈ 2+ frames at 32 fps) to avoid Unity frame-polling misses.
 pub const MIN_KEY_PULSE_MS: u64 = 70;
+
+/// Maximum compositor-to-dequeue age considered reliable for WGC QPC timestamp conversion.
+pub const MAX_RELIABLE_CAPTURE_AGE: Duration = Duration::from_secs(5);
+
+/// Default bounded join timeout when tearing down capture threads that may block in OS/GPU drivers.
+pub const DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Normalize a virtual-screen pixel coordinate into Windows `SendInput` absolute coordinates `[0, 65535]`
 /// using the pixel-center formula `((px - origin) * 65536 + 32768) / span`.
@@ -51,38 +58,35 @@ pub fn normalize_virtual_screen_coord(px: i32, origin: i32, span: i32) -> i32 {
 /// Convert a WGC `SystemRelativeTime` (100ns QPC ticks) into a monotonic `Instant` aligned to
 /// `dequeued_at` by subtracting the compositor-to-dequeue age `(now_qpc_100ns - system_relative_time_100ns)`.
 ///
-/// This prevents backlogged frames captured BEFORE an input action (but dequeued AFTER it)
-/// from falsely satisfying `capture_fresh_after(action_time)`.
+/// Returns `None` if `now_qpc_100ns` or `system_relative_time_100ns` is missing, shows negative
+/// drift (`srt > now_qpc`), or exceeds `MAX_RELIABLE_CAPTURE_AGE`. Callers mark such frames
+/// `captured_at_reliable = false` so `capture_fresh_after` never accepts unverified backlogged frames.
 pub fn estimate_capture_instant(
     dequeued_at: Instant,
-    now_qpc_100ns: i64,
+    now_qpc_100ns: Option<i64>,
     system_relative_time_100ns: Option<i64>,
-) -> Instant {
-    let Some(srt) = system_relative_time_100ns else {
-        return dequeued_at;
-    };
-    let delta_100ns = now_qpc_100ns.saturating_sub(srt);
-    if delta_100ns <= 0 {
-        return dequeued_at;
+) -> Option<Instant> {
+    let now_qpc = now_qpc_100ns?;
+    let srt = system_relative_time_100ns?;
+    let delta_100ns = now_qpc.checked_sub(srt)?;
+    if delta_100ns < 0 {
+        return None;
     }
-    let age_ns = (delta_100ns as u64)
-        .saturating_mul(100)
-        .min(60_000_000_000);
-    dequeued_at
-        .checked_sub(Duration::from_nanos(age_ns))
-        .unwrap_or(dequeued_at)
+    let age_ns = (delta_100ns as u64).checked_mul(100)?;
+    let age = Duration::from_nanos(age_ns);
+    if age > MAX_RELIABLE_CAPTURE_AGE {
+        return None;
+    }
+    dequeued_at.checked_sub(age)
 }
 
 const ARMED_BIT: u64 = 1 << 63;
 const IN_FLIGHT_MASK: u64 = !ARMED_BIT;
-const DRAIN_SPIN_TIMEOUT: Duration = Duration::from_millis(10);
 
-fn current_thread_tag() -> u64 {
-    static NEXT_TID: AtomicU64 = AtomicU64::new(1);
-    thread_local! {
-        static TAG: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    }
-    TAG.with(|&t| t)
+thread_local! {
+    /// Depth of active OS syscall windows on the current thread.
+    /// Prevents a same-thread panic hook from waiting on itself during emergency release.
+    static IN_SYSCALL_THIS_THREAD: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Lock-free linearization gate shared by `WinInputController` and `MockInputController`.
@@ -90,14 +94,16 @@ fn current_thread_tag() -> u64 {
 /// Guarantees:
 /// - Once `disarm()` clears `ARMED_BIT`, no sender can pass `try_enter_syscall()` to start a new OS input.
 /// - Any sender ALREADY inside the single OS syscall window before `disarm()` is tracked in `IN_FLIGHT_MASK`;
-///   `drain_in_flight_other_thread()` waits for that short syscall to exit (skipping if same-thread panic hook)
-///   so the subsequent lock-free whitelist release is guaranteed to occur AFTER all in-flight presses, and
-///   zero new presses can occur after `emergency_release_all()` returns.
+///   for any other thread (`!IN_SYSCALL_THIS_THREAD`), `drain_in_flight_other_thread()` waits on a `Condvar`
+///   with NO timeout truncation until `in_flight == 0` so the trailing lock-free whitelist release is strictly
+///   ordered AFTER every in-flight press and ZERO presses can occur after `emergency_release_all()` returns.
 pub(crate) struct LinearizedGate {
     state: AtomicU64,
     active_run_id: AtomicU64,
-    in_flight_thread: AtomicU64,
     needs_cleanup: AtomicBool,
+    drain_waiters: AtomicUsize,
+    drain_mu: Mutex<()>,
+    drain_cv: Condvar,
 }
 
 pub(crate) struct SyscallWindowGuard<'a> {
@@ -106,8 +112,18 @@ pub(crate) struct SyscallWindowGuard<'a> {
 
 impl Drop for SyscallWindowGuard<'_> {
     fn drop(&mut self) {
-        self.gate.in_flight_thread.store(0, Ordering::Release);
-        self.gate.state.fetch_sub(1, Ordering::Release);
+        IN_SYSCALL_THIS_THREAD.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+        let prev = self.gate.state.fetch_sub(1, Ordering::SeqCst);
+        if (prev & IN_FLIGHT_MASK) == 1 && self.gate.drain_waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .gate
+                .drain_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.gate.drain_cv.notify_all();
+        }
     }
 }
 
@@ -116,8 +132,10 @@ impl LinearizedGate {
         Self {
             state: AtomicU64::new(0),
             active_run_id: AtomicU64::new(0),
-            in_flight_thread: AtomicU64::new(0),
             needs_cleanup: AtomicBool::new(false),
+            drain_waiters: AtomicUsize::new(0),
+            drain_mu: Mutex::new(()),
+            drain_cv: Condvar::new(),
         }
     }
 
@@ -160,7 +178,6 @@ impl LinearizedGate {
     /// Atomically enter the OS syscall window ONLY if still armed for `run_id`.
     /// Must be called under `io_lock` immediately before executing the single atomic OS send.
     pub(crate) fn try_enter_syscall(&self, run_id: u64) -> Option<SyscallWindowGuard<'_>> {
-        let tag = current_thread_tag();
         loop {
             let cur = self.state.load(Ordering::Acquire);
             if (cur & ARMED_BIT) == 0 || self.active_run_id.load(Ordering::Acquire) != run_id {
@@ -171,31 +188,132 @@ impl LinearizedGate {
                 .compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
-                self.in_flight_thread.store(tag, Ordering::Release);
+                IN_SYSCALL_THIS_THREAD.with(|depth| {
+                    depth.set(depth.get().saturating_add(1));
+                });
                 return Some(SyscallWindowGuard { gate: self });
             }
         }
     }
 
-    /// Wait briefly for any OTHER thread already inside the short OS syscall window to finish.
-    /// Returns `true` if an in-flight sender was observed (caller should emit a post-drain whitelist release).
-    /// Never spins if the current thread itself owns the window (same-thread panic hook safe).
+    /// Wait on `drain_cv` until all OTHER threads already inside the OS syscall window exit
+    /// (`in_flight == 0`), with no timeout truncation.
+    ///
+    /// If the current thread itself is inside the syscall window (e.g., same-thread panic hook),
+    /// returns immediately without waiting so panic hooks never self-deadlock.
     pub(crate) fn drain_in_flight_other_thread(&self) -> bool {
-        let my_tag = current_thread_tag();
-        if (self.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) == 0 {
+        if IN_SYSCALL_THIS_THREAD.with(|depth| depth.get() > 0) {
             return false;
         }
-        let start = Instant::now();
-        while (self.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) != 0 {
-            if self.in_flight_thread.load(Ordering::Acquire) == my_tag {
-                break;
-            }
-            if start.elapsed() >= DRAIN_SPIN_TIMEOUT {
-                break;
-            }
-            thread::yield_now();
+        if (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) == 0 {
+            return false;
         }
+        self.drain_waiters.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self
+            .drain_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
+            guard = self
+                .drain_cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(guard);
+        self.drain_waiters.fetch_sub(1, Ordering::SeqCst);
         true
+    }
+}
+
+/// Thread handle supporting bounded-timeout join so a thread blocked inside an OS/GPU call
+/// never hangs `Engine::stop()` or `Drop` indefinitely.
+pub struct BoundedThreadHandle {
+    exited: Arc<(Mutex<bool>, Condvar)>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// RAII signal dropped at thread exit (including on panic) to wake bounded joiners.
+pub struct ThreadExitSignal {
+    exited: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for ThreadExitSignal {
+    fn drop(&mut self) {
+        let mut done = self
+            .exited
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        self.exited.1.notify_all();
+    }
+}
+
+impl BoundedThreadHandle {
+    /// Create a matched `(exited_signal, factory)` pair for wrapping a spawned thread.
+    pub fn spawn(
+        name: impl Into<String>,
+        f: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let sig = ThreadExitSignal {
+            exited: Arc::clone(&exited),
+        };
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let _exit_sig = sig;
+            f();
+        })?;
+        Ok(Self {
+            exited,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Wait up to `timeout` for the thread to finish; if it exits in time, joins cleanly and
+    /// returns `true`. If it remains blocked past `timeout`, detaches without blocking and
+    /// returns `false`.
+    pub fn join_bounded(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let finished = {
+            let mut done = self
+                .exited
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*done {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remain = deadline.saturating_duration_since(now);
+                let (new_done, _) = self
+                    .exited
+                    .1
+                    .wait_timeout(done, remain)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                done = new_done;
+            }
+            *done
+        };
+
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+
+        if finished {
+            if let Some(h) = handle {
+                if h.thread().id() != thread::current().id() {
+                    let _ = h.join();
+                }
+            }
+            true
+        } else {
+            // Detach blocked thread so `stop()` / `Drop` never hangs permanently.
+            drop(handle);
+            false
+        }
     }
 }
 
@@ -315,6 +433,9 @@ impl Drop for FreezeWatchdog {
 pub struct Frame {
     pub seq: u64,
     pub captured_at: Instant,
+    /// Whether `captured_at` is backed by a verified compositor/capture timestamp (not a raw dequeue fallback).
+    /// Strict causal `capture_fresh_after` rejects frames with `captured_at_reliable == false`.
+    pub captured_at_reliable: bool,
     /// Optional WGC compositor timestamp (`Direct3D11CaptureFrame::SystemRelativeTime`) in 100ns ticks.
     pub system_relative_time_100ns: Option<i64>,
     pub geometry_epoch: u64,
@@ -585,8 +706,8 @@ impl FrameSlot {
         }
     }
 
-    /// Wait until a frame strictly newer than `after` (`captured_at > after`) arrives,
-    /// or return `FrozenFrame` on timeout.
+    /// Wait until a reliable frame strictly newer than `after`
+    /// (`captured_at_reliable && captured_at > after`) arrives, or return `FrozenFrame` on timeout.
     pub fn capture_fresh_after(
         &self,
         after: Instant,
@@ -596,7 +717,7 @@ impl FrameSlot {
         let mut guard = self.inner.lock().expect("FrameSlot poisoned");
         loop {
             if let Some(ref f) = *guard {
-                if f.captured_at > after {
+                if f.captured_at_reliable && f.captured_at > after {
                     return Ok(Arc::clone(f));
                 }
             }
@@ -615,7 +736,7 @@ impl FrameSlot {
             guard = new_guard;
             if wait_res.timed_out() {
                 if let Some(ref f) = *guard {
-                    if f.captured_at > after {
+                    if f.captured_at_reliable && f.captured_at > after {
                         return Ok(Arc::clone(f));
                     }
                 }
@@ -741,6 +862,7 @@ impl ReplayFrameSource {
             frames.push(Frame {
                 seq: entry.seq,
                 captured_at: base_time + Duration::from_millis(entry.timestamp_ms),
+                captured_at_reliable: true,
                 system_relative_time_100ns: entry.system_relative_time_100ns,
                 geometry_epoch: entry.geometry_epoch,
                 width,
@@ -798,7 +920,7 @@ impl FrameSource for ReplayFrameSource {
     ) -> Result<Arc<Frame>, PlatformError> {
         let mut guard = self.state.lock().expect("ReplayFrameSource poisoned");
         for idx in guard.cursor..guard.frames.len() {
-            if guard.frames[idx].captured_at > after {
+            if guard.frames[idx].captured_at_reliable && guard.frames[idx].captured_at > after {
                 guard.cursor = idx;
                 return Ok(Arc::clone(&guard.frames[idx]));
             }
@@ -1446,6 +1568,7 @@ mod tests {
         Frame {
             seq,
             captured_at,
+            captured_at_reliable: true,
             system_relative_time_100ns: None,
             geometry_epoch: 1,
             width: 4,
@@ -1511,44 +1634,76 @@ mod tests {
     }
 
     #[test]
-    fn qpc_capture_timestamp_rejects_backlogged_pre_action_frame() {
+    fn qpc_capture_timestamp_rejects_backlogged_missing_and_anomalous_frames() {
         let slot = FrameSlot::new();
         let action_time = Instant::now();
         thread::sleep(Duration::from_millis(10));
 
-        // Simulate a backlogged WGC frame composed 40ms BEFORE dequeuing (30ms before action_time),
-        // even though it is dequeued 10ms AFTER action_time.
+        // 1. Missing QPC / missing SystemRelativeTime / negative drift / excessive age -> None (unreliable).
         let dequeued_at = Instant::now();
-        let now_qpc_100ns: i64 = 100_000_000; // 10.0s
+        assert_eq!(estimate_capture_instant(dequeued_at, None, Some(100_000)), None);
+        assert_eq!(estimate_capture_instant(dequeued_at, Some(100_000), None), None);
+        assert_eq!(
+            estimate_capture_instant(dequeued_at, Some(100_000), Some(150_000)),
+            None,
+            "negative drift (srt > now_qpc) must be rejected as unreliable"
+        );
+        assert_eq!(
+            estimate_capture_instant(dequeued_at, Some(100_000_000), Some(0)),
+            None,
+            "age > MAX_RELIABLE_CAPTURE_AGE must be rejected as unreliable"
+        );
+
+        // An unreliable frame (even with dequeued_at > action_time) MUST be rejected by capture_fresh_after.
+        slot.publish(Frame {
+            seq: 1,
+            captured_at: dequeued_at,
+            captured_at_reliable: false,
+            system_relative_time_100ns: None,
+            geometry_epoch: 1,
+            width: 4,
+            height: 4,
+            bgr: vec![0; 48],
+        });
+        assert!(matches!(
+            slot.capture_fresh_after(action_time, Duration::from_millis(15)),
+            Err(PlatformError::FrozenFrame(_))
+        ));
+
+        // 2. Backlogged WGC frame composed 40ms BEFORE dequeuing (30ms before action_time) MUST be rejected.
+        let now_qpc_100ns: i64 = 100_000_000;
         let stale_srt_100ns: i64 = now_qpc_100ns - 400_000; // 40ms earlier
         let stale_captured_at =
-            estimate_capture_instant(dequeued_at, now_qpc_100ns, Some(stale_srt_100ns));
+            estimate_capture_instant(dequeued_at, Some(now_qpc_100ns), Some(stale_srt_100ns))
+                .expect("valid backlogged timestamp should convert");
         assert!(stale_captured_at < action_time);
 
         slot.publish(Frame {
-            seq: 1,
+            seq: 2,
             captured_at: stale_captured_at,
+            captured_at_reliable: true,
             system_relative_time_100ns: Some(stale_srt_100ns),
             geometry_epoch: 1,
             width: 4,
             height: 4,
             bgr: vec![0; 48],
         });
-        // Backlogged pre-action frame MUST NOT pass capture_fresh_after(action_time).
         assert!(matches!(
             slot.capture_fresh_after(action_time, Duration::from_millis(15)),
             Err(PlatformError::FrozenFrame(_))
         ));
 
-        // Frame composed 2ms before dequeue (8ms AFTER action_time) MUST pass.
+        // 3. Reliable post-action frame composed 2ms before dequeue MUST pass.
         let fresh_dequeued = Instant::now();
         let fresh_qpc_100ns: i64 = 100_500_000;
         let fresh_srt_100ns: i64 = fresh_qpc_100ns - 20_000; // 2ms old
         let fresh_captured_at =
-            estimate_capture_instant(fresh_dequeued, fresh_qpc_100ns, Some(fresh_srt_100ns));
+            estimate_capture_instant(fresh_dequeued, Some(fresh_qpc_100ns), Some(fresh_srt_100ns))
+                .expect("valid post-action timestamp should convert");
         slot.publish(Frame {
-            seq: 2,
+            seq: 3,
             captured_at: fresh_captured_at,
+            captured_at_reliable: true,
             system_relative_time_100ns: Some(fresh_srt_100ns),
             geometry_epoch: 1,
             width: 4,
@@ -1558,7 +1713,7 @@ mod tests {
         let got = slot
             .capture_fresh_after(action_time, Duration::from_millis(50))
             .expect("post-action frame should pass causal barrier");
-        assert_eq!(got.seq, 2);
+        assert_eq!(got.seq, 3);
     }
 
     #[test]
@@ -1683,16 +1838,20 @@ mod tests {
         assert!(len_after_estop >= 1);
         assert!(input.held_inputs().is_empty());
 
-        // Interleaving 2: Sender is ALREADY inside the syscall window when emergency_release_all starts;
-        // emergency_release_all drains the in-flight window and emits a trailing whitelist release,
-        // so ZERO press events appear after emergency_release_all returns!
+        // Interleaving 2: Sender is ALREADY inside the syscall window and paused for >30ms
+        // (well past any old 10ms timeout). emergency_release_all() MUST wait on Condvar without
+        // timing out early, let the delayed press finish, and emit a trailing whitelist release
+        // strictly AFTER the delayed press before returning.
         let input2 = Arc::new(MockInputController::new());
         input2.arm(43);
         let entered_syscall = Arc::new(Barrier::new(2));
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
         let b_in = Arc::clone(&entered_syscall);
+        let rx_hook = Arc::clone(&resume_rx);
         input2.set_during_syscall_hook(Some(Arc::new(move || {
             b_in.wait();
-            thread::sleep(Duration::from_millis(3));
+            let _ = rx_hook.lock().unwrap().recv();
         })));
 
         let inp2 = Arc::clone(&input2);
@@ -1708,27 +1867,61 @@ mod tests {
         });
 
         entered_syscall.wait();
+        // Resume the paused sender from a helper thread after 40ms (> 30ms).
+        let unblocker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let _ = resume_tx.send(());
+        });
+
+        let t_estop = Instant::now();
         input2.emergency_release_all();
+        let estop_elapsed = t_estop.elapsed();
         let events_at_return = input2.recorded();
+        unblocker.join().unwrap();
         let _ = sender2.join().unwrap();
 
         assert!(
-            matches!(
-                events_at_return.last(),
-                Some(RecordedInput::EmergencyWhitelistRelease { .. })
-            ),
-            "last event before emergency_release_all returns must be EmergencyWhitelistRelease, got {:?}",
-            events_at_return
+            estop_elapsed >= Duration::from_millis(30),
+            "emergency_release_all must drain in-flight syscall via Condvar without 10ms timeout truncation (elapsed={estop_elapsed:?})"
         );
-        // Verify no press event was appended after emergency_release_all returned.
+        let press_pos = events_at_return
+            .iter()
+            .position(|e| matches!(e, RecordedInput::Action(InputAction::KeyDown(LogicalKey::MoveForward))))
+            .expect("delayed press should have completed before emergency_release_all returned");
+        let last_release_pos = events_at_return
+            .iter()
+            .rposition(|e| matches!(e, RecordedInput::EmergencyWhitelistRelease { .. }))
+            .expect("trailing whitelist release must be recorded");
+        assert!(
+            last_release_pos > press_pos,
+            "trailing EmergencyWhitelistRelease must strictly follow the delayed press: {events_at_return:?}"
+        );
         let events_final = input2.recorded();
         assert!(
             !events_final[events_at_return.len()..]
                 .iter()
                 .any(|e| matches!(e, RecordedInput::Action(_))),
-            "no action may be emitted after emergency_release_all returned"
+            "zero new press actions may occur after emergency_release_all returned"
         );
         assert!(input2.held_inputs().is_empty());
+
+        // Interleaving 3: Same-thread panic hook firing INSIDE the syscall window never deadlocks.
+        let input3 = Arc::new(MockInputController::new());
+        input3.arm(44);
+        let inp3_cb = Arc::clone(&input3);
+        input3.set_during_syscall_hook(Some(Arc::new(move || {
+            inp3_cb.emergency_release_all();
+        })));
+        let intent3 = InputIntent {
+            run_id: 44,
+            source_frame: 1,
+            geometry_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action: InputAction::KeyDown(LogicalKey::Interact),
+        };
+        let _ = input3.execute_intent(&intent3);
+        assert!(!input3.is_armed());
+        assert!(input3.held_inputs().is_empty());
     }
 
     #[test]

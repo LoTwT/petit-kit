@@ -22,13 +22,13 @@ use crate::platform::win_display::{
     query_window_hdr_info, query_window_monitor, WindowGeometry,
 };
 use crate::platform::{
-    estimate_capture_instant, Frame, FrameSlot, FrameSource, FreezeWatchdog, GeometryKey,
-    HdrStatus, InputController, PlatformError, SharedGeometryState,
+    estimate_capture_instant, BoundedThreadHandle, Frame, FrameSlot, FrameSource, FreezeWatchdog,
+    GeometryKey, HdrStatus, InputController, PlatformError, SharedGeometryState,
+    DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT,
 };
 use crate::runtime::{StopReason, StopSignal};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{IInspectable, Interface, HRESULT};
 use windows::Foundation::TypedEventHandler;
@@ -363,10 +363,11 @@ impl WgcSdrCapturer {
             .SystemRelativeTime()
             .ok()
             .map(|ts| ts.Duration);
-        let captured_at = match now_qpc_100ns {
-            Some(qpc) => estimate_capture_instant(dequeued_at, qpc, system_relative_time_100ns),
-            None => dequeued_at,
-        };
+        let (captured_at, captured_at_reliable) =
+            match estimate_capture_instant(dequeued_at, now_qpc_100ns, system_relative_time_100ns) {
+                Some(ts) => (ts, true),
+                None => (dequeued_at, false),
+            };
 
         // Observe live geometry BEFORE pool recreation or crop extraction so resize / non-16:9
         // updates `geometry_state` or returns `InvalidAspectRatio` immediately.
@@ -403,6 +404,7 @@ impl WgcSdrCapturer {
             geom,
             content_size,
             captured_at,
+            captured_at_reliable,
             system_relative_time_100ns,
             epoch,
         );
@@ -521,12 +523,14 @@ impl WgcSdrCapturer {
         Ok(&self.staging.as_ref().expect("staging initialized").texture)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_frame(
         &mut self,
         raw_frame: &Direct3D11CaptureFrame,
         geom: WindowGeometry,
         content_size: SizeInt32,
         captured_at: Instant,
+        captured_at_reliable: bool,
         system_relative_time_100ns: Option<i64>,
         geometry_epoch: u64,
     ) -> Result<Option<Frame>, PlatformError> {
@@ -639,6 +643,7 @@ impl WgcSdrCapturer {
         Ok(Some(Frame {
             seq,
             captured_at,
+            captured_at_reliable,
             system_relative_time_100ns,
             geometry_epoch,
             width: crop.width,
@@ -657,17 +662,20 @@ impl Drop for WgcSdrCapturer {
     }
 }
 
+const WGC_INIT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Background WGC frame source feeding a capacity-1 `FrameSlot`, paired with an independent
 /// `FreezeWatchdog` thread so freeze emergency-stop fires even if D3D11/WGC blocks.
 ///
 /// Neither the capture thread nor the watchdog thread ever joins itself; teardown is always
-/// owned externally by `shutdown()` / `Drop` from the Engine supervisor path.
+/// owned externally by `shutdown()` / `Drop` from the Engine supervisor path and bounded by
+/// `DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT` so a wedged GPU driver never hangs `stop()` or `Drop`.
 pub struct WgcFrameSource {
     slot: Arc<FrameSlot>,
     hdr_status: HdrStatus,
     shutdown: Arc<AtomicBool>,
     watchdog: Arc<FreezeWatchdog>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    capture_thread: BoundedThreadHandle,
 }
 
 impl WgcFrameSource {
@@ -699,102 +707,114 @@ impl WgcFrameSource {
         let t_stop = Arc::clone(&stop);
         let t_watchdog = Arc::clone(&watchdog);
 
-        let handle = thread::Builder::new()
-            .name("petit-wgc-capture".into())
-            .spawn(move || {
-                let mut cap = match WgcSdrCapturer::with_geometry_state(
-                    hwnd_raw,
-                    allow_hdr,
-                    enforce_16_9,
-                    Arc::clone(&t_geom),
-                ) {
-                    Ok(c) => {
-                        let initial_epoch = c.geometry_state().current_epoch();
-                        t_watchdog.record_frame_arrival(Instant::now());
-                        let _ = ready_tx.send(Ok((c.hdr_status(), initial_epoch)));
-                        c
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
+        let capture_thread = BoundedThreadHandle::spawn("petit-wgc-capture", move || {
+            let mut cap = match WgcSdrCapturer::with_geometry_state(
+                hwnd_raw,
+                allow_hdr,
+                enforce_16_9,
+                Arc::clone(&t_geom),
+            ) {
+                Ok(c) => {
+                    let initial_epoch = c.geometry_state().current_epoch();
+                    t_watchdog.record_frame_arrival(Instant::now());
+                    let _ = ready_tx.send(Ok((c.hdr_status(), initial_epoch)));
+                    c
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
 
-                let initial_epoch = cap.geometry_state().current_epoch();
+            let initial_epoch = cap.geometry_state().current_epoch();
 
-                while !t_shutdown.load(Ordering::Relaxed) && !t_stop.is_stopped() {
-                    match cap.try_capture_next(Duration::from_millis(50)) {
-                        Ok(Some(frame)) => {
-                            if frame.geometry_epoch != initial_epoch
-                                || t_geom.current_epoch() != initial_epoch
-                            {
-                                t_input.emergency_release_all();
-                                t_stop.trigger(StopReason::GeometryChanged);
-                                break;
-                            }
-                            if t_watchdog.is_frozen(freeze_threshold) {
-                                t_input.emergency_release_all();
-                                t_stop.trigger(StopReason::Frozen);
-                                break;
-                            }
-                            t_watchdog.record_frame_arrival(Instant::now());
-                            t_slot.publish(frame);
-                        }
-                        Ok(None) => {
-                            if cap.is_closed() || !is_window_valid(hwnd_raw) {
-                                t_input.emergency_release_all();
-                                t_stop.trigger(StopReason::WindowClosed);
-                                break;
-                            }
-                            // Detect geometry epoch changes immediately even when frames are dropped
-                            // (e.g., during pool recreation or crop mismatch).
-                            if t_geom.current_epoch() != initial_epoch {
-                                t_input.emergency_release_all();
-                                t_stop.trigger(StopReason::GeometryChanged);
-                                break;
-                            }
-                            if t_watchdog.is_frozen(freeze_threshold) {
-                                t_input.emergency_release_all();
-                                t_stop.trigger(StopReason::Frozen);
-                                break;
-                            }
-                        }
-                        Err(PlatformError::DeviceLost(_)) => {
-                            t_input.emergency_release_all();
-                            t_stop.trigger(StopReason::DeviceLost);
-                            break;
-                        }
-                        Err(PlatformError::WindowClosed | PlatformError::WindowUnavailable(_)) => {
-                            t_input.emergency_release_all();
-                            t_stop.trigger(StopReason::WindowClosed);
-                            break;
-                        }
-                        Err(PlatformError::InvalidAspectRatio { .. }) => {
+            while !t_shutdown.load(Ordering::Relaxed) && !t_stop.is_stopped() {
+                match cap.try_capture_next(Duration::from_millis(50)) {
+                    Ok(Some(frame)) => {
+                        if frame.geometry_epoch != initial_epoch
+                            || t_geom.current_epoch() != initial_epoch
+                        {
                             t_input.emergency_release_all();
                             t_stop.trigger(StopReason::GeometryChanged);
                             break;
                         }
-                        Err(err) => {
+                        if t_watchdog.is_frozen(freeze_threshold) {
                             t_input.emergency_release_all();
-                            t_stop.trigger(StopReason::TaskError(err.to_string()));
+                            t_stop.trigger(StopReason::Frozen);
+                            break;
+                        }
+                        t_watchdog.record_frame_arrival(Instant::now());
+                        t_slot.publish(frame);
+                    }
+                    Ok(None) => {
+                        if cap.is_closed() || !is_window_valid(hwnd_raw) {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::WindowClosed);
+                            break;
+                        }
+                        // Detect geometry epoch changes immediately even when frames are dropped
+                        // (e.g., during pool recreation or crop mismatch).
+                        if t_geom.current_epoch() != initial_epoch {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::GeometryChanged);
+                            break;
+                        }
+                        if t_watchdog.is_frozen(freeze_threshold) {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::Frozen);
                             break;
                         }
                     }
+                    Err(PlatformError::DeviceLost(_)) => {
+                        t_input.emergency_release_all();
+                        t_stop.trigger(StopReason::DeviceLost);
+                        break;
+                    }
+                    Err(PlatformError::WindowClosed | PlatformError::WindowUnavailable(_)) => {
+                        t_input.emergency_release_all();
+                        t_stop.trigger(StopReason::WindowClosed);
+                        break;
+                    }
+                    Err(PlatformError::InvalidAspectRatio { .. }) => {
+                        t_input.emergency_release_all();
+                        t_stop.trigger(StopReason::GeometryChanged);
+                        break;
+                    }
+                    Err(err) => {
+                        t_input.emergency_release_all();
+                        t_stop.trigger(StopReason::TaskError(err.to_string()));
+                        break;
+                    }
                 }
-                t_slot.close();
-            })
-            .map_err(|e| PlatformError::Capture(format!("spawn WGC capture thread: {e}")))?;
+            }
+            t_slot.close();
+        })
+        .map_err(|e| PlatformError::Capture(format!("spawn WGC capture thread: {e}")))?;
 
-        let (hdr_status, _initial_epoch) = match ready_rx.recv() {
+        let (hdr_status, _initial_epoch) = match ready_rx.recv_timeout(WGC_INIT_TIMEOUT) {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
+                shutdown.store(true, Ordering::SeqCst);
                 watchdog.shutdown();
-                let _ = handle.join();
+                slot.close();
+                let _ = capture_thread.join_bounded(DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT);
                 return Err(e);
             }
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                shutdown.store(true, Ordering::SeqCst);
                 watchdog.shutdown();
-                let _ = handle.join();
+                slot.close();
+                let _ = capture_thread.join_bounded(DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT);
+                return Err(PlatformError::Capture(format!(
+                    "WGC capture thread initialization timed out after {:?}",
+                    WGC_INIT_TIMEOUT
+                )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                shutdown.store(true, Ordering::SeqCst);
+                watchdog.shutdown();
+                slot.close();
+                let _ = capture_thread.join_bounded(DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT);
                 return Err(PlatformError::Capture(
                     "WGC capture thread exited before ready".into(),
                 ));
@@ -806,7 +826,7 @@ impl WgcFrameSource {
             hdr_status,
             shutdown,
             watchdog,
-            handle: Mutex::new(Some(handle)),
+            capture_thread,
         })
     }
 
@@ -814,20 +834,20 @@ impl WgcFrameSource {
         self.hdr_status
     }
 
-    /// Signal background capture & watchdog threads to exit and join them externally.
+    /// Signal background capture & watchdog threads to exit and perform a bounded join so a
+    /// wedged GPU/WGC driver call never hangs `Engine::stop()` or `Drop`.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.watchdog.shutdown();
         self.slot.close();
-        let handle = self
-            .handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(h) = handle {
-            if h.thread().id() != thread::current().id() {
-                let _ = h.join();
-            }
+        if !self
+            .capture_thread
+            .join_bounded(DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT)
+        {
+            tracing::warn!(
+                "WGC capture thread did not exit within {:?}; detaching after emergency release",
+                DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT
+            );
         }
     }
 }

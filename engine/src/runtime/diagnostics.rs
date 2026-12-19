@@ -13,14 +13,14 @@ use crate::platform::Frame;
 use crate::runtime::config::DEFAULT_DIAGNOSTIC_MAX_FILES;
 use crate::runtime::RuntimeError;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default bounded queue capacity for asynchronous diagnostic writes.
 pub const DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY: usize = 8;
@@ -114,14 +114,15 @@ pub struct DiagnosticRequest {
 }
 
 struct QueuedDiagnostic {
-    path: PathBuf,
+    safe_name: String,
     frame: Arc<Frame>,
     boxes: Vec<DiagBox>,
     draw: Option<DiagDrawFn>,
 }
 
 /// Bounded asynchronous diagnostic PNG writer with mandatory post-overlay UID masking,
-/// strict directory containment, and owned-prefix rolling file cleanup.
+/// strict directory containment, symlink-safe exclusive file creation (`create_new`),
+/// and owned-prefix rolling file cleanup.
 pub struct DiagnosticWriter {
     output_dir: PathBuf,
     tx: Mutex<Option<SyncSender<QueuedDiagnostic>>>,
@@ -147,8 +148,10 @@ impl DiagnosticWriter {
         let handle = thread::Builder::new()
             .name("petit-diag-writer".into())
             .spawn(move || {
+                let mut seq: u64 = 0;
                 while let Ok(req) = rx.recv() {
-                    match write_diagnostic_request(req, &t_dir, retain) {
+                    seq = seq.saturating_add(1);
+                    match write_diagnostic_request(req, &t_dir, retain, seq) {
                         Ok(_) => {
                             t_written.fetch_add(1, Ordering::SeqCst);
                         }
@@ -195,7 +198,7 @@ impl DiagnosticWriter {
             }
         };
         let queued = QueuedDiagnostic {
-            path: self.output_dir.join(safe_name),
+            safe_name,
             frame: req.frame,
             boxes: req.boxes,
             draw: req.draw,
@@ -300,10 +303,90 @@ pub fn draw_diag_boxes_bgr24(bgr: &mut [u8], width: u32, height: u32, boxes: &[D
     }
 }
 
+/// Create a diagnostic PNG file strictly via `OpenOptions::create_new(true)` (`O_CREAT | O_EXCL`),
+/// which atomically refuses to follow pre-existing symlinks or truncate external targets.
+///
+/// If the requested name already exists as a symlink, returns an error immediately. If it already
+/// exists as a regular file, retries with a unique `<stem>_<ts_ms>_<seq>.png` filename (still using
+/// `create_new(true)`).
+fn create_diagnostic_file_exclusive(
+    output_dir: &Path,
+    safe_name: &str,
+    seq: u64,
+) -> Result<File, RuntimeError> {
+    let primary = output_dir.join(safe_name);
+    match OpenOptions::new().write(true).create_new(true).open(&primary) {
+        Ok(file) => return Ok(file),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            if let Ok(meta) = fs::symlink_metadata(&primary) {
+                if meta.file_type().is_symlink() {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "refusing to write diagnostic over existing symlink {}",
+                        primary.display()
+                    )));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(RuntimeError::DiagnosticIo(format!(
+                "create file {}: {err}",
+                primary.display()
+            )));
+        }
+    }
+
+    let stem = safe_name
+        .strip_suffix(".png")
+        .or_else(|| safe_name.strip_suffix(".PNG"))
+        .unwrap_or(safe_name);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    for attempt in 0u32..16 {
+        let unique_name = if attempt == 0 {
+            format!("{stem}_{ts_ms}_{seq}.png")
+        } else {
+            format!("{stem}_{ts_ms}_{seq}_{attempt}.png")
+        };
+        let candidate = output_dir.join(unique_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                    if meta.file_type().is_symlink() {
+                        return Err(RuntimeError::DiagnosticIo(format!(
+                            "refusing to write diagnostic over existing symlink {}",
+                            candidate.display()
+                        )));
+                    }
+                }
+                continue;
+            }
+            Err(err) => {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "create file {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Err(RuntimeError::DiagnosticIo(format!(
+        "failed to allocate unique diagnostic file for {safe_name}"
+    )))
+}
+
 fn write_diagnostic_request(
     req: QueuedDiagnostic,
     output_dir: &Path,
     max_files: usize,
+    seq: u64,
 ) -> Result<ClientRect, RuntimeError> {
     let width = req.frame.width;
     let height = req.frame.height;
@@ -336,7 +419,7 @@ fn write_diagnostic_request(
         )));
     }
 
-    // 3. Convert BGR -> RGB and encode PNG.
+    // 3. Convert BGR -> RGB and encode PNG via symlink-safe exclusive open (`create_new`).
     for px in bgr_copy.chunks_exact_mut(3) {
         px.swap(0, 2);
     }
@@ -345,8 +428,7 @@ fn write_diagnostic_request(
         fs::create_dir_all(output_dir)
             .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
     }
-    let file = File::create(&req.path)
-        .map_err(|e| RuntimeError::DiagnosticIo(format!("create file: {e}")))?;
+    let file = create_diagnostic_file_exclusive(output_dir, &req.safe_name, seq)?;
     let w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, width, height);
     encoder.set_color(png::ColorType::Rgb);
@@ -358,14 +440,14 @@ fn write_diagnostic_request(
         .write_image_data(&bgr_copy)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png write: {e}")))?;
 
-    // 4. Enforce rolling file retention cap strictly on writer-owned `petit_diag_*.png` files.
+    // 4. Enforce rolling file retention cap strictly on writer-owned regular `petit_diag_*.png` files.
     prune_owned_diagnostic_pngs(output_dir, max_files);
 
     Ok(masked_rect)
 }
 
-/// Remove the oldest writer-owned `petit_diag_*.png` files in `dir` until at most `max_files` remain.
-/// Unrelated `.png` files in `dir` are never counted or removed.
+/// Remove the oldest writer-owned regular `petit_diag_*.png` files in `dir` until at most
+/// `max_files` remain. Unrelated `.png` files and symlinks in `dir` are never counted or removed.
 pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -374,7 +456,8 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.is_file() {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -383,11 +466,7 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
             {
                 return None;
             }
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             Some((modified, name, path))
         })
         .collect();

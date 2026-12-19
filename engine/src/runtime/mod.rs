@@ -479,6 +479,7 @@ mod tests {
         Frame {
             seq,
             captured_at,
+            captured_at_reliable: true,
             system_relative_time_100ns: None,
             geometry_epoch: 1,
             width: w,
@@ -873,21 +874,22 @@ mod tests {
 
     #[test]
     fn engine_start_cancellation_and_serde_errors_are_preserved_without_rearming() {
-        // 1. Cancellation during Preflight preserves StopReason::UserRequested and never arms.
-        struct PreflightBarrierBackend {
+        // 1. Deterministic synchronization right before `Preflight -> Running` transition:
+        //    `stop()` triggers StopSignal inside the lifecycle lock before releasing it, so
+        //    `start()` never publishes Running, cleans up guards, and preserves UserRequested.
+        struct ModelLoadBarrierBackend {
             clock: Arc<MockClock>,
-            entered_preflight: Arc<Barrier>,
-            allow_preflight_finish: Arc<Barrier>,
+            entered_before_running: Arc<Barrier>,
+            allow_finish: Arc<Barrier>,
             input: Arc<MockInputController>,
+            guards_shutdown: Arc<AtomicUsize>,
         }
-        impl EngineBackend for PreflightBarrierBackend {
+        impl EngineBackend for ModelLoadBarrierBackend {
             fn clock(&self) -> Arc<dyn Clock> {
                 Arc::clone(&self.clock) as Arc<dyn Clock>
             }
             fn release_residual_inputs(&self) {}
             fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
-                self.entered_preflight.wait();
-                self.allow_preflight_finish.wait();
                 Ok(PreflightResult {
                     hwnd: 1,
                     client_size: [1280, 720],
@@ -920,36 +922,56 @@ mod tests {
                 Ok(PreparedRun {
                     frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
                     input: Arc::clone(&self.input) as Arc<dyn InputController>,
-                    guards: None,
+                    guards: Some(Box::new(CountingGuard(Arc::clone(&self.guards_shutdown)))),
                 })
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+                self.entered_before_running.wait();
+                self.allow_finish.wait();
+                Ok(None)
             }
         }
 
         let entered = Arc::new(Barrier::new(2));
         let allow = Arc::new(Barrier::new(2));
         let input = Arc::new(MockInputController::new());
+        let guards_shutdown_1 = Arc::new(AtomicUsize::new(0));
+        let runner_invoked = Arc::new(AtomicUsize::new(0));
+        let runner_invoked_cb = Arc::clone(&runner_invoked);
         let engine = Arc::new(Engine::with_backend(
             AppConfig::default(),
             AssetPaths::default(),
-            Arc::new(PreflightBarrierBackend {
+            Arc::new(ModelLoadBarrierBackend {
                 clock: Arc::new(MockClock::new()),
-                entered_preflight: Arc::clone(&entered),
-                allow_preflight_finish: Arc::clone(&allow),
+                entered_before_running: Arc::clone(&entered),
+                allow_finish: Arc::clone(&allow),
                 input: Arc::clone(&input),
+                guards_shutdown: Arc::clone(&guards_shutdown_1),
             }),
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
-            Arc::new(|_, _, _| Ok(())),
+            Arc::new(move |_, _, _| {
+                runner_invoked_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
         ));
 
         let eng_start = Arc::clone(&engine);
         let starter =
             thread::spawn(move || eng_start.start(TaskConfig::Cooking(CookingConfig::default())));
 
+        // Deterministically wait until `start()` has armed input and sits right before
+        // `Preflight -> Running` lock acquisition.
         entered.wait();
         let eng_stop = Arc::clone(&engine);
         let stopper = thread::spawn(move || eng_stop.stop());
-        // Give `stop()` a moment to observe Preflight and trigger StopReason::UserRequested.
-        thread::sleep(Duration::from_millis(15));
+        // Deterministically wait until `stop()` transitions phase to `Stopping` inside lifecycle lock.
+        while engine.status_snapshot().phase != EnginePhase::Stopping {
+            thread::yield_now();
+        }
         allow.wait();
 
         let start_err = starter.join().unwrap().unwrap_err();
@@ -958,7 +980,13 @@ mod tests {
             start_err,
             EngineError::Stopped(Some(StopReason::UserRequested))
         );
-        assert!(!input.is_armed(), "cancelled preflight must never arm input");
+        assert!(!input.is_armed(), "cancelled start must disarm input");
+        assert_eq!(guards_shutdown_1.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            runner_invoked.load(Ordering::SeqCst),
+            0,
+            "runner must never execute after start cancellation"
+        );
         assert_eq!(
             engine.status_snapshot().phase,
             EnginePhase::Stopped {
@@ -1053,10 +1081,16 @@ mod tests {
             }
         );
 
-        // 3. Verify generation-bound stop/wait across consecutive runs never corrupts run 2.
-        let run2_started = Arc::new(Barrier::new(2));
+        // 3. Cross-generation isolation: Run 1 waiter suspended while Run 1 finishes and Run 2
+        //    starts & panics STILL returns Run 1's own Stopped { run_id: 1, reason: Completed }
+        //    and never touches Run 2.
+        let run1_entered = Arc::new(Barrier::new(2));
+        let run1_release = Arc::new(Barrier::new(2));
+        let run2_entered = Arc::new(Barrier::new(2));
         let run2_release = Arc::new(Barrier::new(2));
-        let r2_s = Arc::clone(&run2_started);
+        let r1_e = Arc::clone(&run1_entered);
+        let r1_r = Arc::clone(&run1_release);
+        let r2_e = Arc::clone(&run2_entered);
         let r2_r = Arc::clone(&run2_release);
         let run_counter = Arc::new(AtomicUsize::new(0));
         let rc = Arc::clone(&run_counter);
@@ -1074,11 +1108,15 @@ mod tests {
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
             Arc::new(move |_task, _ctx, _models| {
                 let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 2 {
-                    r2_s.wait();
+                if n == 1 {
+                    r1_e.wait();
+                    r1_r.wait();
+                    Ok(())
+                } else {
+                    r2_e.wait();
                     r2_r.wait();
+                    panic!("run 2 isolated failure");
                 }
-                Ok(())
             }),
         ));
 
@@ -1086,34 +1124,43 @@ mod tests {
             .start(TaskConfig::Cooking(CookingConfig::default()))
             .unwrap();
         assert_eq!(id1, 1);
-        let st1 = engine3
-            .wait_until_stopped(Duration::from_secs(2))
-            .expect("run 1 should complete cleanly");
-        assert_eq!(
-            st1.phase,
-            EnginePhase::Stopped {
-                run_id: 1,
-                reason: StopReason::Completed,
-            }
-        );
+        run1_entered.wait();
+        // Capture Run 1's waiter handle BEFORE Run 1 finishes (simulating a waiter preempted before done_cv).
+        let run1_waiter = engine3
+            .current_run_handle_waiter()
+            .expect("run 1 handle must exist");
 
-        let id2 = engine3
-            .start(TaskConfig::Cooking(CookingConfig::default()))
-            .unwrap();
+        // Let Run 1 complete, then immediately start Run 2 and let Run 2 panic!
+        run1_release.wait();
+        let id2 = loop {
+            match engine3.start(TaskConfig::Cooking(CookingConfig::default())) {
+                Ok(id) => break id,
+                Err(EngineError::TaskAlreadyRunning) => thread::yield_now(),
+                Err(other) => panic!("unexpected start error for run 2: {other}"),
+            }
+        };
         assert_eq!(id2, 2);
-        run2_started.wait();
-        assert!(matches!(
-            engine3.status_snapshot().phase,
-            EnginePhase::Running { run_id: 2, .. }
-        ));
+        run2_entered.wait();
         run2_release.wait();
         let st2 = engine3
             .wait_until_stopped(Duration::from_secs(2))
-            .expect("run 2 should complete cleanly");
+            .expect("run 2 should settle");
         assert_eq!(
             st2.phase,
             EnginePhase::Stopped {
                 run_id: 2,
+                reason: StopReason::Panic("run 2 isolated failure".into()),
+            }
+        );
+
+        // Now Run 1's delayed waiter runs AFTER Run 2 already started & panicked:
+        // it MUST still return Run 1's own Completed status!
+        let st1_delayed = run1_waiter(Duration::from_secs(2))
+            .expect("run 1 waiter must return run 1's completion");
+        assert_eq!(
+            st1_delayed.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
                 reason: StopReason::Completed,
             }
         );
@@ -1133,6 +1180,182 @@ mod tests {
             let decoded: EngineError = serde_json::from_str(&s).unwrap();
             assert_eq!(decoded, err);
         }
+    }
+
+    #[test]
+    fn engine_self_stop_from_worker_runner_does_not_deadlock() {
+        let engine_slot: Arc<Mutex<Option<std::sync::Weak<Engine>>>> = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&engine_slot);
+        let ready = Arc::new(Barrier::new(2));
+        let ready_cb = Arc::clone(&ready);
+
+        let engine = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(TestBackend {
+                clock: Arc::new(MockClock::new()),
+                frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                input: Arc::new(MockInputController::new()),
+                residual_releases: Arc::new(AtomicUsize::new(0)),
+                guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, ctx, _models| {
+                ready_cb.wait();
+                let eng = slot_cb
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .expect("engine alive");
+                // Calling `engine.stop()` from inside the worker thread MUST NOT deadlock.
+                eng.stop();
+                assert!(ctx.is_stopped());
+                Ok(())
+            }),
+        ));
+        *engine_slot.lock().unwrap() = Some(Arc::downgrade(&engine));
+
+        let run_id = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        assert_eq!(run_id, 1);
+        ready.wait();
+
+        let status = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("worker self-stop must complete cleanly without deadlocking");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::UserRequested,
+            }
+        );
+    }
+
+    #[test]
+    fn blocked_capture_thread_still_triggers_frozen_and_engine_stop_returns_bounded() {
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
+
+        struct BlockedCaptureGuard {
+            watchdog: FreezeWatchdog,
+            slot: Arc<FrameSlot>,
+            blocked_thread: BoundedThreadHandle,
+            // Kept alive until test ends so the simulated D3D11/WGC thread remains blocked during stop()/Drop.
+            _hold_tx: std::sync::mpsc::Sender<()>,
+        }
+        impl ActiveSessionGuards for BlockedCaptureGuard {
+            fn shutdown(self: Box<Self>) {
+                self.watchdog.shutdown();
+                self.slot.close();
+                let exited = self
+                    .blocked_thread
+                    .join_bounded(Duration::from_millis(80));
+                assert!(
+                    !exited,
+                    "simulated blocked capture thread should be detached after bounded timeout"
+                );
+            }
+        }
+
+        struct BlockedCaptureBackend {
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for BlockedCaptureBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(SystemClock)
+            }
+            fn release_residual_inputs(&self) {}
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id);
+                let slot = Arc::new(FrameSlot::new());
+                let watchdog = FreezeWatchdog::start(
+                    Duration::from_millis(40),
+                    Arc::clone(&slot),
+                    Arc::clone(&self.input) as Arc<dyn InputController>,
+                    stop,
+                );
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let blocked_thread = BoundedThreadHandle::spawn("sim-blocked-wgc", move || {
+                    let _ = rx.recv();
+                })
+                .unwrap();
+                Ok(PreparedRun {
+                    frames: Arc::clone(&slot) as Arc<dyn FrameSource>,
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: Some(Box::new(BlockedCaptureGuard {
+                        watchdog,
+                        slot,
+                        blocked_thread,
+                        _hold_tx: tx,
+                    })),
+                })
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(BlockedCaptureBackend {
+                input: Arc::clone(&input),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_task, ctx, _models| {
+                // Block waiting for a frame; FreezeWatchdog will close FrameSlot and stop the run.
+                let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(5));
+                Ok(())
+            }),
+        );
+
+        let t0 = Instant::now();
+        engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        let status = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("engine must stop within bounded time even with blocked capture thread");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Frozen,
+            }
+        );
+        assert!(!input.is_armed());
+        engine.stop();
+        drop(engine);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop() and Drop must complete within bounded time, took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
@@ -1267,6 +1490,47 @@ mod tests {
         small_writer.flush_and_shutdown();
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_writer_refuses_to_follow_preexisting_symlink_outside_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_symlink_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let diag_dir = base.join("diags");
+        fs::create_dir_all(&diag_dir).unwrap();
+
+        let outside_victim = base.join("outside_secret.txt");
+        fs::write(&outside_victim, b"untouched-external-content").unwrap();
+
+        // Pre-plant a symlink matching the sanitized diagnostic filename inside `diag_dir`.
+        let planted_link = diag_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}clash.png"));
+        symlink(&outside_victim, &planted_link).unwrap();
+
+        let frame = Arc::new(make_frame(1, Instant::now(), 1280, 720, 128));
+        let writer = DiagnosticWriter::new(diag_dir.clone(), 4, 10);
+        assert!(writer.enqueue(DiagnosticRequest {
+            filename: "clash.png".into(),
+            frame,
+            boxes: vec![],
+            draw: None,
+        }));
+        writer.flush_and_shutdown();
+
+        assert_eq!(writer.written_count(), 0);
+        assert!(writer.error_count() >= 1);
+        assert_eq!(
+            fs::read(&outside_victim).unwrap(),
+            b"untouched-external-content",
+            "DiagnosticWriter must never follow or truncate symlink target outside diagnostics_dir"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
