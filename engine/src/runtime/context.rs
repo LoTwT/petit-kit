@@ -8,7 +8,6 @@ use crate::platform::{
 };
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +32,35 @@ pub type PreEmitHook = Arc<dyn Fn(&Frame, &InputAction) -> EmitGuardDecision + S
 /// Phase-label callback allowing a running task to update `EnginePhase::Running { phase_label, .. }`.
 pub type PhaseUpdater = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// RAII cleanup guard covering a multi-step orchestrated press/hold gesture.
+/// If any intermediate step OR the final release (`MouseLeftUp`/`MouseRightUp`/`KeyUp`) fails
+/// or unwinds, `Drop` unconditionally calls `input.emergency_release_all()` so no key/button sticks.
+struct PressReleaseGuard<'a> {
+    input: &'a dyn InputController,
+    active: bool,
+}
+
+impl<'a> PressReleaseGuard<'a> {
+    fn arm(input: &'a dyn InputController) -> Self {
+        Self {
+            input,
+            active: true,
+        }
+    }
+
+    fn complete(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PressReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.input.emergency_release_all();
+        }
+    }
+}
+
 /// Per-run context passed into every task state machine.
 pub struct TaskContext {
     run_id: u64,
@@ -41,7 +69,6 @@ pub struct TaskContext {
     stop: Arc<StopSignal>,
     clock: Arc<dyn Clock>,
     diagnostics: Arc<DiagnosticWriter>,
-    diagnostics_dir: PathBuf,
     pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
     phase_updater: Option<PhaseUpdater>,
 }
@@ -55,7 +82,6 @@ impl TaskContext {
         stop: Arc<StopSignal>,
         clock: Arc<dyn Clock>,
         diagnostics: Arc<DiagnosticWriter>,
-        diagnostics_dir: PathBuf,
         phase_updater: Option<PhaseUpdater>,
     ) -> Self {
         Self {
@@ -65,7 +91,6 @@ impl TaskContext {
             stop,
             clock,
             diagnostics,
-            diagnostics_dir,
             pre_emit_hooks: Mutex::new(Vec::new()),
             phase_updater,
         }
@@ -163,7 +188,9 @@ impl TaskContext {
             last_frame = Some(next);
         }
 
-        last_frame.ok_or_else(|| RuntimeError::Platform(crate::platform::PlatformError::FrozenFrame(timeout)))
+        last_frame.ok_or_else(|| {
+            RuntimeError::Platform(crate::platform::PlatformError::FrozenFrame(timeout))
+        })
     }
 
     /// Sleep for `dur`, waking immediately if `StopSignal` triggers.
@@ -176,7 +203,11 @@ impl TaskContext {
         }
     }
 
-    fn run_pre_emit_hooks(&self, source_frame: &Frame, action: &InputAction) -> Result<(), RuntimeError> {
+    fn run_pre_emit_hooks(
+        &self,
+        source_frame: &Frame,
+        action: &InputAction,
+    ) -> Result<(), RuntimeError> {
         let hooks: Vec<PreEmitHook> = self
             .pre_emit_hooks
             .lock()
@@ -246,18 +277,24 @@ impl TaskContext {
     }
 
     /// Orchestrated left click (`MouseLeftDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseLeftUp`).
+    /// Any failure after `MouseLeftDown` (including final `MouseLeftUp` rejection) triggers `emergency_release_all()`.
     pub fn click_left(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
         let cp = pt.to_client(source_frame.width, source_frame.height);
         let hold = Duration::from_millis(MIN_KEY_PULSE_MS);
-        self.emit(InputAction::MouseLeftDown(cp), source_frame, DEFAULT_INTENT_TTL)?;
-        if let Err(err) = self.sleep_interruptible(hold) {
-            self.input.emergency_release_all();
-            return Err(err);
-        }
-        self.emit_continuation(InputAction::MouseLeftUp, source_frame, hold)
+        self.emit(
+            InputAction::MouseLeftDown(cp),
+            source_frame,
+            DEFAULT_INTENT_TTL,
+        )?;
+        let guard = PressReleaseGuard::arm(&*self.input);
+        self.sleep_interruptible(hold)?;
+        self.emit_continuation(InputAction::MouseLeftUp, source_frame, hold)?;
+        guard.complete();
+        Ok(())
     }
 
     /// Orchestrated right click (`MouseRightDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseRightUp`).
+    /// Any failure after `MouseRightDown` (including final `MouseRightUp` rejection) triggers `emergency_release_all()`.
     pub fn click_right(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
         let cp = pt.to_client(source_frame.width, source_frame.height);
         let hold = Duration::from_millis(MIN_KEY_PULSE_MS);
@@ -266,14 +303,15 @@ impl TaskContext {
             source_frame,
             DEFAULT_INTENT_TTL,
         )?;
-        if let Err(err) = self.sleep_interruptible(hold) {
-            self.input.emergency_release_all();
-            return Err(err);
-        }
-        self.emit_continuation(InputAction::MouseRightUp, source_frame, hold)
+        let guard = PressReleaseGuard::arm(&*self.input);
+        self.sleep_interruptible(hold)?;
+        self.emit_continuation(InputAction::MouseRightUp, source_frame, hold)?;
+        guard.complete();
+        Ok(())
     }
 
     /// Orchestrated key tap enforcing at least `MIN_KEY_PULSE_MS` hold time via `sleep_interruptible`.
+    /// Any failure after `KeyDown` (including final `KeyUp` rejection) triggers `emergency_release_all()`.
     pub fn key_tap(
         &self,
         key: LogicalKey,
@@ -282,15 +320,16 @@ impl TaskContext {
     ) -> Result<(), RuntimeError> {
         let hold = Duration::from_millis(hold_ms.max(MIN_KEY_PULSE_MS));
         self.emit(InputAction::KeyDown(key), source_frame, DEFAULT_INTENT_TTL)?;
-        if let Err(err) = self.sleep_interruptible(hold) {
-            self.input.emergency_release_all();
-            return Err(err);
-        }
-        self.emit_continuation(InputAction::KeyUp(key), source_frame, hold)
+        let guard = PressReleaseGuard::arm(&*self.input);
+        self.sleep_interruptible(hold)?;
+        self.emit_continuation(InputAction::KeyUp(key), source_frame, hold)?;
+        guard.complete();
+        Ok(())
     }
 
     /// Orchestrated left-button drag from `from` to `to` over `duration_ms` with an optional
     /// terminal hold `end_hold_ms` before releasing the left mouse button.
+    /// Any failure after `MouseLeftDown` (including final `MouseLeftUp` rejection) triggers `emergency_release_all()`.
     pub fn drag_left(
         &self,
         from: RefPoint,
@@ -308,35 +347,29 @@ impl TaskContext {
             source_frame,
             DEFAULT_INTENT_TTL,
         )?;
+        let guard = PressReleaseGuard::arm(&*self.input);
 
         let steps = ((duration_ms / 16).max(1)) as usize;
         let step_dur = Duration::from_millis(duration_ms / steps as u64);
         for step in 1..=steps {
             if step_dur > Duration::ZERO {
-                if let Err(err) = self.sleep_interruptible(step_dur) {
-                    self.input.emergency_release_all();
-                    return Err(err);
-                }
+                self.sleep_interruptible(step_dur)?;
             }
             let t = step as f64 / steps as f64;
             let cur = ClientPoint {
                 x: (f64::from(start_cp.x) + (f64::from(end_cp.x - start_cp.x) * t)).round() as i32,
                 y: (f64::from(start_cp.y) + (f64::from(end_cp.y - start_cp.y) * t)).round() as i32,
             };
-            if let Err(err) = self.emit_continuation(InputAction::MoveAbs(cur), source_frame, total_budget) {
-                self.input.emergency_release_all();
-                return Err(err);
-            }
+            self.emit_continuation(InputAction::MoveAbs(cur), source_frame, total_budget)?;
         }
 
         if end_hold_ms > 0 {
-            if let Err(err) = self.sleep_interruptible(Duration::from_millis(end_hold_ms)) {
-                self.input.emergency_release_all();
-                return Err(err);
-            }
+            self.sleep_interruptible(Duration::from_millis(end_hold_ms))?;
         }
 
-        self.emit_continuation(InputAction::MouseLeftUp, source_frame, total_budget)
+        self.emit_continuation(InputAction::MouseLeftUp, source_frame, total_budget)?;
+        guard.complete();
+        Ok(())
     }
 
     /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
@@ -349,7 +382,6 @@ impl TaskContext {
             return Err(RuntimeError::Stopped(self.stop.reason()));
         }
 
-        // Evaluate pre-emit hooks against newly requested holds (and release-all if emptying).
         if desired.is_empty() {
             self.run_pre_emit_hooks(source_frame, &InputAction::ReleaseAll)?;
         } else {
@@ -381,7 +413,13 @@ impl TaskContext {
             expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
             action: InputAction::ReleaseAll,
         };
-        validate_intent(&sentinel, self.run_id, &self.stop, &window, self.clock.now())?;
+        validate_intent(
+            &sentinel,
+            self.run_id,
+            &self.stop,
+            &window,
+            self.clock.now(),
+        )?;
         self.input
             .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
             .map_err(RuntimeError::Platform)
@@ -389,16 +427,17 @@ impl TaskContext {
 
     /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE
     /// mandatory bottom-right UID masking and zero-byte verification).
-    /// Returns `true` if queued, `false` if dropped because the bounded queue is full.
+    /// `filename` must be a single relative filename without `/` / `\` / `..`.
+    /// Returns `true` if queued, `false` if invalid or dropped because the bounded queue is full.
     pub fn save_diagnostic(
         &self,
-        filename: impl AsRef<str>,
+        filename: impl Into<String>,
         frame: Arc<Frame>,
         boxes: Vec<DiagBox>,
         draw: Option<DiagDrawFn>,
     ) -> bool {
         self.diagnostics.enqueue(DiagnosticRequest {
-            path: self.diagnostics_dir.join(filename.as_ref()),
+            filename: filename.into(),
             frame,
             boxes,
             draw,

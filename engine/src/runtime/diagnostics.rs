@@ -1,9 +1,12 @@
 //! Bounded asynchronous diagnostic screenshot writer.
 //!
 //! - Uses a bounded `sync_channel` (default capacity 8); drops when full so control loops never block.
+//! - Constrains every output to a single validated filename inside `output_dir` prefixed with
+//!   `DIAGNOSTIC_FILE_PREFIX` (`"petit_diag_"`), rejecting path traversal (`..`, `/`, `\`, absolute paths).
 //! - Draws optional custom overlays and `Vec<DiagBox>` FIRST, then UNCONDITIONALLY blacks out
 //!   the bottom-right player UID region and verifies zero non-zero bytes remain before PNG encoding.
-//! - Enforces a rolling per-directory file retention cap (default 50 PNGs).
+//! - Enforces a rolling retention cap (default 50 PNGs) strictly over `petit_diag_*.png` files
+//!   owned by this writer, never deleting unrelated screenshots in the same directory.
 
 use crate::game::{mask_uid_bgr24, ClientRect, RefRect};
 use crate::platform::Frame;
@@ -12,7 +15,7 @@ use crate::runtime::RuntimeError;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -21,6 +24,53 @@ use std::time::SystemTime;
 
 /// Default bounded queue capacity for asynchronous diagnostic writes.
 pub const DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY: usize = 8;
+
+/// Ownership prefix applied to every diagnostic PNG written and pruned by `DiagnosticWriter`.
+pub const DIAGNOSTIC_FILE_PREFIX: &str = "petit_diag_";
+
+/// Validate and normalize a single diagnostic filename (rejecting path separators, `..`,
+/// absolute paths, and empty names). Guarantees output starts with `DIAGNOSTIC_FILE_PREFIX`
+/// and ends with `.png`.
+pub fn sanitize_diagnostic_filename(raw: &str) -> Result<String, RuntimeError> {
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(RuntimeError::DiagnosticIo(format!(
+            "invalid diagnostic filename '{raw}': must be a single relative filename without path separators"
+        )));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(RuntimeError::DiagnosticIo(format!(
+            "invalid diagnostic filename '{raw}': absolute paths are forbidden"
+        )));
+    }
+    let mut comps = path.components();
+    let Some(Component::Normal(single)) = comps.next() else {
+        return Err(RuntimeError::DiagnosticIo(format!(
+            "invalid diagnostic filename '{raw}': path traversal is forbidden"
+        )));
+    };
+    if comps.next().is_some() {
+        return Err(RuntimeError::DiagnosticIo(format!(
+            "invalid diagnostic filename '{raw}': must not contain nested path components"
+        )));
+    }
+    let name = single.to_string_lossy();
+    let with_prefix = if name.starts_with(DIAGNOSTIC_FILE_PREFIX) {
+        name.into_owned()
+    } else {
+        format!("{DIAGNOSTIC_FILE_PREFIX}{name}")
+    };
+    let with_ext = if with_prefix.to_ascii_lowercase().ends_with(".png") {
+        with_prefix
+    } else {
+        format!("{with_prefix}.png")
+    };
+    Ok(with_ext)
+}
 
 /// Rectangle overlay drawn onto a diagnostic frame before mandatory UID masking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,16 +106,25 @@ pub type DiagDrawFn = Box<dyn FnOnce(&mut [u8], u32, u32) + Send + 'static>;
 
 /// One queued diagnostic image write request.
 pub struct DiagnosticRequest {
-    pub path: PathBuf,
+    /// Single filename (no path separators or `..`); resolved strictly inside `DiagnosticWriter`'s directory.
+    pub filename: String,
     pub frame: Arc<Frame>,
     pub boxes: Vec<DiagBox>,
     pub draw: Option<DiagDrawFn>,
 }
 
-/// Bounded asynchronous diagnostic PNG writer with mandatory post-overlay UID masking
-/// and rolling old-file cleanup.
+struct QueuedDiagnostic {
+    path: PathBuf,
+    frame: Arc<Frame>,
+    boxes: Vec<DiagBox>,
+    draw: Option<DiagDrawFn>,
+}
+
+/// Bounded asynchronous diagnostic PNG writer with mandatory post-overlay UID masking,
+/// strict directory containment, and owned-prefix rolling file cleanup.
 pub struct DiagnosticWriter {
-    tx: Mutex<Option<SyncSender<DiagnosticRequest>>>,
+    output_dir: PathBuf,
+    tx: Mutex<Option<SyncSender<QueuedDiagnostic>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
     dropped: Arc<AtomicU64>,
     written: Arc<AtomicU64>,
@@ -73,14 +132,15 @@ pub struct DiagnosticWriter {
 }
 
 impl DiagnosticWriter {
-    pub fn new(queue_capacity: usize, max_files: usize) -> Self {
+    pub fn new(output_dir: PathBuf, queue_capacity: usize, max_files: usize) -> Self {
         let cap = queue_capacity.max(1);
         let retain = max_files.max(1);
-        let (tx, rx) = mpsc::sync_channel::<DiagnosticRequest>(cap);
+        let (tx, rx) = mpsc::sync_channel::<QueuedDiagnostic>(cap);
         let dropped = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
         let errors = Arc::new(AtomicU64::new(0));
 
+        let t_dir = output_dir.clone();
         let t_written = Arc::clone(&written);
         let t_errors = Arc::clone(&errors);
 
@@ -88,7 +148,7 @@ impl DiagnosticWriter {
             .name("petit-diag-writer".into())
             .spawn(move || {
                 while let Ok(req) = rx.recv() {
-                    match write_diagnostic_request(req, retain) {
+                    match write_diagnostic_request(req, &t_dir, retain) {
                         Ok(_) => {
                             t_written.fetch_add(1, Ordering::SeqCst);
                         }
@@ -102,6 +162,7 @@ impl DiagnosticWriter {
             .expect("spawn petit-diag-writer thread");
 
         Self {
+            output_dir,
             tx: Mutex::new(Some(tx)),
             handle: Mutex::new(Some(handle)),
             dropped,
@@ -110,12 +171,35 @@ impl DiagnosticWriter {
         }
     }
 
-    pub fn with_defaults() -> Self {
-        Self::new(DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DEFAULT_DIAGNOSTIC_MAX_FILES)
+    pub fn with_defaults(output_dir: PathBuf) -> Self {
+        Self::new(
+            output_dir,
+            DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY,
+            DEFAULT_DIAGNOSTIC_MAX_FILES,
+        )
     }
 
-    /// Non-blocking enqueue. Returns `true` if accepted, `false` if the queue is full or closed.
+    pub fn output_dir(&self) -> &Path {
+        &self.output_dir
+    }
+
+    /// Non-blocking enqueue. Validates `req.filename` to stay strictly within `output_dir`.
+    /// Returns `true` if accepted, `false` if filename is invalid or queue is full/closed.
     pub fn enqueue(&self, req: DiagnosticRequest) -> bool {
+        let safe_name = match sanitize_diagnostic_filename(&req.filename) {
+            Ok(name) => name,
+            Err(err) => {
+                self.errors.fetch_add(1, Ordering::SeqCst);
+                tracing::warn!("{err}");
+                return false;
+            }
+        };
+        let queued = QueuedDiagnostic {
+            path: self.output_dir.join(safe_name),
+            frame: req.frame,
+            boxes: req.boxes,
+            draw: req.draw,
+        };
         let guard = self
             .tx
             .lock()
@@ -124,7 +208,7 @@ impl DiagnosticWriter {
             self.dropped.fetch_add(1, Ordering::SeqCst);
             return false;
         };
-        match tx.try_send(req) {
+        match tx.try_send(queued) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -217,7 +301,8 @@ pub fn draw_diag_boxes_bgr24(bgr: &mut [u8], width: u32, height: u32, boxes: &[D
 }
 
 fn write_diagnostic_request(
-    req: DiagnosticRequest,
+    req: QueuedDiagnostic,
+    output_dir: &Path,
     max_files: usize,
 ) -> Result<ClientRect, RuntimeError> {
     let width = req.frame.width;
@@ -256,11 +341,9 @@ fn write_diagnostic_request(
         px.swap(0, 2);
     }
 
-    if let Some(parent) = req.path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
-        }
+    if !output_dir.as_os_str().is_empty() {
+        fs::create_dir_all(output_dir)
+            .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
     }
     let file = File::create(&req.path)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("create file: {e}")))?;
@@ -275,18 +358,15 @@ fn write_diagnostic_request(
         .write_image_data(&bgr_copy)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png write: {e}")))?;
 
-    // 4. Enforce rolling file retention cap in the target directory.
-    if let Some(parent) = req.path.parent() {
-        if !parent.as_os_str().is_empty() {
-            prune_old_pngs(parent, max_files);
-        }
-    }
+    // 4. Enforce rolling file retention cap strictly on writer-owned `petit_diag_*.png` files.
+    prune_owned_diagnostic_pngs(output_dir, max_files);
 
     Ok(masked_rect)
 }
 
-/// Remove the oldest `.png` files in `dir` until at most `max_files` remain.
-pub fn prune_old_pngs(dir: &Path, max_files: usize) {
+/// Remove the oldest writer-owned `petit_diag_*.png` files in `dir` until at most `max_files` remain.
+/// Unrelated `.png` files in `dir` are never counted or removed.
+pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -294,10 +374,12 @@ pub fn prune_old_pngs(dir: &Path, max_files: usize) {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_none_or(|ext| !ext.eq_ignore_ascii_case("png"))
+            if !path.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(DIAGNOSTIC_FILE_PREFIX)
+                || !name.to_ascii_lowercase().ends_with(".png")
             {
                 return None;
             }
@@ -306,7 +388,6 @@ pub fn prune_old_pngs(dir: &Path, max_files: usize) {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let name = entry.file_name().to_string_lossy().into_owned();
             Some((modified, name, path))
         })
         .collect();

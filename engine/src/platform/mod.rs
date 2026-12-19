@@ -1,11 +1,11 @@
 //! Platform abstraction layer (HAL).
 //!
 //! Enforces Invariants 1, 2, and 3:
-//! 1. Race-free armed input gate (`arm`/`disarm` + `io_lock`) and 3-step lock-free
-//!    emergency release (`InputController::emergency_release_all`) directly in HAL.
+//! 1. Race-free linearized armed input gate (`arm`/`disarm` + `io_lock` + lock-free in-flight
+//!    syscall window) and 3-step lock-free emergency release (`InputController::emergency_release_all`).
 //! 2. Causal frame barrier (`Frame { seq, captured_at, system_relative_time_100ns, geometry_epoch }`),
 //!    capacity-1 latest-frame overwrite slot (`FrameSlot`), `wait_frame_after_seq`,
-//!    `capture_fresh_after`, and freeze detection.
+//!    `capture_fresh_after`, QPC compositor timestamp calibration, and independent freeze watchdog.
 //! 3. Timed `InputIntent { run_id, source_frame, geometry_epoch, expires_at, action }`.
 
 pub mod crop;
@@ -21,6 +21,7 @@ pub mod win_input;
 pub mod win_wgc;
 
 use crate::game::{ClientPoint, LogicalKey};
+use crate::runtime::{StopReason, StopSignal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -28,6 +29,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -44,6 +46,268 @@ pub fn normalize_virtual_screen_coord(px: i32, origin: i32, span: i32) -> i32 {
         return 0;
     }
     (num / span).clamp(0, 65_535) as i32
+}
+
+/// Convert a WGC `SystemRelativeTime` (100ns QPC ticks) into a monotonic `Instant` aligned to
+/// `dequeued_at` by subtracting the compositor-to-dequeue age `(now_qpc_100ns - system_relative_time_100ns)`.
+///
+/// This prevents backlogged frames captured BEFORE an input action (but dequeued AFTER it)
+/// from falsely satisfying `capture_fresh_after(action_time)`.
+pub fn estimate_capture_instant(
+    dequeued_at: Instant,
+    now_qpc_100ns: i64,
+    system_relative_time_100ns: Option<i64>,
+) -> Instant {
+    let Some(srt) = system_relative_time_100ns else {
+        return dequeued_at;
+    };
+    let delta_100ns = now_qpc_100ns.saturating_sub(srt);
+    if delta_100ns <= 0 {
+        return dequeued_at;
+    }
+    let age_ns = (delta_100ns as u64)
+        .saturating_mul(100)
+        .min(60_000_000_000);
+    dequeued_at
+        .checked_sub(Duration::from_nanos(age_ns))
+        .unwrap_or(dequeued_at)
+}
+
+const ARMED_BIT: u64 = 1 << 63;
+const IN_FLIGHT_MASK: u64 = !ARMED_BIT;
+const DRAIN_SPIN_TIMEOUT: Duration = Duration::from_millis(10);
+
+fn current_thread_tag() -> u64 {
+    static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TAG: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    TAG.with(|&t| t)
+}
+
+/// Lock-free linearization gate shared by `WinInputController` and `MockInputController`.
+///
+/// Guarantees:
+/// - Once `disarm()` clears `ARMED_BIT`, no sender can pass `try_enter_syscall()` to start a new OS input.
+/// - Any sender ALREADY inside the single OS syscall window before `disarm()` is tracked in `IN_FLIGHT_MASK`;
+///   `drain_in_flight_other_thread()` waits for that short syscall to exit (skipping if same-thread panic hook)
+///   so the subsequent lock-free whitelist release is guaranteed to occur AFTER all in-flight presses, and
+///   zero new presses can occur after `emergency_release_all()` returns.
+pub(crate) struct LinearizedGate {
+    state: AtomicU64,
+    active_run_id: AtomicU64,
+    in_flight_thread: AtomicU64,
+    needs_cleanup: AtomicBool,
+}
+
+pub(crate) struct SyscallWindowGuard<'a> {
+    gate: &'a LinearizedGate,
+}
+
+impl Drop for SyscallWindowGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.in_flight_thread.store(0, Ordering::Release);
+        self.gate.state.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl LinearizedGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            active_run_id: AtomicU64::new(0),
+            in_flight_thread: AtomicU64::new(0),
+            needs_cleanup: AtomicBool::new(false),
+        }
+    }
+
+    /// Arm the gate for `run_id`. Caller must hold `io_lock`.
+    pub(crate) fn arm(&self, run_id: u64) {
+        self.active_run_id.store(run_id, Ordering::SeqCst);
+        self.state.fetch_or(ARMED_BIT, Ordering::SeqCst);
+    }
+
+    /// Atomically disarm the gate and clear `active_run_id`. Lock-free.
+    pub(crate) fn disarm(&self) {
+        self.state.fetch_and(!ARMED_BIT, Ordering::SeqCst);
+        self.active_run_id.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_needs_cleanup(&self) {
+        self.needs_cleanup.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_needs_cleanup(&self) -> bool {
+        self.needs_cleanup.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_needs_cleanup(&self) {
+        self.needs_cleanup.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        (self.state.load(Ordering::SeqCst) & ARMED_BIT) != 0
+    }
+
+    pub(crate) fn active_run_id(&self) -> u64 {
+        self.active_run_id.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn check_armed_for(&self, run_id: u64) -> bool {
+        self.is_armed() && self.active_run_id() == run_id
+    }
+
+    /// Atomically enter the OS syscall window ONLY if still armed for `run_id`.
+    /// Must be called under `io_lock` immediately before executing the single atomic OS send.
+    pub(crate) fn try_enter_syscall(&self, run_id: u64) -> Option<SyscallWindowGuard<'_>> {
+        let tag = current_thread_tag();
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur & ARMED_BIT) == 0 || self.active_run_id.load(Ordering::Acquire) != run_id {
+                return None;
+            }
+            if self
+                .state
+                .compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                self.in_flight_thread.store(tag, Ordering::Release);
+                return Some(SyscallWindowGuard { gate: self });
+            }
+        }
+    }
+
+    /// Wait briefly for any OTHER thread already inside the short OS syscall window to finish.
+    /// Returns `true` if an in-flight sender was observed (caller should emit a post-drain whitelist release).
+    /// Never spins if the current thread itself owns the window (same-thread panic hook safe).
+    pub(crate) fn drain_in_flight_other_thread(&self) -> bool {
+        let my_tag = current_thread_tag();
+        if (self.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) == 0 {
+            return false;
+        }
+        let start = Instant::now();
+        while (self.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) != 0 {
+            if self.in_flight_thread.load(Ordering::Acquire) == my_tag {
+                break;
+            }
+            if start.elapsed() >= DRAIN_SPIN_TIMEOUT {
+                break;
+            }
+            thread::yield_now();
+        }
+        true
+    }
+}
+
+/// Independent freeze watchdog thread that triggers emergency release and `StopReason::Frozen`
+/// even if the capture thread itself is blocked inside a D3D11/WGC call.
+pub struct FreezeWatchdog {
+    started_at: Instant,
+    last_frame_ms: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    wake_mu: Arc<Mutex<bool>>,
+    wake_cv: Arc<Condvar>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl FreezeWatchdog {
+    pub fn start(
+        freeze_threshold: Duration,
+        slot: Arc<FrameSlot>,
+        input: Arc<dyn InputController>,
+        stop: Arc<StopSignal>,
+    ) -> Self {
+        let started_at = Instant::now();
+        let last_frame_ms = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let wake_mu = Arc::new(Mutex::new(false));
+        let wake_cv = Arc::new(Condvar::new());
+
+        let t_last = Arc::clone(&last_frame_ms);
+        let t_shutdown = Arc::clone(&shutdown);
+        let t_mu = Arc::clone(&wake_mu);
+        let t_cv = Arc::clone(&wake_cv);
+
+        let handle = thread::Builder::new()
+            .name("petit-freeze-watchdog".into())
+            .spawn(move || {
+                let threshold_ms = freeze_threshold.as_millis().max(1) as u64;
+                while !t_shutdown.load(Ordering::Acquire) && !stop.is_stopped() {
+                    let now_ms = started_at.elapsed().as_millis() as u64;
+                    let last = t_last.load(Ordering::Acquire);
+                    let gap_ms = now_ms.saturating_sub(last);
+                    if gap_ms >= threshold_ms {
+                        input.emergency_release_all();
+                        stop.trigger(StopReason::Frozen);
+                        slot.close();
+                        break;
+                    }
+                    let remain = Duration::from_millis((threshold_ms - gap_ms).min(25));
+                    let guard = t_mu
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if *guard || t_shutdown.load(Ordering::Acquire) || stop.is_stopped() {
+                        break;
+                    }
+                    let _ = t_cv
+                        .wait_timeout(guard, remain)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            })
+            .expect("spawn petit-freeze-watchdog");
+
+        Self {
+            started_at,
+            last_frame_ms,
+            shutdown,
+            wake_mu,
+            wake_cv,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Record a freshly received frame timestamp to reset the freeze timer.
+    pub fn record_frame_arrival(&self, arrived_at: Instant) {
+        let ms = arrived_at
+            .saturating_duration_since(self.started_at)
+            .as_millis() as u64;
+        self.last_frame_ms.fetch_max(ms, Ordering::Release);
+    }
+
+    /// Check whether the elapsed time since the last recorded frame has reached `freeze_threshold`.
+    pub fn is_frozen(&self, freeze_threshold: Duration) -> bool {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let last = self.last_frame_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last) >= freeze_threshold.as_millis().max(1) as u64
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .wake_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = true;
+            self.wake_cv.notify_all();
+        }
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = handle {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for FreezeWatchdog {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// A captured BGR24 game client frame carrying causal metadata.
@@ -175,7 +439,7 @@ pub trait Clock: Send + Sync {
     fn sleep(&self, dur: Duration);
 
     /// Wait for `dur` or until `stop` triggers. Returns `true` if stopped.
-    fn wait_interruptible(&self, stop: &crate::runtime::StopSignal, dur: Duration) -> bool {
+    fn wait_interruptible(&self, stop: &StopSignal, dur: Duration) -> bool {
         if stop.is_stopped() {
             return true;
         }
@@ -197,7 +461,7 @@ impl Clock for SystemClock {
         std::thread::sleep(dur);
     }
 
-    fn wait_interruptible(&self, stop: &crate::runtime::StopSignal, dur: Duration) -> bool {
+    fn wait_interruptible(&self, stop: &StopSignal, dur: Duration) -> bool {
         stop.wait_timeout(dur)
     }
 }
@@ -678,7 +942,7 @@ pub struct InputIntent {
     pub action: InputAction,
 }
 
-/// Single authoritative input controller (Invariant 1: race-free armed gate + 3-step lock-free emergency release).
+/// Single authoritative input controller (Invariant 1: linearized armed gate + 3-step lock-free emergency release).
 pub trait InputController: Send + Sync {
     /// Arm the controller for `run_id`.
     fn arm(&self, run_id: u64);
@@ -713,7 +977,8 @@ pub trait InputController: Send + Sync {
 
     /// 3-step lock-free emergency release:
     /// 1. Atomic `disarm()`;
-    /// 2. Unconditionally emit full whitelist KEYUP + LEFTUP + RIGHTUP without taking any lock;
+    /// 2. Unconditionally emit full whitelist KEYUP + LEFTUP + RIGHTUP without taking `io_lock`,
+    ///    linearizing with any concurrent in-flight OS syscall window;
     /// 3. `try_lock` `io_lock` (never block) -> clear authoritative held state and emit one more release.
     fn emergency_release_all(&self);
 
@@ -746,16 +1011,21 @@ struct MockIoState {
     held: HeldInputs,
 }
 
-/// Thread-safe offline `InputController` implementing the exact same atomic gate and 3-step
-/// lock-free emergency release protocol as `WinInputController`.
+type MockSendHook = Arc<dyn Fn() + Send + Sync>;
+type MockFailPredicate = Arc<dyn Fn(&InputAction) -> bool + Send + Sync>;
+
+/// Thread-safe offline `InputController` implementing the exact same linearized gate,
+/// failure-safe state commits, and 3-step lock-free emergency release protocol as `WinInputController`.
 pub struct MockInputController {
-    armed: AtomicBool,
-    active_run_id: AtomicU64,
-    needs_cleanup: AtomicBool,
+    gate: LinearizedGate,
     io_lock: Mutex<MockIoState>,
     window: Mutex<WindowState>,
     log: Mutex<Vec<RecordedInput>>,
     emergency_release_count: AtomicU64,
+    before_syscall_hook: Mutex<Option<MockSendHook>>,
+    during_syscall_hook: Mutex<Option<MockSendHook>>,
+    fail_action_predicate: Mutex<Option<MockFailPredicate>>,
+    fail_set_held: AtomicBool,
 }
 
 impl Default for MockInputController {
@@ -778,15 +1048,17 @@ impl MockInputController {
 
     pub fn with_window(window: WindowState) -> Self {
         Self {
-            armed: AtomicBool::new(false),
-            active_run_id: AtomicU64::new(0),
-            needs_cleanup: AtomicBool::new(false),
+            gate: LinearizedGate::new(),
             io_lock: Mutex::new(MockIoState {
                 held: HeldInputs::empty(),
             }),
             window: Mutex::new(window),
             log: Mutex::new(Vec::new()),
             emergency_release_count: AtomicU64::new(0),
+            before_syscall_hook: Mutex::new(None),
+            during_syscall_hook: Mutex::new(None),
+            fail_action_predicate: Mutex::new(None),
+            fail_set_held: AtomicBool::new(false),
         }
     }
 
@@ -795,6 +1067,35 @@ impl MockInputController {
             .window
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = window;
+    }
+
+    /// Test hook fired under `io_lock` AFTER window/gate validation and BEFORE entering the syscall window.
+    pub fn set_before_syscall_hook(&self, hook: Option<MockSendHook>) {
+        *self
+            .before_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Test hook fired INSIDE the in-flight syscall window.
+    pub fn set_during_syscall_hook(&self, hook: Option<MockSendHook>) {
+        *self
+            .during_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Test helper: simulate OS `SendInput` failure for matching actions.
+    pub fn set_fail_action_predicate(&self, pred: Option<MockFailPredicate>) {
+        *self
+            .fail_action_predicate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pred;
+    }
+
+    /// Test helper: simulate OS `SendInput` failure on `set_held_inputs`.
+    pub fn set_fail_set_held(&self, fail: bool) {
+        self.fail_set_held.store(fail, Ordering::SeqCst);
     }
 
     pub fn recorded(&self) -> Vec<RecordedInput> {
@@ -837,15 +1138,14 @@ impl MockInputController {
     }
 
     fn apply_pending_cleanup(&self, guard: &mut MockIoState) {
-        if self.needs_cleanup.swap(false, Ordering::SeqCst) {
+        if self.gate.take_needs_cleanup() {
             guard.held.clear();
             self.emit_whitelist_release_unlocked();
         }
     }
 
     fn check_gate_and_window(&self, run_id: u64, geometry_epoch: u64) -> Result<(), PlatformError> {
-        if !self.armed.load(Ordering::SeqCst) || self.active_run_id.load(Ordering::SeqCst) != run_id
-        {
+        if !self.gate.check_armed_for(run_id) {
             return Err(PlatformError::InputDisarmed);
         }
         let win = *self
@@ -873,6 +1173,13 @@ impl MockInputController {
         }
         Ok(())
     }
+
+    fn recover_from_send_failure(&self, guard: &mut MockIoState) {
+        self.gate.disarm();
+        self.gate.clear_needs_cleanup();
+        guard.held.clear();
+        self.emit_whitelist_release_unlocked();
+    }
 }
 
 impl InputController for MockInputController {
@@ -882,21 +1189,19 @@ impl InputController for MockInputController {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.apply_pending_cleanup(&mut guard);
-        self.active_run_id.store(run_id, Ordering::SeqCst);
-        self.armed.store(true, Ordering::SeqCst);
+        self.gate.arm(run_id);
     }
 
     fn disarm(&self) {
-        self.armed.store(false, Ordering::SeqCst);
-        self.active_run_id.store(0, Ordering::SeqCst);
+        self.gate.disarm();
     }
 
     fn is_armed(&self) -> bool {
-        self.armed.load(Ordering::SeqCst)
+        self.gate.is_armed()
     }
 
     fn active_run_id(&self) -> u64 {
-        self.active_run_id.load(Ordering::SeqCst)
+        self.gate.active_run_id()
     }
 
     fn live_window_state(&self) -> Result<WindowState, PlatformError> {
@@ -918,6 +1223,57 @@ impl InputController for MockInputController {
         self.apply_pending_cleanup(&mut guard);
         self.check_gate_and_window(intent.run_id, intent.geometry_epoch)?;
 
+        // Fire optional pre-syscall interleaving test hook AFTER check_gate_and_window.
+        let before_hook = self
+            .before_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = before_hook {
+            h();
+        }
+
+        // Linearized entry into the single atomic OS send window: fails immediately if disarmed!
+        let Some(syscall_guard) = self.gate.try_enter_syscall(intent.run_id) else {
+            self.apply_pending_cleanup(&mut guard);
+            return Err(PlatformError::InputDisarmed);
+        };
+
+        let during_hook = self
+            .during_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = during_hook {
+            h();
+        }
+
+        let should_fail = self
+            .fail_action_predicate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|p| p(&intent.action));
+
+        let send_res = if should_fail {
+            Err(PlatformError::Input("simulated SendInput failure".into()))
+        } else {
+            self.log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(RecordedInput::Action(intent.action));
+            Ok(())
+        };
+
+        drop(syscall_guard);
+
+        if let Err(err) = send_res {
+            // Send failed / partial OS state unknown: disarm, reset held state, emit whitelist release.
+            self.recover_from_send_failure(&mut guard);
+            return Err(err);
+        }
+
+        // Commit authoritative state ONLY after confirmed OS send success.
         match intent.action {
             InputAction::MoveAbs(_) | InputAction::MoveRel3d { .. } => {}
             InputAction::MouseLeftDown(_) => {
@@ -940,14 +1296,9 @@ impl InputController for MockInputController {
             }
             InputAction::ReleaseAll => unreachable!(),
         }
-        self.log
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(RecordedInput::Action(intent.action));
 
-        // Close any concurrent disarm window while still holding `io_lock`.
-        if !self.armed.load(Ordering::SeqCst) || self.needs_cleanup.load(Ordering::SeqCst) {
-            self.needs_cleanup.store(false, Ordering::SeqCst);
+        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
+            self.gate.clear_needs_cleanup();
             guard.held.clear();
             self.emit_whitelist_release_unlocked();
             return Err(PlatformError::InputDisarmed);
@@ -978,17 +1329,38 @@ impl InputController for MockInputController {
             .copied()
             .filter(|k| !guard.held.keys.contains(k) && desired.keys.contains(k))
             .collect();
-        let left_change = (guard.held.left_mouse != desired.left_mouse).then_some(desired.left_mouse);
+        let left_change =
+            (guard.held.left_mouse != desired.left_mouse).then_some(desired.left_mouse);
         let right_change =
             (guard.held.right_mouse != desired.right_mouse).then_some(desired.right_mouse);
 
-        guard.held = desired.clone();
-
-        if !keys_up.is_empty()
-            || !keys_down.is_empty()
-            || left_change.is_some()
-            || right_change.is_some()
+        if keys_up.is_empty()
+            && keys_down.is_empty()
+            && left_change.is_none()
+            && right_change.is_none()
         {
+            return Ok(());
+        }
+
+        let before_hook = self
+            .before_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = before_hook {
+            h();
+        }
+
+        let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
+            self.apply_pending_cleanup(&mut guard);
+            return Err(PlatformError::InputDisarmed);
+        };
+
+        let send_res = if self.fail_set_held.load(Ordering::SeqCst) {
+            Err(PlatformError::Input(
+                "simulated SendInput batch failure".into(),
+            ))
+        } else {
             self.log
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -998,10 +1370,20 @@ impl InputController for MockInputController {
                     left_change,
                     right_change,
                 });
+            Ok(())
+        };
+
+        drop(syscall_guard);
+
+        if let Err(err) = send_res {
+            self.recover_from_send_failure(&mut guard);
+            return Err(err);
         }
 
-        if !self.armed.load(Ordering::SeqCst) || self.needs_cleanup.load(Ordering::SeqCst) {
-            self.needs_cleanup.store(false, Ordering::SeqCst);
+        guard.held = desired.clone();
+
+        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
+            self.gate.clear_needs_cleanup();
             guard.held.clear();
             self.emit_whitelist_release_unlocked();
             return Err(PlatformError::InputDisarmed);
@@ -1019,31 +1401,37 @@ impl InputController for MockInputController {
     }
 
     fn emergency_release_all(&self) {
-        // Step 1: Atomically disarm gate and mark authoritative state for cleanup.
-        self.disarm();
-        self.needs_cleanup.store(true, Ordering::SeqCst);
+        // Step 1: Atomically disarm gate so NO new sender can pass `try_enter_syscall`.
+        self.gate.disarm();
+        self.gate.mark_needs_cleanup();
 
         // Step 2: Lock-free unconditional full whitelist release.
         self.emit_whitelist_release_unlocked();
 
+        // Linearize against any other thread already mid-syscall before Step 1:
+        // wait for that short syscall window to exit, then emit a post-drain whitelist release
+        // so the final event before `emergency_release_all()` returns is always a release.
+        if self.gate.drain_in_flight_other_thread() {
+            self.emit_whitelist_release_unlocked();
+        }
+
         // Step 3: Non-blocking `try_lock` on `io_lock` to clear authoritative held state
-        // and emit a follow-up release covering any concurrent in-flight input.
+        // and emit a follow-up release if the lock is immediately available.
         match self.io_lock.try_lock() {
             Ok(mut guard) => {
-                self.needs_cleanup.store(false, Ordering::SeqCst);
+                self.gate.clear_needs_cleanup();
                 guard.held.clear();
                 self.emit_whitelist_release_unlocked();
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let mut guard = poisoned.into_inner();
-                self.needs_cleanup.store(false, Ordering::SeqCst);
+                self.gate.clear_needs_cleanup();
                 guard.held.clear();
                 self.emit_whitelist_release_unlocked();
             }
             Err(TryLockError::WouldBlock) => {
-                // Another stack frame / thread holds `io_lock`; Step 2 already released OS keys,
-                // and `needs_cleanup = true` guarantees the holder or next `io_lock` acquirer
-                // clears authoritative held state and re-emits release.
+                // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
+                // the holder or next `io_lock` acquirer clears authoritative held state.
             }
         }
     }
@@ -1053,7 +1441,6 @@ impl InputController for MockInputController {
 mod tests {
     use super::*;
     use std::sync::Barrier;
-    use std::thread;
 
     fn sample_frame(seq: u64, captured_at: Instant) -> Frame {
         Frame {
@@ -1124,6 +1511,90 @@ mod tests {
     }
 
     #[test]
+    fn qpc_capture_timestamp_rejects_backlogged_pre_action_frame() {
+        let slot = FrameSlot::new();
+        let action_time = Instant::now();
+        thread::sleep(Duration::from_millis(10));
+
+        // Simulate a backlogged WGC frame composed 40ms BEFORE dequeuing (30ms before action_time),
+        // even though it is dequeued 10ms AFTER action_time.
+        let dequeued_at = Instant::now();
+        let now_qpc_100ns: i64 = 100_000_000; // 10.0s
+        let stale_srt_100ns: i64 = now_qpc_100ns - 400_000; // 40ms earlier
+        let stale_captured_at =
+            estimate_capture_instant(dequeued_at, now_qpc_100ns, Some(stale_srt_100ns));
+        assert!(stale_captured_at < action_time);
+
+        slot.publish(Frame {
+            seq: 1,
+            captured_at: stale_captured_at,
+            system_relative_time_100ns: Some(stale_srt_100ns),
+            geometry_epoch: 1,
+            width: 4,
+            height: 4,
+            bgr: vec![0; 48],
+        });
+        // Backlogged pre-action frame MUST NOT pass capture_fresh_after(action_time).
+        assert!(matches!(
+            slot.capture_fresh_after(action_time, Duration::from_millis(15)),
+            Err(PlatformError::FrozenFrame(_))
+        ));
+
+        // Frame composed 2ms before dequeue (8ms AFTER action_time) MUST pass.
+        let fresh_dequeued = Instant::now();
+        let fresh_qpc_100ns: i64 = 100_500_000;
+        let fresh_srt_100ns: i64 = fresh_qpc_100ns - 20_000; // 2ms old
+        let fresh_captured_at =
+            estimate_capture_instant(fresh_dequeued, fresh_qpc_100ns, Some(fresh_srt_100ns));
+        slot.publish(Frame {
+            seq: 2,
+            captured_at: fresh_captured_at,
+            system_relative_time_100ns: Some(fresh_srt_100ns),
+            geometry_epoch: 1,
+            width: 4,
+            height: 4,
+            bgr: vec![1; 48],
+        });
+        let got = slot
+            .capture_fresh_after(action_time, Duration::from_millis(50))
+            .expect("post-action frame should pass causal barrier");
+        assert_eq!(got.seq, 2);
+    }
+
+    #[test]
+    fn freeze_watchdog_fires_even_when_capture_thread_blocks() {
+        let slot = Arc::new(FrameSlot::new());
+        let input = Arc::new(MockInputController::new());
+        input.arm(9);
+        let intent = InputIntent {
+            run_id: 9,
+            source_frame: 1,
+            geometry_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action: InputAction::KeyDown(LogicalKey::MoveForward),
+        };
+        input.execute_intent(&intent).unwrap();
+
+        let stop = Arc::new(StopSignal::new());
+        // No capture thread ever publishes or calls record_frame_arrival (simulates blocked capture).
+        let watchdog = FreezeWatchdog::start(
+            Duration::from_millis(40),
+            Arc::clone(&slot),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+        );
+
+        assert!(
+            stop.wait_timeout(Duration::from_millis(400)),
+            "watchdog must trigger stop even with zero capture-thread activity"
+        );
+        assert_eq!(stop.reason(), Some(StopReason::Frozen));
+        assert!(!input.is_armed());
+        assert!(input.held_inputs().is_empty());
+        watchdog.shutdown();
+    }
+
+    #[test]
     fn pixel_center_normalization_boundary_values() {
         // 1920x1080 single monitor at origin (0, 0)
         assert_eq!(normalize_virtual_screen_coord(0, 0, 1920), 17);
@@ -1168,61 +1639,136 @@ mod tests {
     }
 
     #[test]
-    fn input_gate_rejects_concurrent_inflight_emits_after_disarm() {
+    fn deterministic_interleaving_blocks_press_after_emergency_release_returns() {
+        // Interleaving 1: Sender passes check_gate_and_window, pauses BEFORE syscall window;
+        // emergency_release_all() runs to completion; sender resumes -> MUST emit ZERO press events!
         let input = Arc::new(MockInputController::new());
         input.arm(42);
 
-        let threads = 6usize;
-        let start_barrier = Arc::new(Barrier::new(threads + 1));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let post_disarm_accepted = Arc::new(AtomicU64::new(0));
-        let disarmed_flag = Arc::new(AtomicBool::new(false));
+        let reached_before_send = Arc::new(Barrier::new(2));
+        let release_sender = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&reached_before_send);
+        let b2 = Arc::clone(&release_sender);
+        input.set_before_syscall_hook(Some(Arc::new(move || {
+            b1.wait();
+            b2.wait();
+        })));
 
-        let mut handles = Vec::new();
-        for _ in 0..threads {
-            let inp = Arc::clone(&input);
-            let bar = Arc::clone(&start_barrier);
-            let stop = Arc::clone(&stop_flag);
-            let disarmed = Arc::clone(&disarmed_flag);
-            let bad = Arc::clone(&post_disarm_accepted);
-            handles.push(thread::spawn(move || {
-                bar.wait();
-                while !stop.load(Ordering::Relaxed) {
-                    let was_disarmed_before = disarmed.load(Ordering::SeqCst);
-                    let intent = InputIntent {
-                        run_id: 42,
-                        source_frame: 1,
-                        geometry_epoch: 1,
-                        expires_at: Instant::now() + Duration::from_secs(1),
-                        action: InputAction::KeyDown(LogicalKey::MoveForward),
-                    };
-                    let res = inp.execute_intent(&intent);
-                    if was_disarmed_before && res.is_ok() {
-                        bad.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-            }));
-        }
+        let inp_sender = Arc::clone(&input);
+        let sender = thread::spawn(move || {
+            let intent = InputIntent {
+                run_id: 42,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::MouseLeftDown(ClientPoint { x: 100, y: 100 }),
+            };
+            inp_sender.execute_intent(&intent)
+        });
 
-        start_barrier.wait();
-        thread::sleep(Duration::from_millis(5));
+        reached_before_send.wait();
         input.emergency_release_all();
-        disarmed_flag.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(10));
-        stop_flag.store(true, Ordering::SeqCst);
+        let len_after_estop = input.recorded().len();
+        release_sender.wait();
 
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(
-            post_disarm_accepted.load(Ordering::SeqCst),
-            0,
-            "zero intents may succeed after disarm"
-        );
+        let res = sender.join().unwrap();
+        assert!(matches!(res, Err(PlatformError::InputDisarmed)));
+        let events = input.recorded();
         assert!(
-            input.held_inputs().is_empty(),
-            "held inputs must be cleared after emergency_release_all"
+            !events
+                .iter()
+                .any(|e| matches!(e, RecordedInput::Action(InputAction::MouseLeftDown(_)))),
+            "no press event may be emitted when emergency_release_all ran before syscall entry"
         );
+        assert!(len_after_estop >= 1);
+        assert!(input.held_inputs().is_empty());
+
+        // Interleaving 2: Sender is ALREADY inside the syscall window when emergency_release_all starts;
+        // emergency_release_all drains the in-flight window and emits a trailing whitelist release,
+        // so ZERO press events appear after emergency_release_all returns!
+        let input2 = Arc::new(MockInputController::new());
+        input2.arm(43);
+        let entered_syscall = Arc::new(Barrier::new(2));
+        let b_in = Arc::clone(&entered_syscall);
+        input2.set_during_syscall_hook(Some(Arc::new(move || {
+            b_in.wait();
+            thread::sleep(Duration::from_millis(3));
+        })));
+
+        let inp2 = Arc::clone(&input2);
+        let sender2 = thread::spawn(move || {
+            let intent = InputIntent {
+                run_id: 43,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            };
+            inp2.execute_intent(&intent)
+        });
+
+        entered_syscall.wait();
+        input2.emergency_release_all();
+        let events_at_return = input2.recorded();
+        let _ = sender2.join().unwrap();
+
+        assert!(
+            matches!(
+                events_at_return.last(),
+                Some(RecordedInput::EmergencyWhitelistRelease { .. })
+            ),
+            "last event before emergency_release_all returns must be EmergencyWhitelistRelease, got {:?}",
+            events_at_return
+        );
+        // Verify no press event was appended after emergency_release_all returned.
+        let events_final = input2.recorded();
+        assert!(
+            !events_final[events_at_return.len()..]
+                .iter()
+                .any(|e| matches!(e, RecordedInput::Action(_))),
+            "no action may be emitted after emergency_release_all returned"
+        );
+        assert!(input2.held_inputs().is_empty());
+    }
+
+    #[test]
+    fn send_failure_disarms_resets_held_inputs_and_releases_whitelist() {
+        let input = MockInputController::new();
+        input.arm(5);
+        let down = InputIntent {
+            run_id: 5,
+            source_frame: 1,
+            geometry_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action: InputAction::KeyDown(LogicalKey::MoveForward),
+        };
+        input.execute_intent(&down).unwrap();
+        assert!(input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+
+        // Fail specifically on KeyUp -> controller must disarm, clear held state, and emit whitelist release.
+        input.set_fail_action_predicate(Some(Arc::new(|a| matches!(a, InputAction::KeyUp(_)))));
+        let up = InputIntent {
+            action: InputAction::KeyUp(LogicalKey::MoveForward),
+            ..down
+        };
+        assert!(matches!(input.execute_intent(&up), Err(PlatformError::Input(_))));
+        assert!(!input.is_armed());
+        assert!(input.held_inputs().is_empty());
+        assert!(input.emergency_release_count() >= 1);
+
+        // Fail on set_held_inputs -> must not leave unconfirmed keys recorded in held_inputs.
+        input.set_fail_action_predicate(None);
+        input.arm(6);
+        input.set_fail_set_held(true);
+        let desired = HeldInputs::empty()
+            .with_key(LogicalKey::Sprint)
+            .with_left_mouse(true);
+        assert!(matches!(
+            input.set_held_inputs(6, 1, &desired),
+            Err(PlatformError::Input(_))
+        ));
+        assert!(!input.is_armed());
+        assert!(input.held_inputs().is_empty());
     }
 
     #[test]

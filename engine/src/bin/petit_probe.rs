@@ -1513,6 +1513,14 @@ Re-run this command in an Administrator PowerShell!",
         Arc::new(SharedGeometryState::new()),
         false,
     ));
+    petit_engine::platform::emergency::install_panic_emergency_hook();
+    petit_engine::platform::emergency::install_console_ctrl_emergency_handler();
+    let reg_input = Arc::clone(&input);
+    let _emergency_reg = petit_engine::platform::emergency::register_emergency_release(Arc::new(
+        move || {
+            reg_input.emergency_release_all();
+        },
+    ));
     let _ = input.live_window_state();
     input.arm(1);
     let send_action = |action: InputAction| -> Result<(), String> {

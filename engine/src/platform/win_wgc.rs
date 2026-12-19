@@ -4,12 +4,14 @@
 //! - Startup `DisplayConfig` HDR fail-fast (unless explicitly bypassed for inspection).
 //! - Direct `CopySubresourceRegion` crop from WGC `ID3D11Texture2D` to CPU staging texture.
 //! - Latest-frame drain into capacity-1 `FrameSlot` (never builds an unbounded FIFO).
-//! - `geometry_epoch` tracked strictly by `(client_size, dpi, monitor_handle)` so window
-//!   translation does not bump the epoch; frames whose cropped size mismatches the current
-//!   epoch size are dropped.
+//! - `captured_at` calibrated from `Direct3D11CaptureFrame::SystemRelativeTime` via QPC so
+//!   backlogged pre-action frames cannot falsely satisfy `capture_fresh_after`.
+//! - `geometry_epoch` tracked strictly by `(client_size, dpi, monitor_handle)` and validated
+//!   on every live geometry observation (independent of frame drops / pool recreations).
+//! - Independent `FreezeWatchdog` thread triggers `emergency_release_all()` + `StopReason::Frozen`
+//!   even if the capture thread blocks inside D3D11/WGC.
 //! - Subscribes to `GraphicsCaptureItem.Closed` and detects `DXGI_ERROR_DEVICE_REMOVED /
-//!   RESET / HUNG`, non-16:9, window close, and freeze timeouts -> immediately triggers
-//!   `input.emergency_release_all()` + `StopSignal` without ever self-joining.
+//!   RESET / HUNG`, non-16:9, window close, and geometry changes without ever self-joining.
 
 use crate::game::is_valid_16_9;
 use crate::platform::crop::{
@@ -20,8 +22,8 @@ use crate::platform::win_display::{
     query_window_hdr_info, query_window_monitor, WindowGeometry,
 };
 use crate::platform::{
-    Frame, FrameSlot, FrameSource, GeometryKey, HdrStatus, InputController, PlatformError,
-    SharedGeometryState,
+    estimate_capture_instant, Frame, FrameSlot, FrameSource, FreezeWatchdog, GeometryKey,
+    HdrStatus, InputController, PlatformError, SharedGeometryState,
 };
 use crate::runtime::{StopReason, StopSignal};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +50,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -77,13 +80,30 @@ fn ensure_winrt_mta() {
     INIT.with(|_| {});
 }
 
+fn query_qpc_100ns() -> Option<i64> {
+    let mut count: i64 = 0;
+    let mut freq: i64 = 0;
+    unsafe {
+        QueryPerformanceCounter(&mut count).ok()?;
+        QueryPerformanceFrequency(&mut freq).ok()?;
+    }
+    if freq <= 0 {
+        return None;
+    }
+    Some(((i128::from(count) * 10_000_000) / i128::from(freq)) as i64)
+}
+
 fn is_device_lost_hresult(hr: HRESULT) -> bool {
     hr == DXGI_ERROR_DEVICE_REMOVED
         || hr == DXGI_ERROR_DEVICE_RESET
         || hr == DXGI_ERROR_DEVICE_HUNG
 }
 
-fn map_dx_error(context: &str, err: windows::core::Error, device: Option<&ID3D11Device>) -> PlatformError {
+fn map_dx_error(
+    context: &str,
+    err: windows::core::Error,
+    device: Option<&ID3D11Device>,
+) -> PlatformError {
     if is_device_lost_hresult(err.code()) {
         return PlatformError::DeviceLost(format!("{context}: {err}"));
     }
@@ -285,6 +305,35 @@ impl WgcSdrCapturer {
         Arc::clone(&self.geometry_state)
     }
 
+    /// Query live window geometry, immediately enforce 16:9 (when enabled), and update `geometry_state`.
+    /// Runs independently of WGC frame pool sizing or frame drops so non-16:9 and geometry changes
+    /// are detected immediately rather than being masked until freeze timeout.
+    fn observe_live_geometry(&self) -> Result<Option<(WindowGeometry, u64)>, PlatformError> {
+        if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
+            return Err(PlatformError::WindowClosed);
+        }
+        let Ok(geom) = query_window_geometry(self.hwnd) else {
+            if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
+                return Err(PlatformError::WindowClosed);
+            }
+            return Ok(None);
+        };
+        let cw = geom.client_size[0] as u32;
+        let ch = geom.client_size[1] as u32;
+        if self.enforce_16_9 && !is_valid_16_9(cw, ch) {
+            return Err(PlatformError::InvalidAspectRatio {
+                width: cw,
+                height: ch,
+            });
+        }
+        let epoch = self.geometry_state.observe(GeometryKey {
+            client_size: [cw, ch],
+            dpi: query_window_dpi(self.hwnd_raw),
+            monitor_handle: query_window_monitor(self.hwnd_raw),
+        });
+        Ok(Some((geom, epoch)))
+    }
+
     /// Wait up to `timeout` for a genuinely new WGC frame (draining to latest).
     /// Returns `Ok(None)` if no valid frame arrived within `timeout` (or if a frame was dropped due to size mismatch).
     pub fn try_capture_next(
@@ -299,19 +348,48 @@ impl WgcSdrCapturer {
                 "D3D11 device removed: {reason}"
             )));
         }
+        // Check live 16:9 and update geometry_epoch BEFORE waiting on WGC.
+        let _ = self.observe_live_geometry()?;
         ensure_winrt_mta();
 
         let Some(raw_frame) = self.wait_for_latest_frame(timeout)? else {
-            if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
-                return Err(PlatformError::WindowClosed);
-            }
+            // Re-check live geometry on idle timeout so aspect/epoch changes are never hidden.
+            let _ = self.observe_live_geometry()?;
             return Ok(None);
         };
-        let arrived_at = Instant::now();
+        let dequeued_at = Instant::now();
+        let now_qpc_100ns = query_qpc_100ns();
+        let system_relative_time_100ns = raw_frame
+            .SystemRelativeTime()
+            .ok()
+            .map(|ts| ts.Duration);
+        let captured_at = match now_qpc_100ns {
+            Some(qpc) => estimate_capture_instant(dequeued_at, qpc, system_relative_time_100ns),
+            None => dequeued_at,
+        };
 
-        let content_size = raw_frame
-            .ContentSize()
-            .map_err(|e| map_dx_error("ContentSize", e, Some(&self.device)))?;
+        // Observe live geometry BEFORE pool recreation or crop extraction so resize / non-16:9
+        // updates `geometry_state` or returns `InvalidAspectRatio` immediately.
+        let geom_and_epoch = match self.observe_live_geometry() {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                let _ = raw_frame.Close();
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = raw_frame.Close();
+                return Err(e);
+            }
+        };
+        let (geom, epoch) = geom_and_epoch;
+
+        let content_size = match raw_frame.ContentSize() {
+            Ok(sz) => sz,
+            Err(e) => {
+                let _ = raw_frame.Close();
+                return Err(map_dx_error("ContentSize", e, Some(&self.device)));
+            }
+        };
         if content_size.Width != self.pool_size.Width
             || content_size.Height != self.pool_size.Height
         {
@@ -320,25 +398,14 @@ impl WgcSdrCapturer {
             return Ok(None);
         }
 
-        let geom = match query_window_geometry(self.hwnd) {
-            Ok(g) => g,
-            Err(_) => {
-                let _ = raw_frame.Close();
-                if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
-                    return Err(PlatformError::WindowClosed);
-                }
-                return Ok(None);
-            }
-        };
-        let cw = geom.client_size[0] as u32;
-        let ch = geom.client_size[1] as u32;
-        let epoch = self.geometry_state.observe(GeometryKey {
-            client_size: [cw, ch],
-            dpi: query_window_dpi(self.hwnd_raw),
-            monitor_handle: query_window_monitor(self.hwnd_raw),
-        });
-
-        let res = self.extract_frame(&raw_frame, geom, content_size, arrived_at, epoch);
+        let res = self.extract_frame(
+            &raw_frame,
+            geom,
+            content_size,
+            captured_at,
+            system_relative_time_100ns,
+            epoch,
+        );
         let _ = raw_frame.Close();
         res
     }
@@ -459,14 +526,10 @@ impl WgcSdrCapturer {
         raw_frame: &Direct3D11CaptureFrame,
         geom: WindowGeometry,
         content_size: SizeInt32,
-        arrived_at: Instant,
+        captured_at: Instant,
+        system_relative_time_100ns: Option<i64>,
         geometry_epoch: u64,
     ) -> Result<Option<Frame>, PlatformError> {
-        let system_relative_time_100ns = raw_frame
-            .SystemRelativeTime()
-            .ok()
-            .map(|ts| ts.Duration);
-
         let surface = raw_frame
             .Surface()
             .map_err(|e| map_dx_error("Surface", e, Some(&self.device)))?;
@@ -504,7 +567,6 @@ impl WgcSdrCapturer {
                 None
             }
         }) else {
-            // Drop transient frame whose ContentSize / crop does not fit current window geometry.
             return Ok(None);
         };
 
@@ -512,7 +574,6 @@ impl WgcSdrCapturer {
         let dw = (i64::from(crop.width) - i64::from(expected_size[0])).abs();
         let dh = (i64::from(crop.height) - i64::from(expected_size[1])).abs();
         if dw > CROP_ROUNDING_TOLERANCE_PX || dh > CROP_ROUNDING_TOLERANCE_PX {
-            // Drop frame whose cropped dimensions disagree with the current epoch's client size.
             return Ok(None);
         }
         match self.epoch_frame_size {
@@ -577,7 +638,7 @@ impl WgcSdrCapturer {
         self.next_seq += 1;
         Ok(Some(Frame {
             seq,
-            captured_at: arrived_at,
+            captured_at,
             system_relative_time_100ns,
             geometry_epoch,
             width: crop.width,
@@ -596,16 +657,16 @@ impl Drop for WgcSdrCapturer {
     }
 }
 
-/// Background WGC frame source feeding a capacity-1 `FrameSlot`.
+/// Background WGC frame source feeding a capacity-1 `FrameSlot`, paired with an independent
+/// `FreezeWatchdog` thread so freeze emergency-stop fires even if D3D11/WGC blocks.
 ///
-/// The capture thread NEVER joins itself: on device lost, window close, non-16:9,
-/// geometry epoch change, or freeze timeout (`freeze_threshold`), it immediately
-/// triggers `input.emergency_release_all()` and `stop.trigger(...)`, then exits cleanly.
-/// External teardown is performed by `shutdown()` / `Drop` from the Engine supervisor path.
+/// Neither the capture thread nor the watchdog thread ever joins itself; teardown is always
+/// owned externally by `shutdown()` / `Drop` from the Engine supervisor path.
 pub struct WgcFrameSource {
     slot: Arc<FrameSlot>,
     hdr_status: HdrStatus,
     shutdown: Arc<AtomicBool>,
+    watchdog: Arc<FreezeWatchdog>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -624,11 +685,19 @@ impl WgcFrameSource {
         let (ready_tx, ready_rx) =
             std::sync::mpsc::channel::<Result<(HdrStatus, u64), PlatformError>>();
 
+        let watchdog = Arc::new(FreezeWatchdog::start(
+            freeze_threshold,
+            Arc::clone(&slot),
+            Arc::clone(&input),
+            Arc::clone(&stop),
+        ));
+
         let t_slot = Arc::clone(&slot);
         let t_shutdown = Arc::clone(&shutdown);
         let t_geom = Arc::clone(&geometry_state);
         let t_input = Arc::clone(&input);
         let t_stop = Arc::clone(&stop);
+        let t_watchdog = Arc::clone(&watchdog);
 
         let handle = thread::Builder::new()
             .name("petit-wgc-capture".into())
@@ -637,10 +706,11 @@ impl WgcFrameSource {
                     hwnd_raw,
                     allow_hdr,
                     enforce_16_9,
-                    t_geom,
+                    Arc::clone(&t_geom),
                 ) {
                     Ok(c) => {
                         let initial_epoch = c.geometry_state().current_epoch();
+                        t_watchdog.record_frame_arrival(Instant::now());
                         let _ = ready_tx.send(Ok((c.hdr_status(), initial_epoch)));
                         c
                     }
@@ -651,17 +721,23 @@ impl WgcFrameSource {
                 };
 
                 let initial_epoch = cap.geometry_state().current_epoch();
-                let mut last_frame_at = Instant::now();
 
                 while !t_shutdown.load(Ordering::Relaxed) && !t_stop.is_stopped() {
                     match cap.try_capture_next(Duration::from_millis(50)) {
                         Ok(Some(frame)) => {
-                            if frame.geometry_epoch != initial_epoch {
+                            if frame.geometry_epoch != initial_epoch
+                                || t_geom.current_epoch() != initial_epoch
+                            {
                                 t_input.emergency_release_all();
                                 t_stop.trigger(StopReason::GeometryChanged);
                                 break;
                             }
-                            last_frame_at = frame.captured_at;
+                            if t_watchdog.is_frozen(freeze_threshold) {
+                                t_input.emergency_release_all();
+                                t_stop.trigger(StopReason::Frozen);
+                                break;
+                            }
+                            t_watchdog.record_frame_arrival(Instant::now());
                             t_slot.publish(frame);
                         }
                         Ok(None) => {
@@ -670,7 +746,14 @@ impl WgcFrameSource {
                                 t_stop.trigger(StopReason::WindowClosed);
                                 break;
                             }
-                            if last_frame_at.elapsed() >= freeze_threshold {
+                            // Detect geometry epoch changes immediately even when frames are dropped
+                            // (e.g., during pool recreation or crop mismatch).
+                            if t_geom.current_epoch() != initial_epoch {
+                                t_input.emergency_release_all();
+                                t_stop.trigger(StopReason::GeometryChanged);
+                                break;
+                            }
+                            if t_watchdog.is_frozen(freeze_threshold) {
                                 t_input.emergency_release_all();
                                 t_stop.trigger(StopReason::Frozen);
                                 break;
@@ -705,10 +788,12 @@ impl WgcFrameSource {
         let (hdr_status, _initial_epoch) = match ready_rx.recv() {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
+                watchdog.shutdown();
                 let _ = handle.join();
                 return Err(e);
             }
             Err(_) => {
+                watchdog.shutdown();
                 let _ = handle.join();
                 return Err(PlatformError::Capture(
                     "WGC capture thread exited before ready".into(),
@@ -720,6 +805,7 @@ impl WgcFrameSource {
             slot,
             hdr_status,
             shutdown,
+            watchdog,
             handle: Mutex::new(Some(handle)),
         })
     }
@@ -728,9 +814,10 @@ impl WgcFrameSource {
         self.hdr_status
     }
 
-    /// Signal background capture thread to exit and join it (safe only from outside the capture thread).
+    /// Signal background capture & watchdog threads to exit and join them externally.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.watchdog.shutdown();
         self.slot.close();
         let handle = self
             .handle

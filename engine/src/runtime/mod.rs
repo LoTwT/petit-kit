@@ -35,11 +35,12 @@ pub use context::{
     EmitGuardDecision, PreEmitHook, TaskContext, DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
 };
 pub use diagnostics::{
-    DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter, DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY,
+    sanitize_diagnostic_filename, DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter,
+    DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DIAGNOSTIC_FILE_PREFIX,
 };
 pub use engine::{
-    ActiveSessionGuards, Engine, EngineBackend, EnginePhase, EngineStatus, PreflightResult,
-    PreparedRun, TaskRunnerFn,
+    ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
+    PreflightResult, PreparedRun, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -117,20 +118,23 @@ impl StopSignal {
         Self::default()
     }
 
-    /// Trigger stop with `reason`. First trigger wins; wakes all `wait_timeout` waiters immediately.
+    /// Trigger stop with `reason`. First trigger wins; writes reason BEFORE publishing
+    /// `stopped = true` (`Release`) so any thread observing `is_stopped() == true` (`Acquire`)
+    /// is guaranteed to observe `reason().is_some()`.
     pub fn trigger(&self, reason: StopReason) {
-        if !self.stopped.swap(true, Ordering::SeqCst) {
-            let mut guard = self
-                .reason
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
             *guard = Some(reason);
+            self.stopped.store(true, Ordering::Release);
             self.cv.notify_all();
         }
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.stopped.load(Ordering::Acquire)
     }
 
     pub fn reason(&self) -> Option<StopReason> {
@@ -609,11 +613,31 @@ mod tests {
     }
 
     #[test]
+    fn stop_signal_publishes_reason_before_stopped_flag() {
+        for _ in 0..64 {
+            let stop = Arc::new(StopSignal::new());
+            let s_trig = Arc::clone(&stop);
+            let t = thread::spawn(move || {
+                s_trig.trigger(StopReason::Hotkey);
+            });
+            while !stop.is_stopped() {
+                thread::yield_now();
+            }
+            assert_eq!(
+                stop.reason(),
+                Some(StopReason::Hotkey),
+                "once is_stopped() is true, reason() must never be None"
+            );
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
     fn sleep_interruptible_wakes_immediately_on_stop_signal() {
         let stop = Arc::new(StopSignal::new());
         let frames = Arc::new(ReplayFrameSource::from_frames(vec![]));
         let input = Arc::new(MockInputController::new());
-        let diag = Arc::new(DiagnosticWriter::with_defaults());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
         let ctx = TaskContext::new(
             1,
             frames,
@@ -621,7 +645,6 @@ mod tests {
             Arc::clone(&stop),
             Arc::new(SystemClock),
             diag,
-            std::env::temp_dir(),
             None,
         );
 
@@ -656,17 +679,8 @@ mod tests {
         ]));
         let input = Arc::new(MockInputController::new());
         let stop = Arc::new(StopSignal::new());
-        let diag = Arc::new(DiagnosticWriter::with_defaults());
-        let ctx = TaskContext::new(
-            1,
-            frames,
-            input,
-            stop,
-            clock,
-            diag,
-            std::env::temp_dir(),
-            None,
-        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(1, frames, input, stop, clock, diag, None);
 
         assert_eq!(ctx.latest_frame().unwrap().seq, 1);
         let settled = ctx
@@ -684,7 +698,7 @@ mod tests {
         let input = Arc::new(MockInputController::new());
         input.arm(3);
         let stop = Arc::new(StopSignal::new());
-        let diag = Arc::new(DiagnosticWriter::with_defaults());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
         let ctx = TaskContext::new(
             3,
             frames,
@@ -692,7 +706,6 @@ mod tests {
             stop,
             Arc::clone(&clock) as Arc<dyn Clock>,
             diag,
-            std::env::temp_dir(),
             None,
         );
 
@@ -724,6 +737,52 @@ mod tests {
             count_before,
             "blocked emit must never reach InputController"
         );
+    }
+
+    #[test]
+    fn orchestrated_gesture_emergency_releases_when_final_up_is_blocked() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(4);
+        let stop = Arc::new(StopSignal::new());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(
+            4,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            diag,
+            None,
+        );
+
+        // Allow press (`MouseLeftDown` / `KeyDown`) and block ONLY the final release (`MouseLeftUp` / `KeyUp`).
+        ctx.register_pre_emit_hook(Arc::new(|_frame, action| {
+            if matches!(action, InputAction::MouseLeftUp | InputAction::KeyUp(_)) {
+                EmitGuardDecision::Abort("popup appeared before release".into())
+            } else {
+                EmitGuardDecision::Allow
+            }
+        }));
+
+        let err = ctx.click_left(RefPoint::new(640, 360), &frame).unwrap_err();
+        assert!(matches!(err, RuntimeError::EmitBlocked(_)));
+        assert!(
+            input.held_inputs().is_empty(),
+            "PressReleaseGuard must clear left mouse button when MouseLeftUp fails"
+        );
+        assert!(!input.is_armed());
+        assert!(input.emergency_release_count() >= 1);
+
+        // Re-arm and verify key_tap also emergency-releases when only KeyUp is blocked.
+        input.arm(4);
+        let err2 = ctx.key_tap(LogicalKey::Interact, 70, &frame).unwrap_err();
+        assert!(matches!(err2, RuntimeError::EmitBlocked(_)));
+        assert!(input.held_inputs().is_empty());
+        assert!(!input.is_armed());
     }
 
     #[test]
@@ -777,11 +836,14 @@ mod tests {
             engine.status_snapshot().phase,
             EnginePhase::Running { run_id: 1, .. }
         ));
-        // Second concurrent start must be rejected by OwnedRunGuard.
-        assert!(matches!(
-            engine.start(TaskConfig::Cooking(CookingConfig::default())),
-            Err(RuntimeError::TaskAlreadyRunning)
-        ));
+        // Second concurrent start must be rejected by OwnedRunGuard with serde EngineError.
+        let dup_err = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert_eq!(dup_err, EngineError::TaskAlreadyRunning);
+        let err_json = serde_json::to_string(&dup_err).unwrap();
+        let err_rt: EngineError = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_rt, EngineError::TaskAlreadyRunning);
 
         // Let worker panic and verify catch_unwind + emergency_release_all + guard teardown.
         proceed.wait();
@@ -810,6 +872,270 @@ mod tests {
     }
 
     #[test]
+    fn engine_start_cancellation_and_serde_errors_are_preserved_without_rearming() {
+        // 1. Cancellation during Preflight preserves StopReason::UserRequested and never arms.
+        struct PreflightBarrierBackend {
+            clock: Arc<MockClock>,
+            entered_preflight: Arc<Barrier>,
+            allow_preflight_finish: Arc<Barrier>,
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for PreflightBarrierBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) {}
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.entered_preflight.wait();
+                self.allow_preflight_finish.wait();
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                if stop.is_stopped() {
+                    return Err(RuntimeError::Stopped(stop.reason()));
+                }
+                self.input.arm(run_id);
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let allow = Arc::new(Barrier::new(2));
+        let input = Arc::new(MockInputController::new());
+        let engine = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(PreflightBarrierBackend {
+                clock: Arc::new(MockClock::new()),
+                entered_preflight: Arc::clone(&entered),
+                allow_preflight_finish: Arc::clone(&allow),
+                input: Arc::clone(&input),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+        ));
+
+        let eng_start = Arc::clone(&engine);
+        let starter =
+            thread::spawn(move || eng_start.start(TaskConfig::Cooking(CookingConfig::default())));
+
+        entered.wait();
+        let eng_stop = Arc::clone(&engine);
+        let stopper = thread::spawn(move || eng_stop.stop());
+        // Give `stop()` a moment to observe Preflight and trigger StopReason::UserRequested.
+        thread::sleep(Duration::from_millis(15));
+        allow.wait();
+
+        let start_err = starter.join().unwrap().unwrap_err();
+        stopper.join().unwrap();
+        assert_eq!(
+            start_err,
+            EngineError::Stopped(Some(StopReason::UserRequested))
+        );
+        assert!(!input.is_armed(), "cancelled preflight must never arm input");
+        assert_eq!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::UserRequested,
+            }
+        );
+
+        // 2. FocusLost triggered during start_capture_and_safety skips model load/Running and cleans up.
+        struct FocusLostOnCaptureBackend {
+            input: Arc<MockInputController>,
+            guards_shutdown: Arc<AtomicUsize>,
+            model_load_called: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for FocusLostOnCaptureBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(MockClock::new())
+            }
+            fn release_residual_inputs(&self) {}
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id);
+                // Simulate SafetyGuard immediately firing FocusLost right after start.
+                self.input.emergency_release_all();
+                stop.trigger(StopReason::FocusLost);
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: Some(Box::new(CountingGuard(Arc::clone(&self.guards_shutdown)))),
+                })
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+                self.model_load_called.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let input2 = Arc::new(MockInputController::new());
+        let guards_shutdown = Arc::new(AtomicUsize::new(0));
+        let model_load_called = Arc::new(AtomicUsize::new(0));
+        let engine2 = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(FocusLostOnCaptureBackend {
+                input: Arc::clone(&input2),
+                guards_shutdown: Arc::clone(&guards_shutdown),
+                model_load_called: Arc::clone(&model_load_called),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+        );
+        let err2 = engine2
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert_eq!(err2, EngineError::Stopped(Some(StopReason::FocusLost)));
+        assert!(!input2.is_armed());
+        assert_eq!(guards_shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(model_load_called.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            engine2.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::FocusLost,
+            }
+        );
+
+        // 3. Verify generation-bound stop/wait across consecutive runs never corrupts run 2.
+        let run2_started = Arc::new(Barrier::new(2));
+        let run2_release = Arc::new(Barrier::new(2));
+        let r2_s = Arc::clone(&run2_started);
+        let r2_r = Arc::clone(&run2_release);
+        let run_counter = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&run_counter);
+
+        let engine3 = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(TestBackend {
+                clock: Arc::new(MockClock::new()),
+                frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                input: Arc::new(MockInputController::new()),
+                residual_releases: Arc::new(AtomicUsize::new(0)),
+                guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, _ctx, _models| {
+                let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    r2_s.wait();
+                    r2_r.wait();
+                }
+                Ok(())
+            }),
+        ));
+
+        let id1 = engine3
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        assert_eq!(id1, 1);
+        let st1 = engine3
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("run 1 should complete cleanly");
+        assert_eq!(
+            st1.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Completed,
+            }
+        );
+
+        let id2 = engine3
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        assert_eq!(id2, 2);
+        run2_started.wait();
+        assert!(matches!(
+            engine3.status_snapshot().phase,
+            EnginePhase::Running { run_id: 2, .. }
+        ));
+        run2_release.wait();
+        let st2 = engine3
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("run 2 should complete cleanly");
+        assert_eq!(
+            st2.phase,
+            EnginePhase::Stopped {
+                run_id: 2,
+                reason: StopReason::Completed,
+            }
+        );
+
+        // 4. Verify serde round-trip for preflight / platform EngineError variants.
+        for err in [
+            EngineError::PreflightFailed("UIPI mismatch".into()),
+            EngineError::HdrUnsupported { white_nits: 240.0 },
+            EngineError::InvalidAspectRatio {
+                width: 1920,
+                height: 1200,
+            },
+            EngineError::UnsupportedOs,
+            EngineError::TaskAlreadyRunning,
+        ] {
+            let s = serde_json::to_string(&err).unwrap();
+            let decoded: EngineError = serde_json::from_str(&s).unwrap();
+            assert_eq!(decoded, err);
+        }
+    }
+
+    #[test]
     fn diagnostic_writer_masks_uid_after_overlay_drops_when_full_and_prunes_old_files() {
         let tmp = std::env::temp_dir().join(format!(
             "petit_kit_diag_test_{}_{}",
@@ -818,16 +1144,39 @@ mod tests {
         ));
         fs::create_dir_all(&tmp).unwrap();
 
+        // Place an unrelated user PNG in the same directory; pruning MUST never delete or count it.
+        let unrelated_png = tmp.join("user_keep_me.png");
+        fs::write(&unrelated_png, b"not-a-diag-file").unwrap();
+
         let (w, h) = (1280u32, 720u32);
         let frame = Arc::new(make_frame(1, Instant::now(), w, h, 200));
 
-        // 1. Verify overlay drawn over the UID corner is unconditionally zeroed by final UID mask,
-        // and rolling retention keeps at most 3 files.
-        let writer = DiagnosticWriter::new(8, 3);
+        // 1. Verify traversal / absolute filenames are rejected, overlay over UID corner is
+        // unconditionally zeroed by final UID mask, and rolling retention keeps at most 3 owned files.
+        let writer = DiagnosticWriter::new(tmp.clone(), 8, 3);
+        assert!(
+            !writer.enqueue(DiagnosticRequest {
+                filename: "../escape.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+            }),
+            "parent-dir traversal filename must be rejected"
+        );
+        assert!(
+            !writer.enqueue(DiagnosticRequest {
+                filename: "/tmp/abs_escape.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+            }),
+            "absolute path filename must be rejected"
+        );
+        assert_eq!(writer.error_count(), 2);
+
         for i in 1..=5 {
-            let path = tmp.join(format!("diag_{i:02}.png"));
             let queued = writer.enqueue(DiagnosticRequest {
-                path,
+                filename: format!("diag_{i:02}.png"),
                 frame: Arc::clone(&frame),
                 boxes: vec![DiagBox::new(
                     ClientRect {
@@ -848,23 +1197,32 @@ mod tests {
         }
         writer.flush_and_shutdown();
         assert_eq!(writer.written_count(), 5);
-        assert_eq!(writer.error_count(), 0);
+        assert_eq!(writer.error_count(), 2);
 
-        let mut remaining_pngs: Vec<PathBuf> = fs::read_dir(&tmp)
+        assert!(
+            unrelated_png.is_file(),
+            "unrelated PNG in the same directory must never be deleted by rolling cleanup"
+        );
+
+        let mut remaining_owned: Vec<PathBuf> = fs::read_dir(&tmp)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with(DIAGNOSTIC_FILE_PREFIX) && n.ends_with(".png"))
+            })
             .collect();
-        remaining_pngs.sort();
+        remaining_owned.sort();
         assert_eq!(
-            remaining_pngs.len(),
+            remaining_owned.len(),
             3,
-            "rolling retention must prune oldest PNGs to max_files=3"
+            "rolling retention must prune oldest owned petit_diag_*.png files to max_files=3"
         );
 
         // Decode one surviving PNG back to BGR24 and verify UID region is strictly all zeroes.
-        let (dw, dh, bgr) = decode_png_to_bgr24(&remaining_pngs[0]).unwrap();
+        let (dw, dh, bgr) = decode_png_to_bgr24(&remaining_owned[0]).unwrap();
         assert_eq!((dw, dh), (w, h));
         let (_, residual) = verify_uid_mask_zeroed(&bgr, dw, dh);
         assert_eq!(
@@ -875,13 +1233,13 @@ mod tests {
         assert_eq!(&bgr[0..3], &[255, 255, 255]);
 
         // 2. Verify bounded queue drops without blocking when full.
-        let small_writer = DiagnosticWriter::new(1, 50);
+        let small_writer = DiagnosticWriter::new(tmp.clone(), 1, 50);
         let gate_started = Arc::new(Barrier::new(2));
         let gate_release = Arc::new(Barrier::new(2));
         let gs = Arc::clone(&gate_started);
         let gr = Arc::clone(&gate_release);
         assert!(small_writer.enqueue(DiagnosticRequest {
-            path: tmp.join("slow.png"),
+            filename: "slow.png".into(),
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: Some(Box::new(move |_buf, _w, _h| {
@@ -892,13 +1250,13 @@ mod tests {
         gate_started.wait();
         // Queue capacity=1: 1 item fits in buffer, next must immediately return false (drop, never block).
         let _ = small_writer.enqueue(DiagnosticRequest {
-            path: tmp.join("buf1.png"),
+            filename: "buf1.png".into(),
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
         });
         let dropped = !small_writer.enqueue(DiagnosticRequest {
-            path: tmp.join("buf2.png"),
+            filename: "buf2.png".into(),
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,

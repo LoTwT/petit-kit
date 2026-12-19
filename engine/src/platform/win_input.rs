@@ -1,9 +1,13 @@
 //! Single authoritative Windows `SendInput` controller.
 //!
 //! Enforces Invariant 1:
-//! - Race-free armed input gate (`arm(run_id)` / `disarm()`) + `io_lock` with live OS window
-//!   checks (`GetForegroundWindow`, `IsIconic`, `GetClientRect` 16:9, `geometry_epoch`) inside
-//!   `io_lock` to eliminate `validate_intent -> SendInput` TOCTOU races.
+//! - Linearized armed input gate (`arm(run_id)` / `disarm()` + `io_lock` + lock-free in-flight
+//!   syscall window) with live OS window checks (`IsWindow`, `IsIconic`, `GetForegroundWindow`,
+//!   `GetClientRect` 16:9, `geometry_epoch`) inside `io_lock`.
+//! - Every action (including `MouseLeftDown` / `MouseRightDown` move+press) is prepared completely
+//!   BEFORE entering the syscall window and dispatched in ONE single atomic `SendInput` call.
+//! - Authoritative `HeldInputs` is updated ONLY after confirmed `SendInput` success; any OS send
+//!   failure disarms, resets authoritative state, and emits a full whitelist release.
 //! - Zero `sleep` anywhere inside `WinInputController` or while holding `io_lock`.
 //! - 3-step lock-free `emergency_release_all()` releasing the full `LogicalKey::ALL` whitelist
 //!   plus left/right mouse buttons without blocking on `io_lock`.
@@ -15,10 +19,9 @@ use crate::platform::win_display::{
 };
 use crate::platform::{
     normalize_virtual_screen_coord, GeometryKey, HeldInputs, InputAction, InputController,
-    InputIntent, PlatformError, SharedGeometryState, WindowState,
+    InputIntent, LinearizedGate, PlatformError, SharedGeometryState, WindowState,
 };
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -44,9 +47,7 @@ pub struct WinInputController {
     hwnd_raw: isize,
     enforce_16_9: bool,
     geometry_state: Arc<SharedGeometryState>,
-    armed: AtomicBool,
-    active_run_id: AtomicU64,
-    needs_cleanup: AtomicBool,
+    gate: LinearizedGate,
     io_lock: Mutex<WinIoState>,
 }
 
@@ -64,9 +65,7 @@ impl WinInputController {
             hwnd_raw,
             enforce_16_9,
             geometry_state,
-            armed: AtomicBool::new(false),
-            active_run_id: AtomicU64::new(0),
-            needs_cleanup: AtomicBool::new(false),
+            gate: LinearizedGate::new(),
             io_lock: Mutex::new(WinIoState {
                 held: HeldInputs::empty(),
             }),
@@ -101,11 +100,8 @@ impl WinInputController {
         (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
     }
 
-    fn send_mouse_abs(
-        &self,
-        screen_xy: [i32; 2],
-        extra_flags: MOUSE_EVENT_FLAGS,
-    ) -> Result<(), PlatformError> {
+    fn build_mouse_abs_input(&self, pt: ClientPoint) -> Result<INPUT, PlatformError> {
+        let screen_xy = self.client_to_screen(pt)?;
         let _dpi = ThreadDpiGuard::enter_pmv2();
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -115,23 +111,25 @@ impl WinInputController {
         let nx = normalize_virtual_screen_coord(screen_xy[0], vx, vw);
         let ny = normalize_virtual_screen_coord(screen_xy[1], vy, vh);
 
-        let input = mouse_input(
+        Ok(mouse_input(
             nx,
             ny,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | extra_flags,
-        );
-        send_inputs(&[input])
-    }
-
-    fn send_key(&self, vk: u16, up: bool) -> Result<(), PlatformError> {
-        send_inputs(&[key_input(vk, up)])
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ))
     }
 
     fn apply_pending_cleanup(&self, guard: &mut WinIoState) {
-        if self.needs_cleanup.swap(false, Ordering::SeqCst) {
+        if self.gate.take_needs_cleanup() {
             guard.held.clear();
             send_raw_whitelist_release();
         }
+    }
+
+    fn recover_from_send_failure(&self, guard: &mut WinIoState) {
+        self.gate.disarm();
+        self.gate.clear_needs_cleanup();
+        guard.held.clear();
+        send_raw_whitelist_release();
     }
 
     fn verify_live_gate_and_window(
@@ -139,8 +137,7 @@ impl WinInputController {
         run_id: u64,
         expected_epoch: u64,
     ) -> Result<(), PlatformError> {
-        if !self.armed.load(Ordering::SeqCst) || self.active_run_id.load(Ordering::SeqCst) != run_id
-        {
+        if !self.gate.check_armed_for(run_id) {
             return Err(PlatformError::InputDisarmed);
         }
         if !is_window_valid(self.hwnd_raw) {
@@ -199,21 +196,19 @@ impl InputController for WinInputController {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.apply_pending_cleanup(&mut guard);
-        self.active_run_id.store(run_id, Ordering::SeqCst);
-        self.armed.store(true, Ordering::SeqCst);
+        self.gate.arm(run_id);
     }
 
     fn disarm(&self) {
-        self.armed.store(false, Ordering::SeqCst);
-        self.active_run_id.store(0, Ordering::SeqCst);
+        self.gate.disarm();
     }
 
     fn is_armed(&self) -> bool {
-        self.armed.load(Ordering::SeqCst)
+        self.gate.is_armed()
     }
 
     fn active_run_id(&self) -> u64 {
-        self.active_run_id.load(Ordering::SeqCst)
+        self.gate.active_run_id()
     }
 
     fn live_window_state(&self) -> Result<WindowState, PlatformError> {
@@ -258,55 +253,84 @@ impl InputController for WinInputController {
         self.apply_pending_cleanup(&mut guard);
         self.verify_live_gate_and_window(intent.run_id, intent.geometry_epoch)?;
 
-        let send_res = match intent.action {
+        // Prepare the complete atomic `SendInput` batch BEFORE entering the linearized syscall window.
+        let mut batch: Vec<INPUT> = Vec::with_capacity(2);
+        match intent.action {
             InputAction::MoveAbs(pt) => {
-                let sxy = self.client_to_screen(pt)?;
-                self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))
+                batch.push(self.build_mouse_abs_input(pt)?);
             }
             InputAction::MouseLeftDown(pt) => {
-                let sxy = self.client_to_screen(pt)?;
-                self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))?;
+                batch.push(self.build_mouse_abs_input(pt)?);
+                batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN));
+            }
+            InputAction::MouseLeftUp => {
+                batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
+            }
+            InputAction::MouseRightDown(pt) => {
+                batch.push(self.build_mouse_abs_input(pt)?);
+                batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN));
+            }
+            InputAction::MouseRightUp => {
+                batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
+            }
+            InputAction::MoveRel3d { dx, dy } => {
+                batch.push(mouse_input(dx, dy, MOUSEEVENTF_MOVE));
+            }
+            InputAction::KeyDown(key) => {
+                batch.push(key_input(key.default_vk(), false));
+            }
+            InputAction::KeyUp(key) => {
+                batch.push(key_input(key.default_vk(), true));
+            }
+            InputAction::ReleaseAll => unreachable!(),
+        }
+
+        // Atomically enter the OS syscall window ONLY if still armed for `intent.run_id`.
+        let Some(syscall_guard) = self.gate.try_enter_syscall(intent.run_id) else {
+            self.apply_pending_cleanup(&mut guard);
+            return Err(PlatformError::InputDisarmed);
+        };
+        let send_res = send_inputs(&batch);
+        drop(syscall_guard);
+
+        if let Err(err) = send_res {
+            // Partial/failed send leaves OS state uncertain: disarm, reset held state, release all.
+            self.recover_from_send_failure(&mut guard);
+            return Err(err);
+        }
+
+        // Commit authoritative held state ONLY after confirmed OS `SendInput` success.
+        match intent.action {
+            InputAction::MoveAbs(_) | InputAction::MoveRel3d { .. } => {}
+            InputAction::MouseLeftDown(_) => {
                 guard.held.left_mouse = true;
-                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN)])
             }
             InputAction::MouseLeftUp => {
                 guard.held.left_mouse = false;
-                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_LEFTUP)])
             }
-            InputAction::MouseRightDown(pt) => {
-                let sxy = self.client_to_screen(pt)?;
-                self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))?;
+            InputAction::MouseRightDown(_) => {
                 guard.held.right_mouse = true;
-                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN)])
             }
             InputAction::MouseRightUp => {
                 guard.held.right_mouse = false;
-                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_RIGHTUP)])
-            }
-            InputAction::MoveRel3d { dx, dy } => {
-                send_inputs(&[mouse_input(dx, dy, MOUSEEVENTF_MOVE)])
             }
             InputAction::KeyDown(key) => {
                 guard.held.keys.insert(key);
-                self.send_key(key.default_vk(), false)
             }
             InputAction::KeyUp(key) => {
                 guard.held.keys.remove(&key);
-                self.send_key(key.default_vk(), true)
             }
             InputAction::ReleaseAll => unreachable!(),
-        };
+        }
 
-        // If `emergency_release_all()` disarmed concurrently while we held `io_lock`,
-        // immediately clear authoritative state and re-emit full whitelist release before unlocking.
-        if !self.armed.load(Ordering::SeqCst) || self.needs_cleanup.load(Ordering::SeqCst) {
-            self.needs_cleanup.store(false, Ordering::SeqCst);
+        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
+            self.gate.clear_needs_cleanup();
             guard.held.clear();
             send_raw_whitelist_release();
             return Err(PlatformError::InputDisarmed);
         }
 
-        send_res
+        Ok(())
     }
 
     fn set_held_inputs(
@@ -348,26 +372,32 @@ impl InputController for WinInputController {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN));
         }
 
-        let send_res = send_inputs(&batch);
-        if send_res.is_ok() {
-            guard.held = desired.clone();
-        } else {
-            // Conservatively record any inputs we attempted to hold so subsequent release cleans up.
-            for &k in &desired.keys {
-                guard.held.keys.insert(k);
-            }
-            guard.held.left_mouse |= desired.left_mouse;
-            guard.held.right_mouse |= desired.right_mouse;
+        if batch.is_empty() {
+            return Ok(());
         }
 
-        if !self.armed.load(Ordering::SeqCst) || self.needs_cleanup.load(Ordering::SeqCst) {
-            self.needs_cleanup.store(false, Ordering::SeqCst);
+        let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
+            self.apply_pending_cleanup(&mut guard);
+            return Err(PlatformError::InputDisarmed);
+        };
+        let send_res = send_inputs(&batch);
+        drop(syscall_guard);
+
+        if let Err(err) = send_res {
+            self.recover_from_send_failure(&mut guard);
+            return Err(err);
+        }
+
+        guard.held = desired.clone();
+
+        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
+            self.gate.clear_needs_cleanup();
             guard.held.clear();
             send_raw_whitelist_release();
             return Err(PlatformError::InputDisarmed);
         }
 
-        send_res
+        Ok(())
     }
 
     fn held_inputs(&self) -> HeldInputs {
@@ -380,30 +410,36 @@ impl InputController for WinInputController {
     }
 
     fn emergency_release_all(&self) {
-        // Step 1: Atomically disarm gate and mark authoritative state for cleanup.
-        self.disarm();
-        self.needs_cleanup.store(true, Ordering::SeqCst);
+        // Step 1: Atomically disarm gate so NO new sender can enter the syscall window.
+        self.gate.disarm();
+        self.gate.mark_needs_cleanup();
 
-        // Step 2: Without taking any lock, unconditionally emit full whitelist KEYUP + LEFTUP + RIGHTUP.
+        // Step 2: Lock-free unconditional full whitelist release.
         send_raw_whitelist_release();
 
+        // Linearize with any other thread already inside the short `SendInput` syscall:
+        // wait for it to exit and emit a trailing whitelist release before returning.
+        if self.gate.drain_in_flight_other_thread() {
+            send_raw_whitelist_release();
+        }
+
         // Step 3: Non-blocking `try_lock` on `io_lock`; if acquired, clear authoritative held set
-        // and send one more full release to cover any concurrent in-flight input.
+        // and send one more full release.
         match self.io_lock.try_lock() {
             Ok(mut guard) => {
-                self.needs_cleanup.store(false, Ordering::SeqCst);
+                self.gate.clear_needs_cleanup();
                 guard.held.clear();
                 send_raw_whitelist_release();
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let mut guard = poisoned.into_inner();
-                self.needs_cleanup.store(false, Ordering::SeqCst);
+                self.gate.clear_needs_cleanup();
                 guard.held.clear();
                 send_raw_whitelist_release();
             }
             Err(TryLockError::WouldBlock) => {
                 // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
-                // the current `io_lock` holder or next acquirer clears authoritative state and re-releases.
+                // the current `io_lock` holder or next acquirer clears authoritative state.
             }
         }
     }
