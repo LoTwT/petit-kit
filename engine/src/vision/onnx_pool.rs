@@ -5,29 +5,14 @@
 //! - Explicit intra-op & inter-op thread caps so inference does not starve the game CPU;
 //! - Loads weights via `commit_from_memory` so non-ASCII Windows paths work reliably.
 
+pub use crate::vision::VisionError;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum VisionError {
-    #[error("model file missing: {0}")]
-    ModelMissing(PathBuf),
-    #[error("failed to read model {path}: {source}")]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("ort error ({model}): {message}")]
-    Ort { model: &'static str, message: String },
-    #[error("DirectML requested, but petit-engine was built without `--features directml`")]
-    DirectMlNotCompiled,
-}
 
 /// Initialize and return an ONNX Runtime `Environment`.
 ///

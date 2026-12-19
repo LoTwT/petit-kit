@@ -201,17 +201,49 @@ pub type TaskRunnerFn = Arc<
 >;
 
 fn default_task_runner() -> TaskRunnerFn {
-    Arc::new(|task, ctx, _models| {
-        match task {
+    Arc::new(|task, ctx, models| {
+        let label = match task {
             TaskConfig::Cooking(_) => {
-                ctx.set_phase_label("cooking_ready");
-                tracing::info!("Cooking task chassis ready (Stage 1 state machine pending PR-2+)");
-            }
-            TaskConfig::PondFishing(_) => {
-                ctx.set_phase_label("pond_ready");
-                tracing::info!(
-                    "PondFishing task chassis ready (Stage 2 state machine pending PR-2+)"
+                debug_assert!(
+                    models.is_none(),
+                    "cooking task must never load ONNX models"
                 );
+                "cooking_skeleton"
+            }
+            TaskConfig::PondFishing(_) => "pond_skeleton",
+        };
+        ctx.set_phase_label(label);
+        tracing::info!(
+            "task skeleton ready (task={label}, models_loaded={}); observing frames without emitting inputs until stopped",
+            models.is_some()
+        );
+
+        let mut last_seq = ctx.latest_frame().map(|f| f.seq).unwrap_or(0);
+        let mut observed_frames: u64 = 0;
+
+        while !ctx.is_stopped() {
+            match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(500)) {
+                Ok(frame) => {
+                    last_seq = frame.seq;
+                    observed_frames += 1;
+                    if observed_frames == 1 || observed_frames % 30 == 0 {
+                        tracing::info!(
+                            "task={label} frame seq={} ({}x{}, epoch={}, observed={observed_frames})",
+                            frame.seq,
+                            frame.width,
+                            frame.height,
+                            frame.geometry_epoch
+                        );
+                    }
+                }
+                Err(RuntimeError::Stopped(reason)) => {
+                    return Err(RuntimeError::Stopped(reason));
+                }
+                Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
+                    // Normal polling slice timeout; FreezeWatchdog owns true freeze detection.
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(())
