@@ -18,7 +18,9 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND, LPARAM, LUID, POINT, RECT, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LUID, POINT, RECT, WIN32_ERROR,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -26,13 +28,19 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow, GetWindowRect,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, GW_HWNDPREV,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GW_HWNDPREV,
 };
 
 /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (Win11 24H2+, not yet in windows 0.61.3 enum).
@@ -99,6 +107,96 @@ pub struct DiscoveredWindow {
     pub is_foreground: bool,
     pub is_minimized: bool,
     pub hdr: HdrStatus,
+}
+
+/// Process UAC elevation state for UIPI preflight checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElevationLevel {
+    Standard,
+    Elevated,
+    Unknown,
+}
+
+/// UIPI compatibility check between the current engine process and a target game window.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct UipiCheck {
+    pub self_elevation: ElevationLevel,
+    pub target_elevation: ElevationLevel,
+    pub target_pid: u32,
+    pub send_input_blocked_by_uipi: bool,
+}
+
+fn query_process_elevation(proc_handle: HANDLE) -> ElevationLevel {
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.is_err() {
+        return ElevationLevel::Unknown;
+    }
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut out_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut out_len,
+        )
+    }
+    .is_ok();
+    let _ = unsafe { CloseHandle(token) };
+    if !ok {
+        ElevationLevel::Unknown
+    } else if elev.TokenIsElevated != 0 {
+        ElevationLevel::Elevated
+    } else {
+        ElevationLevel::Standard
+    }
+}
+
+/// Check whether `SendInput` from this process to `hwnd_raw` will be silently dropped by UIPI.
+pub fn check_uipi_for_window(hwnd_raw: isize) -> UipiCheck {
+    let self_elevation = query_process_elevation(unsafe { GetCurrentProcess() });
+    let mut target_pid = 0u32;
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd_from_raw(hwnd_raw), Some(&mut target_pid));
+        }
+    }
+    if target_pid == 0 {
+        return UipiCheck {
+            self_elevation,
+            target_elevation: ElevationLevel::Unknown,
+            target_pid: 0,
+            send_input_blocked_by_uipi: false,
+        };
+    }
+
+    let target_elevation =
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target_pid) } {
+            Ok(proc_h) => {
+                let level = query_process_elevation(proc_h);
+                let _ = unsafe { CloseHandle(proc_h) };
+                if level == ElevationLevel::Unknown && self_elevation == ElevationLevel::Standard {
+                    // Opening token of a higher-integrity/elevated process fails with ACCESS_DENIED.
+                    ElevationLevel::Elevated
+                } else {
+                    level
+                }
+            }
+            Err(_) if self_elevation == ElevationLevel::Standard => ElevationLevel::Elevated,
+            Err(_) => ElevationLevel::Unknown,
+        };
+
+    let send_input_blocked_by_uipi =
+        self_elevation == ElevationLevel::Standard && target_elevation == ElevationLevel::Elevated;
+
+    UipiCheck {
+        self_elevation,
+        target_elevation,
+        target_pid,
+        send_input_blocked_by_uipi,
+    }
 }
 
 /// Objective OS-level window visibility classification for automated state tagging.

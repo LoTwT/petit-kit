@@ -22,9 +22,9 @@ petit-kit/
 详见 [docs/stage0-probes.md](docs/stage0-probes.md)。
 
 ```powershell
-# 1. NSH in DesktopTwin 渲染/缩放/后台驻留探针（窗口 + 客观 WGC/DPI 监测）
-nsh run app *> probe-out\nsh_win32.log
-cargo run --release --bin petit-probe -- nsh-watch --backend win32 --duration 25 --out probe-out\probe1_nsh_win32.json
+# 1. NSH in DesktopTwin 渲染/缩放/后台驻留探针（单命令自动拉起 + 客观 WGC/DPI 监测）
+cargo run --release --bin petit-probe -- nsh-watch --backend win32 --launch --duration 20 --out probe-out\probe1_nsh_win32.json
+cargo run --release --bin petit-probe -- nsh-watch --backend gpui --launch --duration 20 --out probe-out\probe1_nsh_gpui.json
 
 # 2. 列出目标窗口、16:9 几何、DPI 与 HDR 状态
 cargo run --release --bin petit-probe -- windows

@@ -10,21 +10,15 @@
 
 **客观量化项**：`GetDpiForWindow` 真实 DPI 缩放、WGC 帧非黑像素占比与亮度（黑屏判定）、相邻秒像素差（确认 250ms 心跳持续重绘而非冻帧）、从遮挡/最小化恢复到前台后的黑屏与重绘记录。
 
-### 执行步骤（在 DesktopTwin 子会话内）
-1. 在一个 PowerShell 窗口启动 NSH（分别测 Win32 与 GPUI 后端，同时重定向日志以便排查 DXGI/D2D 报错）：
-   ```powershell
-   # 1a. 默认 Win32 Host
-   nsh run app *> probe-out\nsh_win32.log
+### 执行步骤（在 DesktopTwin 子会话内，单窗口一条命令即可）
+`--launch` 会自动启动 NSH、把日志写入 `probe-out\nsh_<backend>_auto.log`、等待窗口出现后监测 20 秒并自动关闭进程。20 秒内请做一次 **遮挡、最小化再恢复、切出再切回 DesktopTwin**：
+```powershell
+# 1a. 默认 Win32 Host
+.\target\release\petit-probe.exe nsh-watch --backend win32 --launch --duration 20 --out probe-out\probe1_nsh_win32.json
 
-   # 1b. 关闭后再测 GPUI Host
-   nsh run app --target gpui *> probe-out\nsh_gpui.log
-   ```
-2. 另开一个 PowerShell 对 NSH 窗口启动 WGC 客观监测（25 秒内把 NSH 遮挡、最小化再恢复、切出再切回 DesktopTwin）：
-   ```powershell
-   cargo run --release --bin petit-probe -- nsh-watch --backend win32 --duration 25 --out probe-out\probe1_nsh_win32.json
-   # 切换 GPUI 后端后补跑一次：
-   cargo run --release --bin petit-probe -- nsh-watch --backend gpui --duration 25 --out probe-out\probe1_nsh_gpui.json
-   ```
+# 1b. GPUI Host
+.\target\release\petit-probe.exe nsh-watch --backend gpui --launch --duration 20 --out probe-out\probe1_nsh_gpui.json
+```
 
 ### 判定与架构分叉
 - **通过**：Win32 或 GPUI 至少其一满足 `any_foreground_black_screen == false`、前台持续检测到 `repaint_detected == true` 且恢复事件无黑屏。
@@ -58,19 +52,22 @@ cargo run --release --bin petit-probe -- wgc --duration 30 --freeze-threshold-ms
 - `rel-turn`：每步前后通过 WGC 画面中段多条带 1D 互相关（NCC）计算**实际横向位移像素、步间标准差（线性度）、`px_per_dx` 比例以及回转归零残余像素漂移**；
 - `estop`：直通 HAL `emergency_release_all()` 微秒级延迟 + 释放后调用 `GetAsyncKeyState` 校验 OS 键位确实已弹起（零卡键）。
 
-### 执行步骤（每条启动后 3 秒内点进游戏窗口获焦）
+### 执行步骤（需以管理员 PowerShell 运行，探针会自动检测 UIPI 权限匹配；每条启动后 3 秒内点进游戏窗口获焦）
+- `abs-grid` 请在**打开背包/设置/地图等显示鼠标指针的 UI 界面**下运行（3D 大世界下游戏会锁定光标在屏幕正中）。
+- `rel-turn` 与 `estop` 请在 **3D 大世界空旷处**运行。
+
 ```powershell
-# 3a. 绝对鼠标落点误差（不点击）
-cargo run --release --bin petit-probe -- input --mode abs-grid --dry-run
+# 3a. 绝对鼠标落点误差（打开背包/地图等显示光标界面后运行，不点击）
+.\target\release\petit-probe.exe input --mode abs-grid --dry-run
 
-# 3b. 相对 3D 转镜线性度 + 回程归零漂移（WGC 自动测量）
-cargo run --release --bin petit-probe -- input --mode rel-turn --steps 12 --dx 40 --interval-ms 80 --return-back
+# 3b. 相对 3D 转镜线性度 + 回程归零漂移（3D 大世界，WGC 自动测量）
+.\target\release\petit-probe.exe input --mode rel-turn --steps 12 --dx 40 --interval-ms 80 --return-back
 
-# 3c. 热键急停（按 F10 触发）
-cargo run --release --bin petit-probe -- input --mode estop --label hotkey_f10
+# 3c. 热键急停（3D 大世界，角色走动后按 F10 触发）
+.\target\release\petit-probe.exe input --mode estop --label hotkey_f10
 
-# 3d. 失焦急停（点 PowerShell 让游戏失焦触发）
-cargo run --release --bin petit-probe -- input --mode estop --label focus_loss
+# 3d. 失焦急停（3D 大世界，角色走动后点 PowerShell 触发）
+.\target\release\petit-probe.exe input --mode estop --label focus_loss
 ```
 输出文件：`probe-out/probe3_abs_grid.json`、`probe-out/probe3_rel_turn.json`、`probe-out/probe3_estop_hotkey_f10.json`、`probe-out/probe3_estop_focus_loss.json`。
 
@@ -107,7 +104,7 @@ cargo run --release --features directml --bin petit-probe -- onnx `
 
 | 探针 | 报告文件 | 状态 | 关键实测数据 | 决策结论 |
 |---|---|---|---|---|
-| 1. NSH in DesktopTwin | `probe1_nsh_*.json` | 待测 | Host / DPI / 黑屏与恢复重绘 | 直驻子会话 / 切主桌面遥控 |
-| 2. WGC 8-bit | `probe2_wgc.json` | 待测 | 分状态 FPS / frame_diff / UID 全零 / HDR | 默认冻帧阈值 |
-| 3. SendInput | `probe3_*.json` | 待测 | 绝对误差(px) / 转镜线性度&残余漂移 / 急停(us)&零卡键 | 相对转镜步长与冷却 |
-| 4. ONNX (`ort`) | `probe4_onnx.json` | 待测 | 1/2/4 线程延迟 + CPU + `game_fps_drop_pct` | 默认 ORT 线程数与 EP |
+| 1. NSH in DesktopTwin | `probe1_nsh_*.json` | 部分完成 | Win32 & GPUI 均 0 报错连接；待补 `nsh-watch --launch` 客观黑屏/恢复校验 | 待确认 |
+| 2. WGC 8-bit | `probe2_wgc.json` | 核心通过 | 1920×1080 16:9 / 125% DPI / 纯 SDR / UID 全零 / 遮挡 32.6 fps 0 冻帧；待补 10s 最小化 | 待锁冻帧阈值 |
+| 3. SendInput | `probe3_*.json` | 待管理员复测 | 首次普通权限触发 UIPI 拦截（已补自动 fail-fast）；失焦松键实测 0.46–0.58ms | 待管理员复测 |
+| 4. ONNX (`ort`) | `probe4_onnx.json` | **通过** | `onnxruntime_maa.dll` 4 线程巡逻 41.2ms（~24Hz），0.52 核，游戏 32.0→32.1 fps（0% 掉帧） | **锁定纯 CPU `intra=4, inter=1`，免 DML** |

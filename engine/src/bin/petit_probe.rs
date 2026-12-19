@@ -47,11 +47,17 @@ enum Commands {
         /// Title substring of the NSH window (default: "petit-kit").
         #[arg(long, default_value = "petit-kit")]
         title: String,
-        /// Optional backend label recorded in the JSON report (e.g. "win32" or "gpui").
+        /// Backend label recorded in report and used with `--launch` ("win32" or "gpui").
         #[arg(long, default_value = "win32")]
         backend: String,
+        /// Automatically launch `nsh run <app_dir>` (with `--target gpui` if backend == gpui) and stop it on exit.
+        #[arg(long)]
+        launch: bool,
+        /// Path to the NSH app directory when `--launch` is set.
+        #[arg(long, default_value = "app")]
+        app_dir: PathBuf,
         /// Observation duration in seconds.
-        #[arg(long, default_value_t = 25)]
+        #[arg(long, default_value_t = 20)]
         duration: u64,
         /// JSON report output path.
         #[arg(long, default_value = "probe-out/probe1_nsh.json")]
@@ -262,9 +268,11 @@ fn main() -> ExitCode {
             hwnd,
             title,
             backend,
+            launch,
+            app_dir,
             duration,
             out,
-        } => cmd_nsh_watch(hwnd, &title, &backend, duration, &out),
+        } => cmd_nsh_watch(hwnd, &title, &backend, launch, &app_dir, duration, &out),
         Commands::Wgc {
             hwnd,
             title,
@@ -783,7 +791,7 @@ fn process_cpu_time() -> Option<Duration> {
 
 #[cfg(windows)]
 fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
-    use petit_engine::platform::win_display::enumerate_windows;
+    use petit_engine::platform::win_display::{check_uipi_for_window, enumerate_windows};
 
     let wins = enumerate_windows(title, include_all);
     if wins.is_empty() {
@@ -791,8 +799,8 @@ fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "{:<12} {:<5} {:<12} {:<9} {:<5} {:<16} {}",
-        "HWND", "GAME", "CLIENT_SIZE", "DPI", "16:9", "HDR", "TITLE (CLASS)"
+        "{:<12} {:<5} {:<12} {:<9} {:<5} {:<16} {:<12} {}",
+        "HWND", "GAME", "CLIENT_SIZE", "DPI", "16:9", "HDR", "UIPI", "TITLE (CLASS)"
     );
     for w in wins {
         let hdr_str = if w.hdr.is_hdr {
@@ -803,8 +811,14 @@ fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
             format!("SDR({:.0})", w.hdr.white_nits)
         };
         let scale_pct = ((w.dpi as f64 / 96.0) * 100.0).round() as u32;
+        let uipi = check_uipi_for_window(w.hwnd);
+        let uipi_str = if uipi.send_input_blocked_by_uipi {
+            "BLOCKED!"
+        } else {
+            "OK"
+        };
         println!(
-            "0x{:08X}   {:<5} {:>4}x{:<7} {:>3}({:>3}%) {:<5} {:<16} {} [{}]{}{}",
+            "0x{:08X}   {:<5} {:>4}x{:<7} {:>3}({:>3}%) {:<5} {:<16} {:<12} {} [{}]{}{}",
             w.hwnd,
             if w.is_game_match { "YES" } else { "-" },
             w.client_size[0],
@@ -813,6 +827,7 @@ fn cmd_windows(title: Option<&str>, include_all: bool) -> Result<(), String> {
             scale_pct,
             if w.is_16_9 { "OK" } else { "NO" },
             hdr_str,
+            uipi_str,
             w.title,
             w.class_name,
             if w.is_foreground { " [FG]" } else { "" },
@@ -832,6 +847,8 @@ fn cmd_nsh_watch(
     hwnd: Option<isize>,
     title: &str,
     backend: &str,
+    launch: bool,
+    app_dir: &Path,
     duration_secs: u64,
     out_path: &Path,
 ) -> Result<(), String> {
@@ -840,6 +857,18 @@ fn cmd_nsh_watch(
     };
     use petit_engine::platform::win_wgc::WgcSdrCapturer;
     use petit_engine::vision::probe_metrics::{analyze_frame_luma, mean_abs_diff_bgr, FrameLumaStats};
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
 
     #[derive(Debug, Serialize)]
     struct NshSecondSample {
@@ -867,6 +896,9 @@ fn cmd_nsh_watch(
         probe: &'static str,
         timestamp_ms: u64,
         backend: String,
+        launched_by_probe: bool,
+        nsh_log_path: Option<String>,
+        nsh_log_error_lines: Vec<String>,
         hwnd_hex: String,
         title: String,
         class_name: String,
@@ -878,6 +910,61 @@ fn cmd_nsh_watch(
         foreground_repaint_seconds: usize,
         recoveries: Vec<NshRecoveryEvent>,
         timeline: Vec<NshSecondSample>,
+    }
+
+    let mut _child_guard = ChildGuard(None);
+    let mut nsh_log_path: Option<PathBuf> = None;
+
+    if launch {
+        let log_path = out_path
+            .parent()
+            .unwrap_or_else(|| Path::new("probe-out"))
+            .join(format!("nsh_{backend}_auto.log"));
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let log_file = fs::File::create(&log_path)
+            .map_err(|e| format!("create nsh log {}: {e}", log_path.display()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("clone nsh log handle: {e}"))?;
+
+        let mut cmd = Command::new("nsh");
+        cmd.arg("run").arg(app_dir);
+        if backend.eq_ignore_ascii_case("gpui") {
+            cmd.arg("--target").arg("gpui");
+        }
+        cmd.stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+
+        println!(
+            "Launching NSH ({backend}) from {} (log -> {})...",
+            app_dir.display(),
+            log_path.display()
+        );
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn `nsh run`: {e}"))?;
+        _child_guard = ChildGuard(Some(child));
+        nsh_log_path = Some(log_path);
+
+        // Wait up to 20s for the NSH window to appear.
+        let wait_deadline = Instant::now() + Duration::from_secs(20);
+        let mut found = false;
+        while Instant::now() < wait_deadline {
+            if resolve_target_hwnd(hwnd, Some(title)).is_ok() {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        if !found {
+            return Err(format!(
+                "timed out waiting 20s for NSH window matching title '{title}'"
+            ));
+        }
+        // Let initial render settle briefly before WGC attaches.
+        thread::sleep(Duration::from_millis(500));
     }
 
     let target = resolve_target_hwnd(hwnd, Some(title))?;
@@ -985,6 +1072,22 @@ fn cmd_nsh_watch(
         }
     }
 
+    // Stop child before reading its log so buffered output flushes cleanly.
+    drop(_child_guard);
+    let nsh_log_error_lines = nsh_log_path
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|txt| {
+            txt.lines()
+                .filter(|line| {
+                    let lo = line.to_ascii_lowercase();
+                    lo.contains("error") || lo.contains("panic") || lo.contains("failed")
+                })
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     let fg_rows: Vec<&NshSecondSample> = timeline
         .iter()
         .filter(|r| r.visibility == WindowVisibility::Foreground)
@@ -998,6 +1101,9 @@ fn cmd_nsh_watch(
         probe: "stage0_probe1_nsh",
         timestamp_ms: unix_timestamp_ms(),
         backend: backend.to_string(),
+        launched_by_probe: launch,
+        nsh_log_path: nsh_log_path.map(|p| p.display().to_string()),
+        nsh_log_error_lines,
         hwnd_hex: format!("0x{:X}", target.hwnd),
         title: target.title,
         class_name: target.class_name,
@@ -1018,6 +1124,8 @@ fn cmd_nsh_watch(
     _hwnd: Option<isize>,
     _title: &str,
     _backend: &str,
+    _launch: bool,
+    _app_dir: &Path,
     _duration: u64,
     _out_path: &Path,
 ) -> Result<(), String> {
@@ -1364,7 +1472,7 @@ fn cmd_input(
 ) -> Result<(), String> {
     use petit_engine::game::{ClientPoint, LogicalKey, RefPoint};
     use petit_engine::platform::win_display::{
-        is_window_foreground, query_window_dpi, resolve_target_hwnd,
+        check_uipi_for_window, is_window_foreground, query_window_dpi, resolve_target_hwnd,
     };
     use petit_engine::platform::win_focus::SafetyGuard;
     use petit_engine::platform::win_input::WinInputController;
@@ -1379,11 +1487,20 @@ fn cmd_input(
 
     let target = resolve_target_hwnd(hwnd, title)?;
     let dpi = query_window_dpi(target.hwnd);
+    let uipi = check_uipi_for_window(target.hwnd);
     println!("=== Stage 0 Probe 3: SendInput ({mode:?}) ===");
     println!(
-        "Target: HWND=0x{:X} title='{}' client={}x{} origin={:?} dpi={dpi}",
-        target.hwnd, target.title, target.client_size[0], target.client_size[1], target.client_origin
+        "Target: HWND=0x{:X} title='{}' client={}x{} origin={:?} dpi={dpi} uipi={:?}",
+        target.hwnd, target.title, target.client_size[0], target.client_size[1], target.client_origin, uipi
     );
+    if uipi.send_input_blocked_by_uipi {
+        return Err(format!(
+            "UIPI elevation mismatch: target window '{}' (PID {}) is Elevated (Administrator), \
+but petit-probe is running as Standard user — Windows will silently drop all SendInput events. \
+Re-run this command in an Administrator PowerShell!",
+            target.title, uipi.target_pid
+        ));
+    }
 
     println!("Please focus the target window within 3 seconds...");
     thread::sleep(Duration::from_secs(3));
