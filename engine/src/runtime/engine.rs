@@ -1,0 +1,1182 @@
+//! Explicit `Engine` lifecycle facade exposing 4 fully `serde`-serializable narrow APIs:
+//! - `start(TaskConfig) -> Result<u64, EngineError>`
+//! - `stop()`
+//! - `status_snapshot() -> EngineStatus`
+//! - `recent_logs(limit) -> Vec<LogEntry>`
+//!
+//! Each run is isolated behind an independent `Arc<RunHandle>` owning its `StopSignal`,
+//! completion `Condvar` + `StopReason`, `worker_tid`, and `JoinHandle` so cancellation,
+//! waiting, and teardown are physically isolated per generation and never self-deadlock.
+
+use crate::platform::emergency::{
+    install_console_ctrl_emergency_handler, install_panic_emergency_hook,
+    register_emergency_release,
+};
+use crate::platform::{Clock, FrameSource, HdrStatus, InputController, PlatformError, SystemClock};
+use crate::runtime::config::{AppConfig, AssetPaths};
+use crate::runtime::context::TaskContext;
+use crate::runtime::diagnostics::{DiagnosticWriter, DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY};
+use crate::runtime::{
+    LogEntry, LogRing, OwnedRunGuard, RunLock, RuntimeError, StopReason, StopSignal,
+    DEFAULT_LOG_RING_CAPACITY,
+};
+use crate::tasks::TaskConfig;
+use crate::vision::onnx_pool::{create_ort_environment, OrtPoolConfig, PondModelPool};
+use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+/// Focus handover timeout when `SetForegroundWindow` needs user confirmation.
+pub const FOREGROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fully `serde`-serializable boundary error returned by `Engine::start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Error)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum EngineError {
+    #[error("another task is already running")]
+    TaskAlreadyRunning,
+    #[error("preflight failed: {0}")]
+    PreflightFailed(String),
+    #[error("window unavailable: {0}")]
+    WindowUnavailable(String),
+    #[error("target window was closed")]
+    WindowClosed,
+    #[error("display is in HDR mode (white_nits={white_nits:.1}); v1 requires SDR")]
+    HdrUnsupported { white_nits: f32 },
+    #[error("client area {width}x{height} is not 16:9")]
+    InvalidAspectRatio { width: u32, height: u32 },
+    #[error("model load failed: {0}")]
+    ModelLoad(String),
+    #[error("startup cancelled ({0:?})")]
+    Stopped(Option<StopReason>),
+    #[error("platform error: {0}")]
+    Platform(String),
+    #[error("unsupported on this OS (requires Windows 10/11)")]
+    UnsupportedOs,
+    #[error("internal engine error: {0}")]
+    Internal(String),
+}
+
+impl From<PlatformError> for EngineError {
+    fn from(err: PlatformError) -> Self {
+        match err {
+            PlatformError::WindowUnavailable(msg) => Self::WindowUnavailable(msg),
+            PlatformError::WindowClosed => Self::WindowClosed,
+            PlatformError::HdrUnsupported { white_nits } => Self::HdrUnsupported { white_nits },
+            PlatformError::InvalidAspectRatio { width, height } => {
+                Self::InvalidAspectRatio { width, height }
+            }
+            PlatformError::UnsupportedOs => Self::UnsupportedOs,
+            other => Self::Platform(other.to_string()),
+        }
+    }
+}
+
+impl From<RuntimeError> for EngineError {
+    fn from(err: RuntimeError) -> Self {
+        match err {
+            RuntimeError::TaskAlreadyRunning => Self::TaskAlreadyRunning,
+            RuntimeError::PreflightFailed(msg) => Self::PreflightFailed(msg),
+            RuntimeError::ModelLoad(msg) => Self::ModelLoad(msg),
+            RuntimeError::Stopped(reason) => Self::Stopped(reason),
+            RuntimeError::Platform(p) => Self::from(p),
+            RuntimeError::Internal(msg) => Self::Internal(msg),
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
+/// Explicit observable lifecycle state of `Engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EnginePhase {
+    Idle,
+    Preflight,
+    Running {
+        run_id: u64,
+        task_name: String,
+        phase_label: String,
+        started_ms: u64,
+    },
+    Stopping,
+    Stopped {
+        run_id: u64,
+        reason: StopReason,
+    },
+}
+
+/// Serializable status snapshot returned by `Engine::status_snapshot()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub phase: EnginePhase,
+    pub estop_vk: u32,
+    pub freeze_threshold_ms: u64,
+}
+
+/// Opaque handle holding live capture / hotkey / focus-watcher threads owned by an active run.
+/// Always shut down from the Engine's cleanup path (never self-joined by watcher/capture threads).
+pub trait ActiveSessionGuards: Send {
+    fn shutdown(self: Box<Self>);
+}
+
+/// Verified preflight target summary.
+#[derive(Debug, Clone, Copy)]
+pub struct PreflightResult {
+    pub hwnd: isize,
+    pub client_size: [u32; 2],
+    pub hdr: HdrStatus,
+}
+
+/// Resources constructed after focus handover for one run.
+pub struct PreparedRun {
+    pub frames: Arc<dyn FrameSource>,
+    pub input: Arc<dyn InputController>,
+    pub guards: Option<Box<dyn ActiveSessionGuards>>,
+}
+
+/// Platform dependency-injection boundary allowing `Engine` to run identically on live Windows
+/// (`WinEngineBackend`) and in headless deterministic tests (`ReplayFrameSource` + `MockInputController` + `MockClock`).
+pub trait EngineBackend: Send + Sync {
+    fn clock(&self) -> Arc<dyn Clock>;
+
+    /// Unconditional residual-key release executed at the start of every `Engine::start()`.
+    /// Must return `Err` if the OS whitelist release fails so startup aborts before arming.
+    fn release_residual_inputs(&self) -> Result<(), PlatformError>;
+
+    /// Preflight checks: find game window, verify 16:9, DisplayConfig SDR fail-fast, UIPI fail-fast.
+    fn preflight(&self) -> Result<PreflightResult, RuntimeError>;
+
+    /// Focus handover: `SetForegroundWindow`, waiting up to `timeout` (5s) for foreground confirmation.
+    /// Must NOT use `AttachThreadInput` or Alt-key hacks.
+    fn ensure_foreground(
+        &self,
+        hwnd: isize,
+        stop: &StopSignal,
+        timeout: Duration,
+    ) -> Result<(), RuntimeError>;
+
+    /// Start safety guard (configured `estop_vk`), WGC capture source, and arm `InputController`.
+    /// Must NOT arm `InputController` if `stop` has already triggered.
+    fn start_capture_and_safety(
+        &self,
+        preflight: &PreflightResult,
+        run_id: u64,
+        config: &AppConfig,
+        stop: Arc<StopSignal>,
+    ) -> Result<PreparedRun, RuntimeError>;
+
+    /// Load & warm up ONNX models for `PondFishing` (returns `Ok(None)` for `Cooking` or mock backends).
+    fn load_models_for_task(
+        &self,
+        task: &TaskConfig,
+        asset_paths: &AssetPaths,
+    ) -> Result<Option<PondModelPool>, RuntimeError> {
+        match task {
+            TaskConfig::Cooking(_) => Ok(None),
+            TaskConfig::PondFishing(pond_cfg) => {
+                let env = create_ort_environment(asset_paths.ort_dylib.as_deref())
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+                let ort_cfg = OrtPoolConfig {
+                    intra_threads: pond_cfg.intra_threads,
+                    inter_threads: pond_cfg.inter_threads,
+                    use_directml: pond_cfg.use_directml,
+                };
+                let pool = PondModelPool::load(&env, &asset_paths.models_dir, ort_cfg, 2)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+                Ok(Some(pool))
+            }
+        }
+    }
+}
+
+/// Task execution callback executed on the Engine's single supervised worker thread.
+pub type TaskRunnerFn = Arc<
+    dyn Fn(&TaskConfig, &TaskContext, Option<&mut PondModelPool>) -> Result<(), RuntimeError>
+        + Send
+        + Sync,
+>;
+
+fn default_task_runner() -> TaskRunnerFn {
+    Arc::new(|task, ctx, _models| {
+        match task {
+            TaskConfig::Cooking(_) => {
+                ctx.set_phase_label("cooking_ready");
+                tracing::info!("Cooking task chassis ready (Stage 1 state machine pending PR-2+)");
+            }
+            TaskConfig::PondFishing(_) => {
+                ctx.set_phase_label("pond_ready");
+                tracing::info!(
+                    "PondFishing task chassis ready (Stage 2 state machine pending PR-2+)"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Per-run generation handle physically isolating stop tokens, completion notification,
+/// worker thread identity, and worker joining across consecutive runs.
+struct RunHandle {
+    run_id: u64,
+    stop: Arc<StopSignal>,
+    input: Mutex<Option<Arc<dyn InputController>>>,
+    frames: Mutex<Option<Arc<dyn FrameSource>>>,
+    done_reason: Mutex<Option<StopReason>>,
+    done_cv: Condvar,
+    worker_tid: Mutex<Option<ThreadId>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RunHandle {
+    fn new(run_id: u64) -> Self {
+        Self {
+            run_id,
+            stop: Arc::new(StopSignal::new()),
+            input: Mutex::new(None),
+            frames: Mutex::new(None),
+            done_reason: Mutex::new(None),
+            done_cv: Condvar::new(),
+            worker_tid: Mutex::new(None),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn set_io(&self, input: Arc<dyn InputController>, frames: Arc<dyn FrameSource>) {
+        *self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(input);
+        *self
+            .frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(frames);
+    }
+
+    fn take_io_clones(&self) -> (Option<Arc<dyn InputController>>, Option<Arc<dyn FrameSource>>) {
+        let input = self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let frames = self
+            .frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        (input, frames)
+    }
+
+    fn register_worker(&self, handle: JoinHandle<()>) {
+        let tid = handle.thread().id();
+        *self
+            .worker_tid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tid);
+        *self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn is_current_thread_worker(&self) -> bool {
+        *self
+            .worker_tid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == Some(thread::current().id())
+    }
+
+    fn mark_done(&self, reason: StopReason) {
+        *self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let mut guard = self
+            .done_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason);
+        }
+        self.done_cv.notify_all();
+    }
+
+    fn join_worker_if_present(&self) {
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = handle {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Wait strictly for THIS `RunHandle`'s completion, joining ONLY THIS `RunHandle`'s worker.
+    /// Returns `None` immediately if invoked from this run's own worker thread (no self-deadlock)
+    /// or if `timeout` elapses before completion.
+    fn wait_done(&self, timeout: Option<Duration>) -> Option<StopReason> {
+        if self.is_current_thread_worker() {
+            return None;
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let reason = {
+            let mut guard = self
+                .done_reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if let Some(ref r) = *guard {
+                    break r.clone();
+                }
+                if self.is_current_thread_worker() {
+                    return None;
+                }
+                match deadline {
+                    None => {
+                        guard = self
+                            .done_cv
+                            .wait(guard)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return None;
+                        }
+                        let remain = dl.saturating_duration_since(now);
+                        let (new_guard, _) = self
+                            .done_cv
+                            .wait_timeout(guard, remain)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard = new_guard;
+                    }
+                }
+            }
+        };
+        self.join_worker_if_present();
+        Some(reason)
+    }
+}
+
+struct EngineLifecycle {
+    phase: EnginePhase,
+    current: Option<Arc<RunHandle>>,
+}
+
+struct EngineSharedState {
+    lifecycle: Mutex<EngineLifecycle>,
+}
+
+impl EngineSharedState {
+    fn new() -> Self {
+        Self {
+            lifecycle: Mutex::new(EngineLifecycle {
+                phase: EnginePhase::Idle,
+                current: None,
+            }),
+        }
+    }
+
+    fn update_running_label(&self, handle: &Arc<RunHandle>, label: &str) {
+        let mut guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, handle))
+        {
+            if let EnginePhase::Running {
+                run_id: active_id,
+                phase_label,
+                ..
+            } = &mut guard.phase
+            {
+                if *active_id == handle.run_id {
+                    *phase_label = label.to_string();
+                }
+            }
+        }
+    }
+
+    fn set_phase_if_current(&self, handle: &Arc<RunHandle>, new_phase: EnginePhase) {
+        let mut guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, handle))
+        {
+            guard.phase = new_phase;
+        }
+    }
+
+    fn phase_snapshot(&self) -> EnginePhase {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .phase
+            .clone()
+    }
+}
+
+/// Single-process automation Engine facade.
+pub struct Engine {
+    config: AppConfig,
+    asset_paths: AssetPaths,
+    backend: Arc<dyn EngineBackend>,
+    run_lock: Arc<RunLock>,
+    log_ring: Arc<LogRing>,
+    runner: TaskRunnerFn,
+    state: Arc<EngineSharedState>,
+}
+
+fn process_run_lock() -> Arc<RunLock> {
+    static PROCESS_RUN_LOCK: OnceLock<Arc<RunLock>> = OnceLock::new();
+    Arc::clone(PROCESS_RUN_LOCK.get_or_init(|| Arc::new(RunLock::new())))
+}
+
+impl Engine {
+    /// Create a production `Engine` backed by the native Windows platform backend (or an
+    /// unsupported-OS stub on non-Windows hosts). All production `Engine::new()` instances
+    /// in the same process share a single process-wide `RunLock` so a second `start()` is
+    /// rejected with `EngineError::TaskAlreadyRunning` before preflight or `InputOwnership`.
+    pub fn new(config: AppConfig, asset_paths: AssetPaths) -> Self {
+        #[cfg(windows)]
+        let backend: Arc<dyn EngineBackend> = Arc::new(WinEngineBackend::default());
+        #[cfg(not(windows))]
+        let backend: Arc<dyn EngineBackend> = Arc::new(UnsupportedOsBackend);
+
+        Self::with_backend_and_run_lock(
+            config,
+            asset_paths,
+            backend,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            default_task_runner(),
+            process_run_lock(),
+        )
+    }
+
+    /// Create an `Engine` with injected backend, log ring, and task runner (for offline tests & CLI).
+    /// Keeps an isolated `RunLock` per instance for deterministic test isolation.
+    pub fn with_backend(
+        config: AppConfig,
+        asset_paths: AssetPaths,
+        backend: Arc<dyn EngineBackend>,
+        log_ring: Arc<LogRing>,
+        runner: TaskRunnerFn,
+    ) -> Self {
+        Self::with_backend_and_run_lock(
+            config,
+            asset_paths,
+            backend,
+            log_ring,
+            runner,
+            Arc::new(RunLock::new()),
+        )
+    }
+
+    pub(crate) fn with_backend_and_run_lock(
+        config: AppConfig,
+        asset_paths: AssetPaths,
+        backend: Arc<dyn EngineBackend>,
+        log_ring: Arc<LogRing>,
+        runner: TaskRunnerFn,
+        run_lock: Arc<RunLock>,
+    ) -> Self {
+        Self {
+            config,
+            asset_paths,
+            backend,
+            run_lock,
+            log_ring,
+            runner,
+            state: Arc::new(EngineSharedState::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_lock_ref(&self) -> &Arc<RunLock> {
+        &self.run_lock
+    }
+
+    pub fn log_ring(&self) -> Arc<LogRing> {
+        Arc::clone(&self.log_ring)
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn asset_paths(&self) -> &AssetPaths {
+        &self.asset_paths
+    }
+
+    /// Narrow serde API #1: start a task through atomic `RunHandle` registration -> residual-key
+    /// release -> preflight -> focus handover -> SafetyGuard + WgcFrameSource -> conditional model
+    /// load -> atomic `Preflight -> Running` transition and `catch_unwind` worker thread.
+    pub fn start(&self, task: TaskConfig) -> Result<u64, EngineError> {
+        let run_guard: OwnedRunGuard = self
+            .run_lock
+            .try_acquire_owned()
+            .map_err(EngineError::from)?;
+        let run_id = run_guard.run_id();
+        let task_name = task_name_for(&task).to_string();
+        let handle = Arc::new(RunHandle::new(run_id));
+
+        // Atomically install the new `Arc<RunHandle>` and publish `Preflight`, returning any
+        // previous run's handle so its already-finished worker thread can be joined outside the lock.
+        let prev_handle = {
+            let mut lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = lc.current.replace(Arc::clone(&handle));
+            lc.phase = EnginePhase::Preflight;
+            prev
+        };
+        if let Some(prev) = prev_handle {
+            prev.join_worker_if_present();
+        }
+
+        let finalize_start_abort = |err: RuntimeError| -> EngineError {
+            let fallback_reason = match &err {
+                RuntimeError::Stopped(Some(r)) => r.clone(),
+                RuntimeError::Stopped(None) => StopReason::UserRequested,
+                other => StopReason::TaskError(other.to_string()),
+            };
+            handle.stop.trigger(fallback_reason.clone());
+            let final_reason = handle.stop.reason().unwrap_or(fallback_reason);
+            self.state.set_phase_if_current(
+                &handle,
+                EnginePhase::Stopped {
+                    run_id,
+                    reason: final_reason.clone(),
+                },
+            );
+            handle.mark_done(final_reason);
+            EngineError::from(err)
+        };
+
+        // Install process-level lock-free panic & Ctrl+C emergency release hooks (idempotent).
+        install_panic_emergency_hook();
+        install_console_ctrl_emergency_handler();
+
+        // Always release any residual stuck keys before preflight; fail fast if release fails.
+        if let Err(err) = self.backend.release_residual_inputs() {
+            return Err(finalize_start_abort(RuntimeError::Platform(err)));
+        }
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
+        }
+
+        // 1. Preflight (window discovery, 16:9, DisplayConfig SDR fail-fast, UIPI fail-fast).
+        let preflight = match self.backend.preflight() {
+            Ok(p) => p,
+            Err(e) => return Err(finalize_start_abort(e)),
+        };
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
+        }
+
+        // 2. Focus handover (SetForegroundWindow, wait up to 5s without AttachThreadInput/Alt hack).
+        if let Err(e) =
+            self.backend
+                .ensure_foreground(preflight.hwnd, &handle.stop, FOREGROUND_WAIT_TIMEOUT)
+        {
+            return Err(finalize_start_abort(e));
+        }
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
+        }
+
+        // 3. After foreground confirmed: start SafetyGuard + WgcFrameSource and arm InputController.
+        let prepared = match self.backend.start_capture_and_safety(
+            &preflight,
+            run_id,
+            &self.config,
+            Arc::clone(&handle.stop),
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(finalize_start_abort(e)),
+        };
+
+        // Attach active input & frame source to this `RunHandle` and register process-level panic/Ctrl+C callback.
+        handle.set_io(Arc::clone(&prepared.input), Arc::clone(&prepared.frames));
+        let reg_input = Arc::downgrade(&prepared.input);
+        let emergency_reg = register_emergency_release(Arc::new(move || {
+            if let Some(inp) = reg_input.upgrade() {
+                inp.emergency_release_all();
+            }
+        }));
+
+        if handle.stop.is_stopped() {
+            prepared.input.emergency_release_all();
+            drop(emergency_reg);
+            if let Some(guards) = prepared.guards {
+                guards.shutdown();
+            }
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
+        }
+
+        // 4. Task-scoped model load (Cooking = zero load; PondFishing = intra=4, inter=1 warmup).
+        let mut model_pool = match self.backend.load_models_for_task(&task, &self.asset_paths) {
+            Ok(pool) => pool,
+            Err(e) => {
+                prepared.input.emergency_release_all();
+                drop(emergency_reg);
+                if let Some(guards) = prepared.guards {
+                    guards.shutdown();
+                }
+                return Err(finalize_start_abort(e));
+            }
+        };
+
+        // 5. Atomic `Preflight -> Running` transition under `lifecycle` lock:
+        //    verifies `current == handle && phase == Preflight && !handle.stop.is_stopped()`
+        //    in the exact same critical section that `stop()` uses to trigger `StopSignal`.
+        let mut lc = self
+            .state
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let can_start = lc
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &handle))
+            && lc.phase == EnginePhase::Preflight
+            && !handle.stop.is_stopped();
+        if !can_start {
+            drop(lc);
+            prepared.input.emergency_release_all();
+            drop(emergency_reg);
+            if let Some(guards) = prepared.guards {
+                guards.shutdown();
+            }
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
+        }
+
+        let started_ms = unix_timestamp_ms();
+        let diagnostics = Arc::new(DiagnosticWriter::new(
+            self.config.diagnostics_dir.clone(),
+            DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY,
+            self.config.diagnostic_max_files,
+        ));
+        let clock = self.backend.clock();
+        let runner = Arc::clone(&self.runner);
+        let state = Arc::clone(&self.state);
+        let worker_handle = Arc::clone(&handle);
+        let label_state = Arc::clone(&self.state);
+        let label_handle = Arc::clone(&handle);
+        let phase_updater = Arc::new(move |label: &str| {
+            label_state.update_running_label(&label_handle, label);
+        });
+
+        let spawn_res = thread::Builder::new()
+            .name(format!("petit-task-{run_id}"))
+            .spawn(move || {
+                let _run_guard = run_guard;
+                let _emergency_reg = emergency_reg;
+                let PreparedRun {
+                    frames,
+                    input,
+                    guards,
+                } = prepared;
+
+                let ctx = TaskContext::new(
+                    run_id,
+                    frames,
+                    Arc::clone(&input),
+                    Arc::clone(&worker_handle.stop),
+                    clock,
+                    diagnostics,
+                    Some(phase_updater),
+                );
+
+                // Re-check cancellation right before invoking the user runner in case an OS
+                // safety guard fired between `spawn` and the worker's first instruction.
+                if !worker_handle.stop.is_stopped() {
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        runner(&task, &ctx, model_pool.as_mut())
+                    }));
+
+                    match outcome {
+                        Ok(Ok(())) => {
+                            worker_handle.stop.trigger(StopReason::Completed);
+                        }
+                        Ok(Err(RuntimeError::Stopped(_))) => {
+                            worker_handle.stop.trigger(StopReason::UserRequested);
+                        }
+                        Ok(Err(err)) => {
+                            input.emergency_release_all();
+                            tracing::error!("task error in run_id={run_id}: {err}");
+                            worker_handle.stop.trigger(StopReason::TaskError(err.to_string()));
+                        }
+                        Err(panic_payload) => {
+                            input.emergency_release_all();
+                            let msg = extract_panic_message(&panic_payload);
+                            tracing::error!("task panicked in run_id={run_id}: {msg}");
+                            worker_handle.stop.trigger(StopReason::Panic(msg));
+                        }
+                    }
+                }
+
+                // Unified teardown path (SafetyGuard & WgcFrameSource are always shut down here,
+                // never self-joined by watcher/capture threads).
+                state.set_phase_if_current(&worker_handle, EnginePhase::Stopping);
+                input.emergency_release_all();
+                drop(ctx);
+                if let Some(g) = guards {
+                    g.shutdown();
+                }
+
+                let final_reason = worker_handle
+                    .stop
+                    .reason()
+                    .unwrap_or(StopReason::Completed);
+                tracing::info!("engine stopped run_id={run_id} reason={final_reason}");
+                state.set_phase_if_current(
+                    &worker_handle,
+                    EnginePhase::Stopped {
+                        run_id,
+                        reason: final_reason.clone(),
+                    },
+                );
+                // Publish completion strictly on this `RunHandle` before dropping `_run_guard`.
+                worker_handle.mark_done(final_reason);
+            });
+
+        match spawn_res {
+            Ok(join_handle) => {
+                // Record `worker_tid` and `JoinHandle` BEFORE releasing `lifecycle` lock so any
+                // subsequent `stop()` (including self-stop from inside the runner!) immediately
+                // observes the exact worker thread ID.
+                handle.register_worker(join_handle);
+                lc.phase = EnginePhase::Running {
+                    run_id,
+                    task_name: task_name.clone(),
+                    phase_label: "running".into(),
+                    started_ms,
+                };
+                drop(lc);
+                tracing::info!("engine started run_id={run_id} task={task_name}");
+                Ok(run_id)
+            }
+            Err(e) => {
+                drop(lc);
+                Err(finalize_start_abort(RuntimeError::Internal(format!(
+                    "spawn task worker: {e}"
+                ))))
+            }
+        }
+    }
+
+    /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
+    /// lock, release inputs, and wait strictly for THAT `RunHandle` to complete.
+    ///
+    /// If invoked from inside the active run's own worker thread (e.g., task runner calling
+    /// `engine.stop()`), triggers stop + emergency release and returns immediately without
+    /// self-waiting or self-joining.
+    pub fn stop(&self) {
+        let (handle, input, frames) = {
+            let mut lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(cur) = lc.current.as_ref() else {
+                return;
+            };
+            let handle = Arc::clone(cur);
+            // Trigger `StopSignal` INSIDE the lifecycle lock BEFORE updating `phase` so
+            // `start()`'s `Preflight -> Running` transition can never observe an untriggered signal.
+            handle.stop.trigger(StopReason::UserRequested);
+            if matches!(lc.phase, EnginePhase::Preflight | EnginePhase::Running { .. }) {
+                lc.phase = EnginePhase::Stopping;
+            }
+            let (input, frames) = handle.take_io_clones();
+            (handle, input, frames)
+        };
+
+        if let Some(inp) = input {
+            inp.emergency_release_all();
+        }
+        // Immediately close the active FrameSource so any worker blocked in wait_frame_after_seq /
+        // capture_fresh_after wakes right away instead of waiting out a long frame timeout.
+        if let Some(src) = frames {
+            src.close();
+        }
+        // Self-stop guard BEFORE waiting on `done_cv`: never block the worker thread on itself.
+        if handle.is_current_thread_worker() {
+            return;
+        }
+        let _ = handle.wait_done(None);
+    }
+
+    /// Narrow serde API #3: serializable engine status snapshot.
+    pub fn status_snapshot(&self) -> EngineStatus {
+        EngineStatus {
+            phase: self.state.phase_snapshot(),
+            estop_vk: self.config.estop_vk,
+            freeze_threshold_ms: self.config.freeze_threshold_ms,
+        }
+    }
+
+    /// Narrow serde API #4: read up to `limit` most recent structured log entries from `LogRing`.
+    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
+        self.log_ring.recent(limit)
+    }
+
+    /// Wait strictly for the currently registered `RunHandle` to finish, joining ONLY that
+    /// generation's worker and returning that generation's `Stopped { run_id, reason }`.
+    /// Never observes or joins a subsequent run generation.
+    pub fn wait_until_stopped(&self, timeout: Duration) -> Option<EngineStatus> {
+        let handle = {
+            let lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if lc.phase == EnginePhase::Idle && lc.current.is_none() {
+                return Some(EngineStatus {
+                    phase: EnginePhase::Idle,
+                    estop_vk: self.config.estop_vk,
+                    freeze_threshold_ms: self.config.freeze_threshold_ms,
+                });
+            }
+            lc.current.clone()?
+        };
+
+        let reason = handle.wait_done(Some(timeout))?;
+        Some(EngineStatus {
+            phase: EnginePhase::Stopped {
+                run_id: handle.run_id,
+                reason,
+            },
+            estop_vk: self.config.estop_vk,
+            freeze_threshold_ms: self.config.freeze_threshold_ms,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_run_handle_waiter(&self) -> Option<impl FnOnce(Duration) -> Option<EngineStatus>> {
+        let handle = {
+            let lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lc.current.clone()?
+        };
+        let estop_vk = self.config.estop_vk;
+        let freeze_threshold_ms = self.config.freeze_threshold_ms;
+        Some(move |timeout: Duration| {
+            let reason = handle.wait_done(Some(timeout))?;
+            Some(EngineStatus {
+                phase: EnginePhase::Stopped {
+                    run_id: handle.run_id,
+                    reason,
+                },
+                estop_vk,
+                freeze_threshold_ms,
+            })
+        })
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn task_name_for(task: &TaskConfig) -> &'static str {
+    match task {
+        TaskConfig::Cooking(_) => "cooking",
+        TaskConfig::PondFishing(_) => "pond_fishing",
+    }
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn extract_panic_message(payload: &Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+#[cfg(not(windows))]
+struct UnsupportedOsBackend;
+
+#[cfg(not(windows))]
+impl EngineBackend for UnsupportedOsBackend {
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::new(SystemClock)
+    }
+
+    fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+        Err(RuntimeError::Platform(PlatformError::UnsupportedOs))
+    }
+
+    fn ensure_foreground(
+        &self,
+        _hwnd: isize,
+        _stop: &StopSignal,
+        _timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Platform(PlatformError::UnsupportedOs))
+    }
+
+    fn start_capture_and_safety(
+        &self,
+        _preflight: &PreflightResult,
+        _run_id: u64,
+        _config: &AppConfig,
+        _stop: Arc<StopSignal>,
+    ) -> Result<PreparedRun, RuntimeError> {
+        Err(RuntimeError::Platform(PlatformError::UnsupportedOs))
+    }
+}
+
+/// Live Windows backend implementing real preflight, clean focus handover, `SafetyGuard`,
+/// `WgcFrameSource`, and `WinInputController`.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct WinEngineBackend {
+    pub explicit_hwnd: Option<isize>,
+    pub title_filter: Option<String>,
+}
+
+#[cfg(windows)]
+struct WinSessionGuards {
+    safety: Option<crate::platform::win_focus::SafetyGuard>,
+    wgc: Option<Arc<crate::platform::win_wgc::WgcFrameSource>>,
+}
+
+#[cfg(windows)]
+impl ActiveSessionGuards for WinSessionGuards {
+    fn shutdown(mut self: Box<Self>) {
+        if let Some(wgc) = self.wgc.take() {
+            wgc.shutdown();
+        }
+        drop(self.safety.take());
+    }
+}
+
+#[cfg(windows)]
+impl EngineBackend for WinEngineBackend {
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::new(SystemClock)
+    }
+
+    fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+        crate::platform::InputOwnership::global()
+            .claim_and_release(crate::platform::win_input::send_raw_whitelist_release)
+    }
+
+    fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+        use crate::platform::win_display::{
+            check_uipi_for_window, enable_process_pmv2, resolve_target_hwnd,
+        };
+
+        enable_process_pmv2();
+        let target = resolve_target_hwnd(self.explicit_hwnd, self.title_filter.as_deref())
+            .map_err(|msg| RuntimeError::Platform(PlatformError::WindowUnavailable(msg)))?;
+
+        if target.is_minimized {
+            return Err(RuntimeError::Platform(PlatformError::WindowUnavailable(
+                "target game window is minimized".into(),
+            )));
+        }
+        if !target.is_16_9 {
+            return Err(RuntimeError::Platform(PlatformError::InvalidAspectRatio {
+                width: target.client_size[0],
+                height: target.client_size[1],
+            }));
+        }
+        if target.hdr.is_hdr {
+            return Err(RuntimeError::Platform(PlatformError::HdrUnsupported {
+                white_nits: target.hdr.white_nits,
+            }));
+        }
+
+        let uipi = check_uipi_for_window(target.hwnd);
+        if uipi.send_input_blocked_by_uipi {
+            return Err(RuntimeError::PreflightFailed(format!(
+                "UIPI elevation mismatch: target '{}' (PID {}) is Elevated while petit-kit is Standard; run as Administrator",
+                target.title, uipi.target_pid
+            )));
+        }
+
+        Ok(PreflightResult {
+            hwnd: target.hwnd,
+            client_size: target.client_size,
+            hdr: target.hdr,
+        })
+    }
+
+    fn ensure_foreground(
+        &self,
+        hwnd: isize,
+        stop: &StopSignal,
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        use crate::platform::win_display::{
+            is_window_foreground, is_window_minimized, is_window_valid, request_window_foreground,
+        };
+
+        if !is_window_valid(hwnd) {
+            return Err(RuntimeError::Platform(PlatformError::WindowClosed));
+        }
+        let _ = request_window_foreground(hwnd);
+        if is_window_foreground(hwnd) && !is_window_minimized(hwnd) {
+            return Ok(());
+        }
+
+        tracing::warn!(
+            "SetForegroundWindow did not immediately focus HWND 0x{:X}; please click the game window within {}s",
+            hwnd,
+            timeout.as_secs()
+        );
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if stop.is_stopped() {
+                return Err(RuntimeError::Stopped(stop.reason()));
+            }
+            if !is_window_valid(hwnd) {
+                return Err(RuntimeError::Platform(PlatformError::WindowClosed));
+            }
+            if is_window_foreground(hwnd) && !is_window_minimized(hwnd) {
+                return Ok(());
+            }
+            if stop.wait_timeout(Duration::from_millis(50)) {
+                return Err(RuntimeError::Stopped(stop.reason()));
+            }
+        }
+
+        Err(RuntimeError::PreflightFailed(format!(
+            "timed out waiting {}s for target window HWND 0x{:X} to become foreground",
+            timeout.as_secs(),
+            hwnd
+        )))
+    }
+
+    fn start_capture_and_safety(
+        &self,
+        preflight: &PreflightResult,
+        run_id: u64,
+        config: &AppConfig,
+        stop: Arc<StopSignal>,
+    ) -> Result<PreparedRun, RuntimeError> {
+        use crate::platform::win_focus::SafetyGuard;
+        use crate::platform::win_input::WinInputController;
+        use crate::platform::win_wgc::WgcFrameSource;
+        use crate::platform::SharedGeometryState;
+
+        if stop.is_stopped() {
+            return Err(RuntimeError::Stopped(stop.reason()));
+        }
+
+        let geometry_state = Arc::new(SharedGeometryState::new());
+        let input_concrete = Arc::new(WinInputController::with_geometry_state(
+            preflight.hwnd,
+            Arc::clone(&geometry_state),
+            true,
+        ));
+        let input: Arc<dyn InputController> = input_concrete;
+
+        // Arm BEFORE spawning SafetyGuard & WgcFrameSource so any immediate focus-loss, hotkey,
+        // or capture-error emergency release disarms `input` permanently and is NEVER overwritten
+        // by a subsequent `arm()`.
+        input.arm(run_id).map_err(RuntimeError::Platform)?;
+        if stop.is_stopped() {
+            input.emergency_release_all();
+            return Err(RuntimeError::Stopped(stop.reason()));
+        }
+
+        let safety = match SafetyGuard::start(
+            preflight.hwnd,
+            true,
+            config.estop_vk,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+        ) {
+            Ok(s) => s,
+            Err(msg) => {
+                input.emergency_release_all();
+                return Err(RuntimeError::PreflightFailed(msg));
+            }
+        };
+
+        let wgc = match WgcFrameSource::start(
+            preflight.hwnd,
+            false,
+            true,
+            Duration::from_millis(config.freeze_threshold_ms),
+            geometry_state,
+            Arc::downgrade(&input),
+            Arc::clone(&stop),
+        ) {
+            Ok(src) => Arc::new(src),
+            Err(e) => {
+                input.emergency_release_all();
+                drop(safety);
+                return Err(RuntimeError::Platform(e));
+            }
+        };
+
+        if stop.is_stopped() {
+            input.emergency_release_all();
+            wgc.shutdown();
+            drop(safety);
+            return Err(RuntimeError::Stopped(stop.reason()));
+        }
+
+        Ok(PreparedRun {
+            frames: Arc::clone(&wgc) as Arc<dyn FrameSource>,
+            input,
+            guards: Some(Box::new(WinSessionGuards {
+                safety: Some(safety),
+                wgc: Some(wgc),
+            })),
+        })
+    }
+}

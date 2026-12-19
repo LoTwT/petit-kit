@@ -3,10 +3,11 @@
 //! Enforces Invariant 1: both global emergency-stop hotkey and focus loss call
 //! `InputController::emergency_release_all()` directly on the watcher/hotkey thread
 //! without waiting on any task loop, ONNX inference, or UI shell.
+//! Neither thread ever joins itself; shutdown is owned externally by `Engine` (via `Drop`).
 
-use crate::platform::win_display::{is_window_foreground, is_window_minimized};
-use crate::platform::win_input::WinInputController;
-use crate::runtime::StopSignal;
+use crate::platform::win_display::{is_window_foreground, is_window_minimized, is_window_valid};
+use crate::platform::InputController;
+use crate::runtime::{StopReason, StopSignal};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -63,7 +64,7 @@ impl SafetyGuard {
         target_hwnd: isize,
         watch_focus: bool,
         hotkey_vk: u32,
-        input: Arc<WinInputController>,
+        input: Arc<dyn InputController>,
         stop: Arc<StopSignal>,
     ) -> Result<Self, String> {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -95,7 +96,7 @@ impl SafetyGuard {
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
                         let elapsed = hk_input.emergency_release_all_timed();
                         hk_metrics.record_ns(elapsed.as_nanos() as u64);
-                        hk_stop.trigger(format!("global hotkey (vk=0x{hotkey_vk:X})"));
+                        hk_stop.trigger(StopReason::Hotkey);
                     }
                 }
                 let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
@@ -116,13 +117,20 @@ impl SafetyGuard {
                     .name("petit-focus-watcher".into())
                     .spawn(move || {
                         while !f_shutdown.load(Ordering::Relaxed) && !f_stop.is_stopped() {
+                            if !is_window_valid(target_hwnd) {
+                                let t0 = Instant::now();
+                                f_input.emergency_release_all();
+                                f_metrics.record_ns(t0.elapsed().as_nanos() as u64);
+                                f_stop.trigger(StopReason::WindowClosed);
+                                break;
+                            }
                             if !is_window_foreground(target_hwnd)
                                 || is_window_minimized(target_hwnd)
                             {
                                 let t0 = Instant::now();
-                                f_input.emergency_release_all_timed();
+                                f_input.emergency_release_all();
                                 f_metrics.record_ns(t0.elapsed().as_nanos() as u64);
-                                f_stop.trigger("window lost focus or minimized");
+                                f_stop.trigger(StopReason::FocusLost);
                                 break;
                             }
                             thread::sleep(Duration::from_millis(5));
@@ -155,10 +163,14 @@ impl Drop for SafetyGuard {
             let _ = unsafe { PostThreadMessageW(self.hotkey_tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         if let Some(h) = self.hotkey_handle.take() {
-            let _ = h.join();
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
         }
         if let Some(h) = self.focus_handle.take() {
-            let _ = h.join();
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
         }
     }
 }

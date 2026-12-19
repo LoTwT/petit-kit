@@ -1475,9 +1475,9 @@ fn cmd_input(
         check_uipi_for_window, is_window_foreground, query_window_dpi, resolve_target_hwnd,
     };
     use petit_engine::platform::win_focus::SafetyGuard;
-    use petit_engine::platform::win_input::WinInputController;
+    use petit_engine::platform::win_input::{WinInputController, MIN_KEY_PULSE_MS};
     use petit_engine::platform::win_wgc::WgcSdrCapturer;
-    use petit_engine::platform::{InputAction, InputController};
+    use petit_engine::platform::{InputAction, InputController, InputIntent, SharedGeometryState};
     use petit_engine::runtime::StopSignal;
     use petit_engine::vision::probe_metrics::{
         estimate_horizontal_camera_pan, HorizontalShiftEstimate,
@@ -1508,13 +1508,43 @@ Re-run this command in an Administrator PowerShell!",
         return Err("target window is not in foreground; aborting input probe for safety".into());
     }
 
-    let input = Arc::new(WinInputController::new(target.hwnd));
+    let input = Arc::new(WinInputController::with_geometry_state(
+        target.hwnd,
+        Arc::new(SharedGeometryState::new()),
+        false,
+    ));
+    petit_engine::platform::emergency::install_panic_emergency_hook();
+    petit_engine::platform::emergency::install_console_ctrl_emergency_handler();
+    let reg_input = Arc::clone(&input);
+    let _emergency_reg = petit_engine::platform::emergency::register_emergency_release(Arc::new(
+        move || {
+            reg_input.emergency_release_all();
+        },
+    ));
+    let _ = input.live_window_state();
+    input
+        .arm(1)
+        .map_err(|e| format!("failed to arm input controller: {e}"))?;
+    let send_action = |action: InputAction| -> Result<(), String> {
+        let epoch = input
+            .live_window_state()
+            .map(|w| w.geometry_epoch)
+            .unwrap_or_else(|_| input.geometry_state().current_epoch());
+        let intent = InputIntent {
+            run_id: 1,
+            source_frame: 0,
+            geometry_epoch: epoch,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action,
+        };
+        input.execute_intent(&intent).map_err(|e| e.to_string())
+    };
     let stop = Arc::new(StopSignal::new());
     let guard = SafetyGuard::start(
         target.hwnd,
         true,
         estop_vk,
-        Arc::clone(&input),
+        Arc::clone(&input) as Arc<dyn InputController>,
         Arc::clone(&stop),
     )?;
 
@@ -1579,12 +1609,13 @@ Re-run this command in an Administrator PowerShell!",
                 }
                 let cp: ClientPoint = rp.to_client(target.client_size[0], target.client_size[1]);
                 let expected = input.client_to_screen(cp).map_err(|e| e.to_string())?;
-                let action = if do_click {
-                    InputAction::ClickLeft(cp)
+                if do_click {
+                    send_action(InputAction::MouseLeftDown(cp))?;
+                    thread::sleep(Duration::from_millis(MIN_KEY_PULSE_MS));
+                    send_action(InputAction::MouseLeftUp)?;
                 } else {
-                    InputAction::MoveAbs(cp)
-                };
-                input.execute(action).map_err(|e| e.to_string())?;
+                    send_action(InputAction::MoveAbs(cp))?;
+                }
                 thread::sleep(Duration::from_millis(40));
                 let actual = WinInputController::get_cursor_pos().map_err(|e| e.to_string())?;
                 let ex = actual[0] - expected[0];
@@ -1693,9 +1724,7 @@ Re-run this command in an Administrator PowerShell!",
                     break;
                 }
                 let t0 = Instant::now();
-                input
-                    .execute(InputAction::MoveRel3d { dx, dy })
-                    .map_err(|e| e.to_string())?;
+                send_action(InputAction::MoveRel3d { dx, dy })?;
                 let send_us = t0.elapsed().as_secs_f64() * 1e6;
                 thread::sleep(Duration::from_millis(interval_ms));
                 let curr_frame = capture_settled(&mut cap);
@@ -1735,9 +1764,7 @@ Re-run this command in an Administrator PowerShell!",
                         break;
                     }
                     let t0 = Instant::now();
-                    input
-                        .execute(InputAction::MoveRel3d { dx: -dx, dy: -dy })
-                        .map_err(|e| e.to_string())?;
+                    send_action(InputAction::MoveRel3d { dx: -dx, dy: -dy })?;
                     let send_us = t0.elapsed().as_secs_f64() * 1e6;
                     thread::sleep(Duration::from_millis(interval_ms));
                     let curr_frame = capture_settled(&mut cap);
@@ -1852,9 +1879,7 @@ Re-run this command in an Administrator PowerShell!",
                 "Holding MoveForward (W) for up to 10s. Trigger estop by pressing hotkey 0x{:X} (default F10) OR clicking another window to lose focus!",
                 estop_vk
             );
-            input
-                .execute(InputAction::KeyDown(test_key))
-                .map_err(|e| e.to_string())?;
+            send_action(InputAction::KeyDown(test_key))?;
             thread::sleep(Duration::from_millis(30));
             let vk_down_while_held = WinInputController::is_vk_down(test_vk);
 
@@ -1892,7 +1917,7 @@ Re-run this command in an Administrator PowerShell!",
                     estop_vk_hex: format!("0x{:X}", estop_vk),
                     test_vk_hex: format!("0x{:X}", test_vk),
                     triggered: stop.is_stopped(),
-                    trigger_reason: stop.reason(),
+                    trigger_reason: stop.reason().map(|r| r.to_string()),
                     release_latency_us,
                     vk_down_while_held,
                     vk_down_after_release,

@@ -60,13 +60,22 @@ impl RefPoint {
         Self { x, y }
     }
 
-    /// Map canonical 1280×720 coordinates into actual 16:9 client physical pixels.
+    /// Map canonical 1280×720 coordinates into actual 16:9 client physical pixels,
+    /// clamped to `0..client_w-1` and `0..client_h-1` so edge coordinates like `(1280, 720)` never overshoot.
     pub fn to_client(self, client_w: u32, client_h: u32) -> ClientPoint {
+        if client_w == 0 || client_h == 0 {
+            return ClientPoint { x: 0, y: 0 };
+        }
+        let max_x = i64::from(client_w - 1);
+        let max_y = i64::from(client_h - 1);
         let x = ((u64::from(self.x) * u64::from(client_w) + u64::from(REF_WIDTH / 2))
-            / u64::from(REF_WIDTH)) as i32;
+            / u64::from(REF_WIDTH)) as i64;
         let y = ((u64::from(self.y) * u64::from(client_h) + u64::from(REF_HEIGHT / 2))
-            / u64::from(REF_HEIGHT)) as i32;
-        ClientPoint { x, y }
+            / u64::from(REF_HEIGHT)) as i64;
+        ClientPoint {
+            x: x.clamp(0, max_x) as i32,
+            y: y.clamp(0, max_y) as i32,
+        }
     }
 }
 
@@ -145,6 +154,17 @@ pub enum LogicalKey {
 }
 
 impl LogicalKey {
+    /// Complete whitelist of all logical keys that the engine may ever press or emergency-release.
+    pub const ALL: [LogicalKey; 7] = [
+        Self::MoveForward,
+        Self::MoveBackward,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::Interact,
+        Self::Cancel,
+        Self::Sprint,
+    ];
+
     /// Default Windows Virtual-Key code (`VK_*`).
     pub const fn default_vk(self) -> u16 {
         match self {
@@ -194,7 +214,19 @@ mod tests {
         );
         assert_eq!(
             RefPoint::new(1280, 720).to_client(1280, 720),
-            ClientPoint { x: 1280, y: 720 }
+            ClientPoint { x: 1279, y: 719 }
+        );
+        assert_eq!(
+            RefPoint::new(1280, 720).to_client(1920, 1080),
+            ClientPoint { x: 1919, y: 1079 }
+        );
+        assert_eq!(
+            RefPoint::new(0, 0).to_client(1920, 1080),
+            ClientPoint { x: 0, y: 0 }
+        );
+        assert_eq!(
+            RefPoint::new(1280, 720).to_client(0, 0),
+            ClientPoint { x: 0, y: 0 }
         );
     }
 

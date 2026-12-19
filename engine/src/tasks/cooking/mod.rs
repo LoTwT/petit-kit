@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookingConfig {
     /// Target number of cooking batches (`None` = run until ingredients exhausted or timeout).
     pub max_batches: Option<u32>,

@@ -1,22 +1,47 @@
-//! Runtime supervision & safety invariants.
+//! Runtime supervision, lifecycle facade, & safety invariants.
 //!
-//! - Single-task mutual exclusion (`RunLock`)
-//! - Focus-loss / hotkey immediate stop flag
-//! - `InputIntent` authorization validator (run_id, geometry_epoch, expiry, window foreground)
-//! - Bounded log ring buffer (`LogRing`, ready for thin NSH `recent_logs` polling)
-//! - Mandatory UID-masked PNG persistence (`save_uid_masked_png`)
+//! - Strongly-typed `StopReason` + `Condvar`-backed `StopSignal`
+//! - Single-task mutual exclusion (`RunLock` + `'static` `OwnedRunGuard`)
+//! - `InputIntent` authorization validator (`validate_intent`)
+//! - Bounded log ring buffer (`LogRing`) + unified `tracing_subscriber::Layer` (`LogRingLayer`)
+//! - Persistent `AppConfig` (`petit-kit.json`) & `AssetPaths` (`CLI > env > default`)
+//! - Bounded asynchronous UID-masked diagnostic PNG writer (`DiagnosticWriter`)
+//! - `TaskContext` orchestration & `Engine` lifecycle facade
+
+pub mod config;
+pub mod context;
+pub mod diagnostics;
+pub mod engine;
 
 use crate::game::mask_uid_bgr24;
-use crate::platform::{Frame, InputIntent, WindowState};
+use crate::platform::{Frame, InputIntent, PlatformError, WindowState};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tracing::field::{Field, Visit};
+use tracing::Subscriber;
+use tracing_subscriber::layer::Context as LayerContext;
+use tracing_subscriber::Layer;
+
+pub use config::{AppConfig, AssetPathOverrides, AssetPaths};
+pub use context::{
+    EmitGuardDecision, PreEmitHook, TaskContext, DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
+};
+pub use diagnostics::{
+    sanitize_diagnostic_filename, DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter,
+    DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DIAGNOSTIC_FILE_PREFIX,
+};
+pub use engine::{
+    ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
+    PreflightResult, PreparedRun, TaskRunnerFn,
+};
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
 pub const DEFAULT_LOG_RING_CAPACITY: usize = 512;
@@ -27,15 +52,65 @@ pub enum RuntimeError {
     TaskAlreadyRunning,
     #[error("intent rejected: {0}")]
     IntentRejected(&'static str),
+    #[error("emit blocked by guard hook: {0}")]
+    EmitBlocked(String),
+    #[error("task stopped ({0:?})")]
+    Stopped(Option<StopReason>),
+    #[error("preflight failed: {0}")]
+    PreflightFailed(String),
+    #[error("model load failed: {0}")]
+    ModelLoad(String),
+    #[error("platform error: {0}")]
+    Platform(#[from] PlatformError),
+    #[error("config I/O error: {0}")]
+    ConfigIo(String),
     #[error("diagnostic save failed: {0}")]
     DiagnosticIo(String),
+    #[error("internal runtime error: {0}")]
+    Internal(String),
 }
 
-/// Shared stop token triggered by global OS hotkey, focus loss, or user cancel.
+/// Strongly-typed stop reason shared across safety guards, capture threads, tasks, and UI/CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum StopReason {
+    Hotkey,
+    FocusLost,
+    Frozen,
+    GeometryChanged,
+    WindowClosed,
+    DeviceLost,
+    UserRequested,
+    Completed,
+    TaskError(String),
+    Panic(String),
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hotkey => write!(f, "hotkey"),
+            Self::FocusLost => write!(f, "focus_lost"),
+            Self::Frozen => write!(f, "frozen"),
+            Self::GeometryChanged => write!(f, "geometry_changed"),
+            Self::WindowClosed => write!(f, "window_closed"),
+            Self::DeviceLost => write!(f, "device_lost"),
+            Self::UserRequested => write!(f, "user_requested"),
+            Self::Completed => write!(f, "completed"),
+            Self::TaskError(msg) => write!(f, "task_error: {msg}"),
+            Self::Panic(msg) => write!(f, "panic: {msg}"),
+        }
+    }
+}
+
+/// Per-run stop token triggered by OS hotkey, focus loss, freeze/device-lost, task exit, or user stop.
+///
+/// Built-in `Condvar` supports `wait_timeout(dur)` so `sleep_interruptible` wakes immediately on stop.
 #[derive(Debug, Default)]
 pub struct StopSignal {
     stopped: AtomicBool,
-    reason: Mutex<Option<String>>,
+    reason: Mutex<Option<StopReason>>,
+    cv: Condvar,
 }
 
 impl StopSignal {
@@ -43,22 +118,67 @@ impl StopSignal {
         Self::default()
     }
 
-    pub fn trigger(&self, reason: impl Into<String>) {
-        if !self.stopped.swap(true, Ordering::SeqCst) {
-            let mut guard = self.reason.lock().expect("StopSignal reason poisoned");
-            *guard = Some(reason.into());
+    /// Trigger stop with `reason`. First trigger wins; writes reason BEFORE publishing
+    /// `stopped = true` (`Release`) so any thread observing `is_stopped() == true` (`Acquire`)
+    /// is guaranteed to observe `reason().is_some()`.
+    pub fn trigger(&self, reason: StopReason) {
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason);
+            self.stopped.store(true, Ordering::Release);
+            self.cv.notify_all();
         }
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.stopped.load(Ordering::Acquire)
     }
 
-    pub fn reason(&self) -> Option<String> {
+    pub fn reason(&self) -> Option<StopReason> {
         self.reason
             .lock()
-            .expect("StopSignal reason poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Wait up to `dur` for this signal to trigger.
+    /// Returns `true` if stopped (either already stopped or woken early), `false` if `dur` elapsed.
+    pub fn wait_timeout(&self, dur: Duration) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        if dur.is_zero() {
+            return self.is_stopped();
+        }
+        let deadline = Instant::now() + dur;
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if self.is_stopped() || guard.is_some() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remain = deadline.saturating_duration_since(now);
+            let (new_guard, wait_res) = self
+                .cv
+                .wait_timeout(guard, remain)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = new_guard;
+            if self.is_stopped() || guard.is_some() {
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
+        }
     }
 }
 
@@ -93,6 +213,22 @@ impl RunLock {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         Ok(RunGuard { lock: self, run_id })
     }
+
+    /// Acquire a `'static` `OwnedRunGuard` backed by `Arc<RunLock>`, safe to move into a worker thread.
+    pub fn try_acquire_owned(self: &Arc<Self>) -> Result<OwnedRunGuard, RuntimeError> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(RuntimeError::TaskAlreadyRunning);
+        }
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        Ok(OwnedRunGuard {
+            lock: Arc::clone(self),
+            run_id,
+        })
+    }
 }
 
 pub struct RunGuard<'a> {
@@ -107,6 +243,24 @@ impl RunGuard<'_> {
 }
 
 impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `'static` owned single-task mutex guard suitable for moving into a spawned worker thread.
+pub struct OwnedRunGuard {
+    lock: Arc<RunLock>,
+    run_id: u64,
+}
+
+impl OwnedRunGuard {
+    pub fn run_id(&self) -> u64 {
+        self.run_id
+    }
+}
+
+impl Drop for OwnedRunGuard {
     fn drop(&mut self) {
         self.lock.busy.store(false, Ordering::SeqCst);
     }
@@ -142,7 +296,7 @@ pub fn validate_intent(
 }
 
 /// Structured log entry exposed to CLI / NSH `recent_logs`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub seq: u64,
     pub timestamp_ms: u64,
@@ -173,7 +327,10 @@ impl LogRing {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut guard = self.entries.lock().expect("LogRing poisoned");
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.len() >= self.cap {
             guard.pop_front();
         }
@@ -186,15 +343,72 @@ impl LogRing {
     }
 
     pub fn recent(&self, limit: usize) -> Vec<LogEntry> {
-        let guard = self.entries.lock().expect("LogRing poisoned");
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let n = limit.min(guard.len());
         guard.iter().skip(guard.len() - n).cloned().collect()
     }
 }
 
+/// `tracing_subscriber::Layer` forwarding all `tracing` events into a shared `Arc<LogRing>`.
+pub struct LogRingLayer {
+    ring: Arc<LogRing>,
+}
+
+impl LogRingLayer {
+    pub fn new(ring: Arc<LogRing>) -> Self {
+        Self { ring }
+    }
+}
+
+struct MessageVisitor {
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for LogRingLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: LayerContext<'_, S>) {
+        let mut visitor = MessageVisitor {
+            message: None,
+            fields: Vec::new(),
+        };
+        event.record(&mut visitor);
+        let msg = match (visitor.message, visitor.fields.is_empty()) {
+            (Some(m), true) => m,
+            (Some(m), false) => format!("{m} ({})", visitor.fields.join(", ")),
+            (None, false) => visitor.fields.join(", "),
+            (None, true) => event.metadata().name().to_string(),
+        };
+        self.ring.push(event.metadata().level().as_str(), msg);
+    }
+}
+
 /// Persist a BGR24 `Frame` as an RGB PNG with the bottom-right player UID unconditionally blacked out.
 /// Returns the masked rectangle and verifies zero non-zero bytes remain inside the UID region.
-pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<crate::game::ClientRect, RuntimeError> {
+pub fn save_uid_masked_png(
+    path: &Path,
+    frame: &Frame,
+) -> Result<crate::game::ClientRect, RuntimeError> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .and_then(|n| n.checked_mul(3))
@@ -207,11 +421,8 @@ pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<crate::game::Cl
 
     let mut bgr_copy = frame.bgr[..expected].to_vec();
     let masked_rect = mask_uid_bgr24(&mut bgr_copy, frame.width, frame.height);
-    let (_, residual) = crate::vision::probe_metrics::verify_uid_mask_zeroed(
-        &bgr_copy,
-        frame.width,
-        frame.height,
-    );
+    let (_, residual) =
+        crate::vision::probe_metrics::verify_uid_mask_zeroed(&bgr_copy, frame.width, frame.height);
     if residual != 0 {
         return Err(RuntimeError::DiagnosticIo(format!(
             "UID mask invariant violation: {residual} non-zero bytes remained"
@@ -229,8 +440,8 @@ pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<crate::game::Cl
                 .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
         }
     }
-    let file = File::create(path)
-        .map_err(|e| RuntimeError::DiagnosticIo(format!("create file: {e}")))?;
+    let file =
+        File::create(path).map_err(|e| RuntimeError::DiagnosticIo(format!("create file: {e}")))?;
     let w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, frame.width, frame.height);
     encoder.set_color(png::ColorType::Rgb);
@@ -247,20 +458,124 @@ pub fn save_uid_masked_png(path: &Path, frame: &Frame) -> Result<crate::game::Cl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::InputAction;
-    use std::time::Duration;
+    use crate::game::{ClientRect, LogicalKey, RefPoint};
+    use crate::platform::{
+        decode_png_to_bgr24, Clock, Frame, FrameSource, HdrStatus, HeldInputs, InputAction,
+        InputController, MockClock, MockInputController, ReplayFrameSource, SystemClock,
+        MIN_KEY_PULSE_MS,
+    };
+    use crate::tasks::cooking::CookingConfig;
+    use crate::tasks::pond::PondFishingConfig;
+    use crate::tasks::TaskConfig;
+    use crate::vision::onnx_pool::OrtPoolConfig;
+    use crate::vision::probe_metrics::verify_uid_mask_zeroed;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+    use std::thread;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    fn make_frame(seq: u64, captured_at: Instant, w: u32, h: u32, fill: u8) -> Frame {
+        Frame {
+            seq,
+            captured_at,
+            captured_at_reliable: true,
+            system_relative_time_100ns: None,
+            geometry_epoch: 1,
+            width: w,
+            height: h,
+            bgr: vec![fill; (w * h * 3) as usize],
+        }
+    }
+
+    struct TestBackend {
+        clock: Arc<MockClock>,
+        frames: Arc<ReplayFrameSource>,
+        input: Arc<MockInputController>,
+        residual_releases: Arc<AtomicUsize>,
+        guards_shutdown_count: Arc<AtomicUsize>,
+    }
+
+    struct CountingGuard(Arc<AtomicUsize>);
+    impl ActiveSessionGuards for CountingGuard {
+        fn shutdown(self: Box<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl EngineBackend for TestBackend {
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+
+        fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+            self.residual_releases.fetch_add(1, Ordering::SeqCst);
+            self.input.emergency_release_all();
+            Ok(())
+        }
+
+        fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+            Ok(PreflightResult {
+                hwnd: 1,
+                client_size: [1280, 720],
+                hdr: HdrStatus {
+                    is_hdr: false,
+                    is_acm_only: false,
+                    white_nits: 203.0,
+                },
+            })
+        }
+
+        fn ensure_foreground(
+            &self,
+            _hwnd: isize,
+            _stop: &StopSignal,
+            _timeout: Duration,
+        ) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+
+        fn start_capture_and_safety(
+            &self,
+            _preflight: &PreflightResult,
+            run_id: u64,
+            _config: &AppConfig,
+            _stop: Arc<StopSignal>,
+        ) -> Result<PreparedRun, RuntimeError> {
+            self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+            Ok(PreparedRun {
+                frames: Arc::clone(&self.frames) as Arc<dyn FrameSource>,
+                input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                guards: Some(Box::new(CountingGuard(Arc::clone(
+                    &self.guards_shutdown_count,
+                )))),
+            })
+        }
+
+        fn load_models_for_task(
+            &self,
+            _task: &TaskConfig,
+            _asset_paths: &AssetPaths,
+        ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+            Ok(None)
+        }
+    }
 
     #[test]
-    fn run_lock_enforces_single_task_mutex() {
-        let lock = RunLock::new();
-        let g1 = lock.try_acquire().expect("first acquire succeeds");
+    fn owned_run_guard_enforces_single_task_mutex() {
+        let lock = Arc::new(RunLock::new());
+        let g1 = lock.try_acquire_owned().expect("first acquire succeeds");
         assert_eq!(g1.run_id(), 1);
         assert!(matches!(
-            lock.try_acquire(),
+            lock.try_acquire_owned(),
             Err(RuntimeError::TaskAlreadyRunning)
         ));
-        drop(g1);
-        let g2 = lock.try_acquire().expect("re-acquire after drop succeeds");
+        let handle = thread::spawn(move || {
+            assert_eq!(g1.run_id(), 1);
+            drop(g1);
+        });
+        handle.join().unwrap();
+        let g2 = lock.try_acquire_owned().expect("re-acquire after drop");
         assert_eq!(g2.run_id(), 2);
     }
 
@@ -295,19 +610,1640 @@ mod tests {
 
         assert!(validate_intent(&valid, 7, &stop, &win, now + Duration::from_secs(1)).is_err());
 
-        stop.trigger("hotkey");
+        stop.trigger(StopReason::Hotkey);
         assert!(validate_intent(&valid, 7, &stop, &win, now).is_err());
     }
 
     #[test]
-    fn log_ring_stays_bounded() {
-        let ring = LogRing::new(3);
-        for i in 1..=5 {
-            ring.push("INFO", format!("msg-{i}"));
+    fn stop_signal_publishes_reason_before_stopped_flag() {
+        for _ in 0..64 {
+            let stop = Arc::new(StopSignal::new());
+            let s_trig = Arc::clone(&stop);
+            let t = thread::spawn(move || {
+                s_trig.trigger(StopReason::Hotkey);
+            });
+            while !stop.is_stopped() {
+                thread::yield_now();
+            }
+            assert_eq!(
+                stop.reason(),
+                Some(StopReason::Hotkey),
+                "once is_stopped() is true, reason() must never be None"
+            );
+            t.join().unwrap();
         }
+    }
+
+    #[test]
+    fn sleep_interruptible_wakes_immediately_on_stop_signal() {
+        let stop = Arc::new(StopSignal::new());
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![]));
+        let input = Arc::new(MockInputController::new());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            input,
+            Arc::clone(&stop),
+            Arc::new(SystemClock),
+            diag,
+            None,
+        );
+
+        let stop_bg = Arc::clone(&stop);
+        let trigger_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            stop_bg.trigger(StopReason::Hotkey);
+        });
+
+        let t0 = Instant::now();
+        let res = ctx.sleep_interruptible(Duration::from_secs(5));
+        let elapsed = t0.elapsed();
+        trigger_thread.join().unwrap();
+
+        assert!(matches!(res, Err(RuntimeError::Stopped(Some(StopReason::Hotkey)))));
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "sleep_interruptible should wake promptly on stop, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn after_action_frame_skips_three_frames() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![
+            make_frame(1, base, 4, 4, 1),
+            make_frame(2, base + Duration::from_millis(31), 4, 4, 2),
+            make_frame(3, base + Duration::from_millis(62), 4, 4, 3),
+            make_frame(4, base + Duration::from_millis(93), 4, 4, 4),
+            make_frame(5, base + Duration::from_millis(124), 4, 4, 5),
+        ]));
+        let input = Arc::new(MockInputController::new());
+        let stop = Arc::new(StopSignal::new());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(1, frames, input, stop, clock, diag, None);
+
+        assert_eq!(ctx.latest_frame().unwrap().seq, 1);
+        let settled = ctx
+            .after_action_frame(DEFAULT_ACTION_SKIP_FRAMES, Duration::from_millis(200))
+            .expect("should advance past 3 skipped frames");
+        assert_eq!(settled.seq, 5);
+    }
+
+    #[test]
+    fn task_context_pre_emit_guard_blocks_emit_and_orchestrates_actions() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(3).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(
+            3,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            diag,
+            None,
+        );
+
+        // Orchestrated click_left and key_tap advance MockClock by >= MIN_KEY_PULSE_MS
+        let t_before = clock.now();
+        ctx.click_left(RefPoint::new(640, 360), &frame).unwrap();
+        assert!(clock.now().saturating_duration_since(t_before) >= Duration::from_millis(MIN_KEY_PULSE_MS));
+
+        let held = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_left_mouse(true);
+        ctx.set_held_inputs(&held, &frame).unwrap();
+        assert_eq!(input.held_inputs(), held);
+
+        // Register a pre-emit guard hook simulating Stage 1 high-quality popup interception.
+        ctx.register_pre_emit_hook(Arc::new(|_frame, _action| {
+            EmitGuardDecision::Abort("high-quality ingredient confirmation popup detected".into())
+        }));
+
+        let count_before = input.recorded().len();
+        let blocked = ctx.emit(
+            InputAction::KeyDown(LogicalKey::Interact),
+            &frame,
+            DEFAULT_INTENT_TTL,
+        );
+        assert!(matches!(blocked, Err(RuntimeError::EmitBlocked(_))));
+        assert_eq!(
+            input.recorded().len(),
+            count_before,
+            "blocked emit must never reach InputController"
+        );
+    }
+
+    #[test]
+    fn orchestrated_gesture_emergency_releases_when_final_up_is_blocked() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(4).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(
+            4,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            diag,
+            None,
+        );
+
+        // Allow press (`MouseLeftDown` / `KeyDown`) and block ONLY the final release (`MouseLeftUp` / `KeyUp`).
+        ctx.register_pre_emit_hook(Arc::new(|_frame, action| {
+            if matches!(action, InputAction::MouseLeftUp | InputAction::KeyUp(_)) {
+                EmitGuardDecision::Abort("popup appeared before release".into())
+            } else {
+                EmitGuardDecision::Allow
+            }
+        }));
+
+        let err = ctx.click_left(RefPoint::new(640, 360), &frame).unwrap_err();
+        assert!(matches!(err, RuntimeError::EmitBlocked(_)));
+        assert!(
+            input.held_inputs().is_empty(),
+            "PressReleaseGuard must clear left mouse button when MouseLeftUp fails"
+        );
+        assert!(!input.is_armed());
+        assert!(input.emergency_release_count() >= 1);
+
+        // Re-arm and verify key_tap also emergency-releases when only KeyUp is blocked.
+        input.arm(4).unwrap();
+        let err2 = ctx.key_tap(LogicalKey::Interact, 70, &frame).unwrap_err();
+        assert!(matches!(err2, RuntimeError::EmitBlocked(_)));
+        assert!(input.held_inputs().is_empty());
+        assert!(!input.is_armed());
+    }
+
+    const TEST_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn recv_bounded<T>(rx: &std::sync::mpsc::Receiver<T>, label: &str) -> T {
+        rx.recv_timeout(TEST_SYNC_TIMEOUT).unwrap_or_else(|e| {
+            panic!("timed out waiting for '{label}' after {TEST_SYNC_TIMEOUT:?}: {e}")
+        })
+    }
+
+    /// Sends a wake-up token on Drop so a blocked helper thread never hangs even if a test fails.
+    struct UnblockOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+    impl UnblockOnDrop {
+        fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
+            Self(Some(tx))
+        }
+
+        fn signal(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for UnblockOnDrop {
+        fn drop(&mut self) {
+            self.signal();
+        }
+    }
+
+    #[test]
+    fn engine_lifecycle_enforces_mutex_and_catches_worker_panic_with_emergency_release() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 10);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        let residual_releases = Arc::new(AtomicUsize::new(0));
+        let guards_shutdown_count = Arc::new(AtomicUsize::new(0));
+
+        let backend = Arc::new(TestBackend {
+            clock: Arc::clone(&clock),
+            frames,
+            input: Arc::clone(&input),
+            residual_releases: Arc::clone(&residual_releases),
+            guards_shutdown_count: Arc::clone(&guards_shutdown_count),
+        });
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let mut proceed_guard = UnblockOnDrop::new(proceed_tx);
+        let proceed_rx = Arc::new(Mutex::new(proceed_rx));
+        let p_rx = Arc::clone(&proceed_rx);
+
+        let runner: TaskRunnerFn = Arc::new(move |_task, ctx, _models| {
+            let f = ctx.latest_frame().expect("replay frame available");
+            ctx.emit(
+                InputAction::KeyDown(LogicalKey::MoveForward),
+                &f,
+                DEFAULT_INTENT_TTL,
+            )?;
+            let _ = entered_tx.send(());
+            let _ = p_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+            panic!("simulated task panic");
+        });
+
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            runner,
+        );
+        assert_eq!(engine.status_snapshot().phase, EnginePhase::Idle);
+
+        let run_id = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .expect("first start must succeed");
+        assert_eq!(run_id, 1);
+
+        // Wait until worker is running and holding MoveForward.
+        recv_bounded(&entered_rx, "worker entered");
+        assert!(matches!(
+            engine.status_snapshot().phase,
+            EnginePhase::Running { run_id: 1, .. }
+        ));
+        // Second concurrent start must be rejected by OwnedRunGuard with serde EngineError.
+        let dup_err = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert_eq!(dup_err, EngineError::TaskAlreadyRunning);
+        let err_json = serde_json::to_string(&dup_err).unwrap();
+        let err_rt: EngineError = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_rt, EngineError::TaskAlreadyRunning);
+
+        // Let worker panic and verify catch_unwind + emergency_release_all + guard teardown.
+        proceed_guard.signal();
+        let status = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("engine must settle to Stopped after panic");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Panic("simulated task panic".into()),
+            }
+        );
+        assert!(!input.is_armed(), "input must be disarmed after worker panic");
+        assert!(
+            input.held_inputs().is_empty(),
+            "held keys must be released after worker panic"
+        );
+        assert_eq!(residual_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(guards_shutdown_count.load(Ordering::SeqCst), 1);
+
+        // Engine status is serde-serializable end-to-end.
+        let json = serde_json::to_string(&status).unwrap();
+        let roundtrip: EngineStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, status);
+    }
+
+    #[test]
+    fn engine_start_cancellation_and_serde_errors_are_preserved_without_rearming() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        // 1. Deterministic synchronization right before `Preflight -> Running` transition:
+        //    `stop()` triggers StopSignal inside the lifecycle lock before releasing it, so
+        //    `start()` never publishes Running, cleans up guards, and preserves UserRequested.
+        struct ModelLoadBarrierBackend {
+            clock: Arc<MockClock>,
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            allow_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            input: Arc<MockInputController>,
+            guards_shutdown: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for ModelLoadBarrierBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                if stop.is_stopped() {
+                    return Err(RuntimeError::Stopped(stop.reason()));
+                }
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: Some(Box::new(CountingGuard(Arc::clone(&self.guards_shutdown)))),
+                })
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.allow_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
+                }
+                Ok(None)
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_tx, allow_rx) = std::sync::mpsc::channel::<()>();
+        let mut allow_guard = UnblockOnDrop::new(allow_tx);
+        let input = Arc::new(MockInputController::new());
+        let guards_shutdown_1 = Arc::new(AtomicUsize::new(0));
+        let runner_invoked = Arc::new(AtomicUsize::new(0));
+        let runner_invoked_cb = Arc::clone(&runner_invoked);
+        let engine = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(ModelLoadBarrierBackend {
+                clock: Arc::new(MockClock::new()),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                allow_rx: Mutex::new(Some(allow_rx)),
+                input: Arc::clone(&input),
+                guards_shutdown: Arc::clone(&guards_shutdown_1),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_, _, _| {
+                runner_invoked_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        ));
+
+        let eng_start = Arc::clone(&engine);
+        let starter =
+            thread::spawn(move || eng_start.start(TaskConfig::Cooking(CookingConfig::default())));
+
+        recv_bounded(&entered_rx, "load_models_for_task entered");
+        let eng_stop = Arc::clone(&engine);
+        let stopper = thread::spawn(move || eng_stop.stop());
+        let wait_stopping = Instant::now();
+        while engine.status_snapshot().phase != EnginePhase::Stopping {
+            assert!(
+                wait_stopping.elapsed() < TEST_SYNC_TIMEOUT,
+                "timed out waiting for EnginePhase::Stopping"
+            );
+            thread::yield_now();
+        }
+        allow_guard.signal();
+
+        let start_err = starter.join().unwrap().unwrap_err();
+        stopper.join().unwrap();
+        assert_eq!(
+            start_err,
+            EngineError::Stopped(Some(StopReason::UserRequested))
+        );
+        assert!(!input.is_armed(), "cancelled start must disarm input");
+        assert_eq!(guards_shutdown_1.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            runner_invoked.load(Ordering::SeqCst),
+            0,
+            "runner must never execute after start cancellation"
+        );
+        assert_eq!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::UserRequested,
+            }
+        );
+
+        // 2. FocusLost triggered during start_capture_and_safety skips model load/Running and cleans up.
+        struct FocusLostOnCaptureBackend {
+            input: Arc<MockInputController>,
+            guards_shutdown: Arc<AtomicUsize>,
+            model_load_called: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for FocusLostOnCaptureBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(MockClock::new())
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                self.input.emergency_release_all();
+                stop.trigger(StopReason::FocusLost);
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: Some(Box::new(CountingGuard(Arc::clone(&self.guards_shutdown)))),
+                })
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+                self.model_load_called.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let input2 = Arc::new(MockInputController::new());
+        let guards_shutdown = Arc::new(AtomicUsize::new(0));
+        let model_load_called = Arc::new(AtomicUsize::new(0));
+        let engine2 = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(FocusLostOnCaptureBackend {
+                input: Arc::clone(&input2),
+                guards_shutdown: Arc::clone(&guards_shutdown),
+                model_load_called: Arc::clone(&model_load_called),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+        );
+        let err2 = engine2
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert_eq!(err2, EngineError::Stopped(Some(StopReason::FocusLost)));
+        assert!(!input2.is_armed());
+        assert_eq!(guards_shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(model_load_called.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            engine2.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::FocusLost,
+            }
+        );
+
+        // 3. Cross-generation isolation: Run 1 waiter suspended while Run 1 finishes and Run 2
+        //    starts & panics STILL returns Run 1's own Stopped { run_id: 1, reason: Completed }
+        //    and never touches Run 2.
+        let (r1_entered_tx, r1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (r1_rel_tx, r1_rel_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_entered_tx, r2_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_rel_tx, r2_rel_rx) = std::sync::mpsc::channel::<()>();
+        let mut r1_rel_guard = UnblockOnDrop::new(r1_rel_tx);
+        let mut r2_rel_guard = UnblockOnDrop::new(r2_rel_tx);
+        let r1_rel_rx = Arc::new(Mutex::new(r1_rel_rx));
+        let r2_rel_rx = Arc::new(Mutex::new(r2_rel_rx));
+        let run_counter = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&run_counter);
+
+        let engine3 = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(TestBackend {
+                clock: Arc::new(MockClock::new()),
+                frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                input: Arc::new(MockInputController::new()),
+                residual_releases: Arc::new(AtomicUsize::new(0)),
+                guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, _ctx, _models| {
+                let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = r1_entered_tx.send(());
+                    let _ = r1_rel_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+                    Ok(())
+                } else {
+                    let _ = r2_entered_tx.send(());
+                    let _ = r2_rel_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+                    panic!("run 2 isolated failure");
+                }
+            }),
+        ));
+
+        let id1 = engine3
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        assert_eq!(id1, 1);
+        recv_bounded(&r1_entered_rx, "run 1 entered");
+        let run1_waiter = engine3
+            .current_run_handle_waiter()
+            .expect("run 1 handle must exist");
+
+        r1_rel_guard.signal();
+        let wait_r2 = Instant::now();
+        let id2 = loop {
+            match engine3.start(TaskConfig::Cooking(CookingConfig::default())) {
+                Ok(id) => break id,
+                Err(EngineError::TaskAlreadyRunning) => {
+                    assert!(
+                        wait_r2.elapsed() < TEST_SYNC_TIMEOUT,
+                        "timed out waiting to start run 2"
+                    );
+                    thread::yield_now();
+                }
+                Err(other) => panic!("unexpected start error for run 2: {other}"),
+            }
+        };
+        assert_eq!(id2, 2);
+        recv_bounded(&r2_entered_rx, "run 2 entered");
+        r2_rel_guard.signal();
+        let st2 = engine3
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("run 2 should settle");
+        assert_eq!(
+            st2.phase,
+            EnginePhase::Stopped {
+                run_id: 2,
+                reason: StopReason::Panic("run 2 isolated failure".into()),
+            }
+        );
+
+        let st1_delayed = run1_waiter(Duration::from_secs(2))
+            .expect("run 1 waiter must return run 1's completion");
+        assert_eq!(
+            st1_delayed.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Completed,
+            }
+        );
+
+        // 4. Verify serde round-trip for preflight / platform EngineError variants.
+        for err in [
+            EngineError::PreflightFailed("UIPI mismatch".into()),
+            EngineError::HdrUnsupported { white_nits: 240.0 },
+            EngineError::InvalidAspectRatio {
+                width: 1920,
+                height: 1200,
+            },
+            EngineError::UnsupportedOs,
+            EngineError::TaskAlreadyRunning,
+        ] {
+            let s = serde_json::to_string(&err).unwrap();
+            let decoded: EngineError = serde_json::from_str(&s).unwrap();
+            assert_eq!(decoded, err);
+        }
+    }
+
+    #[test]
+    fn engine_self_stop_from_worker_runner_does_not_deadlock() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let engine_slot: Arc<Mutex<Option<std::sync::Weak<Engine>>>> = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&engine_slot);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let mut ready_guard = UnblockOnDrop::new(ready_tx);
+        let ready_rx = Arc::new(Mutex::new(ready_rx));
+
+        let engine = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(TestBackend {
+                clock: Arc::new(MockClock::new()),
+                frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                input: Arc::new(MockInputController::new()),
+                residual_releases: Arc::new(AtomicUsize::new(0)),
+                guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, ctx, _models| {
+                let _ = ready_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+                let eng = slot_cb
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .expect("engine alive");
+                // Calling `engine.stop()` from inside the worker thread MUST NOT deadlock.
+                eng.stop();
+                assert!(ctx.is_stopped());
+                Ok(())
+            }),
+        ));
+        *engine_slot.lock().unwrap() = Some(Arc::downgrade(&engine));
+
+        let run_id = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        assert_eq!(run_id, 1);
+        ready_guard.signal();
+
+        let status = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("worker self-stop must complete cleanly without deadlocking");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::UserRequested,
+            }
+        );
+    }
+
+    #[test]
+    fn blocked_capture_thread_still_triggers_frozen_and_engine_stop_returns_bounded() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
+
+        struct BlockedCaptureGuard {
+            watchdog: FreezeWatchdog,
+            slot: Arc<FrameSlot>,
+            blocked_thread: BoundedThreadHandle,
+            _hold_tx: UnblockOnDrop,
+        }
+        impl ActiveSessionGuards for BlockedCaptureGuard {
+            fn shutdown(self: Box<Self>) {
+                self.watchdog.shutdown();
+                self.slot.close();
+                let exited = self
+                    .blocked_thread
+                    .join_bounded(Duration::from_millis(80));
+                assert!(
+                    !exited,
+                    "simulated blocked capture thread should be detached after bounded timeout"
+                );
+            }
+        }
+
+        struct BlockedCaptureBackend {
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for BlockedCaptureBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(SystemClock)
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                let slot = Arc::new(FrameSlot::new());
+                let input_dyn: Arc<dyn InputController> =
+                    Arc::clone(&self.input) as Arc<dyn InputController>;
+                let watchdog = FreezeWatchdog::start(
+                    Duration::from_millis(40),
+                    Arc::clone(&slot),
+                    Arc::downgrade(&input_dyn),
+                    stop,
+                );
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let blocked_thread = BoundedThreadHandle::spawn("sim-blocked-wgc", move || {
+                    let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
+                })
+                .unwrap();
+                Ok(PreparedRun {
+                    frames: Arc::clone(&slot) as Arc<dyn FrameSource>,
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: Some(Box::new(BlockedCaptureGuard {
+                        watchdog,
+                        slot,
+                        blocked_thread,
+                        _hold_tx: UnblockOnDrop::new(tx),
+                    })),
+                })
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(BlockedCaptureBackend {
+                input: Arc::clone(&input),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_task, ctx, _models| {
+                let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(5));
+                Ok(())
+            }),
+        );
+
+        let t0 = Instant::now();
+        engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        let status = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("engine must stop within bounded time even with blocked capture thread");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Frozen,
+            }
+        );
+        assert!(!input.is_armed());
+        engine.stop();
+        drop(engine);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop() and Drop must complete within bounded time, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn user_stop_wakes_blocked_frame_waiter_promptly_and_preserves_user_requested() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
+
+        struct LongBlockedGuard {
+            shutdown: Arc<AtomicBool>,
+            watchdog: FreezeWatchdog,
+            slot: Arc<FrameSlot>,
+            blocked_thread: BoundedThreadHandle,
+            _hold_tx: UnblockOnDrop,
+        }
+        impl ActiveSessionGuards for LongBlockedGuard {
+            fn shutdown(self: Box<Self>) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                self.watchdog.shutdown();
+                self.slot.close();
+                let _ = self.blocked_thread.join_bounded(Duration::from_millis(60));
+            }
+        }
+
+        struct LongBlockedBackend {
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for LongBlockedBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(SystemClock)
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                let slot = Arc::new(FrameSlot::new());
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let input_dyn: Arc<dyn InputController> =
+                    Arc::clone(&self.input) as Arc<dyn InputController>;
+                // Freeze threshold 5s >> expected user stop latency (<500ms).
+                let watchdog = FreezeWatchdog::start(
+                    Duration::from_secs(5),
+                    Arc::clone(&slot),
+                    Arc::downgrade(&input_dyn),
+                    stop,
+                );
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let blocked_thread = BoundedThreadHandle::spawn("sim-long-blocked-wgc", move || {
+                    let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
+                })
+                .unwrap();
+                Ok(PreparedRun {
+                    frames: Arc::clone(&slot) as Arc<dyn FrameSource>,
+                    input: input_dyn,
+                    guards: Some(Box::new(LongBlockedGuard {
+                        shutdown,
+                        watchdog,
+                        slot,
+                        blocked_thread,
+                        _hold_tx: UnblockOnDrop::new(tx),
+                    })),
+                })
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(LongBlockedBackend {
+                input: Arc::clone(&input),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, ctx, _models| {
+                let _ = entered_tx.send(());
+                // 10s frame wait: user `engine.stop()` MUST wake this immediately!
+                let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(10))?;
+                Ok(())
+            }),
+        );
+
+        engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        recv_bounded(&entered_rx, "worker entering 10s wait");
+
+        let t_stop = Instant::now();
+        engine.stop();
+        let stop_elapsed = t_stop.elapsed();
+
+        assert!(
+            stop_elapsed < Duration::from_millis(500),
+            "Engine::stop() must wake blocked FrameSlot consumer promptly (<500ms), took {stop_elapsed:?}"
+        );
+        assert_eq!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::UserRequested,
+            }
+        );
+        assert!(!input.is_armed());
+    }
+
+    #[test]
+    fn detached_old_capture_thread_unblocking_during_next_run_never_releases_new_run_inputs() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog, InputOwnership};
+        use std::sync::Weak;
+
+        let shared_ownership = Arc::new(InputOwnership::new());
+        let shared_os_releases = Arc::new(AtomicU64::new(0));
+        let (unblock_old_tx, unblock_old_rx) = std::sync::mpsc::channel::<()>();
+        let mut unblock_old_guard = UnblockOnDrop::new(unblock_old_tx);
+        let (old_exited_tx, old_exited_rx) = std::sync::mpsc::channel::<()>();
+
+        struct Run1Guard {
+            shutdown: Arc<AtomicBool>,
+            watchdog: FreezeWatchdog,
+            slot: Arc<FrameSlot>,
+            capture_thread: BoundedThreadHandle,
+        }
+        impl ActiveSessionGuards for Run1Guard {
+            fn shutdown(self: Box<Self>) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                self.watchdog.shutdown();
+                self.slot.close();
+                let exited = self.capture_thread.join_bounded(Duration::from_millis(60));
+                assert!(!exited, "run 1 capture thread must be detached while blocked");
+            }
+        }
+
+        struct TwoGenBackend {
+            gen_counter: AtomicUsize,
+            shared_ownership: Arc<InputOwnership>,
+            shared_os_releases: Arc<AtomicU64>,
+            unblock_old_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            old_exited_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            run1_input_weak: Mutex<Option<Weak<dyn InputController>>>,
+            run2_input: Mutex<Option<Arc<MockInputController>>>,
+        }
+
+        impl EngineBackend for TwoGenBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(SystemClock)
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                let generation = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let mock = Arc::new(
+                    MockInputController::new()
+                        .with_ownership(Arc::clone(&self.shared_ownership))
+                        .with_shared_release_counter(Arc::clone(&self.shared_os_releases)),
+                );
+                mock.arm(run_id).map_err(RuntimeError::Platform)?;
+                let input_dyn: Arc<dyn InputController> =
+                    Arc::clone(&mock) as Arc<dyn InputController>;
+
+                if generation == 1 {
+                    *self.run1_input_weak.lock().unwrap() = Some(Arc::downgrade(&input_dyn));
+                    let slot = Arc::new(FrameSlot::new());
+                    let shutdown = Arc::new(AtomicBool::new(false));
+                    let watchdog = FreezeWatchdog::start(
+                        Duration::from_secs(5),
+                        Arc::clone(&slot),
+                        Arc::downgrade(&input_dyn),
+                        Arc::clone(&stop),
+                    );
+                    let rx = self.unblock_old_rx.lock().unwrap().take().unwrap();
+                    let exited_tx = self.old_exited_tx.lock().unwrap().take().unwrap();
+                    let t_shutdown = Arc::clone(&shutdown);
+                    let t_input = Arc::downgrade(&input_dyn);
+                    let t_slot = Arc::clone(&slot);
+                    let capture_thread =
+                        BoundedThreadHandle::spawn("sim-detached-wgc-gen1", move || {
+                            // Mirrors WgcFrameSource capture loop: unblock later, check shutdown FIRST.
+                            let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
+                            if !t_shutdown.load(Ordering::Acquire) {
+                                if let Some(inp) = t_input.upgrade() {
+                                    inp.emergency_release_all();
+                                }
+                                t_slot.publish(make_frame(99, Instant::now(), 4, 4, 9));
+                            }
+                            let _ = exited_tx.send(());
+                        })
+                        .unwrap();
+
+                    Ok(PreparedRun {
+                        frames: Arc::clone(&slot) as Arc<dyn FrameSource>,
+                        input: input_dyn,
+                        guards: Some(Box::new(Run1Guard {
+                            shutdown,
+                            watchdog,
+                            slot,
+                            capture_thread,
+                        })),
+                    })
+                } else {
+                    *self.run2_input.lock().unwrap() = Some(Arc::clone(&mock));
+                    let frame = make_frame(1, Instant::now(), 1280, 720, 7);
+                    Ok(PreparedRun {
+                        frames: Arc::new(ReplayFrameSource::from_frames(vec![frame])),
+                        input: input_dyn,
+                        guards: None,
+                    })
+                }
+            }
+        }
+
+        let backend = Arc::new(TwoGenBackend {
+            gen_counter: AtomicUsize::new(0),
+            shared_ownership: Arc::clone(&shared_ownership),
+            shared_os_releases: Arc::clone(&shared_os_releases),
+            unblock_old_rx: Mutex::new(Some(unblock_old_rx)),
+            old_exited_tx: Mutex::new(Some(old_exited_tx)),
+            run1_input_weak: Mutex::new(None),
+            run2_input: Mutex::new(None),
+        });
+
+        let (r1_entered_tx, r1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_holding_tx, r2_holding_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_finish_tx, r2_finish_rx) = std::sync::mpsc::channel::<()>();
+        let mut r2_finish_guard = UnblockOnDrop::new(r2_finish_tx);
+        let r2_finish_rx = Arc::new(Mutex::new(r2_finish_rx));
+
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&backend) as Arc<dyn EngineBackend>,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, ctx, _models| {
+                if ctx.run_id() == 1 {
+                    let _ = r1_entered_tx.send(());
+                    let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(10))?;
+                } else {
+                    let f = ctx.latest_frame().expect("run 2 frame");
+                    ctx.emit(
+                        InputAction::KeyDown(LogicalKey::MoveForward),
+                        &f,
+                        DEFAULT_INTENT_TTL,
+                    )?;
+                    let _ = r2_holding_tx.send(());
+                    let _ = r2_finish_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+                }
+                Ok(())
+            }),
+        );
+
+        // Start Run 1, stop it promptly, detaching its blocked capture thread.
+        assert_eq!(
+            engine
+                .start(TaskConfig::Cooking(CookingConfig::default()))
+                .unwrap(),
+            1
+        );
+        recv_bounded(&r1_entered_rx, "run 1 entered");
+        engine.stop();
+
+        // Detached Run 1 capture thread must NOT keep Run 1's InputController alive.
+        let weak1 = backend.run1_input_weak.lock().unwrap().clone().unwrap();
+        assert!(
+            weak1.upgrade().is_none(),
+            "old InputController must be dropped once Run 1 stops (capture thread holds Weak only)"
+        );
+        let releases_before_run2 = shared_os_releases.load(Ordering::SeqCst);
+
+        // Start Run 2 and hold LogicalKey::MoveForward.
+        assert_eq!(
+            engine
+                .start(TaskConfig::Cooking(CookingConfig::default()))
+                .unwrap(),
+            2
+        );
+        recv_bounded(&r2_holding_rx, "run 2 holding MoveForward");
+        let run2_inp = backend.run2_input.lock().unwrap().clone().unwrap();
+        assert!(run2_inp.is_armed());
+        assert!(run2_inp.held_inputs().keys.contains(&LogicalKey::MoveForward));
+
+        // Now wake Run 1's detached capture thread and let it exit while Run 2 is actively holding W!
+        unblock_old_guard.signal();
+        recv_bounded(&old_exited_rx, "detached run 1 thread exited");
+
+        assert_eq!(
+            shared_os_releases.load(Ordering::SeqCst),
+            releases_before_run2,
+            "detached Run 1 capture thread waking/exiting must emit ZERO OS releases during Run 2"
+        );
+        assert!(
+            run2_inp.is_armed() && run2_inp.held_inputs().keys.contains(&LogicalKey::MoveForward),
+            "Run 2 armed state and held keys must remain completely undisturbed"
+        );
+
+        r2_finish_guard.signal();
+        let st2 = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("run 2 finishes cleanly");
+        assert_eq!(
+            st2.phase,
+            EnginePhase::Stopped {
+                run_id: 2,
+                reason: StopReason::Completed,
+            }
+        );
+    }
+
+    #[test]
+    fn engine_new_shares_process_run_lock_and_rejects_second_start_before_preflight() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        use crate::platform::InputOwnership;
+
+        // 1. Two production `Engine::new()` instances must share the exact same process-wide `RunLock`.
+        let prod_a = Engine::new(AppConfig::default(), AssetPaths::default());
+        let prod_b = Engine::new(AppConfig::default(), AssetPaths::default());
+        assert!(
+            Arc::ptr_eq(prod_a.run_lock_ref(), prod_b.run_lock_ref()),
+            "production Engine::new() instances must share one process-wide RunLock"
+        );
+
+        // 2. When two engines share a `RunLock`, a second `start()` is rejected with
+        //    `EngineError::TaskAlreadyRunning` BEFORE calling `release_residual_inputs`, `preflight`,
+        //    or touching `InputOwnership`.
+        let shared_run_lock = Arc::new(RunLock::new());
+        let shared_ownership = Arc::new(InputOwnership::new());
+        let clock = Arc::new(MockClock::new());
+        let frame = make_frame(1, clock.now(), 1280, 720, 1);
+
+        let inp1 = Arc::new(MockInputController::new().with_ownership(Arc::clone(&shared_ownership)));
+        let backend1 = Arc::new(TestBackend {
+            clock: Arc::clone(&clock),
+            frames: Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()])),
+            input: Arc::clone(&inp1),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut release_guard = UnblockOnDrop::new(release_tx);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rx_worker = Arc::clone(&release_rx);
+
+        let engine1 = Engine::with_backend_and_run_lock(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend1,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, _ctx, _models| {
+                let _ = started_tx.send(());
+                let _ = rx_worker.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+                Ok(())
+            }),
+            Arc::clone(&shared_run_lock),
+        );
+
+        struct SpyBackend {
+            residual_calls: Arc<AtomicUsize>,
+            preflight_calls: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for SpyBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(MockClock::new())
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                self.residual_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Err(RuntimeError::PreflightFailed("should not reach preflight".into()))
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                _run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                unreachable!("must reject before start_capture_and_safety")
+            }
+        }
+
+        let spy_residual = Arc::new(AtomicUsize::new(0));
+        let spy_preflight = Arc::new(AtomicUsize::new(0));
+        let engine2 = Engine::with_backend_and_run_lock(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(SpyBackend {
+                residual_calls: Arc::clone(&spy_residual),
+                preflight_calls: Arc::clone(&spy_preflight),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+            Arc::clone(&shared_run_lock),
+        );
+
+        engine1
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        recv_bounded(&started_rx, "engine1 worker started");
+        let gen_during_run1 = shared_ownership.current_gen();
+
+        let err2 = engine2
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert_eq!(err2, EngineError::TaskAlreadyRunning);
+        assert_eq!(
+            spy_residual.load(Ordering::SeqCst),
+            0,
+            "second engine must not run release_residual_inputs when process RunLock is held"
+        );
+        assert_eq!(
+            spy_preflight.load(Ordering::SeqCst),
+            0,
+            "second engine must not run preflight when process RunLock is held"
+        );
+        assert_eq!(
+            shared_ownership.current_gen(),
+            gen_during_run1,
+            "rejected second engine must not advance InputOwnership"
+        );
+        assert!(inp1.is_armed());
+
+        release_guard.signal();
+        let st = engine1
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("engine1 finishes cleanly");
+        assert_eq!(
+            st.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Completed,
+            }
+        );
+    }
+
+    #[test]
+    fn engine_start_aborts_without_arming_when_residual_release_fails() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+
+        struct FailingResidualBackend {
+            input: Arc<MockInputController>,
+            preflight_calls: Arc<AtomicUsize>,
+            capture_calls: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for FailingResidualBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(MockClock::new())
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Err(PlatformError::Input(
+                    "SendInput sent 0/12 events (UIPI mismatch)".into(),
+                ))
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.capture_calls.fetch_add(1, Ordering::SeqCst);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let capture_calls = Arc::new(AtomicUsize::new(0));
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(FailingResidualBackend {
+                input: Arc::clone(&input),
+                preflight_calls: Arc::clone(&preflight_calls),
+                capture_calls: Arc::clone(&capture_calls),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        let err = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Platform(ref m) if m.contains("UIPI mismatch")),
+            "failed residual release must surface as EngineError::Platform, got {err:?}"
+        );
+        assert_eq!(preflight_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !input.is_armed(),
+            "controller must never be armed when release_residual_inputs fails"
+        );
+        assert!(matches!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::TaskError(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn diagnostic_writer_masks_uid_after_overlay_drops_when_full_and_prunes_old_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "petit_kit_diag_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Place an unrelated user PNG in the same directory; pruning MUST never delete or count it.
+        let unrelated_png = tmp.join("user_keep_me.png");
+        fs::write(&unrelated_png, b"not-a-diag-file").unwrap();
+
+        let (w, h) = (1280u32, 720u32);
+        let frame = Arc::new(make_frame(1, Instant::now(), w, h, 200));
+
+        // 1. Verify traversal / absolute filenames are rejected, overlay over UID corner is
+        // unconditionally zeroed by final UID mask, and rolling retention keeps at most 3 owned files.
+        let writer = DiagnosticWriter::new(tmp.clone(), 8, 3);
+        assert!(
+            !writer.enqueue(DiagnosticRequest {
+                filename: "../escape.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+            }),
+            "parent-dir traversal filename must be rejected"
+        );
+        assert!(
+            !writer.enqueue(DiagnosticRequest {
+                filename: "/tmp/abs_escape.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+            }),
+            "absolute path filename must be rejected"
+        );
+        assert_eq!(writer.error_count(), 2);
+
+        for i in 1..=5 {
+            let queued = writer.enqueue(DiagnosticRequest {
+                filename: format!("diag_{i:02}.png"),
+                frame: Arc::clone(&frame),
+                boxes: vec![DiagBox::new(
+                    ClientRect {
+                        x: 1100,
+                        y: 680,
+                        w: 180,
+                        h: 40,
+                    },
+                    [0, 255, 0],
+                    4,
+                )],
+                draw: Some(Box::new(|buf, _w, _h| {
+                    // Attempt to paint bright white everywhere including the bottom-right UID area.
+                    buf.fill(255);
+                })),
+            });
+            assert!(queued);
+        }
+        writer.flush_and_shutdown();
+        assert_eq!(writer.written_count(), 5);
+        assert_eq!(writer.error_count(), 2);
+
+        assert!(
+            unrelated_png.is_file(),
+            "unrelated PNG in the same directory must never be deleted by rolling cleanup"
+        );
+
+        let mut remaining_owned: Vec<PathBuf> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with(DIAGNOSTIC_FILE_PREFIX) && n.ends_with(".png"))
+            })
+            .collect();
+        remaining_owned.sort();
+        assert_eq!(
+            remaining_owned.len(),
+            3,
+            "rolling retention must prune oldest owned petit_diag_*.png files to max_files=3"
+        );
+
+        // Decode one surviving PNG back to BGR24 and verify UID region is strictly all zeroes.
+        let (dw, dh, bgr) = decode_png_to_bgr24(&remaining_owned[0]).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        let (_, residual) = verify_uid_mask_zeroed(&bgr, dw, dh);
+        assert_eq!(
+            residual, 0,
+            "bottom-right UID mask must remain strictly zero even when overlays paint over it"
+        );
+        // Top-left pixel was painted 255 by draw callback -> proves draw ran BEFORE UID mask.
+        assert_eq!(&bgr[0..3], &[255, 255, 255]);
+
+        // 2. Verify bounded queue drops without blocking when full.
+        let small_writer = DiagnosticWriter::new(tmp.clone(), 1, 50);
+        let gate_started = Arc::new(Barrier::new(2));
+        let gate_release = Arc::new(Barrier::new(2));
+        let gs = Arc::clone(&gate_started);
+        let gr = Arc::clone(&gate_release);
+        assert!(small_writer.enqueue(DiagnosticRequest {
+            filename: "slow.png".into(),
+            frame: Arc::clone(&frame),
+            boxes: vec![],
+            draw: Some(Box::new(move |_buf, _w, _h| {
+                gs.wait();
+                gr.wait();
+            })),
+        }));
+        gate_started.wait();
+        // Queue capacity=1: 1 item fits in buffer, next must immediately return false (drop, never block).
+        let _ = small_writer.enqueue(DiagnosticRequest {
+            filename: "buf1.png".into(),
+            frame: Arc::clone(&frame),
+            boxes: vec![],
+            draw: None,
+        });
+        let dropped = !small_writer.enqueue(DiagnosticRequest {
+            filename: "buf2.png".into(),
+            frame: Arc::clone(&frame),
+            boxes: vec![],
+            draw: None,
+        });
+        assert!(dropped, "full diagnostic queue must drop without blocking");
+        assert!(small_writer.dropped_count() >= 1);
+        gate_release.wait();
+        small_writer.flush_and_shutdown();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_writer_refuses_to_follow_preexisting_symlink_outside_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_symlink_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let diag_dir = base.join("diags");
+        fs::create_dir_all(&diag_dir).unwrap();
+
+        let outside_victim = base.join("outside_secret.txt");
+        fs::write(&outside_victim, b"untouched-external-content").unwrap();
+
+        // Pre-plant a symlink matching the sanitized diagnostic filename inside `diag_dir`.
+        let planted_link = diag_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}clash.png"));
+        symlink(&outside_victim, &planted_link).unwrap();
+
+        let frame = Arc::new(make_frame(1, Instant::now(), 1280, 720, 128));
+        let writer = DiagnosticWriter::new(diag_dir.clone(), 4, 10);
+        assert!(writer.enqueue(DiagnosticRequest {
+            filename: "clash.png".into(),
+            frame,
+            boxes: vec![],
+            draw: None,
+        }));
+        writer.flush_and_shutdown();
+
+        assert_eq!(writer.written_count(), 0);
+        assert!(writer.error_count() >= 1);
+        assert_eq!(
+            fs::read(&outside_victim).unwrap(),
+            b"untouched-external-content",
+            "DiagnosticWriter must never follow or truncate symlink target outside diagnostics_dir"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_ring_layer_captures_tracing_events_bounded() {
+        let ring = LogRing::new(3);
+        let subscriber = tracing_subscriber::registry().with(LogRingLayer::new(Arc::clone(&ring)));
+        tracing::subscriber::with_default(subscriber, || {
+            for i in 1..=5 {
+                tracing::info!("event-{i}");
+            }
+        });
         let entries = ring.recent(10);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].message, "msg-3");
-        assert_eq!(entries[2].message, "msg-5");
+        assert_eq!(entries[0].level, "INFO");
+        assert_eq!(entries[0].message, "event-3");
+        assert_eq!(entries[2].message, "event-5");
+    }
+
+    #[test]
+    fn app_config_defaults_and_asset_paths_precedence_align() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.estop_vk, 0x79);
+        assert_eq!(cfg.freeze_threshold_ms, 1500);
+        assert_eq!(cfg.diagnostic_max_files, 50);
+        assert_eq!(cfg.pond.intra_threads, 4);
+        assert_eq!(cfg.pond.inter_threads, 1);
+        assert!(!cfg.pond.use_directml);
+
+        let pond = PondFishingConfig::default();
+        let ort = OrtPoolConfig::default();
+        assert_eq!(pond.intra_threads, 4);
+        assert_eq!(pond.inter_threads, 1);
+        assert!(!pond.use_directml);
+        assert_eq!(ort.intra_threads, 4);
+        assert_eq!(ort.inter_threads, 1);
+        assert!(!ort.use_directml);
+
+        // Config JSON round-trip.
+        let tmp = std::env::temp_dir().join(format!(
+            "petit_kit_cfg_test_{}.json",
+            std::process::id()
+        ));
+        cfg.save(&tmp).unwrap();
+        let loaded = AppConfig::load_or_default(&tmp).unwrap();
+        assert_eq!(loaded, cfg);
+        let _ = fs::remove_file(&tmp);
+
+        // AssetPaths precedence: CLI > env > default.
+        let resolved = AssetPaths::resolve_with_env(
+            &AssetPathOverrides {
+                templates_dir: Some(PathBuf::from("/cli/templates")),
+                models_dir: None,
+                ort_dylib: None,
+            },
+            Path::new("/base"),
+            |k| match k {
+                "PETIT_TEMPLATES_DIR" => Some("/env/templates".into()),
+                "PETIT_MODELS_DIR" => Some("/env/models".into()),
+                "ORT_DYLIB_PATH" => Some("/env/onnxruntime.dll".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(resolved.templates_dir, PathBuf::from("/cli/templates"));
+        assert_eq!(resolved.models_dir, PathBuf::from("/env/models"));
+        assert_eq!(resolved.ort_dylib, Some(PathBuf::from("/env/onnxruntime.dll")));
+
+        let defaults =
+            AssetPaths::resolve_with_env(&AssetPathOverrides::default(), Path::new("/base"), |_| {
+                None
+            });
+        assert_eq!(defaults.templates_dir, PathBuf::from("/base/assets/templates"));
+        assert_eq!(defaults.models_dir, PathBuf::from("/base/assets/models"));
+        assert_eq!(defaults.ort_dylib, None);
     }
 }
