@@ -786,8 +786,38 @@ mod tests {
         assert!(!input.is_armed());
     }
 
+    const TEST_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn recv_bounded<T>(rx: &std::sync::mpsc::Receiver<T>, label: &str) -> T {
+        rx.recv_timeout(TEST_SYNC_TIMEOUT).unwrap_or_else(|e| {
+            panic!("timed out waiting for '{label}' after {TEST_SYNC_TIMEOUT:?}: {e}")
+        })
+    }
+
+    /// Sends a wake-up token on Drop so a blocked helper thread never hangs even if a test fails.
+    struct UnblockOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+    impl UnblockOnDrop {
+        fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
+            Self(Some(tx))
+        }
+
+        fn signal(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for UnblockOnDrop {
+        fn drop(&mut self) {
+            self.signal();
+        }
+    }
+
     #[test]
     fn engine_lifecycle_enforces_mutex_and_catches_worker_panic_with_emergency_release() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
         let clock = Arc::new(MockClock::new());
         let base = clock.now();
         let frame = make_frame(1, base, 1280, 720, 10);
@@ -804,16 +834,21 @@ mod tests {
             guards_shutdown_count: Arc::clone(&guards_shutdown_count),
         });
 
-        let entered = Arc::new(Barrier::new(2));
-        let proceed = Arc::new(Barrier::new(2));
-        let b_entered = Arc::clone(&entered);
-        let b_proceed = Arc::clone(&proceed);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let mut proceed_guard = UnblockOnDrop::new(proceed_tx);
+        let proceed_rx = Arc::new(Mutex::new(proceed_rx));
+        let p_rx = Arc::clone(&proceed_rx);
 
         let runner: TaskRunnerFn = Arc::new(move |_task, ctx, _models| {
             let f = ctx.latest_frame().expect("replay frame available");
-            ctx.emit(InputAction::KeyDown(LogicalKey::MoveForward), &f, DEFAULT_INTENT_TTL)?;
-            b_entered.wait();
-            b_proceed.wait();
+            ctx.emit(
+                InputAction::KeyDown(LogicalKey::MoveForward),
+                &f,
+                DEFAULT_INTENT_TTL,
+            )?;
+            let _ = entered_tx.send(());
+            let _ = p_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
             panic!("simulated task panic");
         });
 
@@ -832,7 +867,7 @@ mod tests {
         assert_eq!(run_id, 1);
 
         // Wait until worker is running and holding MoveForward.
-        entered.wait();
+        recv_bounded(&entered_rx, "worker entered");
         assert!(matches!(
             engine.status_snapshot().phase,
             EnginePhase::Running { run_id: 1, .. }
@@ -847,7 +882,7 @@ mod tests {
         assert_eq!(err_rt, EngineError::TaskAlreadyRunning);
 
         // Let worker panic and verify catch_unwind + emergency_release_all + guard teardown.
-        proceed.wait();
+        proceed_guard.signal();
         let status = engine
             .wait_until_stopped(Duration::from_secs(2))
             .expect("engine must settle to Stopped after panic");
@@ -874,13 +909,14 @@ mod tests {
 
     #[test]
     fn engine_start_cancellation_and_serde_errors_are_preserved_without_rearming() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
         // 1. Deterministic synchronization right before `Preflight -> Running` transition:
         //    `stop()` triggers StopSignal inside the lifecycle lock before releasing it, so
         //    `start()` never publishes Running, cleans up guards, and preserves UserRequested.
         struct ModelLoadBarrierBackend {
             clock: Arc<MockClock>,
-            entered_before_running: Arc<Barrier>,
-            allow_finish: Arc<Barrier>,
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            allow_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             input: Arc<MockInputController>,
             guards_shutdown: Arc<AtomicUsize>,
         }
@@ -930,14 +966,19 @@ mod tests {
                 _task: &TaskConfig,
                 _asset_paths: &AssetPaths,
             ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
-                self.entered_before_running.wait();
-                self.allow_finish.wait();
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.allow_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
+                }
                 Ok(None)
             }
         }
 
-        let entered = Arc::new(Barrier::new(2));
-        let allow = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_tx, allow_rx) = std::sync::mpsc::channel::<()>();
+        let mut allow_guard = UnblockOnDrop::new(allow_tx);
         let input = Arc::new(MockInputController::new());
         let guards_shutdown_1 = Arc::new(AtomicUsize::new(0));
         let runner_invoked = Arc::new(AtomicUsize::new(0));
@@ -947,8 +988,8 @@ mod tests {
             AssetPaths::default(),
             Arc::new(ModelLoadBarrierBackend {
                 clock: Arc::new(MockClock::new()),
-                entered_before_running: Arc::clone(&entered),
-                allow_finish: Arc::clone(&allow),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                allow_rx: Mutex::new(Some(allow_rx)),
                 input: Arc::clone(&input),
                 guards_shutdown: Arc::clone(&guards_shutdown_1),
             }),
@@ -963,16 +1004,18 @@ mod tests {
         let starter =
             thread::spawn(move || eng_start.start(TaskConfig::Cooking(CookingConfig::default())));
 
-        // Deterministically wait until `start()` has armed input and sits right before
-        // `Preflight -> Running` lock acquisition.
-        entered.wait();
+        recv_bounded(&entered_rx, "load_models_for_task entered");
         let eng_stop = Arc::clone(&engine);
         let stopper = thread::spawn(move || eng_stop.stop());
-        // Deterministically wait until `stop()` transitions phase to `Stopping` inside lifecycle lock.
+        let wait_stopping = Instant::now();
         while engine.status_snapshot().phase != EnginePhase::Stopping {
+            assert!(
+                wait_stopping.elapsed() < TEST_SYNC_TIMEOUT,
+                "timed out waiting for EnginePhase::Stopping"
+            );
             thread::yield_now();
         }
-        allow.wait();
+        allow_guard.signal();
 
         let start_err = starter.join().unwrap().unwrap_err();
         stopper.join().unwrap();
@@ -1033,7 +1076,6 @@ mod tests {
                 stop: Arc<StopSignal>,
             ) -> Result<PreparedRun, RuntimeError> {
                 self.input.arm(run_id);
-                // Simulate SafetyGuard immediately firing FocusLost right after start.
                 self.input.emergency_release_all();
                 stop.trigger(StopReason::FocusLost);
                 Ok(PreparedRun {
@@ -1084,14 +1126,14 @@ mod tests {
         // 3. Cross-generation isolation: Run 1 waiter suspended while Run 1 finishes and Run 2
         //    starts & panics STILL returns Run 1's own Stopped { run_id: 1, reason: Completed }
         //    and never touches Run 2.
-        let run1_entered = Arc::new(Barrier::new(2));
-        let run1_release = Arc::new(Barrier::new(2));
-        let run2_entered = Arc::new(Barrier::new(2));
-        let run2_release = Arc::new(Barrier::new(2));
-        let r1_e = Arc::clone(&run1_entered);
-        let r1_r = Arc::clone(&run1_release);
-        let r2_e = Arc::clone(&run2_entered);
-        let r2_r = Arc::clone(&run2_release);
+        let (r1_entered_tx, r1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (r1_rel_tx, r1_rel_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_entered_tx, r2_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_rel_tx, r2_rel_rx) = std::sync::mpsc::channel::<()>();
+        let mut r1_rel_guard = UnblockOnDrop::new(r1_rel_tx);
+        let mut r2_rel_guard = UnblockOnDrop::new(r2_rel_tx);
+        let r1_rel_rx = Arc::new(Mutex::new(r1_rel_rx));
+        let r2_rel_rx = Arc::new(Mutex::new(r2_rel_rx));
         let run_counter = Arc::new(AtomicUsize::new(0));
         let rc = Arc::clone(&run_counter);
 
@@ -1109,12 +1151,12 @@ mod tests {
             Arc::new(move |_task, _ctx, _models| {
                 let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
-                    r1_e.wait();
-                    r1_r.wait();
+                    let _ = r1_entered_tx.send(());
+                    let _ = r1_rel_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
                     Ok(())
                 } else {
-                    r2_e.wait();
-                    r2_r.wait();
+                    let _ = r2_entered_tx.send(());
+                    let _ = r2_rel_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
                     panic!("run 2 isolated failure");
                 }
             }),
@@ -1124,24 +1166,29 @@ mod tests {
             .start(TaskConfig::Cooking(CookingConfig::default()))
             .unwrap();
         assert_eq!(id1, 1);
-        run1_entered.wait();
-        // Capture Run 1's waiter handle BEFORE Run 1 finishes (simulating a waiter preempted before done_cv).
+        recv_bounded(&r1_entered_rx, "run 1 entered");
         let run1_waiter = engine3
             .current_run_handle_waiter()
             .expect("run 1 handle must exist");
 
-        // Let Run 1 complete, then immediately start Run 2 and let Run 2 panic!
-        run1_release.wait();
+        r1_rel_guard.signal();
+        let wait_r2 = Instant::now();
         let id2 = loop {
             match engine3.start(TaskConfig::Cooking(CookingConfig::default())) {
                 Ok(id) => break id,
-                Err(EngineError::TaskAlreadyRunning) => thread::yield_now(),
+                Err(EngineError::TaskAlreadyRunning) => {
+                    assert!(
+                        wait_r2.elapsed() < TEST_SYNC_TIMEOUT,
+                        "timed out waiting to start run 2"
+                    );
+                    thread::yield_now();
+                }
                 Err(other) => panic!("unexpected start error for run 2: {other}"),
             }
         };
         assert_eq!(id2, 2);
-        run2_entered.wait();
-        run2_release.wait();
+        recv_bounded(&r2_entered_rx, "run 2 entered");
+        r2_rel_guard.signal();
         let st2 = engine3
             .wait_until_stopped(Duration::from_secs(2))
             .expect("run 2 should settle");
@@ -1153,8 +1200,6 @@ mod tests {
             }
         );
 
-        // Now Run 1's delayed waiter runs AFTER Run 2 already started & panicked:
-        // it MUST still return Run 1's own Completed status!
         let st1_delayed = run1_waiter(Duration::from_secs(2))
             .expect("run 1 waiter must return run 1's completion");
         assert_eq!(
@@ -1184,10 +1229,12 @@ mod tests {
 
     #[test]
     fn engine_self_stop_from_worker_runner_does_not_deadlock() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
         let engine_slot: Arc<Mutex<Option<std::sync::Weak<Engine>>>> = Arc::new(Mutex::new(None));
         let slot_cb = Arc::clone(&engine_slot);
-        let ready = Arc::new(Barrier::new(2));
-        let ready_cb = Arc::clone(&ready);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let mut ready_guard = UnblockOnDrop::new(ready_tx);
+        let ready_rx = Arc::new(Mutex::new(ready_rx));
 
         let engine = Arc::new(Engine::with_backend(
             AppConfig::default(),
@@ -1201,7 +1248,7 @@ mod tests {
             }),
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
             Arc::new(move |_task, ctx, _models| {
-                ready_cb.wait();
+                let _ = ready_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
                 let eng = slot_cb
                     .lock()
                     .unwrap()
@@ -1220,7 +1267,7 @@ mod tests {
             .start(TaskConfig::Cooking(CookingConfig::default()))
             .unwrap();
         assert_eq!(run_id, 1);
-        ready.wait();
+        ready_guard.signal();
 
         let status = engine
             .wait_until_stopped(Duration::from_secs(2))
@@ -1236,14 +1283,14 @@ mod tests {
 
     #[test]
     fn blocked_capture_thread_still_triggers_frozen_and_engine_stop_returns_bounded() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
         use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
 
         struct BlockedCaptureGuard {
             watchdog: FreezeWatchdog,
             slot: Arc<FrameSlot>,
             blocked_thread: BoundedThreadHandle,
-            // Kept alive until test ends so the simulated D3D11/WGC thread remains blocked during stop()/Drop.
-            _hold_tx: std::sync::mpsc::Sender<()>,
+            _hold_tx: UnblockOnDrop,
         }
         impl ActiveSessionGuards for BlockedCaptureGuard {
             fn shutdown(self: Box<Self>) {
@@ -1305,7 +1352,7 @@ mod tests {
                 );
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 let blocked_thread = BoundedThreadHandle::spawn("sim-blocked-wgc", move || {
-                    let _ = rx.recv();
+                    let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
                 })
                 .unwrap();
                 Ok(PreparedRun {
@@ -1315,7 +1362,7 @@ mod tests {
                         watchdog,
                         slot,
                         blocked_thread,
-                        _hold_tx: tx,
+                        _hold_tx: UnblockOnDrop::new(tx),
                     })),
                 })
             }
@@ -1330,7 +1377,6 @@ mod tests {
             }),
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
             Arc::new(|_task, ctx, _models| {
-                // Block waiting for a frame; FreezeWatchdog will close FrameSlot and stop the run.
                 let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(5));
                 Ok(())
             }),
@@ -1362,6 +1408,7 @@ mod tests {
 
     #[test]
     fn user_stop_wakes_blocked_frame_waiter_promptly_and_preserves_user_requested() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
         use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
 
         struct LongBlockedGuard {
@@ -1369,7 +1416,7 @@ mod tests {
             watchdog: FreezeWatchdog,
             slot: Arc<FrameSlot>,
             blocked_thread: BoundedThreadHandle,
-            _hold_tx: std::sync::mpsc::Sender<()>,
+            _hold_tx: UnblockOnDrop,
         }
         impl ActiveSessionGuards for LongBlockedGuard {
             fn shutdown(self: Box<Self>) {
@@ -1428,7 +1475,7 @@ mod tests {
                 );
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 let blocked_thread = BoundedThreadHandle::spawn("sim-long-blocked-wgc", move || {
-                    let _ = rx.recv();
+                    let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
                 })
                 .unwrap();
                 Ok(PreparedRun {
@@ -1439,15 +1486,14 @@ mod tests {
                         watchdog,
                         slot,
                         blocked_thread,
-                        _hold_tx: tx,
+                        _hold_tx: UnblockOnDrop::new(tx),
                     })),
                 })
             }
         }
 
         let input = Arc::new(MockInputController::new());
-        let entered_wait = Arc::new(Barrier::new(2));
-        let entered_cb = Arc::clone(&entered_wait);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let engine = Engine::with_backend(
             AppConfig::default(),
             AssetPaths::default(),
@@ -1456,7 +1502,7 @@ mod tests {
             }),
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
             Arc::new(move |_task, ctx, _models| {
-                entered_cb.wait();
+                let _ = entered_tx.send(());
                 // 10s frame wait: user `engine.stop()` MUST wake this immediately!
                 let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(10))?;
                 Ok(())
@@ -1466,7 +1512,7 @@ mod tests {
         engine
             .start(TaskConfig::Cooking(CookingConfig::default()))
             .unwrap();
-        entered_wait.wait();
+        recv_bounded(&entered_rx, "worker entering 10s wait");
 
         let t_stop = Instant::now();
         engine.stop();
@@ -1488,12 +1534,15 @@ mod tests {
 
     #[test]
     fn detached_old_capture_thread_unblocking_during_next_run_never_releases_new_run_inputs() {
-        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog, InputOwnership};
         use std::sync::Weak;
 
+        let shared_ownership = Arc::new(InputOwnership::new());
         let shared_os_releases = Arc::new(AtomicU64::new(0));
         let (unblock_old_tx, unblock_old_rx) = std::sync::mpsc::channel::<()>();
-        let old_thread_exited = Arc::new(Barrier::new(2));
+        let mut unblock_old_guard = UnblockOnDrop::new(unblock_old_tx);
+        let (old_exited_tx, old_exited_rx) = std::sync::mpsc::channel::<()>();
 
         struct Run1Guard {
             shutdown: Arc<AtomicBool>,
@@ -1513,9 +1562,10 @@ mod tests {
 
         struct TwoGenBackend {
             gen_counter: AtomicUsize,
+            shared_ownership: Arc<InputOwnership>,
             shared_os_releases: Arc<AtomicU64>,
             unblock_old_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            old_thread_exited: Arc<Barrier>,
+            old_exited_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
             run1_input_weak: Mutex<Option<Weak<dyn InputController>>>,
             run2_input: Mutex<Option<Arc<MockInputController>>>,
         }
@@ -1554,6 +1604,7 @@ mod tests {
                 let generation = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let mock = Arc::new(
                     MockInputController::new()
+                        .with_ownership(Arc::clone(&self.shared_ownership))
                         .with_shared_release_counter(Arc::clone(&self.shared_os_releases)),
                 );
                 mock.arm(run_id);
@@ -1571,21 +1622,21 @@ mod tests {
                         Arc::clone(&stop),
                     );
                     let rx = self.unblock_old_rx.lock().unwrap().take().unwrap();
+                    let exited_tx = self.old_exited_tx.lock().unwrap().take().unwrap();
                     let t_shutdown = Arc::clone(&shutdown);
                     let t_input = Arc::downgrade(&input_dyn);
                     let t_slot = Arc::clone(&slot);
-                    let t_exited = Arc::clone(&self.old_thread_exited);
                     let capture_thread =
                         BoundedThreadHandle::spawn("sim-detached-wgc-gen1", move || {
                             // Mirrors WgcFrameSource capture loop: unblock later, check shutdown FIRST.
-                            let _ = rx.recv();
+                            let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
                             if !t_shutdown.load(Ordering::Acquire) {
                                 if let Some(inp) = t_input.upgrade() {
                                     inp.emergency_release_all();
                                 }
                                 t_slot.publish(make_frame(99, Instant::now(), 4, 4, 9));
                             }
-                            t_exited.wait();
+                            let _ = exited_tx.send(());
                         })
                         .unwrap();
 
@@ -1613,19 +1664,19 @@ mod tests {
 
         let backend = Arc::new(TwoGenBackend {
             gen_counter: AtomicUsize::new(0),
+            shared_ownership: Arc::clone(&shared_ownership),
             shared_os_releases: Arc::clone(&shared_os_releases),
             unblock_old_rx: Mutex::new(Some(unblock_old_rx)),
-            old_thread_exited: Arc::clone(&old_thread_exited),
+            old_exited_tx: Mutex::new(Some(old_exited_tx)),
             run1_input_weak: Mutex::new(None),
             run2_input: Mutex::new(None),
         });
 
-        let run1_entered = Arc::new(Barrier::new(2));
-        let run2_holding = Arc::new(Barrier::new(2));
-        let run2_finish = Arc::new(Barrier::new(2));
-        let r1_e = Arc::clone(&run1_entered);
-        let r2_h = Arc::clone(&run2_holding);
-        let r2_f = Arc::clone(&run2_finish);
+        let (r1_entered_tx, r1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_holding_tx, r2_holding_rx) = std::sync::mpsc::channel::<()>();
+        let (r2_finish_tx, r2_finish_rx) = std::sync::mpsc::channel::<()>();
+        let mut r2_finish_guard = UnblockOnDrop::new(r2_finish_tx);
+        let r2_finish_rx = Arc::new(Mutex::new(r2_finish_rx));
 
         let engine = Engine::with_backend(
             AppConfig::default(),
@@ -1634,7 +1685,7 @@ mod tests {
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
             Arc::new(move |_task, ctx, _models| {
                 if ctx.run_id() == 1 {
-                    r1_e.wait();
+                    let _ = r1_entered_tx.send(());
                     let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(10))?;
                 } else {
                     let f = ctx.latest_frame().expect("run 2 frame");
@@ -1643,8 +1694,8 @@ mod tests {
                         &f,
                         DEFAULT_INTENT_TTL,
                     )?;
-                    r2_h.wait();
-                    r2_f.wait();
+                    let _ = r2_holding_tx.send(());
+                    let _ = r2_finish_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
                 }
                 Ok(())
             }),
@@ -1657,7 +1708,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        run1_entered.wait();
+        recv_bounded(&r1_entered_rx, "run 1 entered");
         engine.stop();
 
         // Detached Run 1 capture thread must NOT keep Run 1's InputController alive.
@@ -1675,14 +1726,14 @@ mod tests {
                 .unwrap(),
             2
         );
-        run2_holding.wait();
+        recv_bounded(&r2_holding_rx, "run 2 holding MoveForward");
         let run2_inp = backend.run2_input.lock().unwrap().clone().unwrap();
         assert!(run2_inp.is_armed());
         assert!(run2_inp.held_inputs().keys.contains(&LogicalKey::MoveForward));
 
         // Now wake Run 1's detached capture thread and let it exit while Run 2 is actively holding W!
-        unblock_old_tx.send(()).unwrap();
-        old_thread_exited.wait();
+        unblock_old_guard.signal();
+        recv_bounded(&old_exited_rx, "detached run 1 thread exited");
 
         assert_eq!(
             shared_os_releases.load(Ordering::SeqCst),
@@ -1694,7 +1745,7 @@ mod tests {
             "Run 2 armed state and held keys must remain completely undisturbed"
         );
 
-        run2_finish.wait();
+        r2_finish_guard.signal();
         let st2 = engine
             .wait_until_stopped(Duration::from_secs(2))
             .expect("run 2 finishes cleanly");

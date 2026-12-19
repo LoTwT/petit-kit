@@ -19,9 +19,11 @@ use crate::platform::win_display::{
 };
 use crate::platform::{
     normalize_virtual_screen_coord, GeometryKey, HeldInputs, InputAction, InputController,
-    InputIntent, LinearizedGate, PlatformError, SharedGeometryState, WindowState,
+    InputIntent, InputOwnership, LinearizedGate, PlatformError, ReleaseAttempt,
+    SharedGeometryState, WindowState,
 };
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -47,6 +49,8 @@ pub struct WinInputController {
     hwnd_raw: isize,
     enforce_16_9: bool,
     geometry_state: Arc<SharedGeometryState>,
+    ownership: Arc<InputOwnership>,
+    owner_gen: AtomicU64,
     gate: LinearizedGate,
     io_lock: Mutex<WinIoState>,
 }
@@ -65,6 +69,8 @@ impl WinInputController {
             hwnd_raw,
             enforce_16_9,
             geometry_state,
+            ownership: Arc::clone(InputOwnership::global()),
+            owner_gen: AtomicU64::new(0),
             gate: LinearizedGate::new(),
             io_lock: Mutex::new(WinIoState {
                 held: HeldInputs::empty(),
@@ -118,19 +124,38 @@ impl WinInputController {
         ))
     }
 
+    fn emit_whitelist_release_if_owner(&self) -> ReleaseAttempt {
+        let gen_token = self.owner_gen.load(Ordering::SeqCst);
+        self.ownership
+            .emit_release_if_owner(gen_token, send_raw_whitelist_release)
+    }
+
     fn apply_pending_cleanup(&self, guard: &mut WinIoState) {
         if self.gate.take_needs_cleanup() {
-            guard.held.clear();
-            send_raw_whitelist_release();
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
         }
     }
 
     fn recover_from_send_failure(&self, guard: &mut WinIoState) {
         self.gate.disarm();
-        self.gate.clear_needs_cleanup();
-        guard.held.clear();
-        send_raw_whitelist_release();
-        self.gate.mark_released_cleanly();
+        match self.emit_whitelist_release_if_owner() {
+            ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                self.gate.clear_needs_cleanup();
+                guard.held.clear();
+                self.gate.mark_released_cleanly();
+            }
+            ReleaseAttempt::Failed => {
+                self.gate.mark_needs_cleanup();
+            }
+        }
     }
 
     fn verify_live_gate_and_window(
@@ -179,15 +204,20 @@ impl WinInputController {
 }
 
 /// Lock-free raw OS release of every whitelisted logical key + left/right mouse buttons.
+/// Returns `Err` and logs via `tracing::error!` if `SendInput` fails or sends fewer than all events.
 /// Safe to invoke from panic hooks, `SetConsoleCtrlHandler`, or `emergency_release_all()`.
-pub fn send_raw_whitelist_release() {
+pub fn send_raw_whitelist_release() -> Result<(), PlatformError> {
     let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
     for key in LogicalKey::ALL {
         batch.push(key_input(key.default_vk(), true));
     }
     batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
     batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
-    let _ = send_inputs(&batch);
+    if let Err(err) = send_inputs(&batch) {
+        tracing::error!("emergency whitelist SendInput release failed: {err}");
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl InputController for WinInputController {
@@ -197,6 +227,8 @@ impl InputController for WinInputController {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.apply_pending_cleanup(&mut guard);
+        let new_gen = self.ownership.claim();
+        self.owner_gen.store(new_gen, Ordering::SeqCst);
         self.gate.arm(run_id);
     }
 
@@ -325,9 +357,16 @@ impl InputController for WinInputController {
         }
 
         if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
-            self.gate.clear_needs_cleanup();
-            guard.held.clear();
-            send_raw_whitelist_release();
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
             return Err(PlatformError::InputDisarmed);
         }
 
@@ -392,9 +431,16 @@ impl InputController for WinInputController {
         guard.held = desired.clone();
 
         if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
-            self.gate.clear_needs_cleanup();
-            guard.held.clear();
-            send_raw_whitelist_release();
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
             return Err(PlatformError::InputDisarmed);
         }
 
@@ -415,34 +461,49 @@ impl InputController for WinInputController {
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
 
-        // Step 2: Lock-free unconditional full whitelist release (immediate physical key-up).
-        send_raw_whitelist_release();
-
-        // Drain any other thread already inside the short `SendInput` syscall via Condvar
-        // (zero timeout truncation), then UNCONDITIONALLY emit a trailing full whitelist release
-        // so even a press that finished between Step 2's initial release and the drain check is
-        // strictly followed by a release before `emergency_release_all()` returns.
-        if self.gate.drain_in_flight_other_thread() {
-            send_raw_whitelist_release();
-            self.gate.mark_released_cleanly();
+        // Step 2: Ownership-checked immediate full whitelist release (immediate physical key-up).
+        // If ownership has already moved to a newer run generation, NEVER emit global key-ups.
+        let first = self.emit_whitelist_release_if_owner();
+        if matches!(first, ReleaseAttempt::StaleOwner) {
+            if let Ok(mut guard) = self.io_lock.try_lock() {
+                self.gate.clear_needs_cleanup();
+                guard.held.clear();
+                self.gate.mark_released_cleanly();
+            }
+            return;
         }
 
-        // Step 3: Non-blocking `try_lock` on `io_lock`; if acquired, clear authoritative held set.
-        match self.io_lock.try_lock() {
-            Ok(mut guard) => {
-                self.gate.clear_needs_cleanup();
-                guard.held.clear();
-                self.gate.mark_released_cleanly();
+        // Drain any other thread already inside the short `SendInput` syscall via Condvar
+        // (zero timeout truncation), then UNCONDITIONALLY emit an ownership-checked trailing
+        // whitelist release. Only mark cleanly released if full release succeeded (or ownership moved).
+        let release_confirmed = if self.gate.drain_in_flight_other_thread() {
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.mark_released_cleanly();
+                    true
+                }
+                ReleaseAttempt::Failed => false,
             }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                let mut guard = poisoned.into_inner();
-                self.gate.clear_needs_cleanup();
-                guard.held.clear();
-                self.gate.mark_released_cleanly();
-            }
-            Err(TryLockError::WouldBlock) => {
-                // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
-                // the current `io_lock` holder or next acquirer clears authoritative state.
+        } else {
+            false
+        };
+
+        // Step 3: Non-blocking `try_lock` on `io_lock`; clear authoritative held state ONLY when
+        // full whitelist release was confirmed (preserving held state for retry/Drop on failure).
+        if release_confirmed {
+            match self.io_lock.try_lock() {
+                Ok(mut guard) => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    let mut guard = poisoned.into_inner();
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                Err(TryLockError::WouldBlock) => {}
             }
         }
     }

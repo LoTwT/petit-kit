@@ -29,7 +29,7 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -87,6 +87,123 @@ thread_local! {
     /// Depth of active OS syscall windows on the current thread.
     /// Prevents a same-thread panic hook from waiting on itself during emergency release.
     static IN_SYSCALL_THIS_THREAD: Cell<usize> = const { Cell::new(0) };
+    /// True while the current thread holds an `InputOwnership` write lock (claiming a new generation).
+    /// Guards against theoretical same-thread panic recursion inside `claim()`.
+    static IN_OWNERSHIP_WRITE_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Outcome of an ownership-checked global whitelist release attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseAttempt {
+    /// Active owner confirmed and full OS whitelist release succeeded.
+    Released,
+    /// Active owner confirmed, but OS whitelist release failed (caller must NOT mark clean).
+    Failed,
+    /// Ownership has already moved to a newer generation; no OS release was emitted.
+    StaleOwner,
+}
+
+/// Process-wide (or test-shared) input-queue ownership arbiter preventing stale controllers
+/// or delayed `stop()` / detached capture threads from emitting global key-up events after
+/// a newer run generation has claimed ownership.
+///
+/// Protocol:
+/// - `claim()` acquires the write lock (waiting for any in-flight prior release to complete its
+///   OS `SendInput` call), increments the monotonic generation counter, and returns the new token.
+/// - `emit_release_if_owner(owner_gen, f)` acquires the read lock, verifies `*active == owner_gen`,
+///   and executes `f()` under the read lock so no new generation can `claim()` and start pressing
+///   keys until `f()` finishes. If `owner_gen` is stale (`0` or `!= *active`), `f()` is skipped.
+pub struct InputOwnership {
+    active_gen: RwLock<u64>,
+    active_gen_atomic: AtomicU64,
+}
+
+impl Default for InputOwnership {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputOwnership {
+    pub fn new() -> Self {
+        Self {
+            active_gen: RwLock::new(0),
+            active_gen_atomic: AtomicU64::new(0),
+        }
+    }
+
+    /// Process-global ownership arbiter used by `WinInputController` and `WinEngineBackend`.
+    pub fn global() -> &'static Arc<Self> {
+        static GLOBAL: OnceLock<Arc<InputOwnership>> = OnceLock::new();
+        GLOBAL.get_or_init(|| Arc::new(InputOwnership::new()))
+    }
+
+    /// Claim exclusive ownership for a new run generation, strictly after any in-flight release
+    /// from a previous generation finishes.
+    pub fn claim(&self) -> u64 {
+        let mut guard = self
+            .active_gen
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(true));
+        *guard = guard.saturating_add(1);
+        let next = *guard;
+        self.active_gen_atomic.store(next, Ordering::SeqCst);
+        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(false));
+        next
+    }
+
+    /// Atomically claim a fresh generation and execute a preflight residual-key release under
+    /// exclusive ownership (invalidating any orphaned controllers from earlier runs first).
+    pub fn claim_and_release<E>(&self, release_fn: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let mut guard = self
+            .active_gen
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(true));
+        *guard = guard.saturating_add(1);
+        let next = *guard;
+        self.active_gen_atomic.store(next, Ordering::SeqCst);
+        let res = release_fn();
+        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(false));
+        res
+    }
+
+    pub fn current_gen(&self) -> u64 {
+        self.active_gen_atomic.load(Ordering::SeqCst)
+    }
+
+    /// Execute `release_fn` ONLY if `owner_gen` matches the current active generation, holding the
+    /// read lock across `release_fn` so a newer `claim()` cannot interleave presses before it exits.
+    pub(crate) fn emit_release_if_owner<E>(
+        &self,
+        owner_gen: u64,
+        release_fn: impl FnOnce() -> Result<(), E>,
+    ) -> ReleaseAttempt {
+        if owner_gen == 0 {
+            return ReleaseAttempt::StaleOwner;
+        }
+        if IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.get()) {
+            if self.active_gen_atomic.load(Ordering::SeqCst) != owner_gen {
+                return ReleaseAttempt::StaleOwner;
+            }
+            return match release_fn() {
+                Ok(()) => ReleaseAttempt::Released,
+                Err(_) => ReleaseAttempt::Failed,
+            };
+        }
+        let guard = self
+            .active_gen
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard != owner_gen {
+            return ReleaseAttempt::StaleOwner;
+        }
+        match release_fn() {
+            Ok(()) => ReleaseAttempt::Released,
+            Err(_) => ReleaseAttempt::Failed,
+        }
+    }
 }
 
 /// Lock-free linearization gate shared by `WinInputController` and `MockInputController`.
@@ -1170,6 +1287,8 @@ type MockFailPredicate = Arc<dyn Fn(&InputAction) -> bool + Send + Sync>;
 /// failure-safe state commits, and 3-step lock-free emergency release protocol as `WinInputController`.
 pub struct MockInputController {
     gate: LinearizedGate,
+    ownership: Arc<InputOwnership>,
+    owner_gen: AtomicU64,
     io_lock: Mutex<MockIoState>,
     window: Mutex<WindowState>,
     log: Mutex<Vec<RecordedInput>>,
@@ -1180,6 +1299,7 @@ pub struct MockInputController {
     before_drain_hook: Mutex<Option<MockSendHook>>,
     fail_action_predicate: Mutex<Option<MockFailPredicate>>,
     fail_set_held: AtomicBool,
+    fail_emergency_release: AtomicBool,
     shared_release_counter: Option<Arc<AtomicU64>>,
 }
 
@@ -1204,6 +1324,8 @@ impl MockInputController {
     pub fn with_window(window: WindowState) -> Self {
         Self {
             gate: LinearizedGate::new(),
+            ownership: Arc::new(InputOwnership::new()),
+            owner_gen: AtomicU64::new(0),
             io_lock: Mutex::new(MockIoState {
                 held: HeldInputs::empty(),
             }),
@@ -1216,14 +1338,32 @@ impl MockInputController {
             before_drain_hook: Mutex::new(None),
             fail_action_predicate: Mutex::new(None),
             fail_set_held: AtomicBool::new(false),
+            fail_emergency_release: AtomicBool::new(false),
             shared_release_counter: None,
         }
+    }
+
+    /// Share an `InputOwnership` arbiter across multiple `MockInputController` generations
+    /// (matching `WinInputController`'s process-global `InputOwnership::global()` semantics).
+    pub fn with_ownership(mut self, ownership: Arc<InputOwnership>) -> Self {
+        self.ownership = ownership;
+        self
     }
 
     /// Attach a shared OS-level release counter (simulating the shared Windows input queue across generations).
     pub fn with_shared_release_counter(mut self, counter: Arc<AtomicU64>) -> Self {
         self.shared_release_counter = Some(counter);
         self
+    }
+
+    /// Test helper: inject failure on emergency whitelist release calls.
+    pub fn set_fail_emergency_release(&self, fail: bool) {
+        self.fail_emergency_release.store(fail, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if this controller has completed a clean release (or was never armed).
+    pub fn is_released_cleanly(&self) -> bool {
+        !self.gate.needs_release_on_drop()
     }
 
     pub fn set_window_state(&self, window: WindowState) {
@@ -1306,24 +1446,41 @@ impl MockInputController {
         f()
     }
 
-    fn emit_whitelist_release_unlocked(&self) {
-        self.emergency_release_count.fetch_add(1, Ordering::SeqCst);
-        if let Some(ref shared) = self.shared_release_counter {
-            shared.fetch_add(1, Ordering::SeqCst);
-        }
-        if let Ok(mut log) = self.log.try_lock() {
-            log.push(RecordedInput::EmergencyWhitelistRelease {
-                keys: LogicalKey::ALL.to_vec(),
-                left_up: true,
-                right_up: true,
-            });
-        }
+    fn emit_whitelist_release_if_owner(&self) -> ReleaseAttempt {
+        let gen_token = self.owner_gen.load(Ordering::SeqCst);
+        self.ownership.emit_release_if_owner(gen_token, || {
+            if self.fail_emergency_release.load(Ordering::SeqCst) {
+                tracing::error!("simulated MockInputController emergency whitelist release failure");
+                return Err(PlatformError::Input(
+                    "simulated emergency whitelist release failure".into(),
+                ));
+            }
+            self.emergency_release_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref shared) = self.shared_release_counter {
+                shared.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Ok(mut log) = self.log.try_lock() {
+                log.push(RecordedInput::EmergencyWhitelistRelease {
+                    keys: LogicalKey::ALL.to_vec(),
+                    left_up: true,
+                    right_up: true,
+                });
+            }
+            Ok(())
+        })
     }
 
     fn apply_pending_cleanup(&self, guard: &mut MockIoState) {
         if self.gate.take_needs_cleanup() {
-            guard.held.clear();
-            self.emit_whitelist_release_unlocked();
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
         }
     }
 
@@ -1359,10 +1516,16 @@ impl MockInputController {
 
     fn recover_from_send_failure(&self, guard: &mut MockIoState) {
         self.gate.disarm();
-        self.gate.clear_needs_cleanup();
-        guard.held.clear();
-        self.emit_whitelist_release_unlocked();
-        self.gate.mark_released_cleanly();
+        match self.emit_whitelist_release_if_owner() {
+            ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                self.gate.clear_needs_cleanup();
+                guard.held.clear();
+                self.gate.mark_released_cleanly();
+            }
+            ReleaseAttempt::Failed => {
+                self.gate.mark_needs_cleanup();
+            }
+        }
     }
 }
 
@@ -1373,6 +1536,8 @@ impl InputController for MockInputController {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.apply_pending_cleanup(&mut guard);
+        let new_gen = self.ownership.claim();
+        self.owner_gen.store(new_gen, Ordering::SeqCst);
         self.gate.arm(run_id);
     }
 
@@ -1491,9 +1656,16 @@ impl InputController for MockInputController {
         }
 
         if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
-            self.gate.clear_needs_cleanup();
-            guard.held.clear();
-            self.emit_whitelist_release_unlocked();
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
             return Err(PlatformError::InputDisarmed);
         }
         Ok(())
@@ -1585,9 +1757,16 @@ impl InputController for MockInputController {
         guard.held = desired.clone();
 
         if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
-            self.gate.clear_needs_cleanup();
-            guard.held.clear();
-            self.emit_whitelist_release_unlocked();
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
             return Err(PlatformError::InputDisarmed);
         }
         Ok(())
@@ -1607,8 +1786,17 @@ impl InputController for MockInputController {
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
 
-        // Step 2: Lock-free unconditional full whitelist release (immediate physical key-up).
-        self.emit_whitelist_release_unlocked();
+        // Step 2: Ownership-checked immediate full whitelist release.
+        // If ownership has already moved to a newer run generation, NEVER emit global key-ups.
+        let first = self.emit_whitelist_release_if_owner();
+        if matches!(first, ReleaseAttempt::StaleOwner) {
+            if let Ok(mut guard) = self.io_lock.try_lock() {
+                self.gate.clear_needs_cleanup();
+                guard.held.clear();
+                self.gate.mark_released_cleanly();
+            }
+            return;
+        }
 
         if let Ok(hook_guard) = self.before_drain_hook.try_lock() {
             if let Some(h) = hook_guard.clone() {
@@ -1618,30 +1806,36 @@ impl InputController for MockInputController {
         }
 
         // Wait on Condvar (zero timeout truncation) for any other thread already inside the OS
-        // syscall window before Step 1, then UNCONDITIONALLY emit a trailing full whitelist
-        // release so even a press that finished between Step 2's initial release and the drain
-        // check is strictly followed by a release before `emergency_release_all()` returns.
-        if self.gate.drain_in_flight_other_thread() {
-            self.emit_whitelist_release_unlocked();
-            self.gate.mark_released_cleanly();
-        }
+        // syscall window before Step 1, then UNCONDITIONALLY emit an ownership-checked trailing
+        // whitelist release. Only mark cleanly released if confirmed succeeded (or ownership moved).
+        let release_confirmed = if self.gate.drain_in_flight_other_thread() {
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.mark_released_cleanly();
+                    true
+                }
+                ReleaseAttempt::Failed => false,
+            }
+        } else {
+            false
+        };
 
-        // Step 3: Non-blocking `try_lock` on `io_lock` to clear authoritative held state.
-        match self.io_lock.try_lock() {
-            Ok(mut guard) => {
-                self.gate.clear_needs_cleanup();
-                guard.held.clear();
-                self.gate.mark_released_cleanly();
-            }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                let mut guard = poisoned.into_inner();
-                self.gate.clear_needs_cleanup();
-                guard.held.clear();
-                self.gate.mark_released_cleanly();
-            }
-            Err(TryLockError::WouldBlock) => {
-                // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
-                // the holder or next `io_lock` acquirer clears authoritative held state.
+        // Step 3: Non-blocking `try_lock` on `io_lock`; clear authoritative held state ONLY when
+        // full whitelist release was confirmed (preserving held state for retry/Drop on failure).
+        if release_confirmed {
+            match self.io_lock.try_lock() {
+                Ok(mut guard) => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    let mut guard = poisoned.into_inner();
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                Err(TryLockError::WouldBlock) => {}
             }
         }
     }
@@ -2123,6 +2317,167 @@ mod tests {
                 "dropping an armed/unreleased controller must still emit safety release"
             );
         }
+    }
+
+    #[test]
+    fn stale_upgraded_controller_and_delayed_stop_never_release_next_generation() {
+        let ownership = Arc::new(InputOwnership::new());
+        let shared_os = Arc::new(AtomicU64::new(0));
+
+        // Run 1 controller claims ownership generation 1 and holds MoveForward.
+        let run1_inp = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        run1_inp.arm(1);
+        run1_inp
+            .execute_intent(&InputIntent {
+                run_id: 1,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            })
+            .unwrap();
+
+        // Simulate an old capture thread that ALREADY succeeded `Weak::upgrade()` into a strong
+        // `Arc<dyn InputController>` BEFORE Run 1 shut down, and was preempted on a channel.
+        let run1_dyn: Arc<dyn InputController> = Arc::clone(&run1_inp) as Arc<dyn InputController>;
+        let run1_weak = Arc::downgrade(&run1_dyn);
+        let (upgraded_tx, upgraded_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let old_thread = thread::spawn(move || {
+            let strong = run1_weak.upgrade().expect("upgrade succeeds while Run 1 alive");
+            let _ = upgraded_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            // Resumes AFTER Run 2 has claimed ownership and pressed W!
+            strong.emergency_release_all();
+            drop(strong);
+        });
+        upgraded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old thread upgraded strong ref");
+
+        // Also hold a clone simulating a delayed `Engine::stop()` that copied `input1` before lock exit.
+        let delayed_stop_ref = Arc::clone(&run1_dyn);
+
+        // Run 1 finishes cleanly; Run 2 starts, claims ownership generation 2, and presses W.
+        run1_inp.emergency_release_all();
+        drop(run1_inp);
+        drop(run1_dyn);
+
+        let run2_inp = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        run2_inp.arm(2);
+        run2_inp
+            .execute_intent(&InputIntent {
+                run_id: 2,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            })
+            .unwrap();
+        let os_releases_before_old_resumes = shared_os.load(Ordering::SeqCst);
+
+        // Resume both the stale upgraded thread AND the delayed stop handle during Run 2!
+        let _ = resume_tx.send(());
+        old_thread.join().unwrap();
+        delayed_stop_ref.emergency_release_all();
+        drop(delayed_stop_ref);
+
+        assert_eq!(
+            shared_os.load(Ordering::SeqCst),
+            os_releases_before_old_resumes,
+            "stale generation controller & delayed stop must emit ZERO global OS releases during Run 2"
+        );
+        assert!(
+            run2_inp.is_armed()
+                && run2_inp.held_inputs().keys.contains(&LogicalKey::MoveForward),
+            "Run 2 must remain armed and still hold MoveForward"
+        );
+        run2_inp.emergency_release_all();
+    }
+
+    #[test]
+    fn emergency_release_failure_keeps_dirty_flag_for_drop_unless_superseded() {
+        // Case A: Release fails while still active owner -> not marked clean, held state kept,
+        // and Drop retries the safety release once OS SendInput recovers.
+        let ownership_a = Arc::new(InputOwnership::new());
+        let shared_os_a = Arc::new(AtomicU64::new(0));
+        {
+            let inp = MockInputController::new()
+                .with_ownership(Arc::clone(&ownership_a))
+                .with_shared_release_counter(Arc::clone(&shared_os_a));
+            inp.arm(10);
+            inp.execute_intent(&InputIntent {
+                run_id: 10,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            })
+            .unwrap();
+
+            inp.set_fail_emergency_release(true);
+            inp.emergency_release_all();
+            assert!(!inp.is_armed());
+            assert!(
+                !inp.is_released_cleanly(),
+                "failed emergency release must NOT mark controller cleanly released"
+            );
+            assert!(
+                inp.held_inputs().keys.contains(&LogicalKey::MoveForward),
+                "held inputs must not be discarded when emergency release failed"
+            );
+            assert_eq!(shared_os_a.load(Ordering::SeqCst), 0);
+
+            // Allow OS send to succeed on Drop fallback while still active owner.
+            inp.set_fail_emergency_release(false);
+        }
+        assert!(
+            shared_os_a.load(Ordering::SeqCst) >= 1,
+            "Drop must retry safety release when earlier emergency release failed and owner is still active"
+        );
+
+        // Case B: Release fails on Run 1, then Run 2 claims ownership -> Run 1's Drop MUST skip OS release.
+        let ownership_b = Arc::new(InputOwnership::new());
+        let shared_os_b = Arc::new(AtomicU64::new(0));
+        let inp1 = MockInputController::new()
+            .with_ownership(Arc::clone(&ownership_b))
+            .with_shared_release_counter(Arc::clone(&shared_os_b));
+        inp1.arm(20);
+        inp1.set_fail_emergency_release(true);
+        inp1.emergency_release_all();
+        assert!(!inp1.is_released_cleanly());
+
+        let inp2 = MockInputController::new()
+            .with_ownership(Arc::clone(&ownership_b))
+            .with_shared_release_counter(Arc::clone(&shared_os_b));
+        inp2.arm(21);
+        inp2.execute_intent(&InputIntent {
+            run_id: 21,
+            source_frame: 1,
+            geometry_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action: InputAction::KeyDown(LogicalKey::Interact),
+        })
+        .unwrap();
+        let before_stale_drop = shared_os_b.load(Ordering::SeqCst);
+
+        inp1.set_fail_emergency_release(false);
+        drop(inp1);
+        assert_eq!(
+            shared_os_b.load(Ordering::SeqCst),
+            before_stale_drop,
+            "dropping a dirty stale-generation controller must NEVER emit global release during Run 2"
+        );
+        assert!(inp2.is_armed() && inp2.held_inputs().keys.contains(&LogicalKey::Interact));
+        inp2.emergency_release_all();
     }
 
     #[test]

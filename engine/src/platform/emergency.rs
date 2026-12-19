@@ -7,6 +7,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
+/// Process-wide test serialization lock for unit tests that install/trigger global panic hooks
+/// or interact with the process-wide emergency release registry.
+#[cfg(test)]
+pub(crate) static GLOBAL_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_global_hook_tests() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub type EmergencyCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
 struct Registry {
@@ -66,7 +78,7 @@ fn unregister_emergency_release(id: u64) {
 pub fn trigger_process_emergency_release() {
     #[cfg(windows)]
     {
-        crate::platform::win_input::send_raw_whitelist_release();
+        let _ = crate::platform::win_input::send_raw_whitelist_release();
     }
 
     let reg = registry();

@@ -971,7 +971,8 @@ impl EngineBackend for WinEngineBackend {
     }
 
     fn release_residual_inputs(&self) {
-        crate::platform::win_input::send_raw_whitelist_release();
+        let _ = crate::platform::InputOwnership::global()
+            .claim_and_release(crate::platform::win_input::send_raw_whitelist_release);
     }
 
     fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
