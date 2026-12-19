@@ -19,9 +19,10 @@ use petit_engine::platform::{
 };
 use petit_engine::runtime::config::DEFAULT_CONFIG_FILENAME;
 use petit_engine::runtime::{
-    save_uid_masked_png, AppConfig, AssetPathOverrides, AssetPaths, Engine, EngineBackend,
-    EngineError, EnginePhase, EngineStatus, LogEntry, LogRing, LogRingLayer, PreflightResult,
-    PreparedRun, RuntimeError, StopReason, StopSignal, TaskRunnerFn, DEFAULT_LOG_RING_CAPACITY,
+    save_uid_masked_png_exclusive, AppConfig, AssetPathOverrides, AssetPaths, Engine,
+    EngineBackend, EngineError, EnginePhase, EngineStatus, LogEntry, LogRing, LogRingLayer,
+    PreflightResult, PreparedRun, RuntimeError, StopReason, StopSignal, TaskRunnerFn,
+    DEFAULT_LOG_RING_CAPACITY,
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
@@ -41,6 +42,29 @@ static CTRL_C_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn is_ctrl_c_requested() -> bool {
     CTRL_C_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Shareable cancellation flag backed either by the process-wide `CTRL_C_REQUESTED` static
+/// (in production CLI subcommands) or an isolated `Arc<AtomicBool>` (in unit tests).
+#[derive(Clone)]
+enum CancelFlag {
+    Static(&'static AtomicBool),
+    #[cfg(test)]
+    Owned(Arc<AtomicBool>),
+}
+
+impl CancelFlag {
+    fn as_atomic(&self) -> &AtomicBool {
+        match self {
+            Self::Static(flag) => flag,
+            #[cfg(test)]
+            Self::Owned(flag) => flag.as_ref(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.as_atomic().load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(windows)]
@@ -360,24 +384,42 @@ fn record_exit_code(outcome: &RecordStopOutcome, recorded_count: usize) -> ExitC
     }
 }
 
+/// Lock file placed atomically via `create_new(true)` inside an active recording directory
+/// so two concurrent `petit-cli record` processes targeting the same empty directory cannot race.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RECORD_LOCK_FILENAME: &str = ".petit_record.lock";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct RecordDirLock {
+    path: PathBuf,
+}
+
+impl Drop for RecordDirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Cross-platform writer for `ReplayFrameSource::from_dir()`-compatible replay directories.
 ///
-/// Refuses non-empty target directories, refuses overwriting existing frame PNGs, uses atomic
-/// `create_new(true)` when writing `manifest.json`, and mandatorily masks & zero-verifies UID on
-/// every frame via `save_uid_masked_png`.
+/// Atomically locks the target directory via `create_new(true)` (`.petit_record.lock`, removed on
+/// `Drop`/`finish`), rejects non-empty directories, writes every frame via atomic exclusive
+/// `save_uid_masked_png_exclusive`, and writes `manifest.json` via `create_new(true)`.
 #[cfg_attr(not(windows), allow(dead_code))]
 struct ReplayRecorder {
     out_dir: PathBuf,
     entries: Vec<ReplayFrameEntry>,
+    _lock: RecordDirLock,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl ReplayRecorder {
     fn new(out_dir: PathBuf) -> Result<Self, String> {
-        ensure_empty_fresh_dir(&out_dir)?;
+        let lock = acquire_exclusive_empty_dir(&out_dir)?;
         Ok(Self {
             out_dir,
             entries: Vec::new(),
+            _lock: lock,
         })
     }
 
@@ -393,19 +435,7 @@ impl ReplayRecorder {
         let idx = self.entries.len() + 1;
         let file = format!("frame_{idx:06}.png");
         let path = self.out_dir.join(&file);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Ok(_) => {
-                return Err(format!(
-                    "refusing to overwrite existing frame file {}",
-                    path.display()
-                ));
-            }
-            Err(e) => {
-                return Err(format!("inspect frame target {}: {e}", path.display()));
-            }
-        }
-        save_uid_masked_png(&path, frame)
+        save_uid_masked_png_exclusive(&path, frame)
             .map_err(|e| format!("save UID-masked frame {}: {e}", path.display()))?;
         self.entries.push(ReplayFrameEntry {
             file,
@@ -440,12 +470,13 @@ impl ReplayRecorder {
             .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
         file.flush()
             .map_err(|e| format!("flush {}: {e}", manifest_path.display()))?;
+        drop(self._lock);
         Ok((manifest_path, count))
     }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn ensure_empty_fresh_dir(out_dir: &Path) -> Result<(), String> {
+fn acquire_exclusive_empty_dir(out_dir: &Path) -> Result<RecordDirLock, String> {
     if out_dir.as_os_str().is_empty() {
         return Err("output directory path must not be empty".to_string());
     }
@@ -465,7 +496,6 @@ fn ensure_empty_fresh_dir(out_dir: &Path) -> Result<(), String> {
                     out_dir.display()
                 ));
             }
-            Ok(())
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if let Some(parent) = out_dir.parent() {
@@ -476,29 +506,67 @@ fn ensure_empty_fresh_dir(out_dir: &Path) -> Result<(), String> {
                 }
             }
             match fs::create_dir(out_dir) {
-                Ok(()) => Ok(()),
+                Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let mut entries = fs::read_dir(out_dir)
-                        .map_err(|re| format!("read output directory {}: {re}", out_dir.display()))?;
-                    if entries.next().is_some() {
+                    let meta = fs::symlink_metadata(out_dir).map_err(|me| {
+                        format!("inspect output directory {}: {me}", out_dir.display())
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                         return Err(format!(
-                            "output directory {} already exists and is not empty; refusing to overwrite existing replay data",
+                            "output path {} already exists and is not a directory",
                             out_dir.display()
                         ));
                     }
-                    Ok(())
                 }
-                Err(e) => Err(format!(
-                    "create output directory {}: {e}",
-                    out_dir.display()
-                )),
+                Err(e) => {
+                    return Err(format!(
+                        "create output directory {}: {e}",
+                        out_dir.display()
+                    ));
+                }
             }
         }
-        Err(err) => Err(format!(
-            "inspect output directory {}: {err}",
-            out_dir.display()
-        )),
+        Err(err) => {
+            return Err(format!(
+                "inspect output directory {}: {err}",
+                out_dir.display()
+            ));
+        }
     }
+
+    // Atomically claim exclusive ownership of `out_dir` via O_CREAT | O_EXCL lock file.
+    let lock_path = out_dir.join(RECORD_LOCK_FILENAME);
+    let mut lock_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            if e.kind() == ErrorKind::AlreadyExists {
+                format!(
+                    "output directory {} is locked by another active recording or not empty",
+                    out_dir.display()
+                )
+            } else {
+                format!("acquire recording lock {}: {e}", lock_path.display())
+            }
+        })?;
+    let _ = writeln!(lock_file, "pid={}", std::process::id());
+    let lock = RecordDirLock { path: lock_path };
+
+    // Re-verify under the lock that no other files slipped into `out_dir` concurrently.
+    let entries = fs::read_dir(out_dir)
+        .map_err(|e| format!("verify output directory {}: {e}", out_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read dir entry {}: {e}", out_dir.display()))?;
+        if entry.file_name() != RECORD_LOCK_FILENAME {
+            return Err(format!(
+                "output directory {} already exists and is not empty; refusing to overwrite existing replay data",
+                out_dir.display()
+            ));
+        }
+    }
+
+    Ok(lock)
 }
 
 /// Validate `dir/manifest.json` before launching replay:
@@ -891,10 +959,10 @@ fn run_replay_with_cancel(
     task: CliTask,
     config: AppConfig,
     asset_paths: AssetPaths,
-    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>), String> {
-    if is_cancelled() {
+    if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
     }
 
@@ -902,8 +970,12 @@ fn run_replay_with_cancel(
 
     let clock = Arc::new(MockClock::new());
     let frames = Arc::new(
-        ReplayFrameSource::from_dir_with_base(dir, clock.now())
-            .map_err(|e| format!("load replay directory {}: {e}", dir.display()))?,
+        ReplayFrameSource::from_dir_with_cancel(dir, clock.now(), cancel.as_atomic()).map_err(
+            |e| match e {
+                PlatformError::ReplayCancelled => "replay cancelled during preload".to_string(),
+                other => format!("load replay directory {}: {other}", dir.display()),
+            },
+        )?,
     );
     if frames.len() != expected_frames {
         return Err(format!(
@@ -929,6 +1001,11 @@ fn run_replay_with_cancel(
 
     let log_ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
     init_tracing(Arc::clone(&log_ring));
+
+    let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let flag = cancel.clone();
+        Arc::new(move || flag.is_cancelled())
+    };
 
     let replayed_count = Arc::new(AtomicU64::new(0));
     let runner_count = Arc::clone(&replayed_count);
@@ -1049,8 +1126,14 @@ fn run_replay_with_cancel(
 }
 
 fn cmd_replay(dir: PathBuf, task: CliTask, config: AppConfig, asset_paths: AssetPaths) -> ExitCode {
-    let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(is_ctrl_c_requested);
-    match run_replay_with_cancel(&dir, task, config, asset_paths, is_cancelled, None) {
+    match run_replay_with_cancel(
+        &dir,
+        task,
+        config,
+        asset_paths,
+        CancelFlag::Static(&CTRL_C_REQUESTED),
+        None,
+    ) {
         Ok((count, status, logs)) => {
             println!("replayed_frames: {count}");
             match serde_json::to_string(&status) {
@@ -1435,7 +1518,7 @@ mod tests {
             CliTask::Cooking,
             AppConfig::default(),
             AssetPaths::default(),
-            Arc::new(move || cancelled.load(Ordering::SeqCst)),
+            CancelFlag::Owned(Arc::clone(&cancelled)),
             Some(Arc::new(move |processed| {
                 if processed == 2 {
                     hook_cancel.store(true, Ordering::SeqCst);
@@ -1456,5 +1539,87 @@ mod tests {
             "expected Stopped(UserRequested), got {:?}",
             status.phase
         );
+    }
+
+    #[test]
+    fn concurrent_dual_recorders_on_same_empty_dir_reject_second_and_keep_first_intact() {
+        let tmp = make_temp_dir("concurrent_recorders");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let dir_a = tmp.0.clone();
+        let dir_b = tmp.0.clone();
+        let b_a = Arc::clone(&barrier);
+        let b_b = Arc::clone(&barrier);
+
+        let handle_a = std::thread::spawn(move || {
+            b_a.wait();
+            let mut rec = ReplayRecorder::new(dir_a)?;
+            // Hold the directory lock briefly so the sibling thread definitely collides.
+            std::thread::sleep(Duration::from_millis(30));
+            let f1 = make_synthetic_frame(1, 320, 180, [10, 20, 30], Some(100));
+            let f2 = make_synthetic_frame(2, 320, 180, [40, 50, 60], Some(200));
+            rec.record_frame(&f1, 0)?;
+            rec.record_frame(&f2, 100)?;
+            rec.finish()
+        });
+        let handle_b = std::thread::spawn(move || {
+            b_b.wait();
+            let mut rec = ReplayRecorder::new(dir_b)?;
+            std::thread::sleep(Duration::from_millis(30));
+            let f1 = make_synthetic_frame(1, 320, 180, [99, 88, 77], Some(100));
+            rec.record_frame(&f1, 0)?;
+            rec.finish()
+        });
+
+        let res_a = handle_a.join().unwrap();
+        let res_b = handle_b.join().unwrap();
+
+        // Exactly one recorder wins exclusive ownership; the other fails immediately.
+        assert_ne!(
+            res_a.is_ok(),
+            res_b.is_ok(),
+            "expected exactly one winner (res_a={res_a:?}, res_b={res_b:?})"
+        );
+        // Lock file must be cleaned up on Drop/finish.
+        assert!(
+            !tmp.0.join(RECORD_LOCK_FILENAME).exists(),
+            "lock file must be removed after recording finishes"
+        );
+
+        let src = ReplayFrameSource::from_dir(&tmp.0).expect("winner replay directory must load cleanly");
+        if res_a.is_ok() {
+            assert_eq!(src.len(), 2);
+            assert_eq!(&src.latest_frame().unwrap().bgr[0..3], &[10, 20, 30]);
+        } else {
+            assert_eq!(src.len(), 1);
+            assert_eq!(&src.latest_frame().unwrap().bgr[0..3], &[99, 88, 77]);
+        }
+
+        // Also verify save_uid_masked_png_exclusive never truncates an existing file.
+        let existing_path = tmp.0.join("frame_000001.png");
+        let before = fs::read(&existing_path).unwrap();
+        let f_overwrite = make_synthetic_frame(99, 320, 180, [255, 0, 255], None);
+        assert!(save_uid_masked_png_exclusive(&existing_path, &f_overwrite).is_err());
+        assert_eq!(fs::read(&existing_path).unwrap(), before);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_replay_before_preload_decodes_frames() {
+        let tmp = make_temp_dir("replay_preload_cancel");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        let f = make_synthetic_frame(1, 320, 180, [10, 20, 30], None);
+        recorder.record_frame(&f, 0).unwrap();
+        recorder.finish().unwrap();
+
+        let pre_cancelled = Arc::new(AtomicBool::new(true));
+        let err = run_replay_with_cancel(
+            &tmp.0,
+            CliTask::Cooking,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(pre_cancelled),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
     }
 }

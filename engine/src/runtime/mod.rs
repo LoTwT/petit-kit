@@ -18,7 +18,7 @@ use crate::platform::{Frame, InputIntent, PlatformError, WindowState};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::BufWriter;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -409,6 +409,24 @@ pub fn save_uid_masked_png(
     path: &Path,
     frame: &Frame,
 ) -> Result<crate::game::ClientRect, RuntimeError> {
+    save_uid_masked_png_with_mode(path, frame, false)
+}
+
+/// Atomically create and persist a UID-masked RGB PNG using `OpenOptions::create_new(true)`
+/// (`O_CREAT | O_EXCL`), refusing to follow pre-existing symlinks or truncate existing files.
+/// Returns the masked rectangle and verifies zero non-zero bytes remain inside the UID region.
+pub fn save_uid_masked_png_exclusive(
+    path: &Path,
+    frame: &Frame,
+) -> Result<crate::game::ClientRect, RuntimeError> {
+    save_uid_masked_png_with_mode(path, frame, true)
+}
+
+fn save_uid_masked_png_with_mode(
+    path: &Path,
+    frame: &Frame,
+    exclusive: bool,
+) -> Result<crate::game::ClientRect, RuntimeError> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .and_then(|n| n.checked_mul(3))
@@ -440,8 +458,15 @@ pub fn save_uid_masked_png(
                 .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
         }
     }
-    let file =
-        File::create(path).map_err(|e| RuntimeError::DiagnosticIo(format!("create file: {e}")))?;
+    let file = if exclusive {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| RuntimeError::DiagnosticIo(format!("create_new {}: {e}", path.display())))?
+    } else {
+        File::create(path).map_err(|e| RuntimeError::DiagnosticIo(format!("create file: {e}")))?
+    };
     let w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, frame.width, frame.height);
     encoder.set_color(png::ColorType::Rgb);
@@ -452,6 +477,9 @@ pub fn save_uid_masked_png(
     writer
         .write_image_data(&bgr_copy)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png write: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| RuntimeError::DiagnosticIo(format!("png finish: {e}")))?;
     Ok(masked_rect)
 }
 
