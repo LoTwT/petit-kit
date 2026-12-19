@@ -1,0 +1,134 @@
+# petit-kit 架构说明
+
+> 本文档描述 `petit-kit` 当前已落地的引擎底座架构、模块边界、线程并发模型、6 条硬不变量代码落点、`Engine` 窄接口契约以及 Stage 0 实机锁定参数。所有符号、路径与行为均严格对应当前代码实现。
+
+## 章节结构
+
+1. [仓库形态与 5 模块职责边界](#1-仓库形态与-5-模块职责边界)
+2. [线程与并发模型](#2-线程与并发模型)
+3. [6 条硬不变量与代码落点](#3-6-条硬不变量与代码落点)
+4. [`Engine` 4 个全 `serde` 窄接口契约](#4-engine-4-个全-serde-窄接口契约)
+5. [Stage 0 实机锁定参数](#5-stage-0-实机锁定参数)
+6. [无头 CLI 与离线回放闭环](#6-无头-cli-与离线回放闭环)
+
+---
+
+## 1. 仓库形态与 5 模块职责边界
+
+`petit-kit` 采用 **2-Crate / 极薄壳** 目标形态：
+
+```text
+petit-kit/
+├── engine/                 # Rust 核心引擎 crate (`petit-engine`) + CLI 二进制 (`petit-cli`, `petit-probe`)
+│   └── src/
+│       ├── game/           # 薄领域契约（坐标、逻辑键、16:9 校验、UID 遮罩）
+│       ├── platform/       # Windows HAL（WGC 采集、DisplayConfig、SendInput、焦点/热键守卫、离线回放）
+│       ├── runtime/        # 单任务互斥、Engine 生命周期、TaskContext、LogRing、异步诊断写盘
+│       ├── vision/         # 纯 Rust 视觉原语 (`cv`) + `ort` ONNX 模型池 (`onnx_pool`) + 探针指标
+│       ├── tasks/          # 强类型任务配置与垂直切片状态机（`cooking`, `pond`）
+│       └── bin/            # `petit-cli`（无头运行/录屏/回放）与 `petit-probe`（Stage 0 探针）
+├── app/                    # 极薄 NSH 桌面壳（Stage 0 DesktopTwin 探针，Stage 3 接入 Engine 4 个窄接口）
+└── docs/                   # 架构文档、文档索引与 Stage 0 实机验收记录
+```
+
+### 5 个逻辑模块职责与依赖边界
+
+| 模块 | 职责边界 | 严格禁止事项 |
+|---|---|---|
+| `game` | 定义《星布谷地》固定 16:9 契约（`REF_WIDTH = 1280`、`REF_HEIGHT = 720`、`RefPoint` / `RefRect` / `ClientPoint` / `ClientRect`、`LogicalKey::ALL`、`UID_MASK_REF_RECT`、`mask_uid_bgr24`、`is_valid_16_9`、`is_petit_planet_window`）。 | 不执行任何副作用（不发输入、不读文件、不做业务恢复）。 |
+| `platform` | Windows 10/11 平台抽象与离线测试替身：WGC 8-bit SDR 抓帧（`WgcSdrCapturer` / `WgcFrameSource`）、`DisplayConfig` HDR/ACM 探测与 UIPI 权限校验（`win_display`）、`SendInput` 线性化门控（`WinInputController`）、全局急停热键与失焦监视（`SafetyGuard`）、进程级 panic/Ctrl+C 兜底（`emergency`），以及跨平台 `ReplayFrameSource` / `MockInputController` / `MockClock`。 | `InputController` 内部严禁 `sleep`；复合手势不进入 HAL。 |
+| `runtime` | 生命周期与安全监督：`Engine` 4 个窄接口、进程级单任务互斥 `RunLock` + `OwnedRunGuard`、每代隔离的 `RunHandle`、`StopSignal`、`validate_intent`、`TaskContext`（复合手势编排、前置拦截钩子、3 帧因果等待）、`LogRing` / `LogRingLayer`、`AppConfig` / `AssetPaths`、有界异步 UID 遮黑诊断写盘 `DiagnosticWriter`。 | 不绕过 `InputController` 直接发 OS 输入；不将任务状态泄漏给 UI 层。 |
+| `vision` | 无状态纯 Rust 视觉原语（`vision::cv`：720p 双线性缩放与单帧惰性缓存 `FrameView`、ROI 裁剪、OpenCV 范围 `bgr_to_hsv` 与色相环绕遮罩、ZNCC 模板匹配、安全画框、ONNX NCHW RGB `f32` 预处理），以及 `ort` ONNX 模型池（`vision::onnx_pool`）与探针指标（`vision::probe_metrics`）。 | 零 OpenCV 绑定依赖；`cooking` 任务禁止触发 ONNX 环境或模型加载。 |
+| `tasks` | 强类型任务配置（`TaskConfig::{Cooking, PondFishing}`、`CookingConfig`、`PondFishingConfig`、`PondPhase`）与后续 Stage 1/2 状态机。 | 不引入动态插件注册表或 schema 驱动表单；新增玩法直接增加模块与 `TaskConfig` 枚举分支。 |
+
+---
+
+## 2. 线程与并发模型
+
+一次活跃运行（单代 `run_id`）最多涉及以下 6 类线程，**所有辅助线程均由 `Engine` 监督路径在外部统一回收，任何监视/采集线程绝不自 join**：
+
+| 线程名 | 所属类型 / 文件 | 职责与生命周期 |
+|---|---|---|
+| `petit-wgc-capture` | `WgcFrameSource`（`platform/win_wgc.rs`） | 独占 WGC 8-bit SDR 会话，每次 `try_capture_next` 抽干到最新帧写入容量 1 `FrameSlot`；通过 `GraphicsCaptureItem.Closed`、`GetDeviceRemovedReason` 与实时几何检查检测窗口关闭、设备丢失与非 16:9/几何变更。封装于 `BoundedThreadHandle`，退出受 `DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT`（500 ms）有界保护，防止 GPU 驱动卡死阻塞 `stop()`。 |
+| `petit-freeze-watchdog` | `FreezeWatchdog`（`platform/mod.rs`） | 独立冻帧看门狗，仅持有 `Weak<dyn InputController>`（不跨代延长旧控制器寿命）。帧间隔达到 `freeze_threshold_ms`（默认 `1500 ms`）时直接调用 `emergency_release_all()` 并触发 `StopReason::Frozen`；无论因何原因退出都会调用 `FrameSlot::close()` 立即唤醒阻塞等帧的工作线程。 |
+| `petit-estop-hotkey` | `SafetyGuard`（`platform/win_focus.rs`） | 注册系统全局热键（默认 `VK_F10 = 0x79`）并运行 `GetMessageW` 循环。收到 `WM_HOTKEY` 后在热键线程上直接调用 `InputController::emergency_release_all_timed()` 并触发 `StopReason::Hotkey`，不等待任务循环或 ONNX 推理。`Drop` 时通过 `PostThreadMessageW(..., WM_QUIT, ...)` 退出并 `join`。 |
+| `petit-focus-watcher` | `SafetyGuard`（`platform/win_focus.rs`） | 以 5 ms 周期轮询目标 `HWND` 的 `IsWindow` / `GetForegroundWindow` / `IsIconic`。一旦窗口关闭、失焦或最小化，立即调用 `emergency_release_all()` 并触发 `StopReason::WindowClosed` 或 `StopReason::FocusLost`。 |
+| `petit-task-<run_id>` | `Engine::start`（`runtime/engine.rs`） | 单一受监管同步工作线程，持有 `OwnedRunGuard`、`EmergencyReleaseGuard`、`TaskContext` 与可选 `PondModelPool`，在 `catch_unwind` 内执行 `TaskRunnerFn`。退出时执行统一收尾：`EnginePhase::Stopping` → `emergency_release_all()` → `drop(ctx)` → `ActiveSessionGuards::shutdown()` → 发布 `EnginePhase::Stopped` → `RunHandle::mark_done()` → 释放 `OwnedRunGuard`。 |
+| `petit-diag-writer` | `DiagnosticWriter`（`runtime/diagnostics.rs`） | 消费容量为 `DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY`（8）的有界 `sync_channel`：先画叠加框，再强制遮黑 UID 并校验 0 非零字节，再以 `create_new(true)` 防符号链接写入 PNG，最后按 `petit_diag_*.png` 前缀裁剪至 `diagnostic_max_files`（默认 50）。满队即丢弃，绝不阻塞控制循环。 |
+
+### 每代隔离（`Arc<RunHandle>`）与无死锁设计
+
+- `Engine::start()` 为每次运行分配独立的 `Arc<RunHandle>`，物理隔离该代的 `StopSignal`、`done_reason` / `done_cv`、`worker_tid` 与 `JoinHandle`。
+- `Engine::stop()` 在持 `lifecycle` 锁期间先触发 `handle.stop.trigger(StopReason::UserRequested)`，随后释放锁、调用 `emergency_release_all()` 与 `FrameSource::close()`，再通过 `handle.is_current_thread_worker()` 防止工作线程自停死锁，最后仅等待**该代** `RunHandle` 完成。
+- 物理输入队列所有权通过无锁原子仲裁器 `InputOwnership`（`active_gen` + `in_flight_ops`）按代递增，确保已被新代替代或因超时分离的旧代线程既不能再发按下事件，也不会错误释放新代正在使用的按键。
+
+---
+
+## 3. 6 条硬不变量与代码落点
+
+| # | 硬不变量 | 核心代码落点 |
+|---|---|---|
+| **1** | **单权威输入门控 + 三步急停（无锁首释 + 非同线程排空/尾部补释 + 非阻塞状态清理）+ 进程级兜底**：所有正常输入经 `arm(run_id)` / `disarm()`、`io_lock`、实时窗口校验与 `LinearizedGate::try_enter_syscall` 线性化，且 HAL 内零 `sleep`；急停（热键 / 失焦 / 冻帧 / 主动停止 / panic / Ctrl+C）第 1 步原子 `disarm` 与第 2 步所有权校验下的首次白名单全释放全程无锁（绝不等待 `io_lock`）；随后对非同线程路径（同线程 panic hook 跳过自等），若存在跨线程在途 `SendInput` 系统调用则经 `drain_mu` + `Condvar` 排空等待，**排空后（含原本无在途调用、无需等待的情况）均无条件执行一次受所有权校验保护的尾部白名单释放**；第 3 步以非阻塞 `io_lock.try_lock()` 清理 `HeldInputs`，失败时保留脏标记待 `arm` / `Drop` 重试。 | `platform/mod.rs`（`InputOwnership`, `LinearizedGate`, `InputController`, `MockInputController`）<br>`platform/win_input.rs`（`WinInputController`, `send_raw_whitelist_release`）<br>`platform/emergency.rs`（`install_panic_emergency_hook`, `install_console_ctrl_emergency_handler`, `trigger_process_emergency_release`）<br>`platform/win_focus.rs`（`SafetyGuard`） |
+| **2** | **因果帧屏障 + 容量 1 覆写槽 + QPC 校准 + 独立冻帧看门狗**：采集线程只写入容量 1 `FrameSlot`（绝不积压无界 FIFO）；帧头携带 `seq`、`captured_at`、`captured_at_reliable`、`system_relative_time_100ns`、`geometry_epoch`；`estimate_capture_instant` 用 QPC 扣除合成器到出队延迟（异常或超时则标不可靠，拒绝满足 `capture_fresh_after`）；动作后通过 `after_action_frame(DEFAULT_ACTION_SKIP_FRAMES = 3, ...)` 跨过 ~90 ms 渲染管线延迟；`FreezeWatchdog` 独立触发冻帧急停。 | `platform/mod.rs`（`Frame`, `FrameSlot`, `FrameSource`, `FreezeWatchdog`, `estimate_capture_instant`, `SharedGeometryState`）<br>`platform/win_wgc.rs`（`WgcSdrCapturer`, `WgcFrameSource`）<br>`runtime/context.rs`（`TaskContext::wait_frame_after_seq`, `capture_fresh_after`, `after_action_frame`） |
+| **3** | **时效化 `InputIntent` 校验 + 前置拦截钩子 + 手势防卡键**：每次发送原子输入前依次检查 `StopSignal`、已注册 `PreEmitHook`（取最新帧判定，供 Stage 1 高品质弹窗拦截）、`validate_intent`（`run_id`、前台/未最小化、`geometry_epoch`、`expires_at`）；`TaskContext` 的 `click_left` / `click_right` / `key_tap` 强制 `MIN_KEY_PULSE_MS = 70` 最小脉宽，`drag_left` 按调用方传入的 `duration_ms` / `end_hold_ms` 步进执行，上述手势均经 `sleep_interruptible` 休眠并由 `PressReleaseGuard` 在中途或抬起失败时自动调用 `emergency_release_all()`。 | `platform/mod.rs`（`InputIntent`, `InputAction`, `MIN_KEY_PULSE_MS`）<br>`runtime/mod.rs`（`validate_intent`）<br>`runtime/context.rs`（`TaskContext`, `PreEmitHook`, `EmitGuardDecision`, `PressReleaseGuard`） |
+| **4** | **任务级 ONNX 模型生命周期与 CPU 线程上限**：在生产后端（`EngineBackend::load_models_for_task` 默认实现 / `WinEngineBackend`）中，`TaskConfig::Cooking` 零加载 ONNX Runtime 与模型权重，`TaskConfig::PondFishing` 在启动阶段一次性加载并预热 3 个模型（`inland_seg` 480×288、`fish_det` 640×384、`reticle_cls` 96×96），使用 `commit_from_memory` 避免 Windows 非 ASCII 路径问题，默认纯 CPU `intra_threads = 4, inter_threads = 1`；离线回放后端（`petit-cli replay`）对两种任务均返回 `None` 而不依赖外部模型权重。 | `vision/onnx_pool.rs`（`create_ort_environment`, `OrtPoolConfig`, `LoadedModel`, `PondModelPool`）<br>`runtime/engine.rs`（`EngineBackend::load_models_for_task`）<br>`tasks/pond/mod.rs`（`PondFishingConfig`） |
+| **5** | **强制右下角 UID 遮黑与全零审计**：所有落盘 PNG（诊断图、探针样张、`petit-cli record` 录制帧）严格遵循「先画叠加框、最后遮黑 `UID_MASK_REF_RECT`（`1120, 692, 160×28` @ 720p）并由 `verify_uid_mask_zeroed` 断言 0 非零字节」原则；`DiagnosticWriter` 额外强制单文件名白名单、`petit_diag_` 前缀、`create_new(true)` 防符号链接覆盖与仅限自有前缀的滚动裁剪。 | `game/mod.rs`（`UID_MASK_REF_RECT`, `uid_mask_rect`, `mask_uid_bgr24`）<br>`vision/probe_metrics.rs`（`verify_uid_mask_zeroed`）<br>`vision/cv.rs`（`draw_rect_bgr`）<br>`runtime/mod.rs`（`save_uid_masked_png`）<br>`runtime/diagnostics.rs`（`DiagnosticWriter`, `sanitize_diagnostic_filename`, `prune_owned_diagnostic_pngs`） |
+| **6** | **单任务进程级互斥与原子启停状态机**：所有 `Engine::new()` 共享进程级 `RunLock`，第二路并发 `start()` 在 preflight 之前即以 `EngineError::TaskAlreadyRunning` 拒绝；启动顺序严格执行「残留键释放 → 预检（16:9 / SDR / UIPI）→ 前台交接（5 s，不用 `AttachThreadInput`/Alt 技巧）→ 持锁前置 `arm` + 启动 `SafetyGuard`/`WgcFrameSource` → 按需加载模型 → 持 `lifecycle` 锁原子切换 `Preflight -> Running`」。 | `runtime/mod.rs`（`RunLock`, `OwnedRunGuard`, `StopSignal`, `StopReason`）<br>`runtime/engine.rs`（`Engine`, `process_run_lock`, `RunHandle`, `WinEngineBackend`） |
+
+---
+
+## 4. `Engine` 4 个全 `serde` 窄接口契约
+
+`engine/src/runtime/engine.rs` 中的 `Engine` 对外只暴露 4 个完全可 `serde` 序列化/反序列化的控制面方法，供 `petit-cli`、Stage 3 NSH 桥接层以及未来可选的跨桌面本地遥控复用：
+
+```rust
+impl Engine {
+    /// 启动单个任务，返回单调递增的 run_id；并发或预检失败返回可序列化的 EngineError。
+    pub fn start(&self, task: TaskConfig) -> Result<u64, EngineError>;
+
+    /// 触发当前运行立即停机、释放所有输入并等待该代工作线程安全退出（工作线程内调用不自死锁）。
+    pub fn stop(&self);
+
+    /// 获取当前可序列化的引擎生命周期快照（Idle / Preflight / Running / Stopping / Stopped）。
+    pub fn status_snapshot(&self) -> EngineStatus;
+
+    /// 从有界 LogRing 读取最近最多 limit 条结构化日志。
+    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry>;
+}
+```
+
+### 关键边界数据结构（均实现 `Serialize + Deserialize`）
+
+- **入参**：`TaskConfig`（`Cooking(CookingConfig)` / `PondFishing(PondFishingConfig)`），配置源为 `AppConfig`（`petit-kit.json`）与 `AssetPaths`（解析优先级 `CLI > 环境变量 > 默认相对路径`）。
+- **错误**：`EngineError`（`#[serde(tag = "code", content = "detail", rename_all = "snake_case")]`，涵盖 `TaskAlreadyRunning`、`PreflightFailed`、`WindowUnavailable`、`WindowClosed`、`HdrUnsupported`、`InvalidAspectRatio`、`ModelLoad`、`Stopped`、`Platform`、`UnsupportedOs`、`Internal`）。
+- **状态**：`EngineStatus { phase: EnginePhase, estop_vk: u32, freeze_threshold_ms: u64 }`，其中 `EnginePhase` 以 `#[serde(tag = "kind", rename_all = "snake_case")]` 编码 `idle` / `preflight` / `running` / `stopping` / `stopped`。
+- **停机原因**：`StopReason`（`hotkey` / `focus_lost` / `frozen` / `geometry_changed` / `window_closed` / `device_lost` / `user_requested` / `completed` / `task_error` / `panic`）。
+- **日志**：`LogEntry { seq, timestamp_ms, level, message }`，通过 `LogRingLayer` 自动承接全局 `tracing` 事件并由 `LogRing`（默认容量 `DEFAULT_LOG_RING_CAPACITY = 512`）有界保留。
+
+---
+
+## 5. Stage 0 实机锁定参数
+
+以下参数已于 2026-12-18 / 2026-12-19 在 **Windows + DesktopTwin 子会话** 实机通过全部 4 项客观探针并锁定（完整记录见 [stage0-probes.md](stage0-probes.md)）：
+
+| 维度 | 实机锁定值 | 对应代码配置 / 实现 |
+|---|---|---|
+| 显示与几何 | 客户区固定 **16:9**（实机 `1920×1080`）、**125% DPI**、Per-Monitor DPI Awareness v2（PMv2） | `game::is_valid_16_9`（`ASPECT_16_9_TOLERANCE = 32`）、`win_display::enable_process_pmv2` / `ThreadDpiGuard` |
+| 画面采集与色彩 | WGC 8-bit SDR（`B8G8R8A8UIntNormalized`），启动期 `DisplayConfig` HDR fail-fast（Win11 24H2 SDR ACM 模式 `active_color_mode == 1` 豁免不误判） | `win_wgc::WgcSdrCapturer`、`platform::crop::parse_advanced_color_info_2` |
+| 冻帧阈值 | `freeze_threshold_ms = 1500`（Stage 0 探针实测前台/遮挡 ~32.4–32.7 fps 零重复帧，最小化归 0 fps 触发探针冻帧计数；生产运行下 `SafetyGuard` 的 5 ms 焦点监视在最小化时立即触发 `FocusLost`，无需等待 1500 ms，`1500 ms` 阈值是独立 `FreezeWatchdog` 对采集停帧或驱动卡死的兜底） | `runtime::config::DEFAULT_FREEZE_THRESHOLD_MS = 1500`、`platform::FreezeWatchdog`、`win_focus::SafetyGuard` |
+| 输入精度与脉宽 | 像素中心归一化公式 `((px - origin) * 65536 + 32768) / span`（消除 `-1 px` 偏移）；按键/点击最小保持脉宽 **70 ms** | `platform::normalize_virtual_screen_coord`、`platform::MIN_KEY_PULSE_MS = 70` |
+| 渲染管线延迟与因果屏障 | 观测到 ~90 ms 渲染管线延迟（~32 fps 下约 3 帧），动作后通过跳帧等待稳定画面 | `runtime::context::DEFAULT_ACTION_SKIP_FRAMES = 3`、`TaskContext::after_action_frame` |
+| 权限与安全门禁 | 启动期检测当前进程与游戏进程 UAC 提权匹配（UIPI fail-fast）；直通 HAL 急停实测延迟 `F10` 131.9 μs / 失焦 393.1 μs，零卡键 | `win_display::check_uipi_for_window`、`win_focus::SafetyGuard`、`win_input::WinInputController` |
+| 前台交接 | 仅用标准 `SetForegroundWindow` 并等待最多 5 s，禁止 `AttachThreadInput` 或 Alt 键 hack | `runtime::engine::FOREGROUND_WAIT_TIMEOUT = 5s`、`WinEngineBackend::ensure_foreground` |
+| ONNX 推理后端 | 纯 CPU `ort`：**`intra_threads = 4, inter_threads = 1`**（巡逻组合 41.2 ms ≈ 24 Hz，游戏 0% 掉帧，免 DirectML 依赖） | `vision::onnx_pool::OrtPoolConfig::default()`、`tasks::pond::PondFishingConfig` |
+| DesktopTwin UI 形态 | NSH Win32 / GPUI 宿主在 DesktopTwin 内均可正常渲染，首版直驻 DesktopTwin（`Engine` 窄接口保留远程扩展能力） | `app/` + `Engine` 4 个全 `serde` 窄接口 |
+
+---
+
+## 6. 无头 CLI 与离线回放闭环
+
+`engine/src/bin/petit_cli.rs`（二进制 `petit-cli`）复用同一套 `Engine`、`AppConfig`、`AssetPaths`、`LogRingLayer` 与进程级急停钩子，提供 3 条工作流：
+
+- `petit-cli run <cooking|pond>`：经 `Engine::new()` 走完整生产预检、采集、安全守卫与停机闭环，周期输出 `status_snapshot()` 与增量 `recent_logs()`，支持 Ctrl+C 优雅调用 `engine.stop()` 并打印最终 `StopReason`（当前任务体为只读取帧的安全骨架，不向游戏发送破坏性输入）。
+- `petit-cli record`（仅 Windows）：使用 `WgcSdrCapturer` 按指定 `--fps` 与 `--duration` 录制样本帧到输出目录；每帧均经 `save_uid_masked_png` 强制遮黑右下角 UID 并校验全零，写出与 `ReplayFrameSource::from_dir()` 完全兼容的 `manifest.json`（`ReplayManifest` / `ReplayFrameEntry`）。
+- `petit-cli replay --dir <path> --task <cooking|pond>`（跨平台）：通过 `ReplayFrameSource::from_dir_with_base` + `MockInputController` + `MockClock` + `Engine::with_backend` 离线回放录制目录，并对每帧执行 `vision::cv::FrameView` 720p 归一化校验，输出回放帧数、最终状态快照与结构化日志。

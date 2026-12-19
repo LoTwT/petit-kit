@@ -259,47 +259,8 @@ impl Drop for DiagnosticWriter {
 
 /// Draw hollow rectangle boxes onto a tightly-packed BGR24 buffer.
 pub fn draw_diag_boxes_bgr24(bgr: &mut [u8], width: u32, height: u32, boxes: &[DiagBox]) {
-    let w = width as usize;
-    let h = height as usize;
-    let stride = w.saturating_mul(3);
-    if w == 0 || h == 0 || bgr.len() < stride.saturating_mul(h) {
-        return;
-    }
-
-    let mut set_px = |x: usize, y: usize, color: [u8; 3]| {
-        if x < w && y < h {
-            let idx = y * stride + x * 3;
-            bgr[idx] = color[0];
-            bgr[idx + 1] = color[1];
-            bgr[idx + 2] = color[2];
-        }
-    };
-
     for b in boxes {
-        if b.rect.w == 0 || b.rect.h == 0 {
-            continue;
-        }
-        let x0 = (b.rect.x as usize).min(w.saturating_sub(1));
-        let y0 = (b.rect.y as usize).min(h.saturating_sub(1));
-        let x1 = (b.rect.x.saturating_add(b.rect.w) as usize).min(w);
-        let y1 = (b.rect.y.saturating_add(b.rect.h) as usize).min(h);
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
-        let t = (b.thickness.max(1) as usize).min((x1 - x0).min(y1 - y0));
-
-        for dy in 0..t {
-            for x in x0..x1 {
-                set_px(x, y0 + dy, b.bgr);
-                set_px(x, y1 - 1 - dy, b.bgr);
-            }
-        }
-        for dx in 0..t {
-            for y in y0..y1 {
-                set_px(x0 + dx, y, b.bgr);
-                set_px(x1 - 1 - dx, y, b.bgr);
-            }
-        }
+        crate::vision::cv::draw_rect_bgr(bgr, width, height, b.rect, b.bgr, b.thickness);
     }
 }
 

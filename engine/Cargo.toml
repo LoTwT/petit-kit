@@ -52,3 +52,7 @@ windows = { workspace = true, features = [
 [[bin]]
 name = "petit-probe"
 path = "src/bin/petit_probe.rs"
+
+[[bin]]
+name = "petit-cli"
+path = "src/bin/petit_cli.rs"

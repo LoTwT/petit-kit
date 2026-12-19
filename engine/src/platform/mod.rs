@@ -703,6 +703,8 @@ pub enum PlatformError {
     Input(String),
     #[error("replay error: {0}")]
     Replay(String),
+    #[error("replay loading cancelled")]
+    ReplayCancelled,
     #[error("unsupported on this OS (requires Windows 10/11)")]
     UnsupportedOs,
 }
@@ -1008,6 +1010,29 @@ impl ReplayFrameSource {
 
     /// Load a PNG sequence from `dir/manifest.json` anchored to a specific `base_time` (e.g., `MockClock::now()`).
     pub fn from_dir_with_base(dir: &Path, base_time: Instant) -> Result<Self, PlatformError> {
+        let never_cancel = AtomicBool::new(false);
+        Self::from_dir_with_cancel(dir, base_time, &never_cancel)
+    }
+
+    /// Load a PNG sequence from `dir/manifest.json` anchored to `base_time`, checking `cancel`
+    /// before reading the manifest and before decoding each frame so Ctrl+C stops preloading immediately.
+    pub fn from_dir_with_cancel(
+        dir: &Path,
+        base_time: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<Self, PlatformError> {
+        Self::from_dir_with_cancel_hook(dir, base_time, cancel, |_| {})
+    }
+
+    fn from_dir_with_cancel_hook(
+        dir: &Path,
+        base_time: Instant,
+        cancel: &AtomicBool,
+        mut on_decoded: impl FnMut(usize),
+    ) -> Result<Self, PlatformError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(PlatformError::ReplayCancelled);
+        }
         let manifest_path = dir.join("manifest.json");
         let manifest_text = fs::read_to_string(&manifest_path).map_err(|e| {
             PlatformError::Replay(format!("read {}: {e}", manifest_path.display()))
@@ -1017,7 +1042,10 @@ impl ReplayFrameSource {
         })?;
 
         let mut frames = Vec::with_capacity(manifest.frames.len());
-        for entry in manifest.frames {
+        for (idx, entry) in manifest.frames.into_iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(PlatformError::ReplayCancelled);
+            }
             let img_path = dir.join(&entry.file);
             let (width, height, bgr) = decode_png_to_bgr24(&img_path)?;
             frames.push(Frame {
@@ -1030,6 +1058,7 @@ impl ReplayFrameSource {
                 height,
                 bgr,
             });
+            on_decoded(idx);
         }
         Ok(Self::from_frames(frames))
     }
@@ -2986,6 +3015,94 @@ mod tests {
         let t0 = clock.now();
         clock.sleep(Duration::from_secs(5));
         assert_eq!(clock.now().saturating_duration_since(t0), Duration::from_secs(5));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replay_from_dir_with_cancel_stops_decoding_subsequent_frames_immediately() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "petit_replay_cancel_test_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Create only 2 valid PNGs; entry #3 points to a missing file so attempting to decode
+        // it would fail with `PlatformError::Replay` instead of `PlatformError::ReplayCancelled`.
+        for (name, rgb) in [("f1.png", [10u8, 20, 30]), ("f2.png", [40u8, 50, 60])] {
+            let file = File::create(tmp.join(name)).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut pixels = Vec::with_capacity(4 * 4 * 3);
+            for _ in 0..16 {
+                pixels.extend_from_slice(&rgb);
+            }
+            w.write_image_data(&pixels).unwrap();
+        }
+
+        let manifest = ReplayManifest {
+            version: 1,
+            frames: vec![
+                ReplayFrameEntry {
+                    file: "f1.png".into(),
+                    seq: 1,
+                    timestamp_ms: 0,
+                    geometry_epoch: 1,
+                    system_relative_time_100ns: None,
+                },
+                ReplayFrameEntry {
+                    file: "f2.png".into(),
+                    seq: 2,
+                    timestamp_ms: 100,
+                    geometry_epoch: 1,
+                    system_relative_time_100ns: None,
+                },
+                ReplayFrameEntry {
+                    file: "missing_f3.png".into(),
+                    seq: 3,
+                    timestamp_ms: 200,
+                    geometry_epoch: 1,
+                    system_relative_time_100ns: None,
+                },
+            ],
+        };
+        fs::write(
+            tmp.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Trigger cancel deterministically right after decoding frame #2 (idx == 1).
+        let cancel = AtomicBool::new(false);
+        let mut decoded = 0usize;
+        let res = ReplayFrameSource::from_dir_with_cancel_hook(
+            &tmp,
+            Instant::now(),
+            &cancel,
+            |idx| {
+                decoded += 1;
+                if idx == 1 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(
+            matches!(res, Err(PlatformError::ReplayCancelled)),
+            "expected ReplayCancelled before decoding frame #3, got {:?}",
+            res.err()
+        );
+        assert_eq!(decoded, 2, "frame #3 must never be decoded after cancel");
+
+        // 2. Pre-set cancel returns ReplayCancelled immediately without decoding any frame.
+        let pre_cancel = AtomicBool::new(true);
+        let res_pre = ReplayFrameSource::from_dir_with_cancel(&tmp, Instant::now(), &pre_cancel);
+        assert!(matches!(res_pre, Err(PlatformError::ReplayCancelled)));
 
         let _ = fs::remove_dir_all(&tmp);
     }
