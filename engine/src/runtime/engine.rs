@@ -223,6 +223,7 @@ struct RunHandle {
     run_id: u64,
     stop: Arc<StopSignal>,
     input: Mutex<Option<Arc<dyn InputController>>>,
+    frames: Mutex<Option<Arc<dyn FrameSource>>>,
     done_reason: Mutex<Option<StopReason>>,
     done_cv: Condvar,
     worker_tid: Mutex<Option<ThreadId>>,
@@ -235,6 +236,7 @@ impl RunHandle {
             run_id,
             stop: Arc::new(StopSignal::new()),
             input: Mutex::new(None),
+            frames: Mutex::new(None),
             done_reason: Mutex::new(None),
             done_cv: Condvar::new(),
             worker_tid: Mutex::new(None),
@@ -242,18 +244,29 @@ impl RunHandle {
         }
     }
 
-    fn set_input(&self, input: Arc<dyn InputController>) {
+    fn set_io(&self, input: Arc<dyn InputController>, frames: Arc<dyn FrameSource>) {
         *self
             .input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(input);
+        *self
+            .frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(frames);
     }
 
-    fn take_input_clone(&self) -> Option<Arc<dyn InputController>> {
-        self.input
+    fn take_io_clones(&self) -> (Option<Arc<dyn InputController>>, Option<Arc<dyn FrameSource>>) {
+        let input = self
+            .input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .clone();
+        let frames = self
+            .frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        (input, frames)
     }
 
     fn register_worker(&self, handle: JoinHandle<()>) {
@@ -279,6 +292,10 @@ impl RunHandle {
     fn mark_done(&self, reason: StopReason) {
         *self
             .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .frames
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let mut guard = self
@@ -570,11 +587,13 @@ impl Engine {
             Err(e) => return Err(finalize_start_abort(e)),
         };
 
-        // Attach active input to this `RunHandle` and register process-level panic/Ctrl+C callback.
-        handle.set_input(Arc::clone(&prepared.input));
-        let reg_input = Arc::clone(&prepared.input);
+        // Attach active input & frame source to this `RunHandle` and register process-level panic/Ctrl+C callback.
+        handle.set_io(Arc::clone(&prepared.input), Arc::clone(&prepared.frames));
+        let reg_input = Arc::downgrade(&prepared.input);
         let emergency_reg = register_emergency_release(Arc::new(move || {
-            reg_input.emergency_release_all();
+            if let Some(inp) = reg_input.upgrade() {
+                inp.emergency_release_all();
+            }
         }));
 
         if handle.stop.is_stopped() {
@@ -749,7 +768,7 @@ impl Engine {
     /// `engine.stop()`), triggers stop + emergency release and returns immediately without
     /// self-waiting or self-joining.
     pub fn stop(&self) {
-        let (handle, input) = {
+        let (handle, input, frames) = {
             let mut lc = self
                 .state
                 .lifecycle
@@ -765,12 +784,17 @@ impl Engine {
             if matches!(lc.phase, EnginePhase::Preflight | EnginePhase::Running { .. }) {
                 lc.phase = EnginePhase::Stopping;
             }
-            let input = handle.take_input_clone();
-            (handle, input)
+            let (input, frames) = handle.take_io_clones();
+            (handle, input, frames)
         };
 
         if let Some(inp) = input {
             inp.emergency_release_all();
+        }
+        // Immediately close the active FrameSource so any worker blocked in wait_frame_after_seq /
+        // capture_fresh_after wakes right away instead of waiting out a long frame timeout.
+        if let Some(src) = frames {
+            src.close();
         }
         // Self-stop guard BEFORE waiting on `done_cv`: never block the worker thread on itself.
         if handle.is_current_thread_worker() {
@@ -1090,7 +1114,7 @@ impl EngineBackend for WinEngineBackend {
             true,
             Duration::from_millis(config.freeze_threshold_ms),
             geometry_state,
-            Arc::clone(&input),
+            Arc::downgrade(&input),
             Arc::clone(&stop),
         ) {
             Ok(src) => Arc::new(src),

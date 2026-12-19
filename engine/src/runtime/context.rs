@@ -133,6 +133,7 @@ impl TaskContext {
     }
 
     /// Wait for a frame with strictly higher sequence number (`frame.seq > prev_seq`).
+    /// If the frame source wakes early because `StopSignal` triggered, returns `RuntimeError::Stopped`.
     pub fn wait_frame_after_seq(
         &self,
         prev_seq: u64,
@@ -141,12 +142,15 @@ impl TaskContext {
         if self.stop.is_stopped() {
             return Err(RuntimeError::Stopped(self.stop.reason()));
         }
-        self.frames
-            .wait_frame_after_seq(prev_seq, timeout)
-            .map_err(RuntimeError::Platform)
+        match self.frames.wait_frame_after_seq(prev_seq, timeout) {
+            Ok(f) => Ok(f),
+            Err(_) if self.stop.is_stopped() => Err(RuntimeError::Stopped(self.stop.reason())),
+            Err(e) => Err(RuntimeError::Platform(e)),
+        }
     }
 
     /// Wait for a frame captured strictly after `after`.
+    /// If the frame source wakes early because `StopSignal` triggered, returns `RuntimeError::Stopped`.
     pub fn capture_fresh_after(
         &self,
         after: Instant,
@@ -155,9 +159,11 @@ impl TaskContext {
         if self.stop.is_stopped() {
             return Err(RuntimeError::Stopped(self.stop.reason()));
         }
-        self.frames
-            .capture_fresh_after(after, timeout)
-            .map_err(RuntimeError::Platform)
+        match self.frames.capture_fresh_after(after, timeout) {
+            Ok(f) => Ok(f),
+            Err(_) if self.stop.is_stopped() => Err(RuntimeError::Stopped(self.stop.reason())),
+            Err(e) => Err(RuntimeError::Platform(e)),
+        }
     }
 
     /// Skip `skip_frames` intermediate frames (default `DEFAULT_ACTION_SKIP_FRAMES = 3` for ~90ms
@@ -180,10 +186,13 @@ impl TaskContext {
                 return Err(RuntimeError::Stopped(self.stop.reason()));
             }
             let remain = deadline.saturating_duration_since(Instant::now());
-            let next = self
-                .frames
-                .wait_frame_after_seq(cur_seq, remain)
-                .map_err(RuntimeError::Platform)?;
+            let next = match self.frames.wait_frame_after_seq(cur_seq, remain) {
+                Ok(f) => f,
+                Err(_) if self.stop.is_stopped() => {
+                    return Err(RuntimeError::Stopped(self.stop.reason()));
+                }
+                Err(e) => return Err(RuntimeError::Platform(e)),
+            };
             cur_seq = next.seq;
             last_frame = Some(next);
         }

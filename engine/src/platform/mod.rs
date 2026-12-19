@@ -29,7 +29,7 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -101,6 +101,7 @@ pub(crate) struct LinearizedGate {
     state: AtomicU64,
     active_run_id: AtomicU64,
     needs_cleanup: AtomicBool,
+    needs_release_on_drop: AtomicBool,
     drain_waiters: AtomicUsize,
     drain_mu: Mutex<()>,
     drain_cv: Condvar,
@@ -133,6 +134,7 @@ impl LinearizedGate {
             state: AtomicU64::new(0),
             active_run_id: AtomicU64::new(0),
             needs_cleanup: AtomicBool::new(false),
+            needs_release_on_drop: AtomicBool::new(false),
             drain_waiters: AtomicUsize::new(0),
             drain_mu: Mutex::new(()),
             drain_cv: Condvar::new(),
@@ -141,6 +143,7 @@ impl LinearizedGate {
 
     /// Arm the gate for `run_id`. Caller must hold `io_lock`.
     pub(crate) fn arm(&self, run_id: u64) {
+        self.needs_release_on_drop.store(true, Ordering::SeqCst);
         self.active_run_id.store(run_id, Ordering::SeqCst);
         self.state.fetch_or(ARMED_BIT, Ordering::SeqCst);
     }
@@ -149,6 +152,16 @@ impl LinearizedGate {
     pub(crate) fn disarm(&self) {
         self.state.fetch_and(!ARMED_BIT, Ordering::SeqCst);
         self.active_run_id.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_released_cleanly(&self) {
+        if !self.is_armed() {
+            self.needs_release_on_drop.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn needs_release_on_drop(&self) -> bool {
+        self.needs_release_on_drop.load(Ordering::SeqCst)
     }
 
     pub(crate) fn mark_needs_cleanup(&self) {
@@ -199,28 +212,28 @@ impl LinearizedGate {
     /// Wait on `drain_cv` until all OTHER threads already inside the OS syscall window exit
     /// (`in_flight == 0`), with no timeout truncation.
     ///
-    /// If the current thread itself is inside the syscall window (e.g., same-thread panic hook),
-    /// returns immediately without waiting so panic hooks never self-deadlock.
+    /// Returns `true` when it is safe and required to emit an unconditional trailing whitelist
+    /// release (i.e., caller is NOT a same-thread panic hook currently inside the syscall window).
+    /// Returns `false` ONLY if the current thread itself is inside the syscall window.
     pub(crate) fn drain_in_flight_other_thread(&self) -> bool {
         if IN_SYSCALL_THIS_THREAD.with(|depth| depth.get() > 0) {
             return false;
         }
-        if (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) == 0 {
-            return false;
-        }
-        self.drain_waiters.fetch_add(1, Ordering::SeqCst);
-        let mut guard = self
-            .drain_mu
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
-            guard = self
-                .drain_cv
-                .wait(guard)
+        if (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
+            self.drain_waiters.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self
+                .drain_mu
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
+                guard = self
+                    .drain_cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            drop(guard);
+            self.drain_waiters.fetch_sub(1, Ordering::SeqCst);
         }
-        drop(guard);
-        self.drain_waiters.fetch_sub(1, Ordering::SeqCst);
         true
     }
 }
@@ -329,10 +342,13 @@ pub struct FreezeWatchdog {
 }
 
 impl FreezeWatchdog {
+    /// Start an independent freeze watchdog holding only a `Weak<dyn InputController>` so it
+    /// never extends the lifetime of an old controller across run generations.
+    /// Closes `slot` on ANY exit (freeze, external stop, or shutdown) so frame waiters wake promptly.
     pub fn start(
         freeze_threshold: Duration,
         slot: Arc<FrameSlot>,
-        input: Arc<dyn InputController>,
+        input: Weak<dyn InputController>,
         stop: Arc<StopSignal>,
     ) -> Self {
         let started_at = Instant::now();
@@ -355,9 +371,12 @@ impl FreezeWatchdog {
                     let last = t_last.load(Ordering::Acquire);
                     let gap_ms = now_ms.saturating_sub(last);
                     if gap_ms >= threshold_ms {
-                        input.emergency_release_all();
-                        stop.trigger(StopReason::Frozen);
-                        slot.close();
+                        if !t_shutdown.load(Ordering::Acquire) {
+                            if let Some(inp) = input.upgrade() {
+                                inp.emergency_release_all();
+                            }
+                            stop.trigger(StopReason::Frozen);
+                        }
                         break;
                     }
                     let remain = Duration::from_millis((threshold_ms - gap_ms).min(25));
@@ -371,6 +390,9 @@ impl FreezeWatchdog {
                         .wait_timeout(guard, remain)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
+                // Always close `slot` on any exit (freeze, user stop, hotkey/focus loss, or shutdown)
+                // so a worker thread waiting on `FrameSlot` wakes immediately.
+                slot.close();
             })
             .expect("spawn petit-freeze-watchdog");
 
@@ -764,6 +786,10 @@ pub trait FrameSource: Send + Sync {
         after: Instant,
         timeout: Duration,
     ) -> Result<Arc<Frame>, PlatformError>;
+
+    /// Immediately wake any consumer blocked in `wait_frame_after_seq` / `capture_fresh_after`
+    /// when a run stops (e.g., user stop, hotkey, focus loss, or freeze).
+    fn close(&self) {}
 }
 
 impl FrameSource for FrameSlot {
@@ -785,6 +811,10 @@ impl FrameSource for FrameSlot {
         timeout: Duration,
     ) -> Result<Arc<Frame>, PlatformError> {
         FrameSlot::capture_fresh_after(self, after, timeout)
+    }
+
+    fn close(&self) {
+        FrameSlot::close(self);
     }
 }
 
@@ -1146,8 +1176,11 @@ pub struct MockInputController {
     emergency_release_count: AtomicU64,
     before_syscall_hook: Mutex<Option<MockSendHook>>,
     during_syscall_hook: Mutex<Option<MockSendHook>>,
+    after_syscall_hook: Mutex<Option<MockSendHook>>,
+    before_drain_hook: Mutex<Option<MockSendHook>>,
     fail_action_predicate: Mutex<Option<MockFailPredicate>>,
     fail_set_held: AtomicBool,
+    shared_release_counter: Option<Arc<AtomicU64>>,
 }
 
 impl Default for MockInputController {
@@ -1179,9 +1212,18 @@ impl MockInputController {
             emergency_release_count: AtomicU64::new(0),
             before_syscall_hook: Mutex::new(None),
             during_syscall_hook: Mutex::new(None),
+            after_syscall_hook: Mutex::new(None),
+            before_drain_hook: Mutex::new(None),
             fail_action_predicate: Mutex::new(None),
             fail_set_held: AtomicBool::new(false),
+            shared_release_counter: None,
         }
+    }
+
+    /// Attach a shared OS-level release counter (simulating the shared Windows input queue across generations).
+    pub fn with_shared_release_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.shared_release_counter = Some(counter);
+        self
     }
 
     pub fn set_window_state(&self, window: WindowState) {
@@ -1203,6 +1245,22 @@ impl MockInputController {
     pub fn set_during_syscall_hook(&self, hook: Option<MockSendHook>) {
         *self
             .during_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Test hook fired AFTER dropping `SyscallWindowGuard` (`in_flight == 0`) while still holding `io_lock`.
+    pub fn set_after_syscall_hook(&self, hook: Option<MockSendHook>) {
+        *self
+            .after_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Test hook fired inside `emergency_release_all()` AFTER the initial release and BEFORE `drain_in_flight_other_thread()`.
+    pub fn set_before_drain_hook(&self, hook: Option<MockSendHook>) {
+        *self
+            .before_drain_hook
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
@@ -1250,6 +1308,9 @@ impl MockInputController {
 
     fn emit_whitelist_release_unlocked(&self) {
         self.emergency_release_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref shared) = self.shared_release_counter {
+            shared.fetch_add(1, Ordering::SeqCst);
+        }
         if let Ok(mut log) = self.log.try_lock() {
             log.push(RecordedInput::EmergencyWhitelistRelease {
                 keys: LogicalKey::ALL.to_vec(),
@@ -1301,6 +1362,7 @@ impl MockInputController {
         self.gate.clear_needs_cleanup();
         guard.held.clear();
         self.emit_whitelist_release_unlocked();
+        self.gate.mark_released_cleanly();
     }
 }
 
@@ -1388,6 +1450,15 @@ impl InputController for MockInputController {
         };
 
         drop(syscall_guard);
+
+        let after_hook = self
+            .after_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = after_hook {
+            h();
+        }
 
         if let Err(err) = send_res {
             // Send failed / partial OS state unknown: disarm, reset held state, emit whitelist release.
@@ -1497,6 +1568,15 @@ impl InputController for MockInputController {
 
         drop(syscall_guard);
 
+        let after_hook = self
+            .after_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = after_hook {
+            h();
+        }
+
         if let Err(err) = send_res {
             self.recover_from_send_failure(&mut guard);
             return Err(err);
@@ -1527,34 +1607,56 @@ impl InputController for MockInputController {
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
 
-        // Step 2: Lock-free unconditional full whitelist release.
+        // Step 2: Lock-free unconditional full whitelist release (immediate physical key-up).
         self.emit_whitelist_release_unlocked();
 
-        // Linearize against any other thread already mid-syscall before Step 1:
-        // wait for that short syscall window to exit, then emit a post-drain whitelist release
-        // so the final event before `emergency_release_all()` returns is always a release.
-        if self.gate.drain_in_flight_other_thread() {
-            self.emit_whitelist_release_unlocked();
+        if let Ok(hook_guard) = self.before_drain_hook.try_lock() {
+            if let Some(h) = hook_guard.clone() {
+                drop(hook_guard);
+                h();
+            }
         }
 
-        // Step 3: Non-blocking `try_lock` on `io_lock` to clear authoritative held state
-        // and emit a follow-up release if the lock is immediately available.
+        // Wait on Condvar (zero timeout truncation) for any other thread already inside the OS
+        // syscall window before Step 1, then UNCONDITIONALLY emit a trailing full whitelist
+        // release so even a press that finished between Step 2's initial release and the drain
+        // check is strictly followed by a release before `emergency_release_all()` returns.
+        if self.gate.drain_in_flight_other_thread() {
+            self.emit_whitelist_release_unlocked();
+            self.gate.mark_released_cleanly();
+        }
+
+        // Step 3: Non-blocking `try_lock` on `io_lock` to clear authoritative held state.
         match self.io_lock.try_lock() {
             Ok(mut guard) => {
                 self.gate.clear_needs_cleanup();
                 guard.held.clear();
-                self.emit_whitelist_release_unlocked();
+                self.gate.mark_released_cleanly();
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let mut guard = poisoned.into_inner();
                 self.gate.clear_needs_cleanup();
                 guard.held.clear();
-                self.emit_whitelist_release_unlocked();
+                self.gate.mark_released_cleanly();
             }
             Err(TryLockError::WouldBlock) => {
                 // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
                 // the holder or next `io_lock` acquirer clears authoritative held state.
             }
+        }
+    }
+}
+
+impl Drop for MockInputController {
+    fn drop(&mut self) {
+        let held_non_empty = !self
+            .io_lock
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .held
+            .is_empty();
+        if self.gate.needs_release_on_drop() || held_non_empty {
+            self.emergency_release_all();
         }
     }
 }
@@ -1731,11 +1833,12 @@ mod tests {
         input.execute_intent(&intent).unwrap();
 
         let stop = Arc::new(StopSignal::new());
+        let input_dyn: Arc<dyn InputController> = Arc::clone(&input) as Arc<dyn InputController>;
         // No capture thread ever publishes or calls record_frame_arrival (simulates blocked capture).
         let watchdog = FreezeWatchdog::start(
             Duration::from_millis(40),
             Arc::clone(&slot),
-            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::downgrade(&input_dyn),
             Arc::clone(&stop),
         );
 
@@ -1922,6 +2025,104 @@ mod tests {
         let _ = input3.execute_intent(&intent3);
         assert!(!input3.is_armed());
         assert!(input3.held_inputs().is_empty());
+
+        // Interleaving 4 (Round 3 #1): Sender enters syscall window -> estop disarms and emits
+        // first release -> sender completes KeyDown and drops SyscallWindowGuard (in_flight == 0)
+        // while STILL holding io_lock -> estop enters drain (sees in_flight == 0) -> MUST STILL
+        // unconditionally emit trailing whitelist release before returning (even though try_lock fails).
+        let input4 = Arc::new(MockInputController::new());
+        input4.arm(45);
+        let sender_in_syscall = Arc::new(Barrier::new(2));
+        let allow_sender_press = Arc::new(Barrier::new(2));
+        let sender_exited_syscall = Arc::new(Barrier::new(2));
+        let allow_sender_unlock = Arc::new(Barrier::new(2));
+
+        let b_in4 = Arc::clone(&sender_in_syscall);
+        let b_press4 = Arc::clone(&allow_sender_press);
+        input4.set_during_syscall_hook(Some(Arc::new(move || {
+            b_in4.wait();
+            b_press4.wait();
+        })));
+
+        let b_exited4 = Arc::clone(&sender_exited_syscall);
+        let b_unlock4 = Arc::clone(&allow_sender_unlock);
+        input4.set_after_syscall_hook(Some(Arc::new(move || {
+            b_exited4.wait();
+            b_unlock4.wait();
+        })));
+
+        let b_press4_e = Arc::clone(&allow_sender_press);
+        let b_exited4_e = Arc::clone(&sender_exited_syscall);
+        input4.set_before_drain_hook(Some(Arc::new(move || {
+            // First whitelist release just completed; now let sender record KeyDown and drop
+            // SyscallWindowGuard (in_flight -> 0) while still holding io_lock.
+            b_press4_e.wait();
+            b_exited4_e.wait();
+        })));
+
+        let inp4 = Arc::clone(&input4);
+        let sender4 = thread::spawn(move || {
+            let intent = InputIntent {
+                run_id: 45,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            };
+            inp4.execute_intent(&intent)
+        });
+
+        sender_in_syscall.wait();
+        input4.emergency_release_all();
+        // Inspect log at the EXACT moment emergency_release_all() returned (while sender STILL holds io_lock!).
+        let events_at_return4 = input4.recorded();
+        allow_sender_unlock.wait();
+        let _ = sender4.join().unwrap();
+
+        let press_pos4 = events_at_return4
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedInput::Action(InputAction::KeyDown(LogicalKey::MoveForward))
+                )
+            })
+            .expect("sender press should be recorded before emergency_release_all returned");
+        let last_release_pos4 = events_at_return4
+            .iter()
+            .rposition(|e| matches!(e, RecordedInput::EmergencyWhitelistRelease { .. }))
+            .expect("trailing whitelist release must be recorded before emergency_release_all returned");
+        assert!(
+            last_release_pos4 > press_pos4,
+            "trailing EmergencyWhitelistRelease must follow press completed between first release and drain: {events_at_return4:?}"
+        );
+        assert!(input4.held_inputs().is_empty());
+
+        // Drop semantics check (Round 3 #3): cleanly released controller emits 0 extra releases on Drop;
+        // armed/unreleased controller DOES emit a safety release on Drop.
+        let shared_os = Arc::new(AtomicU64::new(0));
+        {
+            let clean = MockInputController::new().with_shared_release_counter(Arc::clone(&shared_os));
+            clean.arm(50);
+            clean.emergency_release_all();
+            let before_drop = shared_os.load(Ordering::SeqCst);
+            drop(clean);
+            assert_eq!(
+                shared_os.load(Ordering::SeqCst),
+                before_drop,
+                "dropping a cleanly disarmed & released controller must NOT re-emit global release"
+            );
+        }
+        {
+            let dirty = MockInputController::new().with_shared_release_counter(Arc::clone(&shared_os));
+            dirty.arm(51);
+            let before_drop = shared_os.load(Ordering::SeqCst);
+            drop(dirty);
+            assert!(
+                shared_os.load(Ordering::SeqCst) > before_drop,
+                "dropping an armed/unreleased controller must still emit safety release"
+            );
+        }
     }
 
     #[test]

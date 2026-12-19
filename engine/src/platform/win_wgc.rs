@@ -28,7 +28,7 @@ use crate::platform::{
 };
 use crate::runtime::{StopReason, StopSignal};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use windows::core::{IInspectable, Interface, HRESULT};
 use windows::Foundation::TypedEventHandler;
@@ -685,7 +685,7 @@ impl WgcFrameSource {
         enforce_16_9: bool,
         freeze_threshold: Duration,
         geometry_state: Arc<SharedGeometryState>,
-        input: Arc<dyn InputController>,
+        input: Weak<dyn InputController>,
         stop: Arc<StopSignal>,
     ) -> Result<Self, PlatformError> {
         let slot = Arc::new(FrameSlot::new());
@@ -696,16 +696,24 @@ impl WgcFrameSource {
         let watchdog = Arc::new(FreezeWatchdog::start(
             freeze_threshold,
             Arc::clone(&slot),
-            Arc::clone(&input),
+            Weak::clone(&input),
             Arc::clone(&stop),
         ));
 
         let t_slot = Arc::clone(&slot);
         let t_shutdown = Arc::clone(&shutdown);
         let t_geom = Arc::clone(&geometry_state);
-        let t_input = Arc::clone(&input);
+        let t_input = Weak::clone(&input);
         let t_stop = Arc::clone(&stop);
         let t_watchdog = Arc::clone(&watchdog);
+
+        let release_if_active = |shutdown: &AtomicBool, input: &Weak<dyn InputController>| {
+            if !shutdown.load(Ordering::Acquire) {
+                if let Some(inp) = input.upgrade() {
+                    inp.emergency_release_all();
+                }
+            }
+        };
 
         let capture_thread = BoundedThreadHandle::spawn("petit-wgc-capture", move || {
             let mut cap = match WgcSdrCapturer::with_geometry_state(
@@ -715,6 +723,10 @@ impl WgcFrameSource {
                 Arc::clone(&t_geom),
             ) {
                 Ok(c) => {
+                    if t_shutdown.load(Ordering::Acquire) || t_stop.is_stopped() {
+                        t_slot.close();
+                        return;
+                    }
                     let initial_epoch = c.geometry_state().current_epoch();
                     t_watchdog.record_frame_arrival(Instant::now());
                     let _ = ready_tx.send(Ok((c.hdr_status(), initial_epoch)));
@@ -722,24 +734,31 @@ impl WgcFrameSource {
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
+                    t_slot.close();
                     return;
                 }
             };
 
             let initial_epoch = cap.geometry_state().current_epoch();
 
-            while !t_shutdown.load(Ordering::Relaxed) && !t_stop.is_stopped() {
-                match cap.try_capture_next(Duration::from_millis(50)) {
+            while !t_shutdown.load(Ordering::Acquire) && !t_stop.is_stopped() {
+                let cap_res = cap.try_capture_next(Duration::from_millis(50));
+                // Check shutdown IMMEDIATELY upon returning from any potentially blocked capture
+                // call so a detached old-generation thread never touches inputs or publishes frames.
+                if t_shutdown.load(Ordering::Acquire) || t_stop.is_stopped() {
+                    break;
+                }
+                match cap_res {
                     Ok(Some(frame)) => {
                         if frame.geometry_epoch != initial_epoch
                             || t_geom.current_epoch() != initial_epoch
                         {
-                            t_input.emergency_release_all();
+                            release_if_active(&t_shutdown, &t_input);
                             t_stop.trigger(StopReason::GeometryChanged);
                             break;
                         }
                         if t_watchdog.is_frozen(freeze_threshold) {
-                            t_input.emergency_release_all();
+                            release_if_active(&t_shutdown, &t_input);
                             t_stop.trigger(StopReason::Frozen);
                             break;
                         }
@@ -748,40 +767,38 @@ impl WgcFrameSource {
                     }
                     Ok(None) => {
                         if cap.is_closed() || !is_window_valid(hwnd_raw) {
-                            t_input.emergency_release_all();
+                            release_if_active(&t_shutdown, &t_input);
                             t_stop.trigger(StopReason::WindowClosed);
                             break;
                         }
-                        // Detect geometry epoch changes immediately even when frames are dropped
-                        // (e.g., during pool recreation or crop mismatch).
                         if t_geom.current_epoch() != initial_epoch {
-                            t_input.emergency_release_all();
+                            release_if_active(&t_shutdown, &t_input);
                             t_stop.trigger(StopReason::GeometryChanged);
                             break;
                         }
                         if t_watchdog.is_frozen(freeze_threshold) {
-                            t_input.emergency_release_all();
+                            release_if_active(&t_shutdown, &t_input);
                             t_stop.trigger(StopReason::Frozen);
                             break;
                         }
                     }
                     Err(PlatformError::DeviceLost(_)) => {
-                        t_input.emergency_release_all();
+                        release_if_active(&t_shutdown, &t_input);
                         t_stop.trigger(StopReason::DeviceLost);
                         break;
                     }
                     Err(PlatformError::WindowClosed | PlatformError::WindowUnavailable(_)) => {
-                        t_input.emergency_release_all();
+                        release_if_active(&t_shutdown, &t_input);
                         t_stop.trigger(StopReason::WindowClosed);
                         break;
                     }
                     Err(PlatformError::InvalidAspectRatio { .. }) => {
-                        t_input.emergency_release_all();
+                        release_if_active(&t_shutdown, &t_input);
                         t_stop.trigger(StopReason::GeometryChanged);
                         break;
                     }
                     Err(err) => {
-                        t_input.emergency_release_all();
+                        release_if_active(&t_shutdown, &t_input);
                         t_stop.trigger(StopReason::TaskError(err.to_string()));
                         break;
                     }
@@ -871,6 +888,10 @@ impl FrameSource for WgcFrameSource {
         timeout: Duration,
     ) -> Result<Arc<Frame>, PlatformError> {
         self.slot.capture_fresh_after(after, timeout)
+    }
+
+    fn close(&self) {
+        self.slot.close();
     }
 }
 

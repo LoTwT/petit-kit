@@ -130,6 +130,7 @@ impl WinInputController {
         self.gate.clear_needs_cleanup();
         guard.held.clear();
         send_raw_whitelist_release();
+        self.gate.mark_released_cleanly();
     }
 
     fn verify_live_gate_and_window(
@@ -414,28 +415,30 @@ impl InputController for WinInputController {
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
 
-        // Step 2: Lock-free unconditional full whitelist release.
+        // Step 2: Lock-free unconditional full whitelist release (immediate physical key-up).
         send_raw_whitelist_release();
 
-        // Linearize with any other thread already inside the short `SendInput` syscall:
-        // wait for it to exit and emit a trailing whitelist release before returning.
+        // Drain any other thread already inside the short `SendInput` syscall via Condvar
+        // (zero timeout truncation), then UNCONDITIONALLY emit a trailing full whitelist release
+        // so even a press that finished between Step 2's initial release and the drain check is
+        // strictly followed by a release before `emergency_release_all()` returns.
         if self.gate.drain_in_flight_other_thread() {
             send_raw_whitelist_release();
+            self.gate.mark_released_cleanly();
         }
 
-        // Step 3: Non-blocking `try_lock` on `io_lock`; if acquired, clear authoritative held set
-        // and send one more full release.
+        // Step 3: Non-blocking `try_lock` on `io_lock`; if acquired, clear authoritative held set.
         match self.io_lock.try_lock() {
             Ok(mut guard) => {
                 self.gate.clear_needs_cleanup();
                 guard.held.clear();
-                send_raw_whitelist_release();
+                self.gate.mark_released_cleanly();
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let mut guard = poisoned.into_inner();
                 self.gate.clear_needs_cleanup();
                 guard.held.clear();
-                send_raw_whitelist_release();
+                self.gate.mark_released_cleanly();
             }
             Err(TryLockError::WouldBlock) => {
                 // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
@@ -447,7 +450,15 @@ impl InputController for WinInputController {
 
 impl Drop for WinInputController {
     fn drop(&mut self) {
-        self.emergency_release_all();
+        let held_non_empty = !self
+            .io_lock
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .held
+            .is_empty();
+        if self.gate.needs_release_on_drop() || held_non_empty {
+            self.emergency_release_all();
+        }
     }
 }
 

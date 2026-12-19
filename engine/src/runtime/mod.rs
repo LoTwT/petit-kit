@@ -1295,10 +1295,12 @@ mod tests {
             ) -> Result<PreparedRun, RuntimeError> {
                 self.input.arm(run_id);
                 let slot = Arc::new(FrameSlot::new());
+                let input_dyn: Arc<dyn InputController> =
+                    Arc::clone(&self.input) as Arc<dyn InputController>;
                 let watchdog = FreezeWatchdog::start(
                     Duration::from_millis(40),
                     Arc::clone(&slot),
-                    Arc::clone(&self.input) as Arc<dyn InputController>,
+                    Arc::downgrade(&input_dyn),
                     stop,
                 );
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -1355,6 +1357,353 @@ mod tests {
             t0.elapsed() < Duration::from_secs(1),
             "stop() and Drop must complete within bounded time, took {:?}",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn user_stop_wakes_blocked_frame_waiter_promptly_and_preserves_user_requested() {
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
+
+        struct LongBlockedGuard {
+            shutdown: Arc<AtomicBool>,
+            watchdog: FreezeWatchdog,
+            slot: Arc<FrameSlot>,
+            blocked_thread: BoundedThreadHandle,
+            _hold_tx: std::sync::mpsc::Sender<()>,
+        }
+        impl ActiveSessionGuards for LongBlockedGuard {
+            fn shutdown(self: Box<Self>) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                self.watchdog.shutdown();
+                self.slot.close();
+                let _ = self.blocked_thread.join_bounded(Duration::from_millis(60));
+            }
+        }
+
+        struct LongBlockedBackend {
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for LongBlockedBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(SystemClock)
+            }
+            fn release_residual_inputs(&self) {}
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id);
+                let slot = Arc::new(FrameSlot::new());
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let input_dyn: Arc<dyn InputController> =
+                    Arc::clone(&self.input) as Arc<dyn InputController>;
+                // Freeze threshold 5s >> expected user stop latency (<500ms).
+                let watchdog = FreezeWatchdog::start(
+                    Duration::from_secs(5),
+                    Arc::clone(&slot),
+                    Arc::downgrade(&input_dyn),
+                    stop,
+                );
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let blocked_thread = BoundedThreadHandle::spawn("sim-long-blocked-wgc", move || {
+                    let _ = rx.recv();
+                })
+                .unwrap();
+                Ok(PreparedRun {
+                    frames: Arc::clone(&slot) as Arc<dyn FrameSource>,
+                    input: input_dyn,
+                    guards: Some(Box::new(LongBlockedGuard {
+                        shutdown,
+                        watchdog,
+                        slot,
+                        blocked_thread,
+                        _hold_tx: tx,
+                    })),
+                })
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let entered_wait = Arc::new(Barrier::new(2));
+        let entered_cb = Arc::clone(&entered_wait);
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(LongBlockedBackend {
+                input: Arc::clone(&input),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, ctx, _models| {
+                entered_cb.wait();
+                // 10s frame wait: user `engine.stop()` MUST wake this immediately!
+                let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(10))?;
+                Ok(())
+            }),
+        );
+
+        engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        entered_wait.wait();
+
+        let t_stop = Instant::now();
+        engine.stop();
+        let stop_elapsed = t_stop.elapsed();
+
+        assert!(
+            stop_elapsed < Duration::from_millis(500),
+            "Engine::stop() must wake blocked FrameSlot consumer promptly (<500ms), took {stop_elapsed:?}"
+        );
+        assert_eq!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::UserRequested,
+            }
+        );
+        assert!(!input.is_armed());
+    }
+
+    #[test]
+    fn detached_old_capture_thread_unblocking_during_next_run_never_releases_new_run_inputs() {
+        use crate::platform::{BoundedThreadHandle, FrameSlot, FreezeWatchdog};
+        use std::sync::Weak;
+
+        let shared_os_releases = Arc::new(AtomicU64::new(0));
+        let (unblock_old_tx, unblock_old_rx) = std::sync::mpsc::channel::<()>();
+        let old_thread_exited = Arc::new(Barrier::new(2));
+
+        struct Run1Guard {
+            shutdown: Arc<AtomicBool>,
+            watchdog: FreezeWatchdog,
+            slot: Arc<FrameSlot>,
+            capture_thread: BoundedThreadHandle,
+        }
+        impl ActiveSessionGuards for Run1Guard {
+            fn shutdown(self: Box<Self>) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                self.watchdog.shutdown();
+                self.slot.close();
+                let exited = self.capture_thread.join_bounded(Duration::from_millis(60));
+                assert!(!exited, "run 1 capture thread must be detached while blocked");
+            }
+        }
+
+        struct TwoGenBackend {
+            gen_counter: AtomicUsize,
+            shared_os_releases: Arc<AtomicU64>,
+            unblock_old_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            old_thread_exited: Arc<Barrier>,
+            run1_input_weak: Mutex<Option<Weak<dyn InputController>>>,
+            run2_input: Mutex<Option<Arc<MockInputController>>>,
+        }
+
+        impl EngineBackend for TwoGenBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(SystemClock)
+            }
+            fn release_residual_inputs(&self) {}
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                let generation = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let mock = Arc::new(
+                    MockInputController::new()
+                        .with_shared_release_counter(Arc::clone(&self.shared_os_releases)),
+                );
+                mock.arm(run_id);
+                let input_dyn: Arc<dyn InputController> =
+                    Arc::clone(&mock) as Arc<dyn InputController>;
+
+                if generation == 1 {
+                    *self.run1_input_weak.lock().unwrap() = Some(Arc::downgrade(&input_dyn));
+                    let slot = Arc::new(FrameSlot::new());
+                    let shutdown = Arc::new(AtomicBool::new(false));
+                    let watchdog = FreezeWatchdog::start(
+                        Duration::from_secs(5),
+                        Arc::clone(&slot),
+                        Arc::downgrade(&input_dyn),
+                        Arc::clone(&stop),
+                    );
+                    let rx = self.unblock_old_rx.lock().unwrap().take().unwrap();
+                    let t_shutdown = Arc::clone(&shutdown);
+                    let t_input = Arc::downgrade(&input_dyn);
+                    let t_slot = Arc::clone(&slot);
+                    let t_exited = Arc::clone(&self.old_thread_exited);
+                    let capture_thread =
+                        BoundedThreadHandle::spawn("sim-detached-wgc-gen1", move || {
+                            // Mirrors WgcFrameSource capture loop: unblock later, check shutdown FIRST.
+                            let _ = rx.recv();
+                            if !t_shutdown.load(Ordering::Acquire) {
+                                if let Some(inp) = t_input.upgrade() {
+                                    inp.emergency_release_all();
+                                }
+                                t_slot.publish(make_frame(99, Instant::now(), 4, 4, 9));
+                            }
+                            t_exited.wait();
+                        })
+                        .unwrap();
+
+                    Ok(PreparedRun {
+                        frames: Arc::clone(&slot) as Arc<dyn FrameSource>,
+                        input: input_dyn,
+                        guards: Some(Box::new(Run1Guard {
+                            shutdown,
+                            watchdog,
+                            slot,
+                            capture_thread,
+                        })),
+                    })
+                } else {
+                    *self.run2_input.lock().unwrap() = Some(Arc::clone(&mock));
+                    let frame = make_frame(1, Instant::now(), 1280, 720, 7);
+                    Ok(PreparedRun {
+                        frames: Arc::new(ReplayFrameSource::from_frames(vec![frame])),
+                        input: input_dyn,
+                        guards: None,
+                    })
+                }
+            }
+        }
+
+        let backend = Arc::new(TwoGenBackend {
+            gen_counter: AtomicUsize::new(0),
+            shared_os_releases: Arc::clone(&shared_os_releases),
+            unblock_old_rx: Mutex::new(Some(unblock_old_rx)),
+            old_thread_exited: Arc::clone(&old_thread_exited),
+            run1_input_weak: Mutex::new(None),
+            run2_input: Mutex::new(None),
+        });
+
+        let run1_entered = Arc::new(Barrier::new(2));
+        let run2_holding = Arc::new(Barrier::new(2));
+        let run2_finish = Arc::new(Barrier::new(2));
+        let r1_e = Arc::clone(&run1_entered);
+        let r2_h = Arc::clone(&run2_holding);
+        let r2_f = Arc::clone(&run2_finish);
+
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&backend) as Arc<dyn EngineBackend>,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, ctx, _models| {
+                if ctx.run_id() == 1 {
+                    r1_e.wait();
+                    let _ = ctx.wait_frame_after_seq(0, Duration::from_secs(10))?;
+                } else {
+                    let f = ctx.latest_frame().expect("run 2 frame");
+                    ctx.emit(
+                        InputAction::KeyDown(LogicalKey::MoveForward),
+                        &f,
+                        DEFAULT_INTENT_TTL,
+                    )?;
+                    r2_h.wait();
+                    r2_f.wait();
+                }
+                Ok(())
+            }),
+        );
+
+        // Start Run 1, stop it promptly, detaching its blocked capture thread.
+        assert_eq!(
+            engine
+                .start(TaskConfig::Cooking(CookingConfig::default()))
+                .unwrap(),
+            1
+        );
+        run1_entered.wait();
+        engine.stop();
+
+        // Detached Run 1 capture thread must NOT keep Run 1's InputController alive.
+        let weak1 = backend.run1_input_weak.lock().unwrap().clone().unwrap();
+        assert!(
+            weak1.upgrade().is_none(),
+            "old InputController must be dropped once Run 1 stops (capture thread holds Weak only)"
+        );
+        let releases_before_run2 = shared_os_releases.load(Ordering::SeqCst);
+
+        // Start Run 2 and hold LogicalKey::MoveForward.
+        assert_eq!(
+            engine
+                .start(TaskConfig::Cooking(CookingConfig::default()))
+                .unwrap(),
+            2
+        );
+        run2_holding.wait();
+        let run2_inp = backend.run2_input.lock().unwrap().clone().unwrap();
+        assert!(run2_inp.is_armed());
+        assert!(run2_inp.held_inputs().keys.contains(&LogicalKey::MoveForward));
+
+        // Now wake Run 1's detached capture thread and let it exit while Run 2 is actively holding W!
+        unblock_old_tx.send(()).unwrap();
+        old_thread_exited.wait();
+
+        assert_eq!(
+            shared_os_releases.load(Ordering::SeqCst),
+            releases_before_run2,
+            "detached Run 1 capture thread waking/exiting must emit ZERO OS releases during Run 2"
+        );
+        assert!(
+            run2_inp.is_armed() && run2_inp.held_inputs().keys.contains(&LogicalKey::MoveForward),
+            "Run 2 armed state and held keys must remain completely undisturbed"
+        );
+
+        run2_finish.wait();
+        let st2 = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("run 2 finishes cleanly");
+        assert_eq!(
+            st2.phase,
+            EnginePhase::Stopped {
+                run_id: 2,
+                reason: StopReason::Completed,
+            }
         );
     }
 
