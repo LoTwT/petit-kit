@@ -115,3 +115,70 @@ fn petit_cli_record_reports_clear_error_on_non_windows() {
         "expected clear OS error on stderr, got:\n{stderr}"
     );
 }
+
+#[test]
+fn petit_cli_record_rejects_extreme_fps_without_panicking() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+    let output = Command::new(bin)
+        .args(["record", "--fps", "1e-30", "--duration", "5"])
+        .output()
+        .expect("spawn petit-cli record --fps 1e-30");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid --fps") && !stderr.contains("panicked"),
+        "expected clean CLI validation error without panic, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn petit_cli_replay_rejects_empty_and_non_monotonic_manifests() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+
+    // 1. Empty manifest
+    let empty_dir = make_temp_dir("empty");
+    fs::write(
+        empty_dir.0.join("manifest.json"),
+        r#"{"version":1,"frames":[]}"#,
+    )
+    .expect("write empty manifest");
+    let out_empty = Command::new(bin)
+        .args(["replay", "--dir"])
+        .arg(&empty_dir.0)
+        .args(["--task", "cooking"])
+        .output()
+        .expect("spawn petit-cli replay empty");
+    assert!(!out_empty.status.success());
+    let stderr_empty = String::from_utf8_lossy(&out_empty.stderr);
+    assert!(
+        stderr_empty.contains("0 frames"),
+        "expected empty manifest error, got:\n{stderr_empty}"
+    );
+
+    // 2. Duplicate seq [1, 1, 2]
+    let dup_dir = make_temp_dir("dup_seq");
+    build_replay_fixture(&dup_dir.0, 3);
+    let manifest_path = dup_dir.0.join("manifest.json");
+    let mut manifest: ReplayManifest =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest.frames[1].seq = 1; // [1, 1, 3]
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let out_dup = Command::new(bin)
+        .args(["replay", "--dir"])
+        .arg(&dup_dir.0)
+        .args(["--task", "cooking"])
+        .output()
+        .expect("spawn petit-cli replay dup seq");
+    assert!(!out_dup.status.success());
+    let stderr_dup = String::from_utf8_lossy(&out_dup.stderr);
+    assert!(
+        stderr_dup.contains("non-strictly-increasing"),
+        "expected non-monotonic seq error, got:\n{stderr_dup}"
+    );
+}

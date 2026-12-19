@@ -3,9 +3,9 @@
 //!
 //! Subcommands:
 //! - `run <cooking|pond>`: Runs `Engine::new()` with periodic status & incremental `LogRing`
-//!   output and graceful Ctrl+C shutdown (`engine.stop()`).
+//!   output and graceful Ctrl+C shutdown (`engine.stop()`), including during preflight/startup.
 //! - `record`: Captures a UID-masked PNG frame sequence + `ReplayFrameSource`-compatible
-//!   `manifest.json` using `WgcSdrCapturer` (Windows only).
+//!   `manifest.json` using `WgcSdrCapturer` (Windows only), refusing to overwrite non-empty dirs.
 //! - `replay --dir <path> --task <cooking|pond>`: Cross-platform offline replay via
 //!   `ReplayFrameSource::from_dir` + `MockInputController` + `Engine::with_backend`.
 
@@ -20,13 +20,14 @@ use petit_engine::platform::{
 use petit_engine::runtime::config::DEFAULT_CONFIG_FILENAME;
 use petit_engine::runtime::{
     save_uid_masked_png, AppConfig, AssetPathOverrides, AssetPaths, Engine, EngineBackend,
-    EnginePhase, LogEntry, LogRing, LogRingLayer, PreflightResult, PreparedRun, RuntimeError,
-    StopReason, StopSignal, TaskRunnerFn, DEFAULT_LOG_RING_CAPACITY,
+    EngineError, EnginePhase, EngineStatus, LogEntry, LogRing, LogRingLayer, PreflightResult,
+    PreparedRun, RuntimeError, StopReason, StopSignal, TaskRunnerFn, DEFAULT_LOG_RING_CAPACITY,
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::PondModelPool;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,8 +62,8 @@ fn install_graceful_ctrl_c_handler() {
         CTRL_C_REQUESTED.store(true, Ordering::SeqCst);
 
         if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
-            // Handle the first Ctrl+C gracefully so main() can run engine.stop() and print StopReason.
-            // A second Ctrl+C falls through to the default handler for immediate termination.
+            // Handle the first Ctrl+C gracefully so supervised run/record/replay loops can call
+            // engine.stop() / flush and report StopReason. A second Ctrl+C falls through to OS exit.
             if CTRL_COUNT.fetch_add(1, Ordering::SeqCst) == 0 {
                 return BOOL(1);
             }
@@ -77,6 +78,50 @@ fn install_graceful_ctrl_c_handler() {
 
 #[cfg(not(windows))]
 fn install_graceful_ctrl_c_handler() {}
+
+/// Background cancellation supervisor that forwards Ctrl+C (or an injected cancellation predicate)
+/// to `engine.stop()` immediately — including while `engine.start()` is blocked in foreground
+/// handover or ONNX model warmup, and while `replay` is executing.
+struct CancelWatcher {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CancelWatcher {
+    fn spawn(engine: Arc<Engine>, is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let t_done = Arc::clone(&done);
+        let handle = std::thread::Builder::new()
+            .name("petit-cli-cancel".into())
+            .spawn(move || {
+                while !t_done.load(Ordering::Acquire) {
+                    if is_cancelled() {
+                        engine.stop();
+                        if matches!(engine.status_snapshot().phase, EnginePhase::Stopped { .. }) {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            })
+            .expect("spawn petit-cli-cancel watcher");
+        Self {
+            done,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for CancelWatcher {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -153,7 +198,7 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         duration: u64,
 
-        /// Output directory (default: `replays/<unix_timestamp>`).
+        /// Output directory (must not contain existing files; default: `replays/<timestamp_ms>`).
         #[arg(long)]
         out_dir: Option<PathBuf>,
 
@@ -219,15 +264,107 @@ fn print_status_snapshot(engine: &Engine) {
 }
 
 #[cfg(windows)]
-fn unix_timestamp_secs() -> u64 {
+fn unix_timestamp_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0)
 }
 
+/// Maximum supported sampling interval (24 hours) to keep behavior identical across OS clocks.
+const MAX_RECORD_INTERVAL: Duration = Duration::from_secs(86_400);
+
+/// Validate `--fps` and `--duration` using fallible duration & clock range checks so extreme
+/// values (e.g. `--fps 1e-30`, `--fps 1e-12`, `--fps 1e12`, or huge `--duration`) never panic.
+fn validate_record_timing(fps: f64, duration_secs: u64) -> Result<(Duration, Duration), String> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(format!(
+            "invalid --fps {fps}: must be a positive finite number"
+        ));
+    }
+    if duration_secs == 0 {
+        return Err("invalid --duration 0: must be >= 1 second".to_string());
+    }
+    let total_dur = Duration::from_secs(duration_secs);
+    let now = Instant::now();
+    if now.checked_add(total_dur).is_none() {
+        return Err(format!(
+            "invalid --duration {duration_secs}: exceeds representable monotonic clock range"
+        ));
+    }
+    let interval_secs = 1.0 / fps;
+    let interval = Duration::try_from_secs_f64(interval_secs).map_err(|e| {
+        format!(
+            "invalid --fps {fps}: sampling interval ({interval_secs}s) is out of Duration range ({e})"
+        )
+    })?;
+    if interval.is_zero() {
+        return Err(format!(
+            "invalid --fps {fps}: sampling interval is below 1ns resolution"
+        ));
+    }
+    if interval > MAX_RECORD_INTERVAL || now.checked_add(interval).is_none() {
+        return Err(format!(
+            "invalid --fps {fps}: sampling interval ({interval:?}) exceeds maximum allowed ({MAX_RECORD_INTERVAL:?})"
+        ));
+    }
+    Ok((interval, total_dur))
+}
+
+/// Checked computation of the next sample timestamp (zero panics on arithmetic overflow).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn compute_next_sample_at(
+    started: Instant,
+    interval: Duration,
+    recorded_frames: usize,
+    now: Instant,
+) -> Option<Instant> {
+    let count = u32::try_from(recorded_frames).ok()?;
+    let offset = interval.checked_mul(count)?;
+    let scheduled = started.checked_add(offset)?;
+    Some(scheduled.max(now))
+}
+
+/// Reason why a `record` session terminated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum RecordStopOutcome {
+    Completed,
+    Cancelled,
+    CaptureError(String),
+}
+
+impl RecordStopOutcome {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn label(&self) -> String {
+        match self {
+            Self::Completed => "completed".to_string(),
+            Self::Cancelled => "cancelled".to_string(),
+            Self::CaptureError(msg) => format!("capture_error: {msg}"),
+        }
+    }
+}
+
+/// Compute exit status for `record`: capture errors ALWAYS fail even if earlier frames were saved.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn record_exit_code(outcome: &RecordStopOutcome, recorded_count: usize) -> ExitCode {
+    match outcome {
+        RecordStopOutcome::CaptureError(_) => ExitCode::FAILURE,
+        RecordStopOutcome::Completed | RecordStopOutcome::Cancelled => {
+            if recorded_count > 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
 /// Cross-platform writer for `ReplayFrameSource::from_dir()`-compatible replay directories.
-/// Every recorded frame unconditionally passes through `save_uid_masked_png` before being indexed.
+///
+/// Refuses non-empty target directories, refuses overwriting existing frame PNGs, uses atomic
+/// `create_new(true)` when writing `manifest.json`, and mandatorily masks & zero-verifies UID on
+/// every frame via `save_uid_masked_png`.
 #[cfg_attr(not(windows), allow(dead_code))]
 struct ReplayRecorder {
     out_dir: PathBuf,
@@ -237,8 +374,7 @@ struct ReplayRecorder {
 #[cfg_attr(not(windows), allow(dead_code))]
 impl ReplayRecorder {
     fn new(out_dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&out_dir)
-            .map_err(|e| format!("create output directory {}: {e}", out_dir.display()))?;
+        ensure_empty_fresh_dir(&out_dir)?;
         Ok(Self {
             out_dir,
             entries: Vec::new(),
@@ -246,9 +382,29 @@ impl ReplayRecorder {
     }
 
     fn record_frame(&mut self, frame: &Frame, timestamp_ms: u64) -> Result<PathBuf, String> {
+        if let Some(prev) = self.entries.last() {
+            if frame.seq <= prev.seq {
+                return Err(format!(
+                    "non-monotonic frame seq while recording: {} <= {}",
+                    frame.seq, prev.seq
+                ));
+            }
+        }
         let idx = self.entries.len() + 1;
         let file = format!("frame_{idx:06}.png");
         let path = self.out_dir.join(&file);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to overwrite existing frame file {}",
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("inspect frame target {}: {e}", path.display()));
+            }
+        }
         save_uid_masked_png(&path, frame)
             .map_err(|e| format!("save UID-masked frame {}: {e}", path.display()))?;
         self.entries.push(ReplayFrameEntry {
@@ -270,10 +426,112 @@ impl ReplayRecorder {
         let manifest_path = self.out_dir.join("manifest.json");
         let json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| format!("serialize manifest.json: {e}"))?;
-        fs::write(&manifest_path, json)
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&manifest_path)
+            .map_err(|e| {
+                format!(
+                    "create {} (refusing to overwrite existing manifest): {e}",
+                    manifest_path.display()
+                )
+            })?;
+        file.write_all(json.as_bytes())
             .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
+        file.flush()
+            .map_err(|e| format!("flush {}: {e}", manifest_path.display()))?;
         Ok((manifest_path, count))
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ensure_empty_fresh_dir(out_dir: &Path) -> Result<(), String> {
+    if out_dir.as_os_str().is_empty() {
+        return Err("output directory path must not be empty".to_string());
+    }
+    match fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "output path {} already exists and is not a directory",
+                    out_dir.display()
+                ));
+            }
+            let mut entries = fs::read_dir(out_dir)
+                .map_err(|e| format!("read output directory {}: {e}", out_dir.display()))?;
+            if entries.next().is_some() {
+                return Err(format!(
+                    "output directory {} already exists and is not empty; refusing to overwrite existing replay data",
+                    out_dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = out_dir.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("create parent directory {}: {e}", parent.display())
+                    })?;
+                }
+            }
+            match fs::create_dir(out_dir) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let mut entries = fs::read_dir(out_dir)
+                        .map_err(|re| format!("read output directory {}: {re}", out_dir.display()))?;
+                    if entries.next().is_some() {
+                        return Err(format!(
+                            "output directory {} already exists and is not empty; refusing to overwrite existing replay data",
+                            out_dir.display()
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(format!(
+                    "create output directory {}: {e}",
+                    out_dir.display()
+                )),
+            }
+        }
+        Err(err) => Err(format!(
+            "inspect output directory {}: {err}",
+            out_dir.display()
+        )),
+    }
+}
+
+/// Validate `dir/manifest.json` before launching replay:
+/// - Rejects empty manifests (0 frames)
+/// - Enforces strictly increasing `seq` so `ReplayFrameSource::wait_frame_after_seq` cannot skip frames
+fn validate_replay_manifest(dir: &Path) -> Result<usize, String> {
+    let manifest_path = dir.join("manifest.json");
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let manifest: ReplayManifest = serde_json::from_str(&text)
+        .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+    if manifest.frames.is_empty() {
+        return Err(format!(
+            "replay manifest {} contains 0 frames; refusing empty replay",
+            manifest_path.display()
+        ));
+    }
+    let mut prev_seq: Option<u64> = None;
+    for (idx, entry) in manifest.frames.iter().enumerate() {
+        if let Some(prev) = prev_seq {
+            if entry.seq <= prev {
+                return Err(format!(
+                    "replay manifest {} has non-strictly-increasing seq at frame #{idx} ({}): {} <= {}",
+                    manifest_path.display(),
+                    entry.file,
+                    entry.seq,
+                    prev
+                ));
+            }
+        }
+        prev_seq = Some(entry.seq);
+    }
+    Ok(manifest.frames.len())
 }
 
 /// Offline `EngineBackend` backed by `ReplayFrameSource`, `MockInputController`, and `MockClock`.
@@ -341,6 +599,24 @@ impl EngineBackend for ReplayBackend {
     }
 }
 
+/// Start and supervise an `Arc<Engine>` with a `CancelWatcher` active BEFORE `engine.start()`
+/// so Ctrl+C cancels foreground handover / model warmup as well as active task execution.
+fn start_supervised_run(
+    engine: Arc<Engine>,
+    task_cfg: TaskConfig,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> (Result<u64, EngineError>, CancelWatcher) {
+    let watcher = CancelWatcher::spawn(Arc::clone(&engine), Arc::clone(&is_cancelled));
+    if is_cancelled() {
+        return (
+            Err(EngineError::Stopped(Some(StopReason::UserRequested))),
+            watcher,
+        );
+    }
+    let res = engine.start(task_cfg);
+    (res, watcher)
+}
+
 fn cmd_run(
     task: CliTask,
     poll_ms: u64,
@@ -348,7 +624,7 @@ fn cmd_run(
     config: AppConfig,
     asset_paths: AssetPaths,
 ) -> ExitCode {
-    let engine = Engine::new(config.clone(), asset_paths);
+    let engine = Arc::new(Engine::new(config.clone(), asset_paths));
     init_tracing(engine.log_ring());
 
     let task_cfg = task.into_task_config(&config);
@@ -361,8 +637,20 @@ fn cmd_run(
         config.freeze_threshold_ms
     );
 
-    let run_id = match engine.start(task_cfg) {
+    let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(is_ctrl_c_requested);
+    let (start_res, _cancel_watcher) =
+        start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+
+    let run_id = match start_res {
         Ok(id) => id,
+        Err(EngineError::Stopped(Some(StopReason::UserRequested))) => {
+            println!("startup cancelled by Ctrl+C");
+            print_status_snapshot(&engine);
+            let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
+            print_incremental_logs(&logs, &mut last_log_seq);
+            println!("final_stop_reason: user_requested");
+            return ExitCode::SUCCESS;
+        }
         Err(err) => {
             eprintln!("failed to start task '{}': {err}", task.as_str());
             print_status_snapshot(&engine);
@@ -380,7 +668,7 @@ fn cmd_run(
     let mut last_poll_print = Instant::now();
 
     loop {
-        if is_ctrl_c_requested() {
+        if is_cancelled() {
             println!("Ctrl+C received; stopping engine gracefully...");
             engine.stop();
             break;
@@ -445,16 +733,22 @@ fn cmd_record(
     let log_ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
     init_tracing(log_ring);
 
-    if !fps.is_finite() || fps <= 0.0 {
-        eprintln!("invalid --fps {fps}: must be a positive finite number");
-        return ExitCode::FAILURE;
-    }
-    if duration == 0 {
-        eprintln!("invalid --duration 0: must be >= 1 second");
-        return ExitCode::FAILURE;
-    }
+    let (interval, total_dur) = match validate_record_timing(fps, duration) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let dir = out_dir.unwrap_or_else(|| PathBuf::from("replays").join(unix_timestamp_secs().to_string()));
+    let dir = out_dir.unwrap_or_else(|| {
+        PathBuf::from("replays").join(format!(
+            "{}_{}",
+            unix_timestamp_ms(),
+            std::process::id()
+        ))
+    });
+
     enable_process_pmv2();
     let target = match resolve_target_hwnd(hwnd, title.as_deref()) {
         Ok(t) => t,
@@ -473,14 +767,6 @@ fn cmd_record(
         dir.display()
     );
 
-    let mut capturer = match WgcSdrCapturer::new(target.hwnd, false, !allow_non_16_9) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("failed to initialize WgcSdrCapturer: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let mut recorder = match ReplayRecorder::new(dir.clone()) {
         Ok(r) => r,
         Err(err) => {
@@ -489,14 +775,25 @@ fn cmd_record(
         }
     };
 
-    let total_dur = Duration::from_secs(duration);
-    let interval = Duration::from_secs_f64(1.0 / fps);
+    let mut capturer = match WgcSdrCapturer::new(target.hwnd, false, !allow_non_16_9) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("failed to initialize WgcSdrCapturer: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let started = Instant::now();
     let mut next_sample_at = started;
     let mut recorded_frames: usize = 0;
     let mut last_ts_ms: Option<u64> = None;
+    let mut outcome = RecordStopOutcome::Completed;
 
-    while started.elapsed() < total_dur && !is_ctrl_c_requested() {
+    while started.elapsed() < total_dur {
+        if is_ctrl_c_requested() {
+            outcome = RecordStopOutcome::Cancelled;
+            break;
+        }
         let now = Instant::now();
         if now < next_sample_at {
             let sleep_dur = (next_sample_at - now).min(Duration::from_millis(25));
@@ -517,35 +814,49 @@ fn cmd_record(
                     None => raw_ts,
                 };
                 if let Err(err) = recorder.record_frame(&frame, ts_ms) {
-                    eprintln!("recording failed: {err}");
-                    return ExitCode::FAILURE;
+                    eprintln!("recording write failed after {recorded_frames} frames: {err}");
+                    outcome = RecordStopOutcome::CaptureError(err);
+                    break;
                 }
                 last_ts_ms = Some(ts_ms);
                 recorded_frames += 1;
-                next_sample_at = (started + interval.mul_f64(recorded_frames as f64))
-                    .max(Instant::now());
+                match compute_next_sample_at(started, interval, recorded_frames, Instant::now()) {
+                    Some(next_at) => next_sample_at = next_at,
+                    None => {
+                        outcome =
+                            RecordStopOutcome::CaptureError("sampling timestamp overflow".into());
+                        break;
+                    }
+                }
             }
             Ok(None) => {}
             Err(err) => {
-                eprintln!("capture interrupted after {recorded_frames} frames: {err}");
+                eprintln!("capture error after {recorded_frames} frames: {err}");
+                outcome = RecordStopOutcome::CaptureError(err.to_string());
                 break;
             }
         }
     }
 
+    if recorded_frames == 0 {
+        println!(
+            "record_outcome: {}\nrecorded_frames: 0\nout_dir: {}",
+            outcome.label(),
+            dir.display()
+        );
+        eprintln!("warning: 0 frames captured before recording ended");
+        return ExitCode::FAILURE;
+    }
+
     match recorder.finish() {
         Ok((manifest_path, count)) => {
             println!(
-                "recorded_frames: {count}\nout_dir: {}\nmanifest: {}",
+                "record_outcome: {}\nrecorded_frames: {count}\nout_dir: {}\nmanifest: {}",
+                outcome.label(),
                 dir.display(),
                 manifest_path.display()
             );
-            if count == 0 {
-                eprintln!("warning: 0 frames captured before recording ended");
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            record_exit_code(&outcome, count)
         }
         Err(err) => {
             eprintln!("failed to finalize manifest.json: {err}");
@@ -556,8 +867,8 @@ fn cmd_record(
 
 #[cfg(not(windows))]
 fn cmd_record(
-    _fps: f64,
-    _duration: u64,
+    fps: f64,
+    duration: u64,
     _out_dir: Option<PathBuf>,
     _hwnd: Option<isize>,
     _title: Option<String>,
@@ -565,28 +876,47 @@ fn cmd_record(
 ) -> ExitCode {
     let log_ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
     init_tracing(log_ring);
+    if let Err(err) = validate_record_timing(fps, duration) {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "petit-cli record is only supported on Windows 10/11 (WGC SDR capture is unavailable on this OS); use `petit-cli replay` for offline cross-platform playback"
     );
     ExitCode::FAILURE
 }
 
-fn run_replay(
+fn run_replay_with_cancel(
     dir: &Path,
     task: CliTask,
     config: AppConfig,
     asset_paths: AssetPaths,
-) -> Result<(u64, petit_engine::runtime::EngineStatus, Vec<LogEntry>), String> {
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+) -> Result<(u64, EngineStatus, Vec<LogEntry>), String> {
+    if is_cancelled() {
+        return Err("replay cancelled before startup".to_string());
+    }
+
+    let expected_frames = validate_replay_manifest(dir)?;
+
     let clock = Arc::new(MockClock::new());
     let frames = Arc::new(
         ReplayFrameSource::from_dir_with_base(dir, clock.now())
             .map_err(|e| format!("load replay directory {}: {e}", dir.display()))?,
     );
+    if frames.len() != expected_frames {
+        return Err(format!(
+            "replay source loaded {} frames but manifest declared {expected_frames}",
+            frames.len()
+        ));
+    }
 
-    let (client_size, initial_epoch) = frames
+    let first_frame = frames
         .latest_frame()
-        .map(|f| ([f.width, f.height], f.geometry_epoch))
-        .unwrap_or(([1280, 720], 1));
+        .ok_or_else(|| "replay directory contained 0 frames".to_string())?;
+    let client_size = [first_frame.width, first_frame.height];
+    let initial_epoch = first_frame.geometry_epoch;
 
     let input = Arc::new(MockInputController::with_window(WindowState {
         hwnd: 1,
@@ -602,6 +932,7 @@ fn run_replay(
 
     let replayed_count = Arc::new(AtomicU64::new(0));
     let runner_count = Arc::clone(&replayed_count);
+    let runner_cancel = Arc::clone(&is_cancelled);
     let task_label = match task {
         CliTask::Cooking => "cooking_replay",
         CliTask::Pond => "pond_replay",
@@ -612,9 +943,14 @@ fn run_replay(
             debug_assert!(models.is_none(), "cooking replay must never load ONNX models");
         }
         ctx.set_phase_label(task_label);
-        tracing::info!("offline replay started (phase={task_label})");
+        tracing::info!("offline replay started (phase={task_label}, expected_frames={expected_frames})");
 
         let process_frame = |frame: &Frame| -> Result<(), RuntimeError> {
+            if runner_cancel() || ctx.is_stopped() {
+                return Err(RuntimeError::Stopped(
+                    ctx.stop_reason().or(Some(StopReason::UserRequested)),
+                ));
+            }
             let view = FrameView::new(frame)
                 .map_err(|e| RuntimeError::Internal(format!("invalid replay frame: {e}")))?;
             let f720 = view.frame_720();
@@ -628,18 +964,28 @@ fn run_replay(
                 f720.height(),
                 frame.geometry_epoch
             );
+            if let Some(ref hook) = per_frame_hook {
+                hook(count);
+            }
             Ok(())
         };
 
-        let mut last_seq = if let Some(first) = ctx.latest_frame() {
-            process_frame(&first)?;
-            first.seq
-        } else {
-            tracing::warn!("replay directory contained 0 frames");
-            return Ok(());
+        let mut last_seq = match ctx.latest_frame() {
+            Some(first) => {
+                process_frame(&first)?;
+                first.seq
+            }
+            None => {
+                return Err(RuntimeError::Internal(
+                    "replay source became unexpectedly empty".into(),
+                ));
+            }
         };
 
         while !ctx.is_stopped() {
+            if runner_cancel() {
+                return Err(RuntimeError::Stopped(Some(StopReason::UserRequested)));
+            }
             match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(50)) {
                 Ok(next) => {
                     process_frame(&next)?;
@@ -665,11 +1011,20 @@ fn run_replay(
         client_size,
     });
 
-    let engine = Engine::with_backend(config.clone(), asset_paths, backend, log_ring, runner);
+    let engine = Arc::new(Engine::with_backend(
+        config.clone(),
+        asset_paths,
+        backend,
+        log_ring,
+        runner,
+    ));
     let task_cfg = task.into_task_config(&config);
-    engine
-        .start(task_cfg)
-        .map_err(|e| format!("engine start failed: {e}"))?;
+
+    let (start_res, _cancel_watcher) =
+        start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+    if let Err(err) = start_res {
+        return Err(format!("engine start failed: {err}"));
+    }
 
     let status = engine
         .wait_until_stopped(Duration::from_secs(30))
@@ -677,11 +1032,25 @@ fn run_replay(
     let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
     let total = replayed_count.load(Ordering::SeqCst);
 
+    if matches!(
+        status.phase,
+        EnginePhase::Stopped {
+            reason: StopReason::Completed,
+            ..
+        }
+    ) && total != expected_frames as u64
+    {
+        return Err(format!(
+            "replay frame count mismatch: processed {total} of {expected_frames} frames"
+        ));
+    }
+
     Ok((total, status, logs))
 }
 
 fn cmd_replay(dir: PathBuf, task: CliTask, config: AppConfig, asset_paths: AssetPaths) -> ExitCode {
-    match run_replay(&dir, task, config, asset_paths) {
+    let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(is_ctrl_c_requested);
+    match run_replay_with_cancel(&dir, task, config, asset_paths, is_cancelled, None) {
         Ok((count, status, logs)) => {
             println!("replayed_frames: {count}");
             match serde_json::to_string(&status) {
@@ -697,6 +1066,13 @@ fn cmd_replay(dir: PathBuf, task: CliTask, config: AppConfig, asset_paths: Asset
                     reason: StopReason::Completed,
                     ..
                 } => ExitCode::SUCCESS,
+                EnginePhase::Stopped {
+                    reason: StopReason::UserRequested,
+                    ..
+                } => {
+                    eprintln!("replay cancelled by user");
+                    ExitCode::FAILURE
+                }
                 _ => ExitCode::FAILURE,
             }
         }
@@ -753,6 +1129,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use petit_engine::vision::probe_metrics::verify_uid_mask_zeroed;
+    use std::sync::mpsc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDirGuard(PathBuf);
@@ -820,7 +1197,6 @@ mod tests {
         assert_eq!(f0.geometry_epoch, 2);
         assert_eq!(f0.system_relative_time_100ns, Some(1_000_000));
         assert_eq!((f0.width, f0.height), (1280, 720));
-        // Top-left pixel preserves color, bottom-right UID area is 100% zeroed.
         assert_eq!(&f0.bgr[0..3], &[20, 40, 200]);
         assert_eq!(verify_uid_mask_zeroed(&f0.bgr, f0.width, f0.height).1, 0);
 
@@ -841,5 +1217,244 @@ mod tests {
         assert_eq!(&f2.bgr[0..3], &[220, 90, 30]);
         assert_eq!(verify_uid_mask_zeroed(&f2.bgr, f2.width, f2.height).1, 0);
         assert!(f2.captured_at > f1.captured_at);
+    }
+
+    #[test]
+    fn replay_recorder_refuses_non_empty_dir_and_preserves_existing_data() {
+        let tmp = make_temp_dir("no_overwrite");
+        let mut first = ReplayRecorder::new(tmp.0.clone()).expect("first recording into empty dir");
+        let f1 = make_synthetic_frame(1, 320, 180, [11, 22, 33], Some(100));
+        first.record_frame(&f1, 0).unwrap();
+        let (manifest_path, _) = first.finish().unwrap();
+
+        let original_png = fs::read(tmp.0.join("frame_000001.png")).unwrap();
+        let original_manifest = fs::read(&manifest_path).unwrap();
+
+        // Second recording into the same directory MUST fail without touching existing files.
+        let err = ReplayRecorder::new(tmp.0.clone())
+            .err()
+            .expect("second recorder must reject non-empty directory");
+        assert!(
+            err.contains("not empty"),
+            "expected non-empty error, got: {err}"
+        );
+        assert_eq!(fs::read(tmp.0.join("frame_000001.png")).unwrap(), original_png);
+        assert_eq!(fs::read(&manifest_path).unwrap(), original_manifest);
+    }
+
+    #[test]
+    fn record_exit_code_fails_on_capture_error_even_with_partial_frames() {
+        assert_eq!(
+            record_exit_code(&RecordStopOutcome::Completed, 5),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            record_exit_code(&RecordStopOutcome::Completed, 0),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            record_exit_code(&RecordStopOutcome::Cancelled, 3),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            record_exit_code(&RecordStopOutcome::Cancelled, 0),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            record_exit_code(&RecordStopOutcome::CaptureError("device lost".into()), 3),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            record_exit_code(&RecordStopOutcome::CaptureError("window closed".into()), 0),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn validate_record_timing_rejects_extreme_fps_and_duration_without_panicking() {
+        let (interval, dur) = validate_record_timing(5.0, 5).expect("valid 5fps 5s");
+        assert_eq!(interval, Duration::from_millis(200));
+        assert_eq!(dur, Duration::from_secs(5));
+
+        for bad_fps in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-30, 1e-12, 1e12] {
+            assert!(
+                validate_record_timing(bad_fps, 5).is_err(),
+                "expected error for fps={bad_fps}"
+            );
+        }
+        assert!(validate_record_timing(5.0, 0).is_err());
+        assert!(validate_record_timing(5.0, u64::MAX).is_err());
+
+        let now = Instant::now();
+        assert!(compute_next_sample_at(now, Duration::from_millis(200), 1, now).is_some());
+        assert!(compute_next_sample_at(now, Duration::from_secs(u64::MAX / 2), 10, now).is_none());
+    }
+
+    #[test]
+    fn validate_replay_manifest_rejects_empty_and_non_monotonic_sequences() {
+        let empty_dir = make_temp_dir("empty_manifest");
+        fs::write(
+            empty_dir.0.join("manifest.json"),
+            r#"{"version":1,"frames":[]}"#,
+        )
+        .unwrap();
+        let err_empty = validate_replay_manifest(&empty_dir.0).unwrap_err();
+        assert!(err_empty.contains("0 frames"), "got: {err_empty}");
+
+        let dup_dir = make_temp_dir("dup_seq_manifest");
+        fs::write(
+            dup_dir.0.join("manifest.json"),
+            r#"{"version":1,"frames":[
+                {"file":"frame_000001.png","seq":1,"timestamp_ms":0},
+                {"file":"frame_000002.png","seq":1,"timestamp_ms":100},
+                {"file":"frame_000003.png","seq":2,"timestamp_ms":200}
+            ]}"#,
+        )
+        .unwrap();
+        let err_dup = validate_replay_manifest(&dup_dir.0).unwrap_err();
+        assert!(err_dup.contains("non-strictly-increasing"), "got: {err_dup}");
+    }
+
+    #[test]
+    fn ctrl_c_cancels_startup_foreground_wait_and_disarms_cleanly() {
+        struct SlowStartupBackend {
+            entered_fg: mpsc::Sender<()>,
+            input: Arc<MockInputController>,
+        }
+
+        impl EngineBackend for SlowStartupBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(petit_engine::platform::SystemClock)
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                stop: &StopSignal,
+                timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                let _ = self.entered_fg.send(());
+                if stop.wait_timeout(timeout) {
+                    return Err(RuntimeError::Stopped(stop.reason()));
+                }
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let input = Arc::new(MockInputController::new());
+        let backend = Arc::new(SlowStartupBackend {
+            entered_fg: tx,
+            input: Arc::clone(&input),
+        });
+        let log_ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
+        let engine = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            log_ring,
+            Arc::new(|_, _, _| Ok(())),
+        ));
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let bg_cancel = Arc::clone(&cancelled);
+        let trigger = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("backend should enter ensure_foreground");
+            bg_cancel.store(true, Ordering::SeqCst);
+        });
+
+        let t0 = Instant::now();
+        let (res, _watcher) = start_supervised_run(
+            Arc::clone(&engine),
+            TaskConfig::Cooking(Default::default()),
+            Arc::new(move || cancelled.load(Ordering::SeqCst)),
+        );
+        let elapsed = t0.elapsed();
+        trigger.join().unwrap();
+
+        assert!(
+            matches!(res, Err(EngineError::Stopped(Some(StopReason::UserRequested)))),
+            "expected startup cancellation Stopped(UserRequested), got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "startup cancel should abort promptly (not wait full 5s foreground timeout), took {elapsed:?}"
+        );
+        assert!(!input.is_armed(), "input must never be armed after cancelled startup");
+        assert!(matches!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                reason: StopReason::UserRequested,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ctrl_c_cancels_replay_mid_stream_and_stops_with_user_requested() {
+        let tmp = make_temp_dir("replay_cancel");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let hook_cancel = Arc::clone(&cancelled);
+        let (count, status, _) = run_replay_with_cancel(
+            &tmp.0,
+            CliTask::Cooking,
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(move || cancelled.load(Ordering::SeqCst)),
+            Some(Arc::new(move |processed| {
+                if processed == 2 {
+                    hook_cancel.store(true, Ordering::SeqCst);
+                }
+            })),
+        )
+        .expect("cancelled replay returns Stopped(UserRequested) status");
+
+        assert_eq!(count, 2, "replay must stop after frame #2 upon Ctrl+C");
+        assert!(
+            matches!(
+                status.phase,
+                EnginePhase::Stopped {
+                    reason: StopReason::UserRequested,
+                    ..
+                }
+            ),
+            "expected Stopped(UserRequested), got {:?}",
+            status.phase
+        );
     }
 }
