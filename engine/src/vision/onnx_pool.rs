@@ -101,7 +101,7 @@ pub struct OrtPoolConfig {
 impl Default for OrtPoolConfig {
     fn default() -> Self {
         Self {
-            intra_threads: 2,
+            intra_threads: 4,
             inter_threads: 1,
             use_directml: false,
         }

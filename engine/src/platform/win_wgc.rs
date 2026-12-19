@@ -1,22 +1,34 @@
-//! Windows Graphics Capture (WGC) 8-bit SDR (`B8G8R8A8UIntNormalized`) capturer.
+//! Windows Graphics Capture (WGC) 8-bit SDR (`B8G8R8A8UIntNormalized`) capturer
+//! and background `WgcFrameSource`.
 //!
 //! - Startup `DisplayConfig` HDR fail-fast (unless explicitly bypassed for inspection).
-//! - Direct `CopySubresourceRegion` crop from WGC `ID3D11Texture2D` to CPU staging texture (zero HLSL shader needed).
-//! - Latest-frame drain (closes older frames immediately to avoid double-buffer starvation).
-//! - Honest arrival timestamps for freeze detection (never hides frozen streams behind stale caches).
+//! - Direct `CopySubresourceRegion` crop from WGC `ID3D11Texture2D` to CPU staging texture.
+//! - Latest-frame drain into capacity-1 `FrameSlot` (never builds an unbounded FIFO).
+//! - `geometry_epoch` tracked strictly by `(client_size, dpi, monitor_handle)` so window
+//!   translation does not bump the epoch; frames whose cropped size mismatches the current
+//!   epoch size are dropped.
+//! - Subscribes to `GraphicsCaptureItem.Closed` and detects `DXGI_ERROR_DEVICE_REMOVED /
+//!   RESET / HUNG`, non-16:9, window close, and freeze timeouts -> immediately triggers
+//!   `input.emergency_release_all()` + `StopSignal` without ever self-joining.
 
 use crate::game::is_valid_16_9;
 use crate::platform::crop::{
     compute_client_crop_best, strip_bgra_to_bgr, ClientCrop, CROP_ROUNDING_TOLERANCE_PX,
 };
 use crate::platform::win_display::{
-    hwnd_from_raw, is_window_minimized, is_window_valid, query_window_geometry,
-    query_window_hdr_info, WindowGeometry,
+    hwnd_from_raw, is_window_minimized, is_window_valid, query_window_dpi, query_window_geometry,
+    query_window_hdr_info, query_window_monitor, WindowGeometry,
 };
-use crate::platform::{Frame, HdrStatus, PlatformError};
-use std::sync::Arc;
+use crate::platform::{
+    Frame, FrameSlot, FrameSource, GeometryKey, HdrStatus, InputController, PlatformError,
+    SharedGeometryState,
+};
+use crate::runtime::{StopReason, StopSignal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::core::{IInspectable, Interface};
+use windows::core::{IInspectable, Interface, HRESULT};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -32,7 +44,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -63,6 +77,24 @@ fn ensure_winrt_mta() {
     INIT.with(|_| {});
 }
 
+fn is_device_lost_hresult(hr: HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+        || hr == DXGI_ERROR_DEVICE_HUNG
+}
+
+fn map_dx_error(context: &str, err: windows::core::Error, device: Option<&ID3D11Device>) -> PlatformError {
+    if is_device_lost_hresult(err.code()) {
+        return PlatformError::DeviceLost(format!("{context}: {err}"));
+    }
+    if let Some(dev) = device {
+        if let Err(reason) = unsafe { dev.GetDeviceRemovedReason() } {
+            return PlatformError::DeviceLost(format!("{context}: device removed ({reason})"));
+        }
+    }
+    PlatformError::Capture(format!("{context}: {err}"))
+}
+
 struct StagingTarget {
     width: u32,
     height: u32,
@@ -77,16 +109,18 @@ pub struct WgcSdrCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     frame_token: i64,
+    closed_token: i64,
+    item_closed: Arc<AtomicBool>,
     frame_event: Arc<EventHandle>,
     pool_size: SizeInt32,
     staging: Option<StagingTarget>,
     next_seq: u64,
-    geometry_epoch: u64,
-    last_geometry: Option<([i32; 2], [i32; 2])>,
+    geometry_state: Arc<SharedGeometryState>,
+    epoch_frame_size: Option<(u64, [u32; 2])>,
 }
 
 impl WgcSdrCapturer {
@@ -95,11 +129,27 @@ impl WgcSdrCapturer {
         allow_hdr: bool,
         enforce_16_9: bool,
     ) -> Result<Self, PlatformError> {
+        Self::with_geometry_state(
+            hwnd_raw,
+            allow_hdr,
+            enforce_16_9,
+            Arc::new(SharedGeometryState::new()),
+        )
+    }
+
+    pub fn with_geometry_state(
+        hwnd_raw: isize,
+        allow_hdr: bool,
+        enforce_16_9: bool,
+        geometry_state: Arc<SharedGeometryState>,
+    ) -> Result<Self, PlatformError> {
         if !is_window_valid(hwnd_raw) {
             return Err(PlatformError::WindowUnavailable("invalid HWND".into()));
         }
         if is_window_minimized(hwnd_raw) {
-            return Err(PlatformError::WindowUnavailable("window is minimized".into()));
+            return Err(PlatformError::WindowUnavailable(
+                "window is minimized".into(),
+            ));
         }
 
         let hdr_status = query_window_hdr_info(hwnd_raw);
@@ -120,6 +170,12 @@ impl WgcSdrCapturer {
                 height: ch,
             });
         }
+
+        geometry_state.observe(GeometryKey {
+            client_size: [cw, ch],
+            dpi: query_window_dpi(hwnd_raw),
+            monitor_handle: query_window_monitor(hwnd_raw),
+        });
 
         ensure_winrt_mta();
 
@@ -152,7 +208,7 @@ impl WgcSdrCapturer {
             2,
             item_size,
         )
-        .map_err(|e| PlatformError::Capture(format!("CreateFreeThreaded(BGRA8): {e}")))?;
+        .map_err(|e| map_dx_error("CreateFreeThreaded(BGRA8)", e, Some(&device)))?;
 
         let raw_ev = unsafe { CreateEventW(None, false, false, None) }
             .map_err(|e| PlatformError::Capture(format!("CreateEventW: {e}")))?;
@@ -169,6 +225,21 @@ impl WgcSdrCapturer {
         let frame_token = frame_pool
             .FrameArrived(&handler)
             .map_err(|e| PlatformError::Capture(format!("FrameArrived: {e}")))?;
+
+        let item_closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&item_closed);
+        let ev_closed = Arc::clone(&frame_event);
+        let closed_handler =
+            TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_item, _args| {
+                closed_flag.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = SetEvent(ev_closed.0);
+                }
+                Ok(())
+            });
+        let closed_token = item
+            .Closed(&closed_handler)
+            .map_err(|e| PlatformError::Capture(format!("item.Closed: {e}")))?;
 
         let session = frame_pool
             .CreateCaptureSession(&item)
@@ -187,16 +258,18 @@ impl WgcSdrCapturer {
             device,
             context,
             winrt_device,
-            _item: item,
+            item,
             frame_pool,
             session,
             frame_token,
+            closed_token,
+            item_closed,
             frame_event,
             pool_size: item_size,
             staging: None,
             next_seq: 1,
-            geometry_epoch: 1,
-            last_geometry: Some((geom.client_origin, geom.client_size)),
+            geometry_state,
+            epoch_frame_size: None,
         })
     }
 
@@ -204,25 +277,41 @@ impl WgcSdrCapturer {
         self.hdr_status
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.item_closed.load(Ordering::SeqCst)
+    }
+
+    pub fn geometry_state(&self) -> Arc<SharedGeometryState> {
+        Arc::clone(&self.geometry_state)
+    }
+
     /// Wait up to `timeout` for a genuinely new WGC frame (draining to latest).
-    /// Returns `Ok(None)` if no new frame arrived within `timeout` (caller decides freeze policy).
+    /// Returns `Ok(None)` if no valid frame arrived within `timeout` (or if a frame was dropped due to size mismatch).
     pub fn try_capture_next(
         &mut self,
         timeout: Duration,
     ) -> Result<Option<Frame>, PlatformError> {
-        if !is_window_valid(self.hwnd_raw) {
-            return Err(PlatformError::WindowUnavailable("window closed".into()));
+        if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
+            return Err(PlatformError::WindowClosed);
+        }
+        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+            return Err(PlatformError::DeviceLost(format!(
+                "D3D11 device removed: {reason}"
+            )));
         }
         ensure_winrt_mta();
 
-        let Some(raw_frame) = self.wait_for_latest_frame(timeout) else {
+        let Some(raw_frame) = self.wait_for_latest_frame(timeout)? else {
+            if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
+                return Err(PlatformError::WindowClosed);
+            }
             return Ok(None);
         };
         let arrived_at = Instant::now();
 
         let content_size = raw_frame
             .ContentSize()
-            .map_err(|e| PlatformError::Capture(format!("ContentSize: {e}")))?;
+            .map_err(|e| map_dx_error("ContentSize", e, Some(&self.device)))?;
         if content_size.Width != self.pool_size.Width
             || content_size.Height != self.pool_size.Height
         {
@@ -235,52 +324,79 @@ impl WgcSdrCapturer {
             Ok(g) => g,
             Err(_) => {
                 let _ = raw_frame.Close();
+                if self.item_closed.load(Ordering::SeqCst) || !is_window_valid(self.hwnd_raw) {
+                    return Err(PlatformError::WindowClosed);
+                }
                 return Ok(None);
             }
         };
-        let geom_key = (geom.client_origin, geom.client_size);
-        if self.last_geometry != Some(geom_key) {
-            self.geometry_epoch += 1;
-            self.last_geometry = Some(geom_key);
-        }
+        let cw = geom.client_size[0] as u32;
+        let ch = geom.client_size[1] as u32;
+        let epoch = self.geometry_state.observe(GeometryKey {
+            client_size: [cw, ch],
+            dpi: query_window_dpi(self.hwnd_raw),
+            monitor_handle: query_window_monitor(self.hwnd_raw),
+        });
 
-        let res = self.extract_frame(&raw_frame, geom, content_size, arrived_at);
+        let res = self.extract_frame(&raw_frame, geom, content_size, arrived_at, epoch);
         let _ = raw_frame.Close();
-        res.map(Some)
+        res
     }
 
-    fn wait_for_latest_frame(&self, timeout: Duration) -> Option<Direct3D11CaptureFrame> {
+    fn wait_for_latest_frame(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<Direct3D11CaptureFrame>, PlatformError> {
         let deadline = Instant::now() + timeout;
         loop {
+            if self.item_closed.load(Ordering::SeqCst) {
+                return Err(PlatformError::WindowClosed);
+            }
             unsafe {
                 let _ = ResetEvent(self.frame_event.0);
             }
-            if let Some(frame) = self.drain_latest_frame() {
-                return Some(frame);
+            if let Some(frame) = self.drain_latest_frame()? {
+                return Ok(Some(frame));
             }
             let now = Instant::now();
             if now >= deadline {
-                return None;
+                return Ok(None);
             }
             let remain_ms = deadline
                 .saturating_duration_since(now)
                 .as_millis()
                 .clamp(1, u128::from(u32::MAX - 1)) as u32;
             let wait_res = unsafe { WaitForSingleObject(self.frame_event.0, remain_ms) };
+            if self.item_closed.load(Ordering::SeqCst) {
+                return Err(PlatformError::WindowClosed);
+            }
             if wait_res != WAIT_OBJECT_0 {
                 return self.drain_latest_frame();
             }
         }
     }
 
-    fn drain_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
+    fn drain_latest_frame(&self) -> Result<Option<Direct3D11CaptureFrame>, PlatformError> {
         let mut latest: Option<Direct3D11CaptureFrame> = None;
-        while let Ok(next) = self.frame_pool.TryGetNextFrame() {
-            if let Some(prev) = latest.replace(next) {
-                let _ = prev.Close();
+        loop {
+            match self.frame_pool.TryGetNextFrame() {
+                Ok(next) => {
+                    if let Some(prev) = latest.replace(next) {
+                        let _ = prev.Close();
+                    }
+                }
+                Err(e) => {
+                    if is_device_lost_hresult(e.code()) {
+                        if let Some(prev) = latest {
+                            let _ = prev.Close();
+                        }
+                        return Err(PlatformError::DeviceLost(format!("TryGetNextFrame: {e}")));
+                    }
+                    break;
+                }
             }
         }
-        latest
+        Ok(latest)
     }
 
     fn recreate_pool(&mut self, new_size: SizeInt32) -> Result<(), PlatformError> {
@@ -294,7 +410,7 @@ impl WgcSdrCapturer {
                 2,
                 new_size,
             )
-            .map_err(|e| PlatformError::Capture(format!("Recreate frame pool: {e}")))?;
+            .map_err(|e| map_dx_error("Recreate frame pool", e, Some(&self.device)))?;
         unsafe {
             let _ = ResetEvent(self.frame_event.0);
         }
@@ -326,7 +442,7 @@ impl WgcSdrCapturer {
             };
             let mut tex: Option<ID3D11Texture2D> = None;
             unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
-                .map_err(|e| PlatformError::Capture(format!("CreateTexture2D(staging): {e}")))?;
+                .map_err(|e| map_dx_error("CreateTexture2D(staging)", e, Some(&self.device)))?;
             let texture = tex
                 .ok_or_else(|| PlatformError::Capture("staging texture was None".into()))?;
             self.staging = Some(StagingTarget {
@@ -344,15 +460,21 @@ impl WgcSdrCapturer {
         geom: WindowGeometry,
         content_size: SizeInt32,
         arrived_at: Instant,
-    ) -> Result<Frame, PlatformError> {
+        geometry_epoch: u64,
+    ) -> Result<Option<Frame>, PlatformError> {
+        let system_relative_time_100ns = raw_frame
+            .SystemRelativeTime()
+            .ok()
+            .map(|ts| ts.Duration);
+
         let surface = raw_frame
             .Surface()
-            .map_err(|e| PlatformError::Capture(format!("Surface: {e}")))?;
+            .map_err(|e| map_dx_error("Surface", e, Some(&self.device)))?;
         let access: IDirect3DDxgiInterfaceAccess = surface
             .cast()
-            .map_err(|e| PlatformError::Capture(format!("IDirect3DDxgiInterfaceAccess: {e}")))?;
+            .map_err(|e| map_dx_error("IDirect3DDxgiInterfaceAccess", e, Some(&self.device)))?;
         let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }
-            .map_err(|e| PlatformError::Capture(format!("Surface.GetInterface: {e}")))?;
+            .map_err(|e| map_dx_error("Surface.GetInterface", e, Some(&self.device)))?;
 
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut src_desc) };
@@ -361,7 +483,7 @@ impl WgcSdrCapturer {
             (content_size.Width as u32).min(src_desc.Width),
             (content_size.Height as u32).min(src_desc.Height),
         ];
-        let crop = compute_client_crop_best(
+        let Some(crop) = compute_client_crop_best(
             geom.dwm_rect,
             geom.window_rect,
             geom.client_origin,
@@ -381,8 +503,28 @@ impl WgcSdrCapturer {
             } else {
                 None
             }
-        })
-        .ok_or_else(|| PlatformError::Capture("client crop out of bounds".into()))?;
+        }) else {
+            // Drop transient frame whose ContentSize / crop does not fit current window geometry.
+            return Ok(None);
+        };
+
+        let expected_size = [geom.client_size[0] as u32, geom.client_size[1] as u32];
+        let dw = (i64::from(crop.width) - i64::from(expected_size[0])).abs();
+        let dh = (i64::from(crop.height) - i64::from(expected_size[1])).abs();
+        if dw > CROP_ROUNDING_TOLERANCE_PX || dh > CROP_ROUNDING_TOLERANCE_PX {
+            // Drop frame whose cropped dimensions disagree with the current epoch's client size.
+            return Ok(None);
+        }
+        match self.epoch_frame_size {
+            Some((ep, locked)) if ep == geometry_epoch => {
+                if [crop.width, crop.height] != locked {
+                    return Ok(None);
+                }
+            }
+            _ => {
+                self.epoch_frame_size = Some((geometry_epoch, [crop.width, crop.height]));
+            }
+        }
 
         if self.enforce_16_9 && !is_valid_16_9(crop.width, crop.height) {
             return Err(PlatformError::InvalidAspectRatio {
@@ -410,7 +552,7 @@ impl WgcSdrCapturer {
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
-        .map_err(|e| PlatformError::Capture(format!("Map(staging): {e}")))?;
+        .map_err(|e| map_dx_error("Map(staging)", e, Some(&self.device)))?;
 
         let w = crop.width as usize;
         let h = crop.height as usize;
@@ -422,7 +564,8 @@ impl WgcSdrCapturer {
         let ok = if mapped.pData.is_null() {
             false
         } else {
-            let slice = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, mapped_len) };
+            let slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, mapped_len) };
             strip_bgra_to_bgr(slice, row_pitch, w, h, &mut bgr)
         };
         unsafe { self.context.Unmap(&staging, 0) };
@@ -432,22 +575,201 @@ impl WgcSdrCapturer {
 
         let seq = self.next_seq;
         self.next_seq += 1;
-        Ok(Frame {
+        Ok(Some(Frame {
             seq,
             captured_at: arrived_at,
-            geometry_epoch: self.geometry_epoch,
+            system_relative_time_100ns,
+            geometry_epoch,
             width: crop.width,
             height: crop.height,
             bgr,
-        })
+        }))
     }
 }
 
 impl Drop for WgcSdrCapturer {
     fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
+    }
+}
+
+/// Background WGC frame source feeding a capacity-1 `FrameSlot`.
+///
+/// The capture thread NEVER joins itself: on device lost, window close, non-16:9,
+/// geometry epoch change, or freeze timeout (`freeze_threshold`), it immediately
+/// triggers `input.emergency_release_all()` and `stop.trigger(...)`, then exits cleanly.
+/// External teardown is performed by `shutdown()` / `Drop` from the Engine supervisor path.
+pub struct WgcFrameSource {
+    slot: Arc<FrameSlot>,
+    hdr_status: HdrStatus,
+    shutdown: Arc<AtomicBool>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WgcFrameSource {
+    pub fn start(
+        hwnd_raw: isize,
+        allow_hdr: bool,
+        enforce_16_9: bool,
+        freeze_threshold: Duration,
+        geometry_state: Arc<SharedGeometryState>,
+        input: Arc<dyn InputController>,
+        stop: Arc<StopSignal>,
+    ) -> Result<Self, PlatformError> {
+        let slot = Arc::new(FrameSlot::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::channel::<Result<(HdrStatus, u64), PlatformError>>();
+
+        let t_slot = Arc::clone(&slot);
+        let t_shutdown = Arc::clone(&shutdown);
+        let t_geom = Arc::clone(&geometry_state);
+        let t_input = Arc::clone(&input);
+        let t_stop = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("petit-wgc-capture".into())
+            .spawn(move || {
+                let mut cap = match WgcSdrCapturer::with_geometry_state(
+                    hwnd_raw,
+                    allow_hdr,
+                    enforce_16_9,
+                    t_geom,
+                ) {
+                    Ok(c) => {
+                        let initial_epoch = c.geometry_state().current_epoch();
+                        let _ = ready_tx.send(Ok((c.hdr_status(), initial_epoch)));
+                        c
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                let initial_epoch = cap.geometry_state().current_epoch();
+                let mut last_frame_at = Instant::now();
+
+                while !t_shutdown.load(Ordering::Relaxed) && !t_stop.is_stopped() {
+                    match cap.try_capture_next(Duration::from_millis(50)) {
+                        Ok(Some(frame)) => {
+                            if frame.geometry_epoch != initial_epoch {
+                                t_input.emergency_release_all();
+                                t_stop.trigger(StopReason::GeometryChanged);
+                                break;
+                            }
+                            last_frame_at = frame.captured_at;
+                            t_slot.publish(frame);
+                        }
+                        Ok(None) => {
+                            if cap.is_closed() || !is_window_valid(hwnd_raw) {
+                                t_input.emergency_release_all();
+                                t_stop.trigger(StopReason::WindowClosed);
+                                break;
+                            }
+                            if last_frame_at.elapsed() >= freeze_threshold {
+                                t_input.emergency_release_all();
+                                t_stop.trigger(StopReason::Frozen);
+                                break;
+                            }
+                        }
+                        Err(PlatformError::DeviceLost(_)) => {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::DeviceLost);
+                            break;
+                        }
+                        Err(PlatformError::WindowClosed | PlatformError::WindowUnavailable(_)) => {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::WindowClosed);
+                            break;
+                        }
+                        Err(PlatformError::InvalidAspectRatio { .. }) => {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::GeometryChanged);
+                            break;
+                        }
+                        Err(err) => {
+                            t_input.emergency_release_all();
+                            t_stop.trigger(StopReason::TaskError(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+                t_slot.close();
+            })
+            .map_err(|e| PlatformError::Capture(format!("spawn WGC capture thread: {e}")))?;
+
+        let (hdr_status, _initial_epoch) = match ready_rx.recv() {
+            Ok(Ok(info)) => info,
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = handle.join();
+                return Err(PlatformError::Capture(
+                    "WGC capture thread exited before ready".into(),
+                ));
+            }
+        };
+
+        Ok(Self {
+            slot,
+            hdr_status,
+            shutdown,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn hdr_status(&self) -> HdrStatus {
+        self.hdr_status
+    }
+
+    /// Signal background capture thread to exit and join it (safe only from outside the capture thread).
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.slot.close();
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = handle {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl FrameSource for WgcFrameSource {
+    fn latest_frame(&self) -> Option<Arc<Frame>> {
+        self.slot.latest()
+    }
+
+    fn wait_frame_after_seq(
+        &self,
+        prev_seq: u64,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, PlatformError> {
+        self.slot.wait_frame_after_seq(prev_seq, timeout)
+    }
+
+    fn capture_fresh_after(
+        &self,
+        after: Instant,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, PlatformError> {
+        self.slot.capture_fresh_after(after, timeout)
+    }
+}
+
+impl Drop for WgcFrameSource {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

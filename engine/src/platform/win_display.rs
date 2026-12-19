@@ -40,7 +40,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GW_HWNDPREV,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SetForegroundWindow, GW_HWNDPREV,
 };
 
 /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (Win11 24H2+, not yet in windows 0.61.3 enum).
@@ -216,6 +217,26 @@ pub fn query_window_dpi(hwnd_raw: isize) -> u32 {
     }
     let dpi = unsafe { GetDpiForWindow(hwnd_from_raw(hwnd_raw)) };
     if dpi == 0 { 96 } else { dpi }
+}
+
+/// Query the monitor handle (`HMONITOR`) currently hosting `hwnd_raw`.
+pub fn query_window_monitor(hwnd_raw: isize) -> isize {
+    if hwnd_raw == 0 {
+        return 0;
+    }
+    unsafe { MonitorFromWindow(hwnd_from_raw(hwnd_raw), MONITOR_DEFAULTTONEAREST) }.0 as isize
+}
+
+/// Request Windows to bring `hwnd_raw` to the foreground without `AttachThreadInput` or Alt-key hacks.
+/// Returns `true` if Windows accepted the request or the window is already foreground.
+pub fn request_window_foreground(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 || !is_window_valid(hwnd_raw) {
+        return false;
+    }
+    if is_window_foreground(hwnd_raw) {
+        return true;
+    }
+    unsafe { SetForegroundWindow(hwnd_from_raw(hwnd_raw)) }.as_bool()
 }
 
 /// Classify whether `hwnd_raw` is closed, minimized, foreground, occluded by another visible

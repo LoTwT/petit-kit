@@ -1,0 +1,411 @@
+//! Task execution context bridging causal frame capture, guarded input orchestration,
+//! interruptible sleeps, and bounded asynchronous UID-masked diagnostics.
+
+use crate::game::{ClientPoint, LogicalKey, RefPoint};
+use crate::platform::{
+    Clock, Frame, FrameSource, HeldInputs, InputAction, InputController, InputIntent,
+    MIN_KEY_PULSE_MS,
+};
+use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
+use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Default number of intermediate frames skipped after an action to align with ~90 ms
+/// game/DWM rendering latency (at ~32 fps, 3 frames ≈ 94 ms).
+pub const DEFAULT_ACTION_SKIP_FRAMES: usize = 3;
+
+/// Default intent validity TTL for orchestrated actions (`click_*`, `key_tap`, `drag_left`, `set_held_inputs`).
+pub const DEFAULT_INTENT_TTL: Duration = Duration::from_millis(250);
+
+/// Decision returned by a pre-emit guard hook before any input is sent to HAL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitGuardDecision {
+    Allow,
+    Abort(String),
+}
+
+/// Hook evaluated against the newest available frame immediately prior to emitting an input action
+/// (e.g., Stage 1 high-quality ingredient confirmation popup interception).
+pub type PreEmitHook = Arc<dyn Fn(&Frame, &InputAction) -> EmitGuardDecision + Send + Sync>;
+
+/// Phase-label callback allowing a running task to update `EnginePhase::Running { phase_label, .. }`.
+pub type PhaseUpdater = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Per-run context passed into every task state machine.
+pub struct TaskContext {
+    run_id: u64,
+    frames: Arc<dyn FrameSource>,
+    input: Arc<dyn InputController>,
+    stop: Arc<StopSignal>,
+    clock: Arc<dyn Clock>,
+    diagnostics: Arc<DiagnosticWriter>,
+    diagnostics_dir: PathBuf,
+    pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
+    phase_updater: Option<PhaseUpdater>,
+}
+
+impl TaskContext {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        run_id: u64,
+        frames: Arc<dyn FrameSource>,
+        input: Arc<dyn InputController>,
+        stop: Arc<StopSignal>,
+        clock: Arc<dyn Clock>,
+        diagnostics: Arc<DiagnosticWriter>,
+        diagnostics_dir: PathBuf,
+        phase_updater: Option<PhaseUpdater>,
+    ) -> Self {
+        Self {
+            run_id,
+            frames,
+            input,
+            stop,
+            clock,
+            diagnostics,
+            diagnostics_dir,
+            pre_emit_hooks: Mutex::new(Vec::new()),
+            phase_updater,
+        }
+    }
+
+    pub fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.is_stopped()
+    }
+
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.stop.reason()
+    }
+
+    pub fn set_phase_label(&self, label: &str) {
+        if let Some(ref updater) = self.phase_updater {
+            updater(label);
+        }
+    }
+
+    /// Register a pre-emit guard hook checked before every input action.
+    /// If any registered hook returns `EmitGuardDecision::Abort(reason)`, emission is refused.
+    pub fn register_pre_emit_hook(&self, hook: PreEmitHook) {
+        self.pre_emit_hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(hook);
+    }
+
+    /// Read the latest frame idempotently (does not pop or advance replay cursor).
+    pub fn latest_frame(&self) -> Option<Arc<Frame>> {
+        self.frames.latest_frame()
+    }
+
+    /// Wait for a frame with strictly higher sequence number (`frame.seq > prev_seq`).
+    pub fn wait_frame_after_seq(
+        &self,
+        prev_seq: u64,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        self.frames
+            .wait_frame_after_seq(prev_seq, timeout)
+            .map_err(RuntimeError::Platform)
+    }
+
+    /// Wait for a frame captured strictly after `after`.
+    pub fn capture_fresh_after(
+        &self,
+        after: Instant,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        self.frames
+            .capture_fresh_after(after, timeout)
+            .map_err(RuntimeError::Platform)
+    }
+
+    /// Skip `skip_frames` intermediate frames (default `DEFAULT_ACTION_SKIP_FRAMES = 3` for ~90ms
+    /// render latency at 32fps) and return the subsequent settled frame.
+    ///
+    /// With current frame `seq = N`:
+    /// - `skip_frames = 0` returns the 1st newer frame (`seq > N`).
+    /// - `skip_frames = 3` skips 3 newer frames and returns the 4th newer frame.
+    pub fn after_action_frame(
+        &self,
+        skip_frames: usize,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, RuntimeError> {
+        let deadline = Instant::now() + timeout;
+        let mut cur_seq = self.frames.latest_frame().map(|f| f.seq).unwrap_or(0);
+        let mut last_frame: Option<Arc<Frame>> = None;
+
+        for _ in 0..=skip_frames {
+            if self.stop.is_stopped() {
+                return Err(RuntimeError::Stopped(self.stop.reason()));
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            let next = self
+                .frames
+                .wait_frame_after_seq(cur_seq, remain)
+                .map_err(RuntimeError::Platform)?;
+            cur_seq = next.seq;
+            last_frame = Some(next);
+        }
+
+        last_frame.ok_or_else(|| RuntimeError::Platform(crate::platform::PlatformError::FrozenFrame(timeout)))
+    }
+
+    /// Sleep for `dur`, waking immediately if `StopSignal` triggers.
+    /// Returns `Ok(())` if the full duration elapsed, or `Err(RuntimeError::Stopped(_))` if interrupted.
+    pub fn sleep_interruptible(&self, dur: Duration) -> Result<(), RuntimeError> {
+        if self.clock.wait_interruptible(&self.stop, dur) {
+            Err(RuntimeError::Stopped(self.stop.reason()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn run_pre_emit_hooks(&self, source_frame: &Frame, action: &InputAction) -> Result<(), RuntimeError> {
+        let hooks: Vec<PreEmitHook> = self
+            .pre_emit_hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let latest = self.frames.latest_frame();
+        let frame_for_guard: &Frame = latest.as_deref().unwrap_or(source_frame);
+        for hook in hooks {
+            if let EmitGuardDecision::Abort(reason) = hook(frame_for_guard, action) {
+                return Err(RuntimeError::EmitBlocked(reason));
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit one atomic HAL `InputAction` gated by:
+    /// 1. `StopSignal`
+    /// 2. Registered pre-emit guard hooks
+    /// 3. Live `WindowState` + `validate_intent`
+    /// 4. `InputController` armed gate + `io_lock` live OS checks
+    pub fn emit(
+        &self,
+        action: InputAction,
+        source_frame: &Frame,
+        ttl: Duration,
+    ) -> Result<(), RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        self.run_pre_emit_hooks(source_frame, &action)?;
+
+        let window = self
+            .input
+            .live_window_state()
+            .map_err(RuntimeError::Platform)?;
+        let intent = InputIntent {
+            run_id: self.run_id,
+            source_frame: source_frame.seq,
+            geometry_epoch: source_frame.geometry_epoch,
+            expires_at: source_frame.captured_at + ttl,
+            action,
+        };
+        validate_intent(&intent, self.run_id, &self.stop, &window, self.clock.now())?;
+        self.input
+            .execute_intent(&intent)
+            .map_err(RuntimeError::Platform)
+    }
+
+    /// Emit the follow-up step of a multi-step orchestrated gesture (such as `MouseLeftUp` / `KeyUp`),
+    /// preferring the latest frame if it shares the same `geometry_epoch` so long holds do not falsely
+    /// trip the initial frame's short TTL while still preserving focus/stop/geometry-epoch safety.
+    fn emit_continuation(
+        &self,
+        action: InputAction,
+        source_frame: &Frame,
+        elapsed_budget: Duration,
+    ) -> Result<(), RuntimeError> {
+        if let Some(latest) = self.frames.latest_frame() {
+            if latest.geometry_epoch == source_frame.geometry_epoch {
+                return self.emit(action, &latest, DEFAULT_INTENT_TTL + elapsed_budget);
+            }
+        }
+        self.emit(action, source_frame, DEFAULT_INTENT_TTL + elapsed_budget)
+    }
+
+    /// Orchestrated left click (`MouseLeftDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseLeftUp`).
+    pub fn click_left(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
+        let cp = pt.to_client(source_frame.width, source_frame.height);
+        let hold = Duration::from_millis(MIN_KEY_PULSE_MS);
+        self.emit(InputAction::MouseLeftDown(cp), source_frame, DEFAULT_INTENT_TTL)?;
+        if let Err(err) = self.sleep_interruptible(hold) {
+            self.input.emergency_release_all();
+            return Err(err);
+        }
+        self.emit_continuation(InputAction::MouseLeftUp, source_frame, hold)
+    }
+
+    /// Orchestrated right click (`MouseRightDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseRightUp`).
+    pub fn click_right(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
+        let cp = pt.to_client(source_frame.width, source_frame.height);
+        let hold = Duration::from_millis(MIN_KEY_PULSE_MS);
+        self.emit(
+            InputAction::MouseRightDown(cp),
+            source_frame,
+            DEFAULT_INTENT_TTL,
+        )?;
+        if let Err(err) = self.sleep_interruptible(hold) {
+            self.input.emergency_release_all();
+            return Err(err);
+        }
+        self.emit_continuation(InputAction::MouseRightUp, source_frame, hold)
+    }
+
+    /// Orchestrated key tap enforcing at least `MIN_KEY_PULSE_MS` hold time via `sleep_interruptible`.
+    pub fn key_tap(
+        &self,
+        key: LogicalKey,
+        hold_ms: u64,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        let hold = Duration::from_millis(hold_ms.max(MIN_KEY_PULSE_MS));
+        self.emit(InputAction::KeyDown(key), source_frame, DEFAULT_INTENT_TTL)?;
+        if let Err(err) = self.sleep_interruptible(hold) {
+            self.input.emergency_release_all();
+            return Err(err);
+        }
+        self.emit_continuation(InputAction::KeyUp(key), source_frame, hold)
+    }
+
+    /// Orchestrated left-button drag from `from` to `to` over `duration_ms` with an optional
+    /// terminal hold `end_hold_ms` before releasing the left mouse button.
+    pub fn drag_left(
+        &self,
+        from: RefPoint,
+        to: RefPoint,
+        duration_ms: u64,
+        end_hold_ms: u64,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        let start_cp = from.to_client(source_frame.width, source_frame.height);
+        let end_cp = to.to_client(source_frame.width, source_frame.height);
+        let total_budget = Duration::from_millis(duration_ms.saturating_add(end_hold_ms));
+
+        self.emit(
+            InputAction::MouseLeftDown(start_cp),
+            source_frame,
+            DEFAULT_INTENT_TTL,
+        )?;
+
+        let steps = ((duration_ms / 16).max(1)) as usize;
+        let step_dur = Duration::from_millis(duration_ms / steps as u64);
+        for step in 1..=steps {
+            if step_dur > Duration::ZERO {
+                if let Err(err) = self.sleep_interruptible(step_dur) {
+                    self.input.emergency_release_all();
+                    return Err(err);
+                }
+            }
+            let t = step as f64 / steps as f64;
+            let cur = ClientPoint {
+                x: (f64::from(start_cp.x) + (f64::from(end_cp.x - start_cp.x) * t)).round() as i32,
+                y: (f64::from(start_cp.y) + (f64::from(end_cp.y - start_cp.y) * t)).round() as i32,
+            };
+            if let Err(err) = self.emit_continuation(InputAction::MoveAbs(cur), source_frame, total_budget) {
+                self.input.emergency_release_all();
+                return Err(err);
+            }
+        }
+
+        if end_hold_ms > 0 {
+            if let Err(err) = self.sleep_interruptible(Duration::from_millis(end_hold_ms)) {
+                self.input.emergency_release_all();
+                return Err(err);
+            }
+        }
+
+        self.emit_continuation(InputAction::MouseLeftUp, source_frame, total_budget)
+    }
+
+    /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
+    pub fn set_held_inputs(
+        &self,
+        desired: &HeldInputs,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+
+        // Evaluate pre-emit hooks against newly requested holds (and release-all if emptying).
+        if desired.is_empty() {
+            self.run_pre_emit_hooks(source_frame, &InputAction::ReleaseAll)?;
+        } else {
+            for &key in &desired.keys {
+                self.run_pre_emit_hooks(source_frame, &InputAction::KeyDown(key))?;
+            }
+            if desired.left_mouse {
+                self.run_pre_emit_hooks(
+                    source_frame,
+                    &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 }),
+                )?;
+            }
+            if desired.right_mouse {
+                self.run_pre_emit_hooks(
+                    source_frame,
+                    &InputAction::MouseRightDown(ClientPoint { x: 0, y: 0 }),
+                )?;
+            }
+        }
+
+        let window = self
+            .input
+            .live_window_state()
+            .map_err(RuntimeError::Platform)?;
+        let sentinel = InputIntent {
+            run_id: self.run_id,
+            source_frame: source_frame.seq,
+            geometry_epoch: source_frame.geometry_epoch,
+            expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
+            action: InputAction::ReleaseAll,
+        };
+        validate_intent(&sentinel, self.run_id, &self.stop, &window, self.clock.now())?;
+        self.input
+            .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
+            .map_err(RuntimeError::Platform)
+    }
+
+    /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE
+    /// mandatory bottom-right UID masking and zero-byte verification).
+    /// Returns `true` if queued, `false` if dropped because the bounded queue is full.
+    pub fn save_diagnostic(
+        &self,
+        filename: impl AsRef<str>,
+        frame: Arc<Frame>,
+        boxes: Vec<DiagBox>,
+        draw: Option<DiagDrawFn>,
+    ) -> bool {
+        self.diagnostics.enqueue(DiagnosticRequest {
+            path: self.diagnostics_dir.join(filename.as_ref()),
+            frame,
+            boxes,
+            draw,
+        })
+    }
+
+    pub fn diagnostics_writer(&self) -> &Arc<DiagnosticWriter> {
+        &self.diagnostics
+    }
+}

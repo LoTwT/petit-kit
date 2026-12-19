@@ -1,18 +1,25 @@
 //! Single authoritative Windows `SendInput` controller.
 //!
-//! Enforces Invariant 1: `emergency_release_all()` executes directly in HAL,
-//! releasing every held keyboard key and mouse button immediately without waiting
-//! on task threads, inference, or UI.
+//! Enforces Invariant 1:
+//! - Race-free armed input gate (`arm(run_id)` / `disarm()`) + `io_lock` with live OS window
+//!   checks (`GetForegroundWindow`, `IsIconic`, `GetClientRect` 16:9, `geometry_epoch`) inside
+//!   `io_lock` to eliminate `validate_intent -> SendInput` TOCTOU races.
+//! - Zero `sleep` anywhere inside `WinInputController` or while holding `io_lock`.
+//! - 3-step lock-free `emergency_release_all()` releasing the full `LogicalKey::ALL` whitelist
+//!   plus left/right mouse buttons without blocking on `io_lock`.
 
-use crate::game::{ClientPoint, LogicalKey};
-use crate::platform::win_display::{hwnd_from_raw, ThreadDpiGuard};
-use crate::platform::{InputAction, InputController, PlatformError};
-use std::collections::HashSet;
+use crate::game::{is_valid_16_9, ClientPoint, LogicalKey};
+use crate::platform::win_display::{
+    hwnd_from_raw, is_window_foreground, is_window_minimized, is_window_valid, query_window_dpi,
+    query_window_geometry, query_window_monitor, ThreadDpiGuard,
+};
+use crate::platform::{
+    normalize_virtual_screen_coord, GeometryKey, HeldInputs, InputAction, InputController,
+    InputIntent, PlatformError, SharedGeometryState, WindowState,
+};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,25 +33,48 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_YVIRTUALSCREEN,
 };
 
-/// Minimum key-hold duration to avoid Unity / game-loop frame-drop misses.
-pub const MIN_KEY_PULSE_MS: u64 = 20;
+pub use crate::platform::MIN_KEY_PULSE_MS;
+
+struct WinIoState {
+    held: HeldInputs,
+}
 
 /// Single Windows `SendInput` controller bound to one game `HWND`.
 pub struct WinInputController {
     hwnd_raw: isize,
-    held_keys: Mutex<HashSet<u16>>,
-    left_down: AtomicBool,
-    right_down: AtomicBool,
+    enforce_16_9: bool,
+    geometry_state: Arc<SharedGeometryState>,
+    armed: AtomicBool,
+    active_run_id: AtomicU64,
+    needs_cleanup: AtomicBool,
+    io_lock: Mutex<WinIoState>,
 }
 
 impl WinInputController {
     pub fn new(hwnd_raw: isize) -> Self {
+        Self::with_geometry_state(hwnd_raw, Arc::new(SharedGeometryState::new()), true)
+    }
+
+    pub fn with_geometry_state(
+        hwnd_raw: isize,
+        geometry_state: Arc<SharedGeometryState>,
+        enforce_16_9: bool,
+    ) -> Self {
         Self {
             hwnd_raw,
-            held_keys: Mutex::new(HashSet::new()),
-            left_down: AtomicBool::new(false),
-            right_down: AtomicBool::new(false),
+            enforce_16_9,
+            geometry_state,
+            armed: AtomicBool::new(false),
+            active_run_id: AtomicU64::new(0),
+            needs_cleanup: AtomicBool::new(false),
+            io_lock: Mutex::new(WinIoState {
+                held: HeldInputs::empty(),
+            }),
         }
+    }
+
+    pub fn geometry_state(&self) -> Arc<SharedGeometryState> {
+        Arc::clone(&self.geometry_state)
     }
 
     /// Map a client-area physical pixel point to virtual-screen coordinates.
@@ -71,27 +101,19 @@ impl WinInputController {
         (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
     }
 
-    /// Directly execute `emergency_release_all` and return the measured wall-clock elapsed time.
-    pub fn emergency_release_all_timed(&self) -> Duration {
-        let t0 = Instant::now();
-        self.emergency_release_all();
-        t0.elapsed()
-    }
-
-    fn send_mouse_abs(&self, screen_xy: [i32; 2], extra_flags: MOUSE_EVENT_FLAGS) -> Result<(), PlatformError> {
+    fn send_mouse_abs(
+        &self,
+        screen_xy: [i32; 2],
+        extra_flags: MOUSE_EVENT_FLAGS,
+    ) -> Result<(), PlatformError> {
         let _dpi = ThreadDpiGuard::enter_pmv2();
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
         let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
 
-        // Windows SendInput absolute coordinate mapping: [0, 65535] maps across [0, vw - 1].
-        let denom_x = (vw - 1).max(1) as i64;
-        let denom_y = (vh - 1).max(1) as i64;
-        let nx = (((i64::from(screen_xy[0] - vx) * 65535) + denom_x / 2) / denom_x)
-            .clamp(0, 65535) as i32;
-        let ny = (((i64::from(screen_xy[1] - vy) * 65535) + denom_y / 2) / denom_y)
-            .clamp(0, 65535) as i32;
+        let nx = normalize_virtual_screen_coord(screen_xy[0], vx, vw);
+        let ny = normalize_virtual_screen_coord(screen_xy[1], vy, vh);
 
         let input = mouse_input(
             nx,
@@ -102,115 +124,287 @@ impl WinInputController {
     }
 
     fn send_key(&self, vk: u16, up: bool) -> Result<(), PlatformError> {
-        let input = key_input(vk, up);
-        send_inputs(&[input])
+        send_inputs(&[key_input(vk, up)])
+    }
+
+    fn apply_pending_cleanup(&self, guard: &mut WinIoState) {
+        if self.needs_cleanup.swap(false, Ordering::SeqCst) {
+            guard.held.clear();
+            send_raw_whitelist_release();
+        }
+    }
+
+    fn verify_live_gate_and_window(
+        &self,
+        run_id: u64,
+        expected_epoch: u64,
+    ) -> Result<(), PlatformError> {
+        if !self.armed.load(Ordering::SeqCst) || self.active_run_id.load(Ordering::SeqCst) != run_id
+        {
+            return Err(PlatformError::InputDisarmed);
+        }
+        if !is_window_valid(self.hwnd_raw) {
+            return Err(PlatformError::WindowClosed);
+        }
+        if is_window_minimized(self.hwnd_raw) {
+            return Err(PlatformError::InputRejected("window is minimized".into()));
+        }
+        if !is_window_foreground(self.hwnd_raw) {
+            return Err(PlatformError::InputRejected(
+                "window is not foreground".into(),
+            ));
+        }
+
+        let geom = query_window_geometry(hwnd_from_raw(self.hwnd_raw))
+            .map_err(|e| PlatformError::WindowUnavailable(e.into()))?;
+        let cw = geom.client_size[0] as u32;
+        let ch = geom.client_size[1] as u32;
+        if self.enforce_16_9 && !is_valid_16_9(cw, ch) {
+            return Err(PlatformError::InvalidAspectRatio {
+                width: cw,
+                height: ch,
+            });
+        }
+
+        let live_epoch = self.geometry_state.observe(GeometryKey {
+            client_size: [cw, ch],
+            dpi: query_window_dpi(self.hwnd_raw),
+            monitor_handle: query_window_monitor(self.hwnd_raw),
+        });
+        if live_epoch != expected_epoch {
+            return Err(PlatformError::InputRejected(format!(
+                "geometry_epoch mismatch (live={live_epoch}, intent={expected_epoch})"
+            )));
+        }
+        Ok(())
     }
 }
 
+/// Lock-free raw OS release of every whitelisted logical key + left/right mouse buttons.
+/// Safe to invoke from panic hooks, `SetConsoleCtrlHandler`, or `emergency_release_all()`.
+pub fn send_raw_whitelist_release() {
+    let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
+    for key in LogicalKey::ALL {
+        batch.push(key_input(key.default_vk(), true));
+    }
+    batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
+    batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
+    let _ = send_inputs(&batch);
+}
+
 impl InputController for WinInputController {
-    fn execute(&self, action: InputAction) -> Result<(), PlatformError> {
-        match action {
+    fn arm(&self, run_id: u64) {
+        let mut guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.apply_pending_cleanup(&mut guard);
+        self.active_run_id.store(run_id, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+        self.active_run_id.store(0, Ordering::SeqCst);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::SeqCst)
+    }
+
+    fn active_run_id(&self) -> u64 {
+        self.active_run_id.load(Ordering::SeqCst)
+    }
+
+    fn live_window_state(&self) -> Result<WindowState, PlatformError> {
+        if !is_window_valid(self.hwnd_raw) {
+            return Err(PlatformError::WindowClosed);
+        }
+        let is_minimized = is_window_minimized(self.hwnd_raw);
+        let is_foreground = is_window_foreground(self.hwnd_raw);
+        let (client_origin, client_size, epoch) =
+            match query_window_geometry(hwnd_from_raw(self.hwnd_raw)) {
+                Ok(g) => {
+                    let size = [g.client_size[0] as u32, g.client_size[1] as u32];
+                    let epoch = self.geometry_state.observe(GeometryKey {
+                        client_size: size,
+                        dpi: query_window_dpi(self.hwnd_raw),
+                        monitor_handle: query_window_monitor(self.hwnd_raw),
+                    });
+                    (g.client_origin, size, epoch)
+                }
+                Err(_) => ([0, 0], [0, 0], self.geometry_state.current_epoch()),
+            };
+        Ok(WindowState {
+            hwnd: self.hwnd_raw,
+            client_origin,
+            client_size,
+            is_foreground,
+            is_minimized,
+            geometry_epoch: epoch,
+        })
+    }
+
+    fn execute_intent(&self, intent: &InputIntent) -> Result<(), PlatformError> {
+        if matches!(intent.action, InputAction::ReleaseAll) {
+            self.emergency_release_all();
+            return Ok(());
+        }
+
+        let mut guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.apply_pending_cleanup(&mut guard);
+        self.verify_live_gate_and_window(intent.run_id, intent.geometry_epoch)?;
+
+        let send_res = match intent.action {
             InputAction::MoveAbs(pt) => {
                 let sxy = self.client_to_screen(pt)?;
                 self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))
             }
-            InputAction::ClickLeft(pt) => {
-                let sxy = self.client_to_screen(pt)?;
-                self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))?;
-                self.left_down.store(true, Ordering::SeqCst);
-                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN)])?;
-                thread::sleep(Duration::from_millis(MIN_KEY_PULSE_MS));
-                let res = send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_LEFTUP)]);
-                self.left_down.store(false, Ordering::SeqCst);
-                res
-            }
-            InputAction::ClickRight(pt) => {
-                let sxy = self.client_to_screen(pt)?;
-                self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))?;
-                self.right_down.store(true, Ordering::SeqCst);
-                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN)])?;
-                thread::sleep(Duration::from_millis(MIN_KEY_PULSE_MS));
-                let res = send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_RIGHTUP)]);
-                self.right_down.store(false, Ordering::SeqCst);
-                res
-            }
             InputAction::MouseLeftDown(pt) => {
                 let sxy = self.client_to_screen(pt)?;
                 self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))?;
-                self.left_down.store(true, Ordering::SeqCst);
+                guard.held.left_mouse = true;
                 send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN)])
             }
             InputAction::MouseLeftUp => {
-                self.left_down.store(false, Ordering::SeqCst);
+                guard.held.left_mouse = false;
                 send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_LEFTUP)])
+            }
+            InputAction::MouseRightDown(pt) => {
+                let sxy = self.client_to_screen(pt)?;
+                self.send_mouse_abs(sxy, MOUSE_EVENT_FLAGS(0))?;
+                guard.held.right_mouse = true;
+                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN)])
+            }
+            InputAction::MouseRightUp => {
+                guard.held.right_mouse = false;
+                send_inputs(&[mouse_input(0, 0, MOUSEEVENTF_RIGHTUP)])
             }
             InputAction::MoveRel3d { dx, dy } => {
                 send_inputs(&[mouse_input(dx, dy, MOUSEEVENTF_MOVE)])
             }
             InputAction::KeyDown(key) => {
-                let vk = key.default_vk();
-                if let Ok(mut held) = self.held_keys.lock() {
-                    held.insert(vk);
-                }
-                self.send_key(vk, false)
+                guard.held.keys.insert(key);
+                self.send_key(key.default_vk(), false)
             }
             InputAction::KeyUp(key) => {
-                let vk = key.default_vk();
-                if let Ok(mut held) = self.held_keys.lock() {
-                    held.remove(&vk);
-                }
-                self.send_key(vk, true)
+                guard.held.keys.remove(&key);
+                self.send_key(key.default_vk(), true)
             }
-            InputAction::KeyTap { key, hold_ms } => {
-                let vk = key.default_vk();
-                if let Ok(mut held) = self.held_keys.lock() {
-                    held.insert(vk);
-                }
-                self.send_key(vk, false)?;
-                thread::sleep(Duration::from_millis(hold_ms.max(MIN_KEY_PULSE_MS)));
-                let res = self.send_key(vk, true);
-                if let Ok(mut held) = self.held_keys.lock() {
-                    held.remove(&vk);
-                }
-                res
-            }
-            InputAction::ReleaseAll => {
-                self.emergency_release_all();
-                Ok(())
-            }
+            InputAction::ReleaseAll => unreachable!(),
+        };
+
+        // If `emergency_release_all()` disarmed concurrently while we held `io_lock`,
+        // immediately clear authoritative state and re-emit full whitelist release before unlocking.
+        if !self.armed.load(Ordering::SeqCst) || self.needs_cleanup.load(Ordering::SeqCst) {
+            self.needs_cleanup.store(false, Ordering::SeqCst);
+            guard.held.clear();
+            send_raw_whitelist_release();
+            return Err(PlatformError::InputDisarmed);
         }
+
+        send_res
     }
 
-    fn emergency_release_all(&self) {
-        let mut batch: Vec<INPUT> = Vec::with_capacity(12);
+    fn set_held_inputs(
+        &self,
+        run_id: u64,
+        geometry_epoch: u64,
+        desired: &HeldInputs,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.apply_pending_cleanup(&mut guard);
+        self.verify_live_gate_and_window(run_id, geometry_epoch)?;
 
-        if let Ok(mut held) = self.held_keys.lock() {
-            for vk in held.drain() {
-                batch.push(key_input(vk, true));
-            }
-        } else {
-            // Even if mutex was poisoned, defensively release all movement/interaction keys.
-            for key in [
-                LogicalKey::MoveForward,
-                LogicalKey::MoveBackward,
-                LogicalKey::MoveLeft,
-                LogicalKey::MoveRight,
-                LogicalKey::Interact,
-                LogicalKey::Sprint,
-            ] {
+        let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
+        for key in LogicalKey::ALL {
+            let was_down = guard.held.keys.contains(&key);
+            let want_down = desired.keys.contains(&key);
+            if was_down && !want_down {
                 batch.push(key_input(key.default_vk(), true));
             }
         }
-
-        if self.left_down.swap(false, Ordering::SeqCst) {
+        for key in LogicalKey::ALL {
+            let was_down = guard.held.keys.contains(&key);
+            let want_down = desired.keys.contains(&key);
+            if !was_down && want_down {
+                batch.push(key_input(key.default_vk(), false));
+            }
+        }
+        if guard.held.left_mouse && !desired.left_mouse {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
+        } else if !guard.held.left_mouse && desired.left_mouse {
+            batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN));
         }
-        if self.right_down.swap(false, Ordering::SeqCst) {
+        if guard.held.right_mouse && !desired.right_mouse {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
+        } else if !guard.held.right_mouse && desired.right_mouse {
+            batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN));
         }
 
-        if !batch.is_empty() {
-            let _ = send_inputs(&batch);
+        let send_res = send_inputs(&batch);
+        if send_res.is_ok() {
+            guard.held = desired.clone();
+        } else {
+            // Conservatively record any inputs we attempted to hold so subsequent release cleans up.
+            for &k in &desired.keys {
+                guard.held.keys.insert(k);
+            }
+            guard.held.left_mouse |= desired.left_mouse;
+            guard.held.right_mouse |= desired.right_mouse;
+        }
+
+        if !self.armed.load(Ordering::SeqCst) || self.needs_cleanup.load(Ordering::SeqCst) {
+            self.needs_cleanup.store(false, Ordering::SeqCst);
+            guard.held.clear();
+            send_raw_whitelist_release();
+            return Err(PlatformError::InputDisarmed);
+        }
+
+        send_res
+    }
+
+    fn held_inputs(&self) -> HeldInputs {
+        let mut guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.apply_pending_cleanup(&mut guard);
+        guard.held.clone()
+    }
+
+    fn emergency_release_all(&self) {
+        // Step 1: Atomically disarm gate and mark authoritative state for cleanup.
+        self.disarm();
+        self.needs_cleanup.store(true, Ordering::SeqCst);
+
+        // Step 2: Without taking any lock, unconditionally emit full whitelist KEYUP + LEFTUP + RIGHTUP.
+        send_raw_whitelist_release();
+
+        // Step 3: Non-blocking `try_lock` on `io_lock`; if acquired, clear authoritative held set
+        // and send one more full release to cover any concurrent in-flight input.
+        match self.io_lock.try_lock() {
+            Ok(mut guard) => {
+                self.needs_cleanup.store(false, Ordering::SeqCst);
+                guard.held.clear();
+                send_raw_whitelist_release();
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut guard = poisoned.into_inner();
+                self.needs_cleanup.store(false, Ordering::SeqCst);
+                guard.held.clear();
+                send_raw_whitelist_release();
+            }
+            Err(TryLockError::WouldBlock) => {
+                // Never block (prevents panic-hook deadlocks). `needs_cleanup = true` guarantees
+                // the current `io_lock` holder or next acquirer clears authoritative state and re-releases.
+            }
         }
     }
 }
