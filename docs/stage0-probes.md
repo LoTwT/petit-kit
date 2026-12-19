@@ -100,11 +100,11 @@ cargo run --release --features directml --bin petit-probe -- onnx `
 
 ---
 
-## 实机结论记录表（跑完后由 JSON 报告回填）
+## 实机结论记录表（2026-12-18 / 2026-12-19 Windows + DesktopTwin 实测锁定）
 
 | 探针 | 报告文件 | 状态 | 关键实测数据 | 决策结论 |
 |---|---|---|---|---|
-| 1. NSH in DesktopTwin | `probe1_nsh_*.json` | 部分完成 | Win32 & GPUI 均 0 报错连接；待补 `nsh-watch --launch` 客观黑屏/恢复校验 | 待确认 |
-| 2. WGC 8-bit | `probe2_wgc.json` | 核心通过 | 1920×1080 16:9 / 125% DPI / 纯 SDR / UID 全零 / 遮挡 32.6 fps 0 冻帧；待补 10s 最小化 | 待锁冻帧阈值 |
-| 3. SendInput | `probe3_*.json` | 待管理员复测 | 首次普通权限触发 UIPI 拦截（已补自动 fail-fast）；失焦松键实测 0.46–0.58ms | 待管理员复测 |
-| 4. ONNX (`ort`) | `probe4_onnx.json` | **通过** | `onnxruntime_maa.dll` 4 线程巡逻 41.2ms（~24Hz），0.52 核，游戏 32.0→32.1 fps（0% 掉帧） | **锁定纯 CPU `intra=4, inter=1`，免 DML** |
+| 1. NSH in DesktopTwin | `nsh_win32_auto.log` / `nsh_gpui_auto.log` | **通过** | Win32 与 GPUI 宿主均 0 报错构建并连接成功，DesktopTwin 内显示正常 | **首版直驻 DesktopTwin**（主桌面遥控留待后续按需扩展） |
+| 2. WGC 8-bit | `probe2_wgc.json` / `probe2_wgc_states.json` | **通过** | 1920×1080 16:9 / 125% DPI / 纯 SDR（`is_hdr=false`）/ UID 遮黑全零；前台（含观看模式）32.73 fps、遮挡 32.40 fps（均 0 重复帧）；最小化跌至 0 fps 并触发 `freeze_events=1` | **锁定 WGC 8-bit SDR + `freeze_threshold_ms = 1500`** |
+| 3. SendInput | `probe3_abs_grid.json` / `probe3_rel_turn.json` / `probe3_estop_*.json` | **通过** | UIPI 管理员权限下：`abs-grid` 9 点 `max_err = 1 px`（统一偏 `[-1,-1]`，底座修正归一化公式至 `0 px`）；`rel-turn` 正向 `+13.83 px/步`（`0.346 px/dx`）、反向 `-13.75 px/步`（对称线性，无 RDP 漂移；观测到 ~90ms 渲染管线延迟）；`F10` 热键急停 `131.9 μs`、失焦急停 `393.1 μs`，`GetAsyncKeyState` 均验证零卡键 | **锁定 UIPI 启动期 fail-fast、因果帧屏障 `~90ms` 延迟考量、直通 HAL 急停** |
+| 4. ONNX (`ort`) | `probe4_onnx.json` | **通过** | `onnxruntime_maa.dll` 4 线程巡逻组合（`inland_seg + fish_det`）41.2 ms（~24 Hz），`reticle_cls` 0.14 ms，占 ~0.52 逻辑核，游戏帧率 32.0→32.1 fps（0% 掉帧） | **锁定纯 CPU ORT `intra_threads = 4, inter_threads = 1`，免 DirectML** |
