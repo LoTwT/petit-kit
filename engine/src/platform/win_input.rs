@@ -130,18 +130,34 @@ impl WinInputController {
             .emit_release_if_owner(gen_token, send_raw_whitelist_release)
     }
 
-    fn apply_pending_cleanup(&self, guard: &mut WinIoState) {
+    fn apply_pending_cleanup(&self, guard: &mut WinIoState) -> Result<(), PlatformError> {
         if self.gate.take_needs_cleanup() {
             match self.emit_whitelist_release_if_owner() {
                 ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
                     guard.held.clear();
                     self.gate.mark_released_cleanly();
+                    Ok(())
                 }
-                ReleaseAttempt::Failed => {
+                ReleaseAttempt::Failed(err) => {
                     self.gate.mark_needs_cleanup();
+                    Err(err)
                 }
             }
+        } else {
+            Ok(())
         }
+    }
+
+    fn reject_if_stale_owner(&self, guard: &mut WinIoState) -> Result<(), PlatformError> {
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        if my_gen == 0 || self.ownership.current_gen() != my_gen {
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
+        }
+        Ok(())
     }
 
     fn recover_from_send_failure(&self, guard: &mut WinIoState) {
@@ -152,7 +168,7 @@ impl WinInputController {
                 guard.held.clear();
                 self.gate.mark_released_cleanly();
             }
-            ReleaseAttempt::Failed => {
+            ReleaseAttempt::Failed(_) => {
                 self.gate.mark_needs_cleanup();
             }
         }
@@ -221,15 +237,16 @@ pub fn send_raw_whitelist_release() -> Result<(), PlatformError> {
 }
 
 impl InputController for WinInputController {
-    fn arm(&self, run_id: u64) {
+    fn arm(&self, run_id: u64) -> Result<(), PlatformError> {
         let mut guard = self
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
-        let new_gen = self.ownership.claim();
+        self.apply_pending_cleanup(&mut guard)?;
+        let new_gen = self.ownership.claim_next_generation();
         self.owner_gen.store(new_gen, Ordering::SeqCst);
         self.gate.arm(run_id);
+        Ok(())
     }
 
     fn disarm(&self) {
@@ -283,7 +300,11 @@ impl InputController for WinInputController {
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
+        let _ = self.apply_pending_cleanup(&mut guard);
+        if !self.gate.check_armed_for(intent.run_id) {
+            return Err(PlatformError::InputDisarmed);
+        }
+        self.reject_if_stale_owner(&mut guard)?;
         self.verify_live_gate_and_window(intent.run_id, intent.geometry_epoch)?;
 
         // Prepare the complete atomic `SendInput` batch BEFORE entering the linearized syscall window.
@@ -320,10 +341,20 @@ impl InputController for WinInputController {
 
         // Atomically enter the OS syscall window ONLY if still armed for `intent.run_id`.
         let Some(syscall_guard) = self.gate.try_enter_syscall(intent.run_id) else {
-            self.apply_pending_cleanup(&mut guard);
+            let _ = self.apply_pending_cleanup(&mut guard);
             return Err(PlatformError::InputDisarmed);
         };
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
+            drop(syscall_guard);
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
+        };
         let send_res = send_inputs(&batch);
+        drop(ownership_guard);
         drop(syscall_guard);
 
         if let Err(err) = send_res {
@@ -363,7 +394,7 @@ impl InputController for WinInputController {
                     guard.held.clear();
                     self.gate.mark_released_cleanly();
                 }
-                ReleaseAttempt::Failed => {
+                ReleaseAttempt::Failed(_) => {
                     self.gate.mark_needs_cleanup();
                 }
             }
@@ -383,7 +414,11 @@ impl InputController for WinInputController {
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
+        let _ = self.apply_pending_cleanup(&mut guard);
+        if !self.gate.check_armed_for(run_id) {
+            return Err(PlatformError::InputDisarmed);
+        }
+        self.reject_if_stale_owner(&mut guard)?;
         self.verify_live_gate_and_window(run_id, geometry_epoch)?;
 
         let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
@@ -417,10 +452,20 @@ impl InputController for WinInputController {
         }
 
         let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
-            self.apply_pending_cleanup(&mut guard);
+            let _ = self.apply_pending_cleanup(&mut guard);
             return Err(PlatformError::InputDisarmed);
         };
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
+            drop(syscall_guard);
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
+        };
         let send_res = send_inputs(&batch);
+        drop(ownership_guard);
         drop(syscall_guard);
 
         if let Err(err) = send_res {
@@ -437,7 +482,7 @@ impl InputController for WinInputController {
                     guard.held.clear();
                     self.gate.mark_released_cleanly();
                 }
-                ReleaseAttempt::Failed => {
+                ReleaseAttempt::Failed(_) => {
                     self.gate.mark_needs_cleanup();
                 }
             }
@@ -452,7 +497,7 @@ impl InputController for WinInputController {
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
+        let _ = self.apply_pending_cleanup(&mut guard);
         guard.held.clone()
     }
 
@@ -482,7 +527,7 @@ impl InputController for WinInputController {
                     self.gate.mark_released_cleanly();
                     true
                 }
-                ReleaseAttempt::Failed => false,
+                ReleaseAttempt::Failed(_) => false,
             }
         } else {
             false

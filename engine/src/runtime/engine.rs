@@ -25,7 +25,7 @@ use crate::vision::onnx_pool::{create_ort_environment, OrtPoolConfig, PondModelP
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -144,7 +144,8 @@ pub trait EngineBackend: Send + Sync {
     fn clock(&self) -> Arc<dyn Clock>;
 
     /// Unconditional residual-key release executed at the start of every `Engine::start()`.
-    fn release_residual_inputs(&self);
+    /// Must return `Err` if the OS whitelist release fails so startup aborts before arming.
+    fn release_residual_inputs(&self) -> Result<(), PlatformError>;
 
     /// Preflight checks: find game window, verify 16:9, DisplayConfig SDR fail-fast, UIPI fail-fast.
     fn preflight(&self) -> Result<PreflightResult, RuntimeError>;
@@ -444,25 +445,34 @@ pub struct Engine {
     state: Arc<EngineSharedState>,
 }
 
+fn process_run_lock() -> Arc<RunLock> {
+    static PROCESS_RUN_LOCK: OnceLock<Arc<RunLock>> = OnceLock::new();
+    Arc::clone(PROCESS_RUN_LOCK.get_or_init(|| Arc::new(RunLock::new())))
+}
+
 impl Engine {
     /// Create a production `Engine` backed by the native Windows platform backend (or an
-    /// unsupported-OS stub on non-Windows hosts).
+    /// unsupported-OS stub on non-Windows hosts). All production `Engine::new()` instances
+    /// in the same process share a single process-wide `RunLock` so a second `start()` is
+    /// rejected with `EngineError::TaskAlreadyRunning` before preflight or `InputOwnership`.
     pub fn new(config: AppConfig, asset_paths: AssetPaths) -> Self {
         #[cfg(windows)]
         let backend: Arc<dyn EngineBackend> = Arc::new(WinEngineBackend::default());
         #[cfg(not(windows))]
         let backend: Arc<dyn EngineBackend> = Arc::new(UnsupportedOsBackend);
 
-        Self::with_backend(
+        Self::with_backend_and_run_lock(
             config,
             asset_paths,
             backend,
             LogRing::new(DEFAULT_LOG_RING_CAPACITY),
             default_task_runner(),
+            process_run_lock(),
         )
     }
 
     /// Create an `Engine` with injected backend, log ring, and task runner (for offline tests & CLI).
+    /// Keeps an isolated `RunLock` per instance for deterministic test isolation.
     pub fn with_backend(
         config: AppConfig,
         asset_paths: AssetPaths,
@@ -470,15 +480,38 @@ impl Engine {
         log_ring: Arc<LogRing>,
         runner: TaskRunnerFn,
     ) -> Self {
+        Self::with_backend_and_run_lock(
+            config,
+            asset_paths,
+            backend,
+            log_ring,
+            runner,
+            Arc::new(RunLock::new()),
+        )
+    }
+
+    pub(crate) fn with_backend_and_run_lock(
+        config: AppConfig,
+        asset_paths: AssetPaths,
+        backend: Arc<dyn EngineBackend>,
+        log_ring: Arc<LogRing>,
+        runner: TaskRunnerFn,
+        run_lock: Arc<RunLock>,
+    ) -> Self {
         Self {
             config,
             asset_paths,
             backend,
-            run_lock: Arc::new(RunLock::new()),
+            run_lock,
             log_ring,
             runner,
             state: Arc::new(EngineSharedState::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_lock_ref(&self) -> &Arc<RunLock> {
+        &self.run_lock
     }
 
     pub fn log_ring(&self) -> Arc<LogRing> {
@@ -544,8 +577,10 @@ impl Engine {
         install_panic_emergency_hook();
         install_console_ctrl_emergency_handler();
 
-        // Always release any residual stuck keys before preflight.
-        self.backend.release_residual_inputs();
+        // Always release any residual stuck keys before preflight; fail fast if release fails.
+        if let Err(err) = self.backend.release_residual_inputs() {
+            return Err(finalize_start_abort(RuntimeError::Platform(err)));
+        }
         if handle.stop.is_stopped() {
             return Err(finalize_start_abort(RuntimeError::Stopped(
                 handle.stop.reason(),
@@ -913,7 +948,9 @@ impl EngineBackend for UnsupportedOsBackend {
         Arc::new(SystemClock)
     }
 
-    fn release_residual_inputs(&self) {}
+    fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
         Err(RuntimeError::Platform(PlatformError::UnsupportedOs))
@@ -970,9 +1007,9 @@ impl EngineBackend for WinEngineBackend {
         Arc::new(SystemClock)
     }
 
-    fn release_residual_inputs(&self) {
-        let _ = crate::platform::InputOwnership::global()
-            .claim_and_release(crate::platform::win_input::send_raw_whitelist_release);
+    fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+        crate::platform::InputOwnership::global()
+            .claim_and_release(crate::platform::win_input::send_raw_whitelist_release)
     }
 
     fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
@@ -1089,7 +1126,7 @@ impl EngineBackend for WinEngineBackend {
         // Arm BEFORE spawning SafetyGuard & WgcFrameSource so any immediate focus-loss, hotkey,
         // or capture-error emergency release disarms `input` permanently and is NEVER overwritten
         // by a subsequent `arm()`.
-        input.arm(run_id);
+        input.arm(run_id).map_err(RuntimeError::Platform)?;
         if stop.is_stopped() {
             input.emergency_release_all();
             return Err(RuntimeError::Stopped(stop.reason()));

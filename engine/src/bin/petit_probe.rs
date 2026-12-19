@@ -1522,7 +1522,9 @@ Re-run this command in an Administrator PowerShell!",
         },
     ));
     let _ = input.live_window_state();
-    input.arm(1);
+    input
+        .arm(1)
+        .map_err(|e| format!("failed to arm input controller: {e}"))?;
     let send_action = |action: InputAction| -> Result<(), String> {
         let epoch = input
             .live_window_state()

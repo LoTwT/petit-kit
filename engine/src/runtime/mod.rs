@@ -508,9 +508,10 @@ mod tests {
             Arc::clone(&self.clock) as Arc<dyn Clock>
         }
 
-        fn release_residual_inputs(&self) {
+        fn release_residual_inputs(&self) -> Result<(), PlatformError> {
             self.residual_releases.fetch_add(1, Ordering::SeqCst);
             self.input.emergency_release_all();
+            Ok(())
         }
 
         fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
@@ -541,7 +542,7 @@ mod tests {
             _config: &AppConfig,
             _stop: Arc<StopSignal>,
         ) -> Result<PreparedRun, RuntimeError> {
-            self.input.arm(run_id);
+            self.input.arm(run_id).map_err(RuntimeError::Platform)?;
             Ok(PreparedRun {
                 frames: Arc::clone(&self.frames) as Arc<dyn FrameSource>,
                 input: Arc::clone(&self.input) as Arc<dyn InputController>,
@@ -697,7 +698,7 @@ mod tests {
         let frame = make_frame(1, base, 1280, 720, 42);
         let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
         let input = Arc::new(MockInputController::new());
-        input.arm(3);
+        input.arm(3).unwrap();
         let stop = Arc::new(StopSignal::new());
         let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
         let ctx = TaskContext::new(
@@ -747,7 +748,7 @@ mod tests {
         let frame = make_frame(1, base, 1280, 720, 42);
         let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
         let input = Arc::new(MockInputController::new());
-        input.arm(4);
+        input.arm(4).unwrap();
         let stop = Arc::new(StopSignal::new());
         let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
         let ctx = TaskContext::new(
@@ -779,7 +780,7 @@ mod tests {
         assert!(input.emergency_release_count() >= 1);
 
         // Re-arm and verify key_tap also emergency-releases when only KeyUp is blocked.
-        input.arm(4);
+        input.arm(4).unwrap();
         let err2 = ctx.key_tap(LogicalKey::Interact, 70, &frame).unwrap_err();
         assert!(matches!(err2, RuntimeError::EmitBlocked(_)));
         assert!(input.held_inputs().is_empty());
@@ -924,7 +925,9 @@ mod tests {
             fn clock(&self) -> Arc<dyn Clock> {
                 Arc::clone(&self.clock) as Arc<dyn Clock>
             }
-            fn release_residual_inputs(&self) {}
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
             fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
                 Ok(PreflightResult {
                     hwnd: 1,
@@ -954,7 +957,7 @@ mod tests {
                 if stop.is_stopped() {
                     return Err(RuntimeError::Stopped(stop.reason()));
                 }
-                self.input.arm(run_id);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
                 Ok(PreparedRun {
                     frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
                     input: Arc::clone(&self.input) as Arc<dyn InputController>,
@@ -1048,7 +1051,9 @@ mod tests {
             fn clock(&self) -> Arc<dyn Clock> {
                 Arc::new(MockClock::new())
             }
-            fn release_residual_inputs(&self) {}
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
             fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
                 Ok(PreflightResult {
                     hwnd: 1,
@@ -1075,7 +1080,7 @@ mod tests {
                 _config: &AppConfig,
                 stop: Arc<StopSignal>,
             ) -> Result<PreparedRun, RuntimeError> {
-                self.input.arm(run_id);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
                 self.input.emergency_release_all();
                 stop.trigger(StopReason::FocusLost);
                 Ok(PreparedRun {
@@ -1313,7 +1318,9 @@ mod tests {
             fn clock(&self) -> Arc<dyn Clock> {
                 Arc::new(SystemClock)
             }
-            fn release_residual_inputs(&self) {}
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
             fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
                 Ok(PreflightResult {
                     hwnd: 1,
@@ -1340,7 +1347,7 @@ mod tests {
                 _config: &AppConfig,
                 stop: Arc<StopSignal>,
             ) -> Result<PreparedRun, RuntimeError> {
-                self.input.arm(run_id);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
                 let slot = Arc::new(FrameSlot::new());
                 let input_dyn: Arc<dyn InputController> =
                     Arc::clone(&self.input) as Arc<dyn InputController>;
@@ -1434,7 +1441,9 @@ mod tests {
             fn clock(&self) -> Arc<dyn Clock> {
                 Arc::new(SystemClock)
             }
-            fn release_residual_inputs(&self) {}
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
             fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
                 Ok(PreflightResult {
                     hwnd: 1,
@@ -1461,7 +1470,7 @@ mod tests {
                 _config: &AppConfig,
                 stop: Arc<StopSignal>,
             ) -> Result<PreparedRun, RuntimeError> {
-                self.input.arm(run_id);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
                 let slot = Arc::new(FrameSlot::new());
                 let shutdown = Arc::new(AtomicBool::new(false));
                 let input_dyn: Arc<dyn InputController> =
@@ -1574,7 +1583,9 @@ mod tests {
             fn clock(&self) -> Arc<dyn Clock> {
                 Arc::new(SystemClock)
             }
-            fn release_residual_inputs(&self) {}
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
             fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
                 Ok(PreflightResult {
                     hwnd: 1,
@@ -1607,7 +1618,7 @@ mod tests {
                         .with_ownership(Arc::clone(&self.shared_ownership))
                         .with_shared_release_counter(Arc::clone(&self.shared_os_releases)),
                 );
-                mock.arm(run_id);
+                mock.arm(run_id).map_err(RuntimeError::Platform)?;
                 let input_dyn: Arc<dyn InputController> =
                     Arc::clone(&mock) as Arc<dyn InputController>;
 
@@ -1756,6 +1767,236 @@ mod tests {
                 reason: StopReason::Completed,
             }
         );
+    }
+
+    #[test]
+    fn engine_new_shares_process_run_lock_and_rejects_second_start_before_preflight() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        use crate::platform::InputOwnership;
+
+        // 1. Two production `Engine::new()` instances must share the exact same process-wide `RunLock`.
+        let prod_a = Engine::new(AppConfig::default(), AssetPaths::default());
+        let prod_b = Engine::new(AppConfig::default(), AssetPaths::default());
+        assert!(
+            Arc::ptr_eq(prod_a.run_lock_ref(), prod_b.run_lock_ref()),
+            "production Engine::new() instances must share one process-wide RunLock"
+        );
+
+        // 2. When two engines share a `RunLock`, a second `start()` is rejected with
+        //    `EngineError::TaskAlreadyRunning` BEFORE calling `release_residual_inputs`, `preflight`,
+        //    or touching `InputOwnership`.
+        let shared_run_lock = Arc::new(RunLock::new());
+        let shared_ownership = Arc::new(InputOwnership::new());
+        let clock = Arc::new(MockClock::new());
+        let frame = make_frame(1, clock.now(), 1280, 720, 1);
+
+        let inp1 = Arc::new(MockInputController::new().with_ownership(Arc::clone(&shared_ownership)));
+        let backend1 = Arc::new(TestBackend {
+            clock: Arc::clone(&clock),
+            frames: Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()])),
+            input: Arc::clone(&inp1),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut release_guard = UnblockOnDrop::new(release_tx);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rx_worker = Arc::clone(&release_rx);
+
+        let engine1 = Engine::with_backend_and_run_lock(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend1,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_task, _ctx, _models| {
+                let _ = started_tx.send(());
+                let _ = rx_worker.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+                Ok(())
+            }),
+            Arc::clone(&shared_run_lock),
+        );
+
+        struct SpyBackend {
+            residual_calls: Arc<AtomicUsize>,
+            preflight_calls: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for SpyBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(MockClock::new())
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                self.residual_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Err(RuntimeError::PreflightFailed("should not reach preflight".into()))
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                _run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                unreachable!("must reject before start_capture_and_safety")
+            }
+        }
+
+        let spy_residual = Arc::new(AtomicUsize::new(0));
+        let spy_preflight = Arc::new(AtomicUsize::new(0));
+        let engine2 = Engine::with_backend_and_run_lock(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(SpyBackend {
+                residual_calls: Arc::clone(&spy_residual),
+                preflight_calls: Arc::clone(&spy_preflight),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+            Arc::clone(&shared_run_lock),
+        );
+
+        engine1
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        recv_bounded(&started_rx, "engine1 worker started");
+        let gen_during_run1 = shared_ownership.current_gen();
+
+        let err2 = engine2
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert_eq!(err2, EngineError::TaskAlreadyRunning);
+        assert_eq!(
+            spy_residual.load(Ordering::SeqCst),
+            0,
+            "second engine must not run release_residual_inputs when process RunLock is held"
+        );
+        assert_eq!(
+            spy_preflight.load(Ordering::SeqCst),
+            0,
+            "second engine must not run preflight when process RunLock is held"
+        );
+        assert_eq!(
+            shared_ownership.current_gen(),
+            gen_during_run1,
+            "rejected second engine must not advance InputOwnership"
+        );
+        assert!(inp1.is_armed());
+
+        release_guard.signal();
+        let st = engine1
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("engine1 finishes cleanly");
+        assert_eq!(
+            st.phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::Completed,
+            }
+        );
+    }
+
+    #[test]
+    fn engine_start_aborts_without_arming_when_residual_release_fails() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+
+        struct FailingResidualBackend {
+            input: Arc<MockInputController>,
+            preflight_calls: Arc<AtomicUsize>,
+            capture_calls: Arc<AtomicUsize>,
+        }
+        impl EngineBackend for FailingResidualBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::new(MockClock::new())
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Err(PlatformError::Input(
+                    "SendInput sent 0/12 events (UIPI mismatch)".into(),
+                ))
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.capture_calls.fetch_add(1, Ordering::SeqCst);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let capture_calls = Arc::new(AtomicUsize::new(0));
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::new(FailingResidualBackend {
+                input: Arc::clone(&input),
+                preflight_calls: Arc::clone(&preflight_calls),
+                capture_calls: Arc::clone(&capture_calls),
+            }),
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        let err = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Platform(ref m) if m.contains("UIPI mismatch")),
+            "failed residual release must surface as EngineError::Platform, got {err:?}"
+        );
+        assert_eq!(preflight_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !input.is_armed(),
+            "controller must never be armed when release_residual_inputs fails"
+        );
+        assert!(matches!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped {
+                run_id: 1,
+                reason: StopReason::TaskError(_)
+            }
+        ));
     }
 
     #[test]

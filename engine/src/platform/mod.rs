@@ -29,7 +29,7 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -87,35 +87,49 @@ thread_local! {
     /// Depth of active OS syscall windows on the current thread.
     /// Prevents a same-thread panic hook from waiting on itself during emergency release.
     static IN_SYSCALL_THIS_THREAD: Cell<usize> = const { Cell::new(0) };
-    /// True while the current thread holds an `InputOwnership` write lock (claiming a new generation).
-    /// Guards against theoretical same-thread panic recursion inside `claim()`.
-    static IN_OWNERSHIP_WRITE_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Outcome of an ownership-checked global whitelist release attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum ReleaseAttempt {
     /// Active owner confirmed and full OS whitelist release succeeded.
     Released,
     /// Active owner confirmed, but OS whitelist release failed (caller must NOT mark clean).
-    Failed,
+    Failed(PlatformError),
     /// Ownership has already moved to a newer generation; no OS release was emitted.
     StaleOwner,
 }
 
-/// Process-wide (or test-shared) input-queue ownership arbiter preventing stale controllers
-/// or delayed `stop()` / detached capture threads from emitting global key-up events after
-/// a newer run generation has claimed ownership.
+/// Lock-free RAII guard tracking an in-flight OS input or whitelist release operation
+/// owned by a verified generation.
+pub(crate) struct OwnershipOpGuard<'a> {
+    ownership: &'a InputOwnership,
+}
+
+impl Drop for OwnershipOpGuard<'_> {
+    fn drop(&mut self) {
+        self.ownership.in_flight_ops.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Purely atomic, lock-free input-queue ownership arbiter (zero `RwLock` / `Mutex`).
 ///
 /// Protocol:
-/// - `claim()` acquires the write lock (waiting for any in-flight prior release to complete its
-///   OS `SendInput` call), increments the monotonic generation counter, and returns the new token.
-/// - `emit_release_if_owner(owner_gen, f)` acquires the read lock, verifies `*active == owner_gen`,
-///   and executes `f()` under the read lock so no new generation can `claim()` and start pressing
-///   keys until `f()` finishes. If `owner_gen` is stale (`0` or `!= *active`), `f()` is skipped.
+/// - Both normal OS send paths (`execute_intent`, `set_held_inputs`) and emergency/drop
+///   whitelist release paths enter via `try_enter_op(my_gen)`:
+///   1. `in_flight_ops.fetch_add(1, SeqCst)` (decremented on guard drop);
+///   2. Check `active_gen.load(SeqCst) == my_gen`; if stale, drop guard and abort without
+///      issuing any OS `SendInput`;
+///   3. Otherwise issue OS `SendInput` completely lock-free (emergency release can never
+///      block behind any write lock or handover thread).
+/// - `claim_next_generation()` (called only on startup/arm, never on the emergency path):
+///   1. `let new_gen = active_gen.fetch_add(1, SeqCst) + 1` (immediately invalidates every
+///      older generation for both normal sends and releases);
+///   2. Spin/yield until `in_flight_ops.load(SeqCst) == 0` so any already-started OS call
+///      from an older generation completes before the new generation begins.
 pub struct InputOwnership {
-    active_gen: RwLock<u64>,
-    active_gen_atomic: AtomicU64,
+    active_gen: AtomicU64,
+    in_flight_ops: AtomicUsize,
 }
 
 impl Default for InputOwnership {
@@ -127,8 +141,8 @@ impl Default for InputOwnership {
 impl InputOwnership {
     pub fn new() -> Self {
         Self {
-            active_gen: RwLock::new(0),
-            active_gen_atomic: AtomicU64::new(0),
+            active_gen: AtomicU64::new(0),
+            in_flight_ops: AtomicUsize::new(0),
         }
     }
 
@@ -138,70 +152,70 @@ impl InputOwnership {
         GLOBAL.get_or_init(|| Arc::new(InputOwnership::new()))
     }
 
-    /// Claim exclusive ownership for a new run generation, strictly after any in-flight release
-    /// from a previous generation finishes.
-    pub fn claim(&self) -> u64 {
-        let mut guard = self
-            .active_gen
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(true));
-        *guard = guard.saturating_add(1);
-        let next = *guard;
-        self.active_gen_atomic.store(next, Ordering::SeqCst);
-        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(false));
-        next
+    /// Advance to a fresh monotonic generation and wait lock-free until all in-flight OS
+    /// operations from older generations have drained (`in_flight_ops == 0`).
+    /// Never called on the emergency release path.
+    pub fn claim_next_generation(&self) -> u64 {
+        let new_gen = self.active_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut spins: u32 = 0;
+        while self.in_flight_ops.load(Ordering::SeqCst) != 0 {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        new_gen
     }
 
-    /// Atomically claim a fresh generation and execute a preflight residual-key release under
-    /// exclusive ownership (invalidating any orphaned controllers from earlier runs first).
-    pub fn claim_and_release<E>(&self, release_fn: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        let mut guard = self
-            .active_gen
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(true));
-        *guard = guard.saturating_add(1);
-        let next = *guard;
-        self.active_gen_atomic.store(next, Ordering::SeqCst);
-        let res = release_fn();
-        IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.set(false));
-        res
+    /// Atomically claim a fresh generation and execute a preflight residual-key release
+    /// under lock-free ownership verification.
+    pub fn claim_and_release(
+        &self,
+        release_fn: impl FnOnce() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
+        let gen_token = self.claim_next_generation();
+        match self.emit_release_if_owner(gen_token, release_fn) {
+            ReleaseAttempt::Released => Ok(()),
+            ReleaseAttempt::Failed(err) => Err(err),
+            ReleaseAttempt::StaleOwner => Err(PlatformError::Input(
+                "input ownership superseded during residual release".into(),
+            )),
+        }
     }
 
     pub fn current_gen(&self) -> u64 {
-        self.active_gen_atomic.load(Ordering::SeqCst)
+        self.active_gen.load(Ordering::SeqCst)
     }
 
-    /// Execute `release_fn` ONLY if `owner_gen` matches the current active generation, holding the
-    /// read lock across `release_fn` so a newer `claim()` cannot interleave presses before it exits.
-    pub(crate) fn emit_release_if_owner<E>(
+    /// Lock-free atomic entry guard for any OS send or whitelist release belonging to `owner_gen`.
+    /// Uses `SeqCst` store-then-load symmetry with `claim_next_generation()` so it is impossible
+    /// for a stale op to enter while `claim_next_generation()` observes `in_flight_ops == 0`.
+    pub(crate) fn try_enter_op(&self, owner_gen: u64) -> Option<OwnershipOpGuard<'_>> {
+        if owner_gen == 0 {
+            return None;
+        }
+        self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
+        let guard = OwnershipOpGuard { ownership: self };
+        if self.active_gen.load(Ordering::SeqCst) != owner_gen {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Execute `release_fn` lock-free ONLY if `owner_gen` matches the current active generation.
+    pub(crate) fn emit_release_if_owner(
         &self,
         owner_gen: u64,
-        release_fn: impl FnOnce() -> Result<(), E>,
+        release_fn: impl FnOnce() -> Result<(), PlatformError>,
     ) -> ReleaseAttempt {
-        if owner_gen == 0 {
+        let Some(_op_guard) = self.try_enter_op(owner_gen) else {
             return ReleaseAttempt::StaleOwner;
-        }
-        if IN_OWNERSHIP_WRITE_THIS_THREAD.with(|f| f.get()) {
-            if self.active_gen_atomic.load(Ordering::SeqCst) != owner_gen {
-                return ReleaseAttempt::StaleOwner;
-            }
-            return match release_fn() {
-                Ok(()) => ReleaseAttempt::Released,
-                Err(_) => ReleaseAttempt::Failed,
-            };
-        }
-        let guard = self
-            .active_gen
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard != owner_gen {
-            return ReleaseAttempt::StaleOwner;
-        }
+        };
         match release_fn() {
             Ok(()) => ReleaseAttempt::Released,
-            Err(_) => ReleaseAttempt::Failed,
+            Err(err) => ReleaseAttempt::Failed(err),
         }
     }
 }
@@ -1214,7 +1228,9 @@ pub struct InputIntent {
 /// Single authoritative input controller (Invariant 1: linearized armed gate + 3-step lock-free emergency release).
 pub trait InputController: Send + Sync {
     /// Arm the controller for `run_id`.
-    fn arm(&self, run_id: u64);
+    /// If a previous emergency release failed and cleanup is still pending, retries the release
+    /// and returns `Err` WITHOUT advancing ownership or opening the gate if cleanup still fails.
+    fn arm(&self, run_id: u64) -> Result<(), PlatformError>;
 
     /// Atomically disarm the controller so all subsequent gated inputs are rejected immediately.
     fn disarm(&self);
@@ -1470,18 +1486,34 @@ impl MockInputController {
         })
     }
 
-    fn apply_pending_cleanup(&self, guard: &mut MockIoState) {
+    fn apply_pending_cleanup(&self, guard: &mut MockIoState) -> Result<(), PlatformError> {
         if self.gate.take_needs_cleanup() {
             match self.emit_whitelist_release_if_owner() {
                 ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
                     guard.held.clear();
                     self.gate.mark_released_cleanly();
+                    Ok(())
                 }
-                ReleaseAttempt::Failed => {
+                ReleaseAttempt::Failed(err) => {
                     self.gate.mark_needs_cleanup();
+                    Err(err)
                 }
             }
+        } else {
+            Ok(())
         }
+    }
+
+    fn reject_if_stale_owner(&self, guard: &mut MockIoState) -> Result<(), PlatformError> {
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        if my_gen == 0 || self.ownership.current_gen() != my_gen {
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
+        }
+        Ok(())
     }
 
     fn check_gate_and_window(&self, run_id: u64, geometry_epoch: u64) -> Result<(), PlatformError> {
@@ -1522,7 +1554,7 @@ impl MockInputController {
                 guard.held.clear();
                 self.gate.mark_released_cleanly();
             }
-            ReleaseAttempt::Failed => {
+            ReleaseAttempt::Failed(_) => {
                 self.gate.mark_needs_cleanup();
             }
         }
@@ -1530,15 +1562,16 @@ impl MockInputController {
 }
 
 impl InputController for MockInputController {
-    fn arm(&self, run_id: u64) {
+    fn arm(&self, run_id: u64) -> Result<(), PlatformError> {
         let mut guard = self
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
-        let new_gen = self.ownership.claim();
+        self.apply_pending_cleanup(&mut guard)?;
+        let new_gen = self.ownership.claim_next_generation();
         self.owner_gen.store(new_gen, Ordering::SeqCst);
         self.gate.arm(run_id);
+        Ok(())
     }
 
     fn disarm(&self) {
@@ -1569,7 +1602,11 @@ impl InputController for MockInputController {
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
+        let _ = self.apply_pending_cleanup(&mut guard);
+        if !self.gate.check_armed_for(intent.run_id) {
+            return Err(PlatformError::InputDisarmed);
+        }
+        self.reject_if_stale_owner(&mut guard)?;
         self.check_gate_and_window(intent.run_id, intent.geometry_epoch)?;
 
         // Fire optional pre-syscall interleaving test hook AFTER check_gate_and_window.
@@ -1584,8 +1621,17 @@ impl InputController for MockInputController {
 
         // Linearized entry into the single atomic OS send window: fails immediately if disarmed!
         let Some(syscall_guard) = self.gate.try_enter_syscall(intent.run_id) else {
-            self.apply_pending_cleanup(&mut guard);
+            let _ = self.apply_pending_cleanup(&mut guard);
             return Err(PlatformError::InputDisarmed);
+        };
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
+            drop(syscall_guard);
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
         };
 
         let during_hook = self
@@ -1614,6 +1660,7 @@ impl InputController for MockInputController {
             Ok(())
         };
 
+        drop(ownership_guard);
         drop(syscall_guard);
 
         let after_hook = self
@@ -1662,7 +1709,7 @@ impl InputController for MockInputController {
                     guard.held.clear();
                     self.gate.mark_released_cleanly();
                 }
-                ReleaseAttempt::Failed => {
+                ReleaseAttempt::Failed(_) => {
                     self.gate.mark_needs_cleanup();
                 }
             }
@@ -1681,7 +1728,11 @@ impl InputController for MockInputController {
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
+        let _ = self.apply_pending_cleanup(&mut guard);
+        if !self.gate.check_armed_for(run_id) {
+            return Err(PlatformError::InputDisarmed);
+        }
+        self.reject_if_stale_owner(&mut guard)?;
         self.check_gate_and_window(run_id, geometry_epoch)?;
 
         let keys_up: Vec<LogicalKey> = LogicalKey::ALL
@@ -1717,8 +1768,17 @@ impl InputController for MockInputController {
         }
 
         let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
-            self.apply_pending_cleanup(&mut guard);
+            let _ = self.apply_pending_cleanup(&mut guard);
             return Err(PlatformError::InputDisarmed);
+        };
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
+            drop(syscall_guard);
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
         };
 
         let send_res = if self.fail_set_held.load(Ordering::SeqCst) {
@@ -1738,6 +1798,7 @@ impl InputController for MockInputController {
             Ok(())
         };
 
+        drop(ownership_guard);
         drop(syscall_guard);
 
         let after_hook = self
@@ -1763,7 +1824,7 @@ impl InputController for MockInputController {
                     guard.held.clear();
                     self.gate.mark_released_cleanly();
                 }
-                ReleaseAttempt::Failed => {
+                ReleaseAttempt::Failed(_) => {
                     self.gate.mark_needs_cleanup();
                 }
             }
@@ -1777,7 +1838,7 @@ impl InputController for MockInputController {
             .io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.apply_pending_cleanup(&mut guard);
+        let _ = self.apply_pending_cleanup(&mut guard);
         guard.held.clone()
     }
 
@@ -1814,7 +1875,7 @@ impl InputController for MockInputController {
                     self.gate.mark_released_cleanly();
                     true
                 }
-                ReleaseAttempt::Failed => false,
+                ReleaseAttempt::Failed(_) => false,
             }
         } else {
             false
@@ -2016,7 +2077,7 @@ mod tests {
     fn freeze_watchdog_fires_even_when_capture_thread_blocks() {
         let slot = Arc::new(FrameSlot::new());
         let input = Arc::new(MockInputController::new());
-        input.arm(9);
+        input.arm(9).unwrap();
         let intent = InputIntent {
             run_id: 9,
             source_frame: 1,
@@ -2095,7 +2156,7 @@ mod tests {
         // Interleaving 1: Sender passes check_gate_and_window, pauses BEFORE syscall window;
         // emergency_release_all() runs to completion; sender resumes -> MUST emit ZERO press events!
         let input = Arc::new(MockInputController::new());
-        input.arm(42);
+        input.arm(42).unwrap();
 
         let reached_before_send = Arc::new(Barrier::new(2));
         let release_sender = Arc::new(Barrier::new(2));
@@ -2140,7 +2201,7 @@ mod tests {
         // timing out early, let the delayed press finish, and emit a trailing whitelist release
         // strictly AFTER the delayed press before returning.
         let input2 = Arc::new(MockInputController::new());
-        input2.arm(43);
+        input2.arm(43).unwrap();
         let entered_syscall = Arc::new(Barrier::new(2));
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
         let resume_rx = Arc::new(Mutex::new(resume_rx));
@@ -2204,7 +2265,7 @@ mod tests {
 
         // Interleaving 3: Same-thread panic hook firing INSIDE the syscall window never deadlocks.
         let input3 = Arc::new(MockInputController::new());
-        input3.arm(44);
+        input3.arm(44).unwrap();
         let inp3_cb = Arc::clone(&input3);
         input3.set_during_syscall_hook(Some(Arc::new(move || {
             inp3_cb.emergency_release_all();
@@ -2225,7 +2286,7 @@ mod tests {
         // while STILL holding io_lock -> estop enters drain (sees in_flight == 0) -> MUST STILL
         // unconditionally emit trailing whitelist release before returning (even though try_lock fails).
         let input4 = Arc::new(MockInputController::new());
-        input4.arm(45);
+        input4.arm(45).unwrap();
         let sender_in_syscall = Arc::new(Barrier::new(2));
         let allow_sender_press = Arc::new(Barrier::new(2));
         let sender_exited_syscall = Arc::new(Barrier::new(2));
@@ -2297,7 +2358,7 @@ mod tests {
         let shared_os = Arc::new(AtomicU64::new(0));
         {
             let clean = MockInputController::new().with_shared_release_counter(Arc::clone(&shared_os));
-            clean.arm(50);
+            clean.arm(50).unwrap();
             clean.emergency_release_all();
             let before_drop = shared_os.load(Ordering::SeqCst);
             drop(clean);
@@ -2309,7 +2370,7 @@ mod tests {
         }
         {
             let dirty = MockInputController::new().with_shared_release_counter(Arc::clone(&shared_os));
-            dirty.arm(51);
+            dirty.arm(51).unwrap();
             let before_drop = shared_os.load(Ordering::SeqCst);
             drop(dirty);
             assert!(
@@ -2330,7 +2391,7 @@ mod tests {
                 .with_ownership(Arc::clone(&ownership))
                 .with_shared_release_counter(Arc::clone(&shared_os)),
         );
-        run1_inp.arm(1);
+        run1_inp.arm(1).unwrap();
         run1_inp
             .execute_intent(&InputIntent {
                 run_id: 1,
@@ -2372,7 +2433,7 @@ mod tests {
                 .with_ownership(Arc::clone(&ownership))
                 .with_shared_release_counter(Arc::clone(&shared_os)),
         );
-        run2_inp.arm(2);
+        run2_inp.arm(2).unwrap();
         run2_inp
             .execute_intent(&InputIntent {
                 run_id: 2,
@@ -2413,7 +2474,7 @@ mod tests {
             let inp = MockInputController::new()
                 .with_ownership(Arc::clone(&ownership_a))
                 .with_shared_release_counter(Arc::clone(&shared_os_a));
-            inp.arm(10);
+            inp.arm(10).unwrap();
             inp.execute_intent(&InputIntent {
                 run_id: 10,
                 source_frame: 1,
@@ -2450,7 +2511,7 @@ mod tests {
         let inp1 = MockInputController::new()
             .with_ownership(Arc::clone(&ownership_b))
             .with_shared_release_counter(Arc::clone(&shared_os_b));
-        inp1.arm(20);
+        inp1.arm(20).unwrap();
         inp1.set_fail_emergency_release(true);
         inp1.emergency_release_all();
         assert!(!inp1.is_released_cleanly());
@@ -2458,7 +2519,7 @@ mod tests {
         let inp2 = MockInputController::new()
             .with_ownership(Arc::clone(&ownership_b))
             .with_shared_release_counter(Arc::clone(&shared_os_b));
-        inp2.arm(21);
+        inp2.arm(21).unwrap();
         inp2.execute_intent(&InputIntent {
             run_id: 21,
             source_frame: 1,
@@ -2481,9 +2542,308 @@ mod tests {
     }
 
     #[test]
+    fn superseded_controller_cannot_send_press_or_release_next_generation() {
+        let ownership = Arc::new(InputOwnership::new());
+        let shared_os = Arc::new(AtomicU64::new(0));
+
+        // Controller 1 claims generation 1 and is armed.
+        let c1 = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        c1.arm(1).unwrap();
+
+        // Simulate a concurrent preflight/handover advancing ownership (even if preflight release
+        // fails after advancing ownership) and then controller 2 claiming ownership and pressing W.
+        let _ = ownership.claim_and_release(|| {
+            Err(PlatformError::Input("simulated preflight release failure".into()))
+        });
+        assert!(ownership.current_gen() >= 2);
+
+        // Controller 1 MUST NOT be able to emit any press via execute_intent or set_held_inputs.
+        let stale_err = c1
+            .execute_intent(&InputIntent {
+                run_id: 1,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(stale_err, PlatformError::Input(ref m) if m.contains("ownership superseded")),
+            "expected ownership superseded error, got {stale_err:?}"
+        );
+        assert!(c1.recorded().is_empty(), "superseded controller must emit zero presses");
+
+        // Also test the race window: controller 1b passes check_gate_and_window, pauses in
+        // before_syscall_hook while controller 2 claims ownership and holds Interact, then resumes.
+        let c1b = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        c1b.arm(10).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let rx_hook = Arc::clone(&resume_rx);
+        c1b.set_before_syscall_hook(Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = rx_hook.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })));
+
+        let c1b_sender = Arc::clone(&c1b);
+        let sender = thread::spawn(move || {
+            c1b_sender.execute_intent(&InputIntent {
+                run_id: 10,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::Sprint),
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("c1b paused before syscall");
+
+        // Controller 2 claims ownership and presses Interact while c1b is poised to enter syscall.
+        let c2 = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        c2.arm(20).unwrap();
+        c2.execute_intent(&InputIntent {
+            run_id: 20,
+            source_frame: 1,
+            geometry_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action: InputAction::KeyDown(LogicalKey::Interact),
+        })
+        .unwrap();
+        let releases_before_stale = shared_os.load(Ordering::SeqCst);
+
+        // Resume c1b: try_enter_op must reject it, and subsequent emergency_release_all / Drop
+        // must emit ZERO global releases into c2.
+        let _ = resume_tx.send(());
+        let race_err = sender.join().unwrap().unwrap_err();
+        assert!(
+            matches!(race_err, PlatformError::Input(ref m) if m.contains("ownership superseded")),
+            "race-window send must be rejected as ownership superseded, got {race_err:?}"
+        );
+        assert!(c1b.recorded().is_empty(), "superseded race-window send must emit zero presses");
+
+        c1b.emergency_release_all();
+        drop(c1b);
+        c1.emergency_release_all();
+        drop(c1);
+
+        assert_eq!(
+            shared_os.load(Ordering::SeqCst),
+            releases_before_stale,
+            "superseded controllers must never emit global OS releases into active controller 2"
+        );
+        assert!(c2.is_armed() && c2.held_inputs().keys.contains(&LogicalKey::Interact));
+        c2.emergency_release_all();
+    }
+
+    #[test]
+    fn lock_free_emergency_first_release_never_blocks_during_paused_send_or_handover() {
+        // Part 1: Active owner has a sender paused inside the OS syscall window (`in_flight_ops == 1`).
+        // Emergency release Step 2 MUST complete its first whitelist release immediately lock-free
+        // BEFORE the paused sender is unblocked.
+        let ownership = Arc::new(InputOwnership::new());
+        let shared_os = Arc::new(AtomicU64::new(0));
+        let c1 = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        c1.arm(1).unwrap();
+
+        let (in_syscall_tx, in_syscall_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_sender_tx, unblock_sender_rx) = std::sync::mpsc::channel::<()>();
+        let unblock_sender_rx = Arc::new(Mutex::new(unblock_sender_rx));
+        let rx_send = Arc::clone(&unblock_sender_rx);
+        c1.set_during_syscall_hook(Some(Arc::new(move || {
+            let _ = in_syscall_tx.send(());
+            let _ = rx_send.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })));
+
+        let (first_release_done_tx, first_release_done_rx) = std::sync::mpsc::channel::<()>();
+        c1.set_before_drain_hook(Some(Arc::new(move || {
+            let _ = first_release_done_tx.send(());
+        })));
+
+        let c1_send = Arc::clone(&c1);
+        let sender = thread::spawn(move || {
+            c1_send.execute_intent(&InputIntent {
+                run_id: 1,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::MoveForward),
+            })
+        });
+        in_syscall_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sender entered syscall window");
+
+        let c1_estop = Arc::clone(&c1);
+        let estop = thread::spawn(move || c1_estop.emergency_release_all());
+
+        // First whitelist release MUST complete immediately while sender is still paused!
+        first_release_done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("lock-free first whitelist release must never block on paused sender");
+        assert_eq!(
+            shared_os.load(Ordering::SeqCst),
+            1,
+            "first lock-free whitelist release must already be emitted while sender is paused"
+        );
+
+        let _ = unblock_sender_tx.send(());
+        estop.join().unwrap();
+        let _ = sender.join().unwrap();
+        assert!(
+            shared_os.load(Ordering::SeqCst) >= 2,
+            "trailing whitelist release must also run after paused sender finishes"
+        );
+        assert!(
+            matches!(
+                c1.recorded().last(),
+                Some(RecordedInput::EmergencyWhitelistRelease { .. })
+            ),
+            "final event after emergency release must be a whitelist release"
+        );
+
+        // Part 2: While a gen-2 sender is paused inside syscall (`in_flight_ops == 1`), a handover
+        // thread calls `claim_next_generation()` (bumping active_gen to 3 and spinning on drain).
+        // Because `InputOwnership` has ZERO RwLock, ownership-checked release probes NEVER block
+        // behind the handover thread.
+        let c2 = Arc::new(
+            MockInputController::new()
+                .with_ownership(Arc::clone(&ownership))
+                .with_shared_release_counter(Arc::clone(&shared_os)),
+        );
+        c2.arm(2).unwrap();
+        let gen2 = ownership.current_gen();
+
+        let (in_sys2_tx, in_sys2_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock2_tx, unblock2_rx) = std::sync::mpsc::channel::<()>();
+        let unblock2_rx = Arc::new(Mutex::new(unblock2_rx));
+        let rx2 = Arc::clone(&unblock2_rx);
+        c2.set_during_syscall_hook(Some(Arc::new(move || {
+            let _ = in_sys2_tx.send(());
+            let _ = rx2.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })));
+
+        let c2_send = Arc::clone(&c2);
+        let sender2 = thread::spawn(move || {
+            c2_send.execute_intent(&InputIntent {
+                run_id: 2,
+                source_frame: 1,
+                geometry_epoch: 1,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                action: InputAction::KeyDown(LogicalKey::Interact),
+            })
+        });
+        in_sys2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("gen2 sender entered syscall window");
+
+        let own_claim = Arc::clone(&ownership);
+        let claimer = thread::spawn(move || own_claim.claim_next_generation());
+
+        let wait_bump = Instant::now();
+        while ownership.current_gen() == gen2 {
+            assert!(
+                wait_bump.elapsed() < Duration::from_secs(2),
+                "claim_next_generation must advance active_gen immediately"
+            );
+            thread::yield_now();
+        }
+        let gen3 = ownership.current_gen();
+        assert_eq!(gen3, gen2 + 1);
+
+        // Even while `claimer` is spinning for gen2's in-flight op to drain:
+        // - stale gen2 release probe returns StaleOwner immediately (zero lock wait)
+        // - active gen3 release probe executes immediately (zero lock wait)
+        let stale_probe = ownership.emit_release_if_owner(gen2, || Ok(()));
+        assert!(matches!(stale_probe, ReleaseAttempt::StaleOwner));
+        let active_probe = ownership.emit_release_if_owner(gen3, || Ok(()));
+        assert!(matches!(active_probe, ReleaseAttempt::Released));
+
+        // Unblock gen2 sender -> claimer finishes immediately and returns gen3.
+        let _ = unblock2_tx.send(());
+        assert_eq!(claimer.join().unwrap(), gen3);
+        let _ = sender2.join().unwrap();
+    }
+
+    #[test]
+    fn arm_refuses_to_open_gate_when_pending_cleanup_release_fails_until_recovery() {
+        let ownership = Arc::new(InputOwnership::new());
+        let shared_os = Arc::new(AtomicU64::new(0));
+        let inp = MockInputController::new()
+            .with_ownership(Arc::clone(&ownership))
+            .with_shared_release_counter(Arc::clone(&shared_os));
+
+        inp.arm(1).unwrap();
+        let gen_after_first_arm = ownership.current_gen();
+        inp.execute_intent(&InputIntent {
+            run_id: 1,
+            source_frame: 1,
+            geometry_epoch: 1,
+            expires_at: Instant::now() + Duration::from_secs(1),
+            action: InputAction::KeyDown(LogicalKey::MoveForward),
+        })
+        .unwrap();
+
+        // Fail emergency release -> controller disarms but remains dirty (`needs_cleanup == true`).
+        inp.set_fail_emergency_release(true);
+        inp.emergency_release_all();
+        assert!(!inp.is_armed());
+        assert!(!inp.is_released_cleanly());
+        assert_eq!(shared_os.load(Ordering::SeqCst), 0);
+
+        // Retrying `arm(2)` while cleanup release still fails MUST fail, keep gate closed, and
+        // NOT advance ownership generation.
+        let arm_err = inp.arm(2).unwrap_err();
+        assert!(matches!(arm_err, PlatformError::Input(_)));
+        assert!(!inp.is_armed(), "failed pending cleanup must refuse to arm gate");
+        assert!(!inp.is_released_cleanly());
+        assert_eq!(
+            ownership.current_gen(),
+            gen_after_first_arm,
+            "failed arm() must not advance InputOwnership generation"
+        );
+        assert!(
+            inp.held_inputs().keys.contains(&LogicalKey::MoveForward),
+            "held inputs must remain tracked until cleanup release succeeds"
+        );
+
+        // Once OS release recovers, `arm(2)` completes pending cleanup release, clears held state,
+        // advances ownership, and opens the gate.
+        inp.set_fail_emergency_release(false);
+        inp.arm(2).unwrap();
+        assert!(inp.is_armed());
+        assert_eq!(inp.active_run_id(), 2);
+        assert_eq!(ownership.current_gen(), gen_after_first_arm + 1);
+        assert!(inp.held_inputs().is_empty());
+        assert!(
+            shared_os.load(Ordering::SeqCst) >= 1,
+            "recovery arm() must have confirmed the pending whitelist release first"
+        );
+
+        inp.emergency_release_all();
+    }
+
+    #[test]
     fn send_failure_disarms_resets_held_inputs_and_releases_whitelist() {
         let input = MockInputController::new();
-        input.arm(5);
+        input.arm(5).unwrap();
         let down = InputIntent {
             run_id: 5,
             source_frame: 1,
@@ -2507,7 +2867,7 @@ mod tests {
 
         // Fail on set_held_inputs -> must not leave unconfirmed keys recorded in held_inputs.
         input.set_fail_action_predicate(None);
-        input.arm(6);
+        input.arm(6).unwrap();
         input.set_fail_set_held(true);
         let desired = HeldInputs::empty()
             .with_key(LogicalKey::Sprint)
@@ -2523,7 +2883,7 @@ mod tests {
     #[test]
     fn emergency_release_lock_free_path_never_deadlocks_while_io_lock_held() {
         let input = MockInputController::new();
-        input.arm(7);
+        input.arm(7).unwrap();
         let intent = InputIntent {
             run_id: 7,
             source_frame: 1,
