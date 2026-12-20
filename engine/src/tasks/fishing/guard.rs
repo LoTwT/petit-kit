@@ -271,6 +271,7 @@ pub struct FishingStopGuard {
     last_catch_at: Instant,
     stats: FishingSessionStats,
     diag_counter: AtomicU64,
+    pre_emit_guard: Option<Arc<FishingPreEmitGuard>>,
 }
 
 impl FishingStopGuard {
@@ -282,7 +283,20 @@ impl FishingStopGuard {
             last_catch_at: started_at,
             stats: FishingSessionStats::default(),
             diag_counter: AtomicU64::new(0),
+            pre_emit_guard: None,
         }
+    }
+
+    /// Attach the shared [`FishingPreEmitGuard`] so every fishing press entry point (`rod`, `cast`,
+    /// `wait_for_bite`, `reel`) consumes the same latched [`StaminaAlertEvent`] context once.
+    pub fn with_pre_emit_guard(mut self, pre_emit_guard: Arc<FishingPreEmitGuard>) -> Self {
+        self.pre_emit_guard = Some(pre_emit_guard);
+        self
+    }
+
+    /// Return the attached shared [`FishingPreEmitGuard`], if any.
+    pub fn pre_emit_guard(&self) -> Option<&FishingPreEmitGuard> {
+        self.pre_emit_guard.as_deref()
     }
 
     pub const fn policy(&self) -> &FishingStopPolicy {
@@ -394,6 +408,9 @@ impl FishingStopGuard {
     ) -> RuntimeError {
         // Pure-release all held keys & mouse buttons immediately (TTL- and hook-exempt).
         let _ = ctx.set_held_inputs(&HeldInputs::empty(), frame);
+        if let Some(ref pre) = self.pre_emit_guard {
+            let _ = pre.take_latched_stamina_alert();
+        }
         if self.policy.save_safety_diagnostics {
             let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
             let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
@@ -637,20 +654,25 @@ impl FishingPreEmitGuard {
             )));
         }
 
-        let permits = self
+        let mut permits = self
             .dialogue_permits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !permits.is_empty() {
-            let permitted = matches!(action, InputAction::KeyDown(LogicalKey::Interact))
-                && state.dialogue_kind.is_some_and(|kind| {
-                    kind != DialogueKind::Waiting
-                        && permits
+            if matches!(action, InputAction::KeyDown(LogicalKey::Interact)) {
+                if let Some(kind) = state.dialogue_kind {
+                    if kind != DialogueKind::Waiting {
+                        if let Some(idx) = permits
                             .iter()
-                            .any(|p| p.frame_seq == frame.seq && p.expected_kind == kind)
-                });
-            if permitted {
-                return EmitGuardDecision::Allow;
+                            .rposition(|p| p.frame_seq == frame.seq && p.expected_kind == kind)
+                        {
+                            // Atomically consume this single-use permit on first match so it
+                            // cannot authorize repeated presses within the same scope.
+                            permits.remove(idx);
+                            return EmitGuardDecision::Allow;
+                        }
+                    }
+                }
             }
             return EmitGuardDecision::Abort(EmitBlockReason::Other(
                 "fishing_dialogue_permit_mismatch".into(),
@@ -686,20 +708,52 @@ pub fn stamina_code_from_emit_block(reason: &EmitBlockReason) -> Option<&str> {
     }
 }
 
+static STANDALONE_STAMINA_DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn trigger_standalone_stamina_safety_stop(
+    ctx: &TaskContext,
+    alert: StaminaAlert,
+    snap: StaminaSnapshot,
+    frame: &Arc<Frame>,
+) -> RuntimeError {
+    let _ = ctx.set_held_inputs(&HeldInputs::empty(), frame);
+    let seq = STANDALONE_STAMINA_DIAG_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
+    let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+    tracing::warn!(
+        code = alert.code(),
+        frame_seq = frame.seq,
+        zero_hunger = snap.zero_hunger,
+        no_stamina_icon = snap.no_stamina_icon,
+        center_toast_pill = snap.center_toast_pill,
+        food_slot_empty = snap.food_slot_empty,
+        "fishing stamina safety stop triggered (standalone hook path)"
+    );
+    RuntimeError::SafetyStop {
+        code: alert.code().to_string(),
+        message: alert.message(),
+    }
+}
+
 /// Convert a press-blocking error into a unified stamina [`RuntimeError::SafetyStop`] whenever
-/// either `pre_emit_guard` latched a [`StaminaAlertEvent`] or `err` carries a stamina block code.
+/// either the shared [`FishingPreEmitGuard`] (passed directly or attached to `guard`) latched a
+/// [`StaminaAlertEvent`] or `err` carries a stamina block code.
 ///
-/// Guarantees held inputs are released first and the exact triggering frame is saved to
-/// UID-masked diagnostics when available.
+/// Consumes any latched [`StaminaAlertEvent`] atomically ONCE, guarantees held inputs are released
+/// first, and saves a UID-masked diagnostic of the exact triggering frame.
 pub fn resolve_stamina_emit_block(
     ctx: &TaskContext,
-    guard: &FishingStopGuard,
+    guard: Option<&FishingStopGuard>,
     pre_emit_guard: Option<&FishingPreEmitGuard>,
     fallback_frame: &Arc<Frame>,
     err: RuntimeError,
 ) -> RuntimeError {
-    if let Some(ev) = pre_emit_guard.and_then(FishingPreEmitGuard::take_latched_stamina_alert) {
-        return guard.trigger_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame);
+    let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
+    if let Some(ev) = effective_pre.and_then(FishingPreEmitGuard::take_latched_stamina_alert) {
+        return match guard {
+            Some(g) => g.trigger_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame),
+            None => trigger_standalone_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame),
+        };
     }
     if let RuntimeError::EmitBlocked(ref reason) = err {
         if let Some(code) = stamina_code_from_emit_block(reason) {
@@ -715,12 +769,20 @@ pub fn resolve_stamina_emit_block(
             let trig_frame = ctx
                 .latest_frame()
                 .unwrap_or_else(|| Arc::clone(fallback_frame));
-            return guard.trigger_stamina_safety_stop(
-                ctx,
-                alert,
-                StaminaSnapshot::default(),
-                &trig_frame,
-            );
+            return match guard {
+                Some(g) => g.trigger_stamina_safety_stop(
+                    ctx,
+                    alert,
+                    StaminaSnapshot::default(),
+                    &trig_frame,
+                ),
+                None => trigger_standalone_stamina_safety_stop(
+                    ctx,
+                    alert,
+                    StaminaSnapshot::default(),
+                    &trig_frame,
+                ),
+            };
         }
     }
     err

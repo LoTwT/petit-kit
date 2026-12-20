@@ -31,8 +31,9 @@ use crate::tasks::fishing::reel::{
     DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
 };
 use crate::tasks::fishing::rod::{
-    ensure_fishing_rod_equipped, pitch_to_top_down, reset_active_rod, PitchConfig, RodEquipConfig,
-    RodEquipOutcome,
+    ensure_fishing_rod_equipped, ensure_fishing_rod_equipped_with_guard, pitch_to_top_down,
+    reset_active_rod, retract_cast_and_wait, retract_cast_and_wait_with_guard, PitchConfig,
+    RodEquipConfig, RodEquipOutcome,
 };
 use crate::tasks::fishing::vision::{
     DialogueDetector, DialogueKind, FishingVision, StaminaVision, ARROW_ROI, BUBBLE_INTERIOR_ROI,
@@ -3113,34 +3114,60 @@ fn r7_dialogue_permit_binds_single_frame_kind_blocks_waiting_and_vanished_and_su
         let outer = pre_emit
             .allow_dialogue_advance_for_frame(100, DialogueKind::Teardrop)
             .expect("outer Teardrop permit");
-        // Exact match on seq 100 Teardrop -> Allow Interact
-        assert_eq!(
-            pre_emit.evaluate(&f100_tear, &InputAction::KeyDown(LogicalKey::Interact)),
-            EmitGuardDecision::Allow
-        );
-        // Frame switched to seq 101 Waiting -> Abort!
+        // Frame switched to seq 101 Waiting -> Abort (does NOT consume outer)!
         assert!(matches!(
             pre_emit.evaluate(&f101_wait, &InputAction::KeyDown(LogicalKey::Interact)),
             EmitGuardDecision::Abort(_)
         ));
-        // Dialogue vanished on seq 101 -> Abort (never leak overworld F)!
+        // Dialogue vanished on seq 101 -> Abort (never leak overworld F; does NOT consume outer)!
         assert!(matches!(
             pre_emit.evaluate(&f101_plain, &InputAction::KeyDown(LogicalKey::Interact)),
             EmitGuardDecision::Abort(_)
         ));
-        // Nested inner permit drop must NOT revoke outer permit!
+        // Nested inner permit dropped WITHOUT consumption must NOT revoke unconsumed outer permit!
         {
             let inner = pre_emit
                 .allow_dialogue_advance_for_frame(100, DialogueKind::Teardrop)
                 .expect("inner permit");
             drop(inner);
         }
+        // First exact match on seq 100 Teardrop -> Allow AND atomically consume outer permit!
         assert_eq!(
             pre_emit.evaluate(&f100_tear, &InputAction::KeyDown(LogicalKey::Interact)),
             EmitGuardDecision::Allow,
-            "dropping nested inner permit must keep outer permit active"
+            "dropping nested unconsumed inner permit must keep outer permit alive for its single use"
+        );
+        // Second evaluate on the SAME still-in-scope outer permit MUST Abort (single-use consumed)!
+        assert!(
+            matches!(
+                pre_emit.evaluate(&f100_tear, &InputAction::KeyDown(LogicalKey::Interact)),
+                EmitGuardDecision::Abort(_)
+            ),
+            "consumed single-use DialogueDismissPermit must NOT authorize a second press"
         );
         drop(outer);
+    }
+
+    // Nested active permits: 1st match consumes inner, 2nd match consumes outer, 3rd aborts.
+    {
+        let _outer = pre_emit
+            .allow_dialogue_advance_for_frame(100, DialogueKind::Teardrop)
+            .expect("outer permit");
+        let _inner = pre_emit
+            .allow_dialogue_advance_for_frame(100, DialogueKind::Teardrop)
+            .expect("inner permit");
+        assert_eq!(
+            pre_emit.evaluate(&f100_tear, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Allow
+        );
+        assert_eq!(
+            pre_emit.evaluate(&f100_tear, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Allow
+        );
+        assert!(matches!(
+            pre_emit.evaluate(&f100_tear, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Abort(_)
+        ));
     }
 
     // 7B: End-to-end inside `dismiss_catch_dialogue`: seq 1 shows Teardrop, but right when
@@ -3513,4 +3540,561 @@ fn r10_calibration_save_retries_already_exists_without_deleting_other_writer_fil
         b"other-writer-1",
         "failed create_new(AlreadyExists) must NEVER delete another writer's temp file"
     );
+}
+
+// ===========================================================================
+// Astra Round 2 Regression Tests (R4, R1, R2)
+// ===========================================================================
+
+/// R4 (Round 2): Transient stamina alerts caught by `FishingPreEmitGuard` during rod switching
+/// (`ensure_fishing_rod_equipped_with_guard`), line retraction (`retract_cast_and_wait_with_guard`),
+/// and `flick_cast` MUST ALL route through the shared consumable alert context:
+/// - Return unified `RuntimeError::SafetyStop` (never raw `EmitBlocked`);
+/// - Persist a UID-masked diagnostic PNG of the EXACT triggering frame (even if the next
+///   `latest_frame()` has already cleared the toast!);
+/// - Consume the latched `StaminaAlertEvent` exactly ONCE so a later call does not duplicate-stop.
+#[test]
+fn r4_round2_transient_stamina_alerts_across_rod_retract_and_flick_cast_consume_once_with_trigger_frame() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    // FrameSource delivering a healthy frame on call 1, a transient `no_stamina_icon` toast frame
+    // marked with sentinel BGR pixel `[11, 22, 233]` at `(10, 10)` on call 2 (when PreEmitHook
+    // runs!), and healthy normal frames (pixel `(10, 10)` != `[11, 22, 233]`) on call 3+.
+    struct TransientPressToastSource {
+        clock: Arc<MockClock>,
+        calls: AtomicU64,
+        first_has_tab: bool,
+    }
+    impl FrameSource for TransientPressToastSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut img = base_water_scene();
+            if n == 2 {
+                // Triggering frame: sentinel pixel at (10, 10) + non-zero UID + no_stamina_icon toast!
+                img.set_pixel(10, 10, [11, 22, 233]);
+                fill_rect(&mut img, RefRect::new(1120, 692, 160, 28), [200, 210, 220]);
+                draw_no_stamina_toast(&mut img);
+            } else if n == 1 && self.first_has_tab {
+                draw_tool_tab(&mut img);
+            }
+            Some(Arc::new(frame_from_bgr(n, self.clock.now(), &img)))
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Ok(self.latest_frame().unwrap())
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock.advance(Duration::from_millis(16));
+            }
+            Ok(self.latest_frame().unwrap())
+        }
+    }
+
+    let verify_trigger_diag = |dir: &std::path::Path| {
+        let pngs: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        assert_eq!(pngs.len(), 1, "expected exactly 1 triggering-frame diagnostic PNG");
+        let (w, h, bgr) = decode_png_to_bgr24(&pngs[0]).unwrap();
+        let (_, residual) = verify_uid_mask_zeroed(&bgr, w, h);
+        assert_eq!(residual, 0, "diagnostic PNG UID region must be 100% zeroed");
+        let off = ((10 * w + 10) * 3) as usize;
+        assert_eq!(
+            &bgr[off..off + 3],
+            &[11, 22, 233],
+            "diagnostic PNG MUST preserve the exact triggering toast frame, NOT the later cleared frame"
+        );
+    };
+
+    // Case A: `ensure_fishing_rod_equipped_with_guard` (Tab press blocked by transient toast)
+    {
+        let diag_dir = make_temp_dir("r4_r2_rod");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = Arc::new(TransientPressToastSource {
+            clock: Arc::clone(&clock),
+            calls: AtomicU64::new(0),
+            first_has_tab: true,
+        });
+        let diag_writer = Arc::new(DiagnosticWriter::with_defaults(diag_dir.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag_writer),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now())
+            .with_pre_emit_guard(Arc::clone(&pre_emit));
+
+        let err = ensure_fishing_rod_equipped_with_guard(
+            &ctx,
+            &vision,
+            Some(&guard),
+            None,
+            &RodEquipConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "rod equip stamina block must convert to SafetyStop, got {err:?}"
+        );
+        assert!(
+            !pre_emit.has_latched_stamina_alert(),
+            "latched StaminaAlertEvent must be consumed once"
+        );
+        assert!(input.held_inputs().is_empty());
+        drop(ctx);
+        drop(diag_writer);
+        verify_trigger_diag(&diag_dir.0);
+    }
+
+    // Case B: `retract_cast_and_wait_with_guard` (LMB retract pulse blocked by transient toast)
+    {
+        let diag_dir = make_temp_dir("r4_r2_retract");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = Arc::new(TransientPressToastSource {
+            clock: Arc::clone(&clock),
+            calls: AtomicU64::new(0),
+            first_has_tab: false,
+        });
+        let diag_writer = Arc::new(DiagnosticWriter::with_defaults(diag_dir.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag_writer),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now())
+            .with_pre_emit_guard(Arc::clone(&pre_emit));
+
+        let err = retract_cast_and_wait_with_guard(
+            &ctx,
+            &vision,
+            Some(&guard),
+            None,
+            Duration::from_millis(600),
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "retract stamina block must convert to SafetyStop, got {err:?}"
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+        assert!(input.held_inputs().is_empty());
+        drop(ctx);
+        drop(diag_writer);
+        verify_trigger_diag(&diag_dir.0);
+    }
+
+    // Case C: `flick_cast` (with_mouse_left_held press blocked by transient toast on seq 2,
+    // while seq 3+ is normal) -> saves EXACT seq 2 frame, consumes latch ONCE so subsequent
+    // `run_reel_loop` does NOT trigger a duplicate stop!
+    {
+        let diag_dir = make_temp_dir("r4_r2_flick");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = Arc::new(TransientPressToastSource {
+            clock: Arc::clone(&clock),
+            calls: AtomicU64::new(0),
+            first_has_tab: true,
+        });
+        let diag_writer = Arc::new(DiagnosticWriter::with_defaults(diag_dir.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag_writer),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now())
+            .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, _: i32, _: i32| Ok(make_cls(ReticleClass::Solid));
+
+        let err = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "flick_cast transient stamina block must convert to SafetyStop, got {err:?}"
+        );
+        assert!(
+            !pre_emit.has_latched_stamina_alert(),
+            "flick_cast must consume the latched alert so subsequent run_reel_loop will not re-trigger"
+        );
+        assert!(input.held_inputs().is_empty());
+        drop(ctx);
+        drop(diag_writer);
+        verify_trigger_diag(&diag_dir.0);
+    }
+}
+
+/// R1 (Round 2): `retract_cast_and_wait` MUST check idle HUD before attempt 0 (emitting 0 LMB
+/// pulses when already idle), and during secondary `Tab` fade-in settle verification MUST
+/// propagate capture errors and reject if the rod becomes active again.
+#[test]
+fn r1_round2_retract_checks_idle_on_first_attempt_and_hardens_secondary_settle() {
+    let vision = FishingVision::new().unwrap();
+
+    // Case A: Already idle on attempt 0 -> returns Ok(true) with ZERO left-mouse presses!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(|seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        assert!(retract_cast_and_wait(&ctx, &vision, Duration::from_millis(600), 2).unwrap());
+        assert!(
+            input.timed_records().is_empty(),
+            "retract_cast_and_wait must NOT emit any LMB pulse when HUD is already idle on attempt 0"
+        );
+    }
+
+    // Case B: First post-retract frame shows idle rod WITHOUT Tab (enters secondary settle),
+    // then next frame flips back to ACTIVE rod (`ROD_ACTION_ACTIVE_ROI`) and stays active ->
+    // MUST NOT falsely return Ok(true)!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(|seq, now, _| {
+                let mut img = base_water_scene();
+                if seq == 2 {
+                    // Transient single-frame idle rod without Tab -> enters secondary settle.
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                } else {
+                    // Active cast rod on frame 1 and frames 3+ (re-activated during settle!).
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let ok = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(350), 1).unwrap();
+        assert!(
+            !ok,
+            "secondary settle must reject re-activated rod instead of returning Ok(true)"
+        );
+        input.assert_zero_move_abs();
+    }
+
+    // Case C: Capture error during secondary settle verification MUST propagate (never Ok(true)).
+    {
+        struct FailOnThirdFrameSource {
+            clock: Arc<MockClock>,
+            seq: AtomicU64,
+            latest: Mutex<Option<Arc<Frame>>>,
+        }
+        impl FrameSource for FailOnThirdFrameSource {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                if let Some(f) = self.latest.lock().unwrap().clone() {
+                    return Some(f);
+                }
+                let mut img = base_water_scene();
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                let f = Arc::new(frame_from_bgr(1, self.clock.now(), &img));
+                self.seq.store(1, Ordering::SeqCst);
+                *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+                Some(f)
+            }
+            fn wait_frame_after_seq(
+                &self,
+                _prev_seq: u64,
+                timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.capture_fresh_after(self.clock.now(), timeout)
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(Duration::from_millis(16));
+                }
+                let next = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                if next == 2 {
+                    // Idle rod without Tab -> enters secondary settle loop.
+                    let mut img = base_water_scene();
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    let f = Arc::new(frame_from_bgr(next, self.clock.now(), &img));
+                    *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+                    return Ok(f);
+                }
+                Err(PlatformError::DeviceLost("simulated capture failure during settle".into()))
+            }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = Arc::new(FailOnThirdFrameSource {
+            clock: Arc::clone(&clock),
+            seq: AtomicU64::new(0),
+            latest: Mutex::new(None),
+        });
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let err = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(600), 1).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Platform(PlatformError::DeviceLost(_))),
+            "capture failure during secondary settle must propagate, got {err:?}"
+        );
+    }
+}
+
+/// R2 (Round 2): Frames captured AFTER `action_done_at` but BEFORE `action_done_at + settle`
+/// (i.e. mid-render-settle frames) MUST be rejected by `capture_fresh_after(action_done_at + settle)`.
+#[test]
+fn r2_round2_settle_lower_bound_rejects_frames_captured_before_action_done_plus_settle() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = DialogueDetector::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Case A (`flick_cast` steering):
+    // - At t=0: `move_rel` moves reticle from (540, 320) -> (640, 320) (`step_settle_ms = 70 ms`).
+    // - A mid-settle frame captured at `move_at + 5 ms` (STRICTLY AFTER `move_at`, BEFORE `move_at + 70 ms`)
+    //   is pre-buffered with the OLD unmoved reticle at (540, 320)!
+    // - `flick_cast` MUST reject the `t + 5 ms` frame and wait for the `> t + 70 ms` settled frame
+    //   at (640, 320), completing in EXACTLY 1 steering step without duplicate correction!
+    {
+        let target = RefPoint::new(640, 320);
+        let reticle_pos = Arc::new(Mutex::new((540.0_f64, 320.0_f64)));
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let rp_prod = Arc::clone(&reticle_pos);
+        let source = PreBufferedCausalSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let (rx, ry) = *rp_prod.lock().unwrap();
+                    draw_cast_reticle(
+                        &mut img,
+                        RefPoint::new(rx.round() as u32, ry.round() as u32),
+                        false,
+                    );
+                } else {
+                    draw_tool_tab(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let rp_obs = Arc::clone(&reticle_pos);
+        let src_obs = Arc::clone(&source);
+        let clk_obs = Arc::clone(&clock);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                // Inject a mid-settle frame captured 5 ms AFTER `move_rel` (before 70 ms settle!)
+                // still showing the UNMOVED reticle at (540, 320).
+                let (old_x, old_y) = *rp_obs.lock().unwrap();
+                let mut pre_render = base_water_scene();
+                draw_cast_reticle(
+                    &mut pre_render,
+                    RefPoint::new(old_x.round() as u32, old_y.round() as u32),
+                    false,
+                );
+                src_obs.push_stale_cached_frame(
+                    clk_obs.now() + Duration::from_millis(5),
+                    &pre_render,
+                );
+                // Actual post-settle world reflects the moved reticle at (640, 320).
+                let mut pos = rp_obs.lock().unwrap();
+                pos.0 = (pos.0 + f64::from(*dx) * 0.3125).clamp(120.0, 1160.0);
+                pos.1 = (pos.1 + f64::from(*dy) * 0.3125).clamp(120.0, 600.0);
+            }
+        }));
+
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, cx: i32, cy: i32| {
+            let dist = f64::from(cx - target.x as i32).hypot(f64::from(cy - target.y as i32));
+            if dist <= 12.0 {
+                Ok(make_cls(ReticleClass::Solid))
+            } else {
+                Ok(make_cls(ReticleClass::Miss))
+            }
+        };
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target,
+                tolerance_px: 12.0,
+                initial_appear_wait_ms: 20,
+                step_settle_ms: 70,
+                initial_hint: Some(RefPoint::new(540, 320)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            FlickCastOutcome::CastReleased {
+                drop_xy: target,
+                steps: 1,
+                calibration_saved: false,
+            },
+            "mid-settle frame (move_at + 5ms) must be rejected so flick_cast converges in 1 step without duplicate move"
+        );
+    }
+
+    // Case B (`dismiss_catch_dialogue` `clear_confirm_ms = 200 ms`):
+    // - Frame 1 (t=0): no dialogue and no idle HUD (between page 1 and page 2).
+    // - A mid-settle frame captured at `t + 10 ms` (after `clear_check_at`, before `t + 200 ms`)
+    //   also has no dialogue; the real settled frame at `> t + 200 ms` shows Page 2 (`Teardrop`)!
+    // - `dismiss_catch_dialogue` MUST reject the `t + 10 ms` transition frame, detect Page 2,
+    //   press `F` once to clear it, and return `Dismissed { steps: 1 }` (NOT `steps: 0`)!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let page2_cleared = Arc::new(Mutex::new(false));
+        let p2_obs = Arc::clone(&page2_cleared);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyUp(LogicalKey::Interact))) {
+                *p2_obs.lock().unwrap() = true;
+            }
+        }));
+        let p2_prod = Arc::clone(&page2_cleared);
+        let source = PreBufferedCausalSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if *p2_prod.lock().unwrap() {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                } else {
+                    draw_dialogue(&mut img, SynthDialogue::Teardrop);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        // Queue initial transition frame (t=0, blank water) AND a mid-settle blank frame at t+10ms
+        // (< clear_confirm_ms = 200ms). Only settled frames > t+200ms come from fallback (Page 2!).
+        let t0 = clock.now();
+        let blank_initial = Arc::new(frame_from_bgr(1, t0, &base_water_scene()));
+        source.push_stale_cached_frame(t0 + Duration::from_millis(10), &base_water_scene());
+
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let out = dismiss_catch_dialogue(
+            &ctx,
+            &vision,
+            &dialogue,
+            None,
+            Some(blank_initial),
+            &DialogueDismissConfig {
+                clear_confirm_ms: 200,
+                advance_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            DialogueDismissOutcome::Dismissed { steps: 1 },
+            "mid-settle clear-confirm frame (t+10ms < 200ms) must be rejected so Page 2 is detected and dismissed"
+        );
+    }
 }

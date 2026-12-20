@@ -13,7 +13,10 @@ use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY
 use crate::tasks::fishing::ai::{run_reticle_cls, ReticleClass, ReticleClassification};
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::guard::{resolve_stamina_emit_block, FishingStopGuard};
-use crate::tasks::fishing::rod::{current_or_fresh_frame, is_idle_hud, retract_cast_and_wait};
+use crate::tasks::fishing::rod::{
+    current_or_fresh_frame, is_settled_idle_hud, retract_cast_and_wait_with_guard,
+    sleep_and_capture_settled_after,
+};
 use crate::tasks::fishing::vision::{FishingVision, StaminaVision};
 use crate::vision::cv::{BgrImage, FrameView};
 use crate::vision::onnx_pool::LoadedModel;
@@ -212,6 +215,9 @@ pub fn flick_cast(
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
+    if let Some(pre) = guard.pre_emit_guard() {
+        pre.check_latched_stamina(ctx, guard)?;
+    }
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let start_frame = current_or_fresh_frame(ctx, frame_timeout)?;
     let start_view = FrameView::new(&start_frame)
@@ -227,9 +233,11 @@ pub fn flick_cast(
 
     let aim_res: Result<InternalAimExit, RuntimeError> =
         ctx.with_mouse_left_held(&start_frame, || {
-            let mut min_fresh_after = ctx.now();
-            if cfg.initial_appear_wait_ms > 0 {
-                ctx.sleep_interruptible(Duration::from_millis(cfg.initial_appear_wait_ms))?;
+            let hold_at = ctx.now();
+            let initial_settle = Duration::from_millis(cfg.initial_appear_wait_ms);
+            let mut min_fresh_after = hold_at + initial_settle;
+            if !initial_settle.is_zero() {
+                ctx.sleep_interruptible(initial_settle)?;
             }
 
             let deadline = ctx.now() + Duration::from_millis(cfg.timeout_ms.max(1));
@@ -310,7 +318,9 @@ pub fn flick_cast(
                             break FlickCancelReason::OutOfRangeRed;
                         }
                         if cfg.step_settle_ms > 0 {
-                            ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
+                            let settle = Duration::from_millis(cfg.step_settle_ms);
+                            min_fresh_after = ctx.now() + settle;
+                            ctx.sleep_interruptible(settle)?;
                         }
                     }
                     ReticleClass::Solid | ReticleClass::Miss => {
@@ -323,7 +333,9 @@ pub fn flick_cast(
                                 break FlickCancelReason::ReticleLost;
                             }
                             if cfg.step_settle_ms > 0 {
-                                ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
+                                let settle = Duration::from_millis(cfg.step_settle_ms);
+                                min_fresh_after = ctx.now() + settle;
+                                ctx.sleep_interruptible(settle)?;
                             }
                             continue;
                         };
@@ -370,20 +382,24 @@ pub fn flick_cast(
                                 break FlickCancelReason::OnTargetMiss;
                             }
                             if cfg.step_settle_ms > 0 {
-                                ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
+                                let settle = Duration::from_millis(cfg.step_settle_ms);
+                                min_fresh_after = ctx.now() + settle;
+                                ctx.sleep_interruptible(settle)?;
                             }
                             continue;
                         }
 
                         on_target_miss_streak = 0;
                         ctx.move_rel(dx, dy, &frame)?;
-                        min_fresh_after = ctx.now();
+                        let move_at = ctx.now();
+                        let settle = Duration::from_millis(cfg.step_settle_ms);
+                        min_fresh_after = move_at + settle;
                         prev_center = Some(center);
                         last_sent = Some((dx, dy));
                         hint = Some(center);
                         steps += 1;
-                        if cfg.step_settle_ms > 0 {
-                            ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
+                        if !settle.is_zero() {
+                            ctx.sleep_interruptible(settle)?;
                         }
                     }
                     ReticleClass::None => {
@@ -396,7 +412,9 @@ pub fn flick_cast(
                             break FlickCancelReason::ReticleLost;
                         }
                         if cfg.step_settle_ms > 0 {
-                            ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
+                            let settle = Duration::from_millis(cfg.step_settle_ms);
+                            min_fresh_after = ctx.now() + settle;
+                            ctx.sleep_interruptible(settle)?;
                         }
                     }
                 }
@@ -405,8 +423,8 @@ pub fn flick_cast(
             let mut on_red = already_on_red;
 
             // If cancelling while still over water (not yet `Red`), pull reticle back toward
-            // player/dry land via `move_rel` and require a causal post-pull frame before
-            // accepting `Red`.
+            // player/dry land via `move_rel` and require a settled causal frame captured strictly
+            // AFTER `pull_at + step_settle_ms` before accepting `Red`.
             if !on_red && cfg.cancel_pull_steps > 0 {
                 let pull_dy = cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
                 for _ in 0..cfg.cancel_pull_steps {
@@ -415,10 +433,12 @@ pub fn flick_cast(
                     }
                     ctx.move_rel(0, pull_dy, &last_frame)?;
                     let pull_at = ctx.now();
-                    if cfg.step_settle_ms > 0 {
-                        ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
-                    }
-                    let chk = ctx.capture_fresh_after(pull_at, frame_timeout)?;
+                    let chk = sleep_and_capture_settled_after(
+                        ctx,
+                        pull_at,
+                        Duration::from_millis(cfg.step_settle_ms),
+                        frame_timeout,
+                    )?;
                     last_frame = chk.clone();
                     let chk_view = FrameView::new(&chk)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -470,33 +490,37 @@ pub fn flick_cast(
             let mut idle_confirmed = false;
 
             if on_red {
-                if cfg.cancel_settle_ms > 0 {
-                    ctx.sleep_interruptible(Duration::from_millis(cfg.cancel_settle_ms))?;
-                }
-                let chk = ctx.capture_fresh_after(released_at, frame_timeout)?;
+                let chk = sleep_and_capture_settled_after(
+                    ctx,
+                    released_at,
+                    Duration::from_millis(cfg.cancel_settle_ms),
+                    frame_timeout,
+                )?;
                 let chk_view = FrameView::new(&chk)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                idle_confirmed = is_idle_hud(vision, &chk_view);
+                idle_confirmed = is_settled_idle_hud(vision, &chk_view);
             } else {
                 // Non-red release over water: wait up to `water_cancel_settle_ms` (~1.05 s) so an
                 // accidental cast finishes flying and either returns to idle or can be retracted.
                 let settle_deadline =
                     released_at + Duration::from_millis(cfg.water_cancel_settle_ms);
-                let mut min_after = released_at;
+                let mut poll_anchor = released_at;
                 loop {
                     if ctx.is_stopped() {
                         return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
                     let remain = settle_deadline.saturating_duration_since(ctx.now());
                     let step_sleep = remain.min(Duration::from_millis(150));
-                    if !step_sleep.is_zero() {
-                        ctx.sleep_interruptible(step_sleep)?;
-                    }
-                    let chk = ctx.capture_fresh_after(min_after, frame_timeout)?;
-                    min_after = chk.captured_at;
+                    let chk = sleep_and_capture_settled_after(
+                        ctx,
+                        poll_anchor,
+                        step_sleep,
+                        frame_timeout,
+                    )?;
+                    poll_anchor = chk.captured_at;
                     let chk_view = FrameView::new(&chk)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                    if is_idle_hud(vision, &chk_view) {
+                    if is_settled_idle_hud(vision, &chk_view) {
                         idle_confirmed = true;
                         break;
                     }
@@ -507,9 +531,11 @@ pub fn flick_cast(
             }
 
             if !idle_confirmed {
-                let retracted = retract_cast_and_wait(
+                let retracted = retract_cast_and_wait_with_guard(
                     ctx,
                     vision,
+                    Some(guard),
+                    None,
                     Duration::from_millis(cfg.retract_timeout_ms),
                     2,
                 )?;
@@ -530,7 +556,7 @@ pub fn flick_cast(
             tracker.discard_attempt();
             Err(resolve_stamina_emit_block(
                 ctx,
-                guard,
+                Some(guard),
                 None,
                 &start_frame,
                 err,

@@ -21,7 +21,9 @@ use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, stamina_code_from_emit_block, FishingPreEmitGuard,
     FishingStopGuard, FishingStopTrigger,
 };
-use crate::tasks::fishing::rod::{current_or_fresh_frame, is_idle_hud, retract_cast_and_wait};
+use crate::tasks::fishing::rod::{
+    current_or_fresh_frame, is_idle_hud, retract_cast_and_wait_with_guard,
+};
 use crate::tasks::fishing::vision::{
     BiteHit, DialogueDetector, DialogueHit, DialogueKind, FishingVision, ReelBackgroundModel,
     RoundLineLock, StaminaVision, RED_LINE_ROI,
@@ -205,6 +207,9 @@ where
     if ctx.is_stopped() {
         return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
     }
+    if let Some(pre) = guard.pre_emit_guard() {
+        pre.check_latched_stamina(ctx, guard)?;
+    }
 
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let retract_timeout = Duration::from_millis(cfg.retract_timeout_ms.max(100));
@@ -223,7 +228,14 @@ where
         }
         let now = ctx.now();
         if let Some(trigger) = guard.check_limits(now) {
-            let _ = retract_cast_and_wait(ctx, vision, retract_timeout, cfg.retract_retries)?;
+            let _ = retract_cast_and_wait_with_guard(
+                ctx,
+                vision,
+                Some(guard),
+                None,
+                retract_timeout,
+                cfg.retract_retries,
+            )?;
             return Ok(BiteOutcome::LimitReached(trigger));
         }
 
@@ -266,8 +278,14 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
-                let retracted =
-                    retract_cast_and_wait(ctx, vision, retract_timeout, cfg.retract_retries)?;
+                let retracted = retract_cast_and_wait_with_guard(
+                    ctx,
+                    vision,
+                    Some(guard),
+                    None,
+                    retract_timeout,
+                    cfg.retract_retries,
+                )?;
                 guard.note_escaped();
                 return Ok(BiteOutcome::Escaped { retracted });
             }
@@ -281,7 +299,14 @@ where
     if ctx.is_stopped() {
         return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
     }
-    let retracted = retract_cast_and_wait(ctx, vision, retract_timeout, cfg.retract_retries)?;
+    let retracted = retract_cast_and_wait_with_guard(
+        ctx,
+        vision,
+        Some(guard),
+        None,
+        retract_timeout,
+        cfg.retract_retries,
+    )?;
     guard.note_timed_out();
     Ok(BiteOutcome::TimedOut { retracted })
 }
@@ -382,16 +407,19 @@ pub fn dismiss_catch_dialogue(
             if is_idle_hud(vision, &view) {
                 return Ok(DialogueDismissOutcome::Dismissed { steps });
             }
-            // Brief causal confirmation frame in case a multi-page dialogue is transitioning.
+            // Brief settled confirmation frame strictly after `clear_check_at + clear_confirm_ms`
+            // so a transition frame captured milliseconds after dialogue flickers cannot fake clear.
             let clear_check_at = ctx.now();
-            if cfg.clear_confirm_ms > 0 {
-                ctx.sleep_interruptible(Duration::from_millis(cfg.clear_confirm_ms))?;
+            let clear_settle = Duration::from_millis(cfg.clear_confirm_ms);
+            let clear_settled_at = clear_check_at + clear_settle;
+            if !clear_settle.is_zero() {
+                ctx.sleep_interruptible(clear_settle)?;
             }
             let remain = deadline.saturating_duration_since(ctx.now());
             if remain.is_zero() {
                 return Ok(DialogueDismissOutcome::TimedOut { steps });
             }
-            match ctx.capture_fresh_after(clear_check_at, remain.min(frame_timeout)) {
+            match ctx.capture_fresh_after(clear_settled_at, remain.min(frame_timeout)) {
                 Ok(next) => {
                     let next_view = FrameView::new(&next)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -418,14 +446,16 @@ pub fn dismiss_catch_dialogue(
                     return Ok(DialogueDismissOutcome::TimedOut { steps });
                 }
                 let wait_at = ctx.now();
-                if cfg.waiting_poll_ms > 0 {
-                    ctx.sleep_interruptible(Duration::from_millis(cfg.waiting_poll_ms))?;
+                let wait_settle = Duration::from_millis(cfg.waiting_poll_ms);
+                let wait_settled_at = wait_at + wait_settle;
+                if !wait_settle.is_zero() {
+                    ctx.sleep_interruptible(wait_settle)?;
                 }
                 let remain = deadline.saturating_duration_since(ctx.now());
                 if remain.is_zero() {
                     return Ok(DialogueDismissOutcome::TimedOut { steps });
                 }
-                frame = match ctx.capture_fresh_after(wait_at, remain.min(frame_timeout)) {
+                frame = match ctx.capture_fresh_after(wait_settled_at, remain.min(frame_timeout)) {
                     Ok(f) => f,
                     Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
                         if ctx.now() >= deadline =>
@@ -449,14 +479,17 @@ pub fn dismiss_catch_dialogue(
                     Ok(()) => {
                         let tap_done_at = ctx.now();
                         steps += 1;
-                        if cfg.advance_settle_ms > 0 {
-                            ctx.sleep_interruptible(Duration::from_millis(cfg.advance_settle_ms))?;
+                        let adv_settle = Duration::from_millis(cfg.advance_settle_ms);
+                        let tap_settled_at = tap_done_at + adv_settle;
+                        if !adv_settle.is_zero() {
+                            ctx.sleep_interruptible(adv_settle)?;
                         }
                         let remain = deadline.saturating_duration_since(ctx.now());
                         if remain.is_zero() {
                             return Ok(DialogueDismissOutcome::TimedOut { steps });
                         }
-                        frame = match ctx.capture_fresh_after(tap_done_at, remain.min(frame_timeout))
+                        frame = match ctx
+                            .capture_fresh_after(tap_settled_at, remain.min(frame_timeout))
                         {
                             Ok(f) => f,
                             Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
@@ -596,11 +629,12 @@ fn settle_reel_dialogue(
     red_releases: u32,
     cfg: &DialogueDismissConfig,
 ) -> Result<ReelOutcome, RuntimeError> {
+    let effective_pre = pre_emit_guard.or_else(|| guard.pre_emit_guard());
     let dismiss_res = dismiss_catch_dialogue(
         ctx,
         vision,
         dialogue,
-        pre_emit_guard,
+        effective_pre,
         Some(Arc::clone(&dialogue_frame)),
         cfg,
     );
@@ -609,14 +643,14 @@ fn settle_reel_dialogue(
         Err(err) => {
             return Err(resolve_stamina_emit_block(
                 ctx,
-                guard,
-                pre_emit_guard,
+                Some(guard),
+                effective_pre,
                 &dialogue_frame,
                 err,
             ));
         }
     };
-    if let Some(pre) = pre_emit_guard {
+    if let Some(pre) = effective_pre {
         pre.check_latched_stamina(ctx, guard)?;
     }
 
@@ -674,7 +708,8 @@ pub fn run_reel_loop(
             red_releases: 0,
         });
     }
-    if let Some(pre) = pre_emit_guard {
+    let effective_pre = pre_emit_guard.or_else(|| guard.pre_emit_guard());
+    if let Some(pre) = effective_pre {
         pre.check_latched_stamina(ctx, guard)?;
     }
 
@@ -845,13 +880,13 @@ pub fn run_reel_loop(
                                     // Never swallow a hook-caught stamina alert: route immediately
                                     // into unified SafetyStop with the triggering frame & diagnostic.
                                     if stamina_code_from_emit_block(&reason).is_some()
-                                        || pre_emit_guard
+                                        || effective_pre
                                             .is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
                                     {
                                         return Err(resolve_stamina_emit_block(
                                             ctx,
-                                            guard,
-                                            pre_emit_guard,
+                                            Some(guard),
+                                            effective_pre,
                                             &frame,
                                             RuntimeError::EmitBlocked(reason),
                                         ));
@@ -882,8 +917,8 @@ pub fn run_reel_loop(
         Err(err) => {
             return Err(resolve_stamina_emit_block(
                 ctx,
-                guard,
-                pre_emit_guard,
+                Some(guard),
+                effective_pre,
                 &start_frame,
                 err,
             ));
