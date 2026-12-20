@@ -3,12 +3,18 @@
 //! - `cv`: Pure Rust stateless CV primitives (720p normalization + per-frame lazy cache,
 //!   ROI cropping, OpenCV-compatible BGR->HSV & wrap-around hue masking, ZNCC template matching,
 //!   safe diagnostic box drawing, and ONNX NCHW RGB f32 preprocessing). Zero OpenCV dependency.
+//! - `ops`: Pure Rust Stage 2 fishing CV operators (OpenCV 4.10-aligned `INTER_NEAREST` scaling,
+//!   8U CIELAB conversion, exact elliptical/rectangular morphology, Chamfer L2 3×3/5×5 distance
+//!   transforms, 8-connected components, `rustfft` 2D Hann phase correlation, deterministic Hough
+//!   line segment extraction, class-agnostic NMS, integral-image box blur, and numerically stable
+//!   softmax). Zero OpenCV / C binding dependency.
 //! - `onnx_pool`: `ort` ONNX model pool (startup warmup, explicit thread caps, per-frame reuse).
 //!   Cooking tasks do NOT load any ONNX models.
 //! - `probe_metrics`: Objective Stage 0 image telemetry metrics.
 
 pub mod cv;
 pub mod onnx_pool;
+pub mod ops;
 pub mod probe_metrics;
 
 use std::path::PathBuf;
@@ -32,6 +38,8 @@ pub enum VisionError {
     InvalidImage(String),
     #[error("invalid or empty ROI: {0}")]
     InvalidRoi(String),
+    #[error("invalid parameter: {0}")]
+    InvalidParameter(String),
     #[error("template ({template_w}x{template_h}) is larger than ROI ({roi_w}x{roi_h})")]
     TemplateTooLarge {
         template_w: u32,

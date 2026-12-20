@@ -16,6 +16,7 @@ ort-download = ["ort/download-binaries", "ort/copy-dylibs", "ort/tls-native", "o
 clap.workspace = true
 ort.workspace = true
 png.workspace = true
+rustfft.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
