@@ -96,6 +96,10 @@ pub struct AssetPaths {
     pub templates_dir: PathBuf,
     pub models_dir: PathBuf,
     pub ort_dylib: Option<PathBuf>,
+    /// Optional path to `fishing_calibration.json` (beside `petit-kit.json` in live runs;
+    /// `None` in offline replays and default test contexts so no disk writes occur).
+    #[serde(default)]
+    pub calibration_path: Option<PathBuf>,
 }
 
 impl Default for AssetPaths {
@@ -105,6 +109,18 @@ impl Default for AssetPaths {
 }
 
 impl AssetPaths {
+    /// Attach an explicit calibration JSON file path (`None` keeps calibration in memory only).
+    pub fn with_calibration_path(mut self, path: Option<PathBuf>) -> Self {
+        self.calibration_path = path;
+        self
+    }
+
+    /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`).
+    pub fn with_config_path(mut self, config_path: &Path) -> Self {
+        self.calibration_path = Some(crate::tasks::fishing::calibration_path_beside(config_path));
+        self
+    }
+
     /// Resolve asset locations using `CLI > env > default` precedence relative to `base_dir`.
     ///
     /// Environment variables consulted:
@@ -150,6 +166,7 @@ impl AssetPaths {
             templates_dir,
             models_dir,
             ort_dylib,
+            calibration_path: None,
         }
     }
 }

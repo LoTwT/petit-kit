@@ -1,10 +1,38 @@
-//! Stage 2: Inland pond automatic fishing (`pond_fishing`) configuration and pre-start validation.
+//! Stage 2: Inland pond automatic fishing (`pond_fishing`) configuration, patrol navigation,
+//! `bank_aware` targeting, and single-threaded synchronous state machine.
 //!
-//! Single-threaded synchronous control loop with explicit phase transitions.
+//! - Pure walk-only patrol & approach (`WASD` only; strictly ZERO `LShift` / sprint, User Decision Q6).
+//! - Strictly ZERO `MoveAbs` across 3D pointer-lock phases (`Patrol`, `Approach`, `Aim`, `WaitBite`, `Reel`).
+//! - Pluggable [`PondAimStrategy`] seam (PR-7a uses [`DirectFlickAimStrategy`] backed by PR-6's
+//!   `flick_cast`; PR-7b will drop in `predictive_flick` without rewriting the runner).
+
+pub mod patrol;
+pub mod runner;
+pub mod target;
+
+#[cfg(test)]
+mod tests;
 
 use crate::runtime::RuntimeError;
 use crate::tasks::fishing::TargetFishQuality;
 use serde::{Deserialize, Serialize};
+
+pub use patrol::{
+    bearing_to_patrol_walk_keys, build_water_edge_ribbon_small, detect_water_ahead,
+    detect_water_side, invert_walk_keys, measure_ground_shift_px, plan_water_edge_patrol,
+    plan_white_line_patrol, walk_keys_for_vector, walk_keys_unit_vector, walk_only_held_inputs,
+    ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PatrolPlan, PondPatrolController,
+};
+pub use runner::{
+    run_pond_fishing, run_pond_fishing_with_backend, DirectFlickAimStrategy, OnnxPondAiBackend,
+    PondAiBackend, PondAimStrategy, PondRunSummary, PondRuntimeConfig,
+};
+pub use target::{
+    choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes,
+    fish_has_pond_water, fish_in_inland_reach_envelope, is_fish_separated_by_land_barrier,
+    is_inside_player_exclusion, is_ready_to_cast_pond, measure_shore_distance_along_keys,
+    measure_shore_distance_px, SkipZone, SkipZoneReason, SkipZoneTracker,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PondPhase {
@@ -13,6 +41,43 @@ pub enum PondPhase {
     Aim,
     WaitBite,
     Reel,
+}
+
+impl PondPhase {
+    /// Human- and UI-readable phase label published to `EnginePhase::Running { phase_label, .. }`.
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Patrol => "pond_patrol",
+            Self::Approach => "pond_approach",
+            Self::Aim => "pond_aim",
+            Self::WaitBite => "pond_wait_bite",
+            Self::Reel => "pond_reel",
+        }
+    }
+}
+
+/// Inland pond patrol surface tracking mode (`auto` by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PondPatrolMode {
+    /// Prefer tilled-soil white line; automatically fall back to shoreline `water_edge` when absent.
+    #[default]
+    Auto,
+    /// Strictly track the painted tilled-soil white line.
+    WhiteLine,
+    /// Strictly follow the land-side shoreline strip derived from `inland_water`.
+    WaterEdge,
+}
+
+/// Inland pond route topology mode (`loop` by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PondRouteMode {
+    /// Closed-loop continuous patrol around the pond.
+    #[default]
+    Loop,
+    /// Open-ended route: reverse travel direction at endpoints or persistent stalls.
+    Turnaround,
 }
 
 /// Strongly-typed configuration for inland pond automatic fishing (`petit-kit.json`).
@@ -30,6 +95,10 @@ pub struct PondFishingConfig {
     pub no_catch_timeout_min: u32,
     /// Target fish quality filter (`all` by default).
     pub target_quality: TargetFishQuality,
+    /// Patrol tracking mode (`auto` by default: white line with automatic `water_edge` fallback).
+    pub patrol_mode: PondPatrolMode,
+    /// Route topology (`loop` by default, or `turnaround` for open-ended paths).
+    pub route_mode: PondRouteMode,
 }
 
 impl Default for PondFishingConfig {
@@ -42,6 +111,8 @@ impl Default for PondFishingConfig {
             max_duration_min: 0,
             no_catch_timeout_min: 5,
             target_quality: TargetFishQuality::All,
+            patrol_mode: PondPatrolMode::Auto,
+            route_mode: PondRouteMode::Loop,
         }
     }
 }

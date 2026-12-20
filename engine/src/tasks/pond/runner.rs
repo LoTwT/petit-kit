@@ -1,0 +1,1163 @@
+//! Single-threaded synchronous inland pond fishing state machine (`PondPhase::{Patrol, Approach,
+//! Aim, WaitBite, Reel}`).
+//!
+//! ## Hard Invariants Enforced Throughout
+//! - **Walk-Only Patrol & Approach (User Decision Q6)**: Strictly pure `WASD` movement via
+//!   [`walk_only_held_inputs`] — ZERO `LogicalKey::Sprint` (`LShift`) or right-mouse sprint.
+//! - **3D Zero `MoveAbs`**: Never calls `click_left`, `drag_left`, `move_ref`, or `MouseLeftDown(pt)`.
+//! - **Single Shared `Arc<FishingPreEmitGuard>`**: Built once, registered on `TaskContext`, attached
+//!   to `FishingStopGuard::with_pre_emit_guard`, and passed to every `*_with_guard` entry point.
+//! - **Pluggable PR-7b Seam**: [`PondAimStrategy`] cleanly isolates aiming/casting (PR-7a uses
+//!   [`DirectFlickAimStrategy`] backed by PR-6's [`flick_cast`]; PR-7b can plug in predictive flick
+//!   without rewriting the patrol/approach/reel runner).
+
+use crate::game::{LogicalKey, RefPoint, REF_HEIGHT, REF_WIDTH};
+use crate::platform::{Frame, HeldInputs, PlatformError};
+use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX};
+use crate::tasks::fishing::ai::{
+    build_fish_hud_mask, run_fish_det_with_lighting_norm, run_inland_seg, FishDetOptions,
+    FishDetection, InlandSegOptions, InlandSegResult,
+};
+use crate::tasks::fishing::calibration::{
+    AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
+};
+use crate::tasks::fishing::cast::{
+    flick_cast, FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier,
+    ReticleClassifier,
+};
+use crate::tasks::fishing::guard::{
+    resolve_stamina_emit_block, FishingCoreOutcome, FishingPreEmitGuard, FishingStopGuard,
+    FishingStopPolicy, FishingStopTrigger,
+};
+use crate::tasks::fishing::reel::{
+    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
+    DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
+};
+use crate::tasks::fishing::rod::{
+    ensure_fishing_rod_equipped_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
+    retract_cast_and_wait_with_guard, PitchConfig, RodEquipConfig,
+};
+use crate::tasks::fishing::vision::{FishingVision, FishingVisionBundle, StaminaVision};
+use crate::tasks::pond::patrol::{
+    invert_walk_keys, measure_ground_shift_px, walk_only_held_inputs, ActivePatrolMode,
+    PatrolCommand, PatrolControllerConfig, PondPatrolController, DEFAULT_STALL_SHIFT_PX,
+};
+use crate::tasks::pond::target::{
+    choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes,
+    is_ready_to_cast_pond, SkipZoneReason, SkipZoneTracker, SHORE_ALREADY_AT_EDGE_PX,
+};
+use crate::tasks::pond::{PondFishingConfig, PondPhase};
+use crate::vision::cv::{BgrImage, FrameView};
+use crate::vision::onnx_pool::{LoadedModel, PondModelPool};
+use crate::vision::VisionError;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Maximum Euclidean shift (1280×720 px) used to re-match a tracked target fish across steps.
+const FISH_CONFIRM_MATCH_PX: f64 = 110.0;
+
+/// Maximum horizontal relative mouse chunk per camera rotation step.
+const YAW_CHUNK_DX: i32 = 260;
+
+// ===========================================================================
+// 1. Pluggable AI Backend & PR-7b Aim Strategy Traits
+// ===========================================================================
+
+/// Injectable AI inference backend for inland pond fishing.
+///
+/// Production code wraps [`PondModelPool`] via [`OnnxPondAiBackend`]; offline state-machine
+/// tests inject deterministic mocks with zero `.onnx` files.
+pub trait PondAiBackend {
+    fn segment_inland(&mut self, bgr_720: &BgrImage) -> Result<InlandSegResult, VisionError>;
+
+    fn detect_fish(
+        &mut self,
+        bgr_720: &BgrImage,
+        opts: &FishDetOptions<'_>,
+    ) -> Result<Vec<FishDetection>, VisionError>;
+
+    fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier;
+}
+
+/// Production [`PondAiBackend`] backed by [`PondModelPool`] (`inland_seg` + `fish_det` + `reticle_cls`).
+pub struct OnnxPondAiBackend<'a> {
+    inland_seg: &'a mut LoadedModel,
+    fish_det: &'a mut LoadedModel,
+    reticle: OnnxReticleClassifier<'a>,
+    inland_opts: InlandSegOptions,
+}
+
+impl<'a> OnnxPondAiBackend<'a> {
+    pub fn new(pool: &'a mut PondModelPool) -> Self {
+        Self {
+            inland_seg: &mut pool.inland_seg,
+            fish_det: &mut pool.fish_det,
+            reticle: OnnxReticleClassifier::new(&mut pool.reticle_cls),
+            inland_opts: InlandSegOptions::default(),
+        }
+    }
+}
+
+impl PondAiBackend for OnnxPondAiBackend<'_> {
+    fn segment_inland(&mut self, bgr_720: &BgrImage) -> Result<InlandSegResult, VisionError> {
+        run_inland_seg(self.inland_seg, bgr_720, self.inland_opts)
+    }
+
+    fn detect_fish(
+        &mut self,
+        bgr_720: &BgrImage,
+        opts: &FishDetOptions<'_>,
+    ) -> Result<Vec<FishDetection>, VisionError> {
+        run_fish_det_with_lighting_norm(self.fish_det, bgr_720, opts).map(|(fishes, _)| fishes)
+    }
+
+    fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+        &mut self.reticle
+    }
+}
+
+/// Pluggable aiming & casting strategy seam for Stage 2 pond fishing.
+///
+/// - **PR-7a default**: [`DirectFlickAimStrategy`], delegating directly to PR-6's [`flick_cast`].
+/// - **PR-7b extension**: `predictive_flick` can implement this trait (with fish velocity
+///   tracking, `PondResponse` gain/latency model, and 40 px fast release) without rewriting
+///   [`run_pond_fishing_with_backend`].
+pub trait PondAimStrategy {
+    #[allow(clippy::too_many_arguments)]
+    fn aim_and_cast(
+        &mut self,
+        ctx: &TaskContext,
+        vision: &FishingVision,
+        stamina: &StaminaVision,
+        guard: &mut FishingStopGuard,
+        classifier: &mut dyn ReticleClassifier,
+        tracker: &mut AdaptiveFlickTracker,
+        target: &FishDetection,
+        seg: &InlandSegResult,
+        cast_cfg: &FlickCastConfig,
+    ) -> Result<FlickCastOutcome, RuntimeError>;
+}
+
+/// PR-7a default aiming strategy delegating directly to PR-6's [`flick_cast`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DirectFlickAimStrategy;
+
+impl PondAimStrategy for DirectFlickAimStrategy {
+    fn aim_and_cast(
+        &mut self,
+        ctx: &TaskContext,
+        vision: &FishingVision,
+        stamina: &StaminaVision,
+        guard: &mut FishingStopGuard,
+        classifier: &mut dyn ReticleClassifier,
+        tracker: &mut AdaptiveFlickTracker,
+        target: &FishDetection,
+        _seg: &InlandSegResult,
+        cast_cfg: &FlickCastConfig,
+    ) -> Result<FlickCastOutcome, RuntimeError> {
+        let mut cfg = *cast_cfg;
+        cfg.target = RefPoint::new(
+            target.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+            target.cy.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+        );
+        flick_cast(ctx, vision, stamina, guard, classifier, tracker, &cfg)
+    }
+}
+
+// ===========================================================================
+// 2. Runtime Tuning & Outcome Summary
+// ===========================================================================
+
+/// Detailed timing and threshold configuration for the pond state machine.
+#[derive(Debug, Clone)]
+pub struct PondRuntimeConfig {
+    pub rod: RodEquipConfig,
+    pub pitch: PitchConfig,
+    pub cast: FlickCastConfig,
+    pub wait_bite: WaitBiteConfig,
+    pub reel: ReelConfig,
+    pub patrol: PatrolControllerConfig,
+    /// Maximum walk-only approach pulses toward the shoreline before aborting or casting.
+    pub max_approach_pulses: usize,
+    /// Duration of each shore-approach walk pulse (ms).
+    pub approach_pulse_ms: u64,
+    /// Settle delay after releasing approach/return walk keys before capturing next frame (ms).
+    pub move_settle_ms: u64,
+    /// Minimum visual ground displacement (1280×720 px) below which an approach pulse counts as stalled.
+    pub airwall_stall_px: f64,
+    /// Consecutive stalled approach pulses required to declare an air wall / blocked bank.
+    pub airwall_confirm_streak: usize,
+    /// Distance-to-line threshold (px) below which returning to patrol route terminates early.
+    pub return_done_line_dist_px: f64,
+    /// Inland bobber escape monitor grace window after cast (ms).
+    pub bobber_escape_grace_ms: u64,
+    /// Consecutive missing-bobber frames after grace required to retract early.
+    pub bobber_escape_missing_frames: usize,
+    /// Per-frame wait timeout during patrol/approach (ms).
+    pub frame_timeout_ms: u64,
+    /// Optional safety cap on patrol loop iterations (`None` = unbounded, gated by `FishingStopGuard`).
+    pub max_patrol_ticks: Option<usize>,
+    /// Whether `run_pond_fishing` saves UID-masked diagnostics on stamina safety stops.
+    pub save_safety_diagnostics: bool,
+}
+
+impl PondRuntimeConfig {
+    pub fn from_pond_config(cfg: &PondFishingConfig) -> Self {
+        Self {
+            rod: RodEquipConfig::default(),
+            pitch: PitchConfig {
+                steps: 7,
+                dy_step: 200,
+                step_delay_ms: 30,
+                settle_ms: 100,
+            },
+            cast: FlickCastConfig::default(),
+            wait_bite: WaitBiteConfig::default(),
+            reel: ReelConfig::default(),
+            patrol: PatrolControllerConfig {
+                patrol_mode: cfg.patrol_mode,
+                route_mode: cfg.route_mode,
+                ..PatrolControllerConfig::default()
+            },
+            max_approach_pulses: 5,
+            approach_pulse_ms: 200,
+            move_settle_ms: 60,
+            airwall_stall_px: DEFAULT_STALL_SHIFT_PX,
+            airwall_confirm_streak: 2,
+            return_done_line_dist_px: 55.0,
+            bobber_escape_grace_ms: 2_600,
+            bobber_escape_missing_frames: 4,
+            frame_timeout_ms: 600,
+            max_patrol_ticks: None,
+            save_safety_diagnostics: true,
+        }
+    }
+}
+
+/// Summary metrics returned by [`run_pond_fishing_with_backend`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PondRunSummary {
+    pub core: FishingCoreOutcome,
+    pub active_patrol_mode: ActivePatrolMode,
+    pub patrol_ticks: u32,
+    pub approach_attempts: u32,
+    pub airwall_aborts: u32,
+    pub return_steps: u32,
+    pub skip_zones_recorded: u32,
+    pub turnarounds: u32,
+    pub phases_visited: Vec<PondPhase>,
+}
+
+// ===========================================================================
+// 3. Internal Helpers (Guaranteed Pure-Release, Chunked Yaw, Approach/Return)
+// ===========================================================================
+
+/// Records actual executed approach walk pulses so return-to-route reverses only real movement.
+#[derive(Debug, Default)]
+struct ApproachTrace {
+    moved_pulses: Vec<(Vec<LogicalKey>, u64)>,
+    hit_airwall: bool,
+}
+
+fn set_phase(ctx: &TaskContext, phase: PondPhase, visited: &mut Vec<PondPhase>) {
+    ctx.set_phase_label(phase.as_label());
+    if visited.last().copied() != Some(phase) {
+        visited.push(phase);
+    }
+}
+
+fn release_all_held_best_effort(ctx: &TaskContext, fallback_frame: &Arc<Frame>) {
+    let f = ctx
+        .latest_frame()
+        .unwrap_or_else(|| Arc::clone(fallback_frame));
+    let _ = ctx.set_held_inputs(&HeldInputs::empty(), &f);
+}
+
+fn capture_next_or_fresh(
+    ctx: &TaskContext,
+    last_seq: u64,
+    timeout: Duration,
+) -> Result<Arc<Frame>, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    match ctx.wait_frame_after_seq(last_seq, timeout) {
+        Ok(f) => Ok(f),
+        Err(RuntimeError::Stopped(r)) => Err(RuntimeError::Stopped(r)),
+        Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
+            Err(RuntimeError::Stopped(ctx.stop_reason()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Emit chunked horizontal relative camera rotation (`ZERO MoveAbs`).
+fn emit_chunked_yaw(
+    ctx: &TaskContext,
+    source_frame: &Frame,
+    mut total_dx: i32,
+    settle_ms: u64,
+) -> Result<(), RuntimeError> {
+    let chunk_limit = YAW_CHUNK_DX.min(MAX_MOVE_REL_DX);
+    while total_dx != 0 {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let step = total_dx.clamp(-chunk_limit, chunk_limit);
+        ctx.move_rel(step, 0, source_frame)?;
+        total_dx -= step;
+        if total_dx != 0 {
+            ctx.sleep_interruptible(Duration::from_millis(35))?;
+        }
+    }
+    if settle_ms > 0 {
+        ctx.sleep_interruptible(Duration::from_millis(settle_ms))?;
+    }
+    Ok(())
+}
+
+/// Execute one pure walk-only `WASD` pulse (`ZERO LShift`, `ZERO MoveAbs`) with guaranteed
+/// pure release on `Ok`, `Err`, or early stop.
+#[allow(clippy::too_many_arguments)]
+fn execute_walk_pulse(
+    ctx: &TaskContext,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    source_frame: &Arc<Frame>,
+    keys: &[LogicalKey],
+    pulse_ms: u64,
+    settle_ms: u64,
+) -> Result<(), RuntimeError> {
+    let desired = walk_only_held_inputs(keys);
+    if desired.is_empty() || pulse_ms == 0 {
+        return Ok(());
+    }
+    if let Err(err) = ctx.set_held_inputs(&desired, source_frame) {
+        release_all_held_best_effort(ctx, source_frame);
+        return Err(resolve_stamina_emit_block(
+            ctx,
+            Some(guard),
+            Some(pre_emit_guard),
+            source_frame,
+            err,
+        ));
+    }
+
+    let sleep_res = ctx.sleep_interruptible(Duration::from_millis(pulse_ms));
+    let release_frame = ctx
+        .latest_frame()
+        .unwrap_or_else(|| Arc::clone(source_frame));
+    let release_res = ctx.set_held_inputs(&HeldInputs::empty(), &release_frame);
+
+    if let Err(err) = sleep_res {
+        return Err(err);
+    }
+    if let Err(err) = release_res {
+        release_all_held_best_effort(ctx, &release_frame);
+        return Err(err);
+    }
+    if settle_ms > 0 {
+        ctx.sleep_interruptible(Duration::from_millis(settle_ms))?;
+    }
+    Ok(())
+}
+
+fn detect_pond_fishes(
+    backend: &mut dyn PondAiBackend,
+    bgr_720: &BgrImage,
+    seg: &InlandSegResult,
+) -> Result<Vec<FishDetection>, RuntimeError> {
+    let hud = build_fish_hud_mask(bgr_720);
+    let water_opt = if seg.water_px > 0 {
+        Some(seg.water_mask.as_slice())
+    } else {
+        None
+    };
+    let opts = FishDetOptions {
+        hud_mask: Some(&hud),
+        water_mask: water_opt,
+        max_water_dist_px: water_opt.map(|_| 28.0),
+        ..FishDetOptions::default()
+    };
+    backend
+        .detect_fish(bgr_720, &opts)
+        .map_err(|e| RuntimeError::Internal(format!("fish_det failed: {e}")))
+}
+
+fn match_nearby_fish(
+    fishes: &[FishDetection],
+    prev: &FishDetection,
+    max_dist_px: f64,
+) -> Option<FishDetection> {
+    fishes
+        .iter()
+        .filter(|f| (f.cx - prev.cx).hypot(f.cy - prev.cy) <= max_dist_px)
+        .min_by(|a, b| {
+            let da = (a.cx - prev.cx).hypot(a.cy - prev.cy);
+            let db = (b.cx - prev.cx).hypot(b.cy - prev.cy);
+            da.total_cmp(&db)
+        })
+        .cloned()
+}
+
+/// Walk back along the reverse of recorded shore-approach pulses until returning to the white-line
+/// or water-edge patrol strip (pure walk-only `WASD`, ZERO `LShift`, ZERO `MoveAbs`).
+#[allow(clippy::too_many_arguments)]
+fn return_to_patrol_route(
+    ctx: &TaskContext,
+    stamina: &StaminaVision,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    backend: &mut dyn PondAiBackend,
+    patrol: &mut PondPatrolController,
+    runtime_cfg: &PondRuntimeConfig,
+    trace: &ApproachTrace,
+    cur_frame: &mut Arc<Frame>,
+    return_steps_counter: &mut u32,
+) -> Result<(), RuntimeError> {
+    if trace.moved_pulses.is_empty() {
+        return Ok(());
+    }
+    let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
+    for (keys, pulse_ms) in trace.moved_pulses.iter().rev() {
+        if ctx.is_stopped() {
+            release_all_held_best_effort(ctx, cur_frame);
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        let rev_keys = invert_walk_keys(keys);
+        if rev_keys.is_empty() {
+            continue;
+        }
+        execute_walk_pulse(
+            ctx,
+            guard,
+            pre_emit_guard,
+            cur_frame,
+            &rev_keys,
+            *pulse_ms,
+            runtime_cfg.move_settle_ms,
+        )?;
+        *return_steps_counter = return_steps_counter.saturating_add(1);
+
+        let next = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+        *cur_frame = next;
+        let view = FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
+        let seg = backend
+            .segment_inland(view.frame_720())
+            .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
+        let plan = patrol.plan_frame(&seg);
+        if plan.found && plan.dist_to_line_px <= runtime_cfg.return_done_line_dist_px {
+            break;
+        }
+    }
+    release_all_held_best_effort(ctx, cur_frame);
+    Ok(())
+}
+
+// ===========================================================================
+// 4. Main Synchronous Pond Fishing Entry Points
+// ===========================================================================
+
+/// Production entry point wired into `Engine::default_task_runner` for
+/// `(TaskConfig::PondFishing, TaskModels::Pond)`.
+///
+/// Calibration persistence follows `ctx.asset_paths().calibration_path`:
+/// - `Some(path)` -> `CalibrationStoreMode::ReadWrite(path)` (atomic persistence beside `petit-kit.json`)
+/// - `None` -> `CalibrationStoreMode::MemoryOnly` (zero disk writes in offline/replay runs)
+pub fn run_pond_fishing(
+    cfg: &PondFishingConfig,
+    ctx: &TaskContext,
+    pool: &mut PondModelPool,
+) -> Result<(), RuntimeError> {
+    let store = match ctx.asset_paths().calibration_path.clone() {
+        Some(path) => CalibrationStore::new(CalibrationStoreMode::ReadWrite(path)),
+        None => CalibrationStore::memory_only(),
+    };
+    let mut backend = OnnxPondAiBackend::new(pool);
+    let mut strategy = DirectFlickAimStrategy;
+    let runtime_cfg = PondRuntimeConfig::from_pond_config(cfg);
+    let summary = run_pond_fishing_with_backend(
+        cfg,
+        ctx,
+        &mut backend,
+        &mut strategy,
+        store,
+        &runtime_cfg,
+    )?;
+    tracing::info!(
+        catches = summary.core.stats.catches,
+        casts = summary.core.stats.casts,
+        cancelled = summary.core.stats.cancelled,
+        escaped = summary.core.stats.escaped,
+        patrol_ticks = summary.patrol_ticks,
+        mode = ?summary.active_patrol_mode,
+        stop_trigger = ?summary.core.stop_trigger,
+        "pond_fishing completed cleanly"
+    );
+    Ok(())
+}
+
+/// Full injectable inland pond fishing state machine (zero `.onnx` required in tests).
+#[allow(clippy::too_many_arguments)]
+pub fn run_pond_fishing_with_backend(
+    cfg: &PondFishingConfig,
+    ctx: &TaskContext,
+    backend: &mut dyn PondAiBackend,
+    aim_strategy: &mut dyn PondAimStrategy,
+    calibration_store: CalibrationStore,
+    runtime_cfg: &PondRuntimeConfig,
+) -> Result<PondRunSummary, RuntimeError> {
+    cfg.validate_prestart()?;
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+
+    let bundle = FishingVisionBundle::new()
+        .map_err(|e| RuntimeError::Internal(format!("load fishing vision bundle: {e}")))?;
+    let dialogue_arc = Arc::new(bundle.dialogue);
+    let stamina_arc = Arc::new(bundle.stamina);
+    let fishing_vision = bundle.fishing;
+
+    let mut stop_policy = FishingStopPolicy::from(cfg);
+    stop_policy.save_safety_diagnostics = runtime_cfg.save_safety_diagnostics;
+
+    // 1. Construct ONE shared `Arc<FishingPreEmitGuard>`, register on `ctx`, and attach to
+    //    `FishingStopGuard` so every fishing press path shares the exact same stamina/dialogue gate.
+    let pre_emit_guard = FishingPreEmitGuard::new(
+        Arc::clone(&dialogue_arc),
+        Arc::clone(&stamina_arc),
+        stop_policy.stamina_policy,
+    );
+    pre_emit_guard.register_on(ctx);
+    let mut stop_guard = FishingStopGuard::new(stop_policy, ctx.now())
+        .with_pre_emit_guard(Arc::clone(&pre_emit_guard));
+
+    let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
+    let mut cur_frame = match ctx.latest_frame() {
+        Some(f) => f,
+        None => ctx.wait_frame_after_seq(0, frame_timeout)?,
+    };
+
+    // Always pure-release any held inputs on EVERY exit path (normal, SafetyStop, stop, or error).
+    struct PondExitGuard<'a> {
+        ctx: &'a TaskContext,
+        fallback: Arc<Frame>,
+    }
+    impl Drop for PondExitGuard<'_> {
+        fn drop(&mut self) {
+            release_all_held_best_effort(self.ctx, &self.fallback);
+        }
+    }
+    let _exit_guard = PondExitGuard {
+        ctx,
+        fallback: Arc::clone(&cur_frame),
+    };
+
+    let mut phases_visited = Vec::<PondPhase>::new();
+    set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+
+    // 2. Startup equipment check (equip/reset rod) + top-down camera pitch (ZERO MoveAbs).
+    let init_view =
+        FrameView::new(&cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &init_view)?;
+    if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+        return Ok(PondRunSummary {
+            core: stop_guard.outcome(Some(trigger)),
+            active_patrol_mode: ActivePatrolMode::WhiteLine,
+            patrol_ticks: 0,
+            approach_attempts: 0,
+            airwall_aborts: 0,
+            return_steps: 0,
+            skip_zones_recorded: 0,
+            turnarounds: 0,
+            phases_visited,
+        });
+    }
+
+    let _equip = ensure_fishing_rod_equipped_with_guard(
+        ctx,
+        &fishing_vision,
+        Some(&stop_guard),
+        Some(&pre_emit_guard),
+        &runtime_cfg.rod,
+    )?;
+    cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+    pitch_to_top_down(ctx, &cur_frame, &runtime_cfg.pitch)?;
+    cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+
+    let mut tracker = AdaptiveFlickTracker::new(calibration_store);
+    let mut patrol = PondPatrolController::new(runtime_cfg.patrol);
+    let mut skip_zones = SkipZoneTracker::new();
+
+    let mut patrol_ticks = 0u32;
+    let mut approach_attempts = 0u32;
+    let mut airwall_aborts = 0u32;
+    let mut return_steps = 0u32;
+    let mut skip_zones_recorded = 0u32;
+    let mut prev_patrol_720: Option<BgrImage> = None;
+    let mut last_step_walked = false;
+
+    let stop_trigger: Option<FishingStopTrigger> = loop {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+            break Some(trigger);
+        }
+        if let Some(cap) = runtime_cfg.max_patrol_ticks {
+            if (patrol_ticks as usize) >= cap {
+                break None;
+            }
+        }
+
+        set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+        let view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &view)?;
+
+        // If an unexpected dialogue appeared during patrol, release keys and dismiss cleanly.
+        if dialogue_arc.detect_dialogue(&view).is_some() {
+            release_all_held_best_effort(ctx, &cur_frame);
+            let _ = dismiss_catch_dialogue_with_guard(
+                ctx,
+                &fishing_vision,
+                &dialogue_arc,
+                Some(&stop_guard),
+                Some(&pre_emit_guard),
+                Some(Arc::clone(&cur_frame)),
+                &runtime_cfg.reel.dialogue,
+            )?;
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            prev_patrol_720 = None;
+            last_step_walked = false;
+            continue;
+        }
+
+        // Update visual stall tracker & shift skip zones using pure-Rust phase correlation.
+        let cur_720 = view.frame_720();
+        if last_step_walked {
+            if let Some(ref prev_img) = prev_patrol_720 {
+                let shift = measure_ground_shift_px(prev_img, cur_720);
+                patrol.observe_walk_motion(shift);
+                if let Some((dx, dy)) = shift {
+                    skip_zones.shift(dx, dy);
+                }
+            }
+        }
+        last_step_walked = false;
+
+        let seg = backend
+            .segment_inland(cur_720)
+            .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
+        let plan = patrol.plan_frame(&seg);
+        let now = ctx.now();
+        skip_zones.prune_expired(now);
+
+        // Scan for castable fish shadows (with `bank_aware` land-barrier & Skip Zone filtering).
+        let raw_fishes = detect_pond_fishes(backend, cur_720, &seg)?;
+        let candidates = filter_castable_pond_fishes(
+            &raw_fishes,
+            cfg.target_quality,
+            &skip_zones,
+            now,
+            if seg.water_px > 0 {
+                Some(seg.water_mask.as_slice())
+            } else {
+                None
+            },
+            seg.width,
+            seg.height,
+            true,
+        );
+
+        if let Some(initial_target) = candidates.into_iter().next() {
+            // Stop patrolling cleanly (pure-release all WASD keys) before approach/aim.
+            release_all_held_best_effort(ctx, &cur_frame);
+            prev_patrol_720 = None;
+
+            let mut active_target = Some(initial_target);
+            let mut active_seg = seg;
+            let mut trace = ApproachTrace::default();
+
+            // Check if shore approach is needed (far from water edge or outside immediate ready band).
+            if let Some(ref tgt) = active_target {
+                let water_opt = if active_seg.water_px > 0 {
+                    Some(active_seg.water_mask.as_slice())
+                } else {
+                    None
+                };
+                let init_keys =
+                    choose_shore_approach_keys(tgt, water_opt, active_seg.width, active_seg.height);
+                let shore_dist = effective_shore_distance_px(
+                    (tgt.cx, tgt.cy),
+                    &init_keys,
+                    water_opt,
+                    active_seg.width,
+                    active_seg.height,
+                );
+                let ready_now = is_ready_to_cast_pond(
+                    tgt,
+                    water_opt,
+                    active_seg.width,
+                    active_seg.height,
+                    shore_dist.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX),
+                    plan.preview_bearing_deg,
+                    true,
+                );
+                let needs_approach = runtime_cfg.max_approach_pulses > 0
+                    && (!ready_now || shore_dist.is_some_and(|d| d > SHORE_ALREADY_AT_EDGE_PX));
+
+                if needs_approach {
+                    set_phase(ctx, PondPhase::Approach, &mut phases_visited);
+                    approach_attempts = approach_attempts.saturating_add(1);
+                    let mut airwall_streak = 0usize;
+
+                    for _pulse in 0..runtime_cfg.max_approach_pulses {
+                        if ctx.is_stopped() {
+                            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                        }
+                        pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                            return Ok(PondRunSummary {
+                                core: stop_guard.outcome(Some(trigger)),
+                                active_patrol_mode: patrol.active_mode(),
+                                patrol_ticks,
+                                approach_attempts,
+                                airwall_aborts,
+                                return_steps,
+                                skip_zones_recorded,
+                                turnarounds: patrol.turnaround_count(),
+                                phases_visited,
+                            });
+                        }
+
+                        let Some(ref cur_tgt) = active_target else {
+                            break;
+                        };
+                        let w_opt = if active_seg.water_px > 0 {
+                            Some(active_seg.water_mask.as_slice())
+                        } else {
+                            None
+                        };
+                        let step_keys = choose_shore_approach_keys(
+                            cur_tgt,
+                            w_opt,
+                            active_seg.width,
+                            active_seg.height,
+                        );
+                        let dist_before = effective_shore_distance_px(
+                            (cur_tgt.cx, cur_tgt.cy),
+                            &step_keys,
+                            w_opt,
+                            active_seg.width,
+                            active_seg.height,
+                        );
+                        if dist_before.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX)
+                            && is_ready_to_cast_pond(
+                                cur_tgt,
+                                w_opt,
+                                active_seg.width,
+                                active_seg.height,
+                                true,
+                                0.0,
+                                true,
+                            )
+                        {
+                            break;
+                        }
+
+                        let prev_img: BgrImage = (**FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
+                            .frame_720())
+                        .clone();
+
+                        execute_walk_pulse(
+                            ctx,
+                            &stop_guard,
+                            &pre_emit_guard,
+                            &cur_frame,
+                            &step_keys,
+                            runtime_cfg.approach_pulse_ms,
+                            runtime_cfg.move_settle_ms,
+                        )?;
+
+                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        let next_view = FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
+
+                        let shift = measure_ground_shift_px(&prev_img, next_view.frame_720());
+                        let stalled = shift
+                            .is_some_and(|(dx, dy)| dx.hypot(dy) < runtime_cfg.airwall_stall_px);
+                        if stalled {
+                            airwall_streak += 1;
+                            if airwall_streak >= runtime_cfg.airwall_confirm_streak.max(1) {
+                                trace.hit_airwall = true;
+                                airwall_aborts = airwall_aborts.saturating_add(1);
+                                tracing::info!(
+                                    airwall_streak,
+                                    "shore approach stopped on air wall / zero visual motion"
+                                );
+                                break;
+                            }
+                        } else {
+                            airwall_streak = 0;
+                            trace
+                                .moved_pulses
+                                .push((step_keys, runtime_cfg.approach_pulse_ms));
+                            if let Some((dx, dy)) = shift {
+                                skip_zones.shift(dx, dy);
+                            }
+                        }
+
+                        active_seg = backend
+                            .segment_inland(next_view.frame_720())
+                            .map_err(|e| {
+                                RuntimeError::Internal(format!("inland_seg failed: {e}"))
+                            })?;
+                        let updated_raw =
+                            detect_pond_fishes(backend, next_view.frame_720(), &active_seg)?;
+                        let updated_castable = filter_castable_pond_fishes(
+                            &updated_raw,
+                            cfg.target_quality,
+                            &skip_zones,
+                            ctx.now(),
+                            if active_seg.water_px > 0 {
+                                Some(active_seg.water_mask.as_slice())
+                            } else {
+                                None
+                            },
+                            active_seg.width,
+                            active_seg.height,
+                            true,
+                        );
+                        active_target = match_nearby_fish(
+                            &updated_castable,
+                            cur_tgt,
+                            FISH_CONFIRM_MATCH_PX,
+                        )
+                        .or_else(|| updated_castable.into_iter().next());
+
+                        if active_target.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Decide whether to cast after approach (if airwall blocked an unready target, skip it).
+            let cast_target = active_target
+                .as_ref()
+                .filter(|tgt| {
+                    let w_opt = if active_seg.water_px > 0 {
+                        Some(active_seg.water_mask.as_slice())
+                    } else {
+                        None
+                    };
+                    if trace.hit_airwall {
+                        is_ready_to_cast_pond(
+                            tgt,
+                            w_opt,
+                            active_seg.width,
+                            active_seg.height,
+                            true,
+                            0.0,
+                            true,
+                        )
+                    } else {
+                        true
+                    }
+                })
+                .cloned();
+
+            if let Some(target) = cast_target {
+                // Re-check stop limits & stamina right before casting.
+                pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                    break Some(trigger);
+                }
+                let pre_cast_view = FrameView::new(&cur_frame)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
+
+                // Phase: Aim & Cast (pluggable `PondAimStrategy`, PR-7a uses `DirectFlickAimStrategy`)
+                set_phase(ctx, PondPhase::Aim, &mut phases_visited);
+                let cast_outcome = aim_strategy.aim_and_cast(
+                    ctx,
+                    &fishing_vision,
+                    &stamina_arc,
+                    &mut stop_guard,
+                    backend.reticle_classifier(),
+                    &mut tracker,
+                    &target,
+                    &active_seg,
+                    &runtime_cfg.cast,
+                )?;
+                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+
+                match cast_outcome {
+                    FlickCastOutcome::CastReleased { .. } => {
+                        // Phase: WaitBite (with `InlandBobberEscapeMonitor`)
+                        set_phase(ctx, PondPhase::WaitBite, &mut phases_visited);
+                        let mut escape_mon = InlandBobberEscapeMonitor::new(
+                            &fishing_vision,
+                            &active_seg.water_mask,
+                            runtime_cfg.bobber_escape_grace_ms,
+                            runtime_cfg.bobber_escape_missing_frames,
+                        );
+                        let bite_outcome = wait_for_bite(
+                            ctx,
+                            &fishing_vision,
+                            &dialogue_arc,
+                            &stamina_arc,
+                            &mut stop_guard,
+                            &runtime_cfg.wait_bite,
+                            if active_seg.water_px > 0 {
+                                Some(|v: &FrameView<'_>, now, started| {
+                                    escape_mon.check_escaped(v, now, started)
+                                })
+                            } else {
+                                None
+                            },
+                        )?;
+                        cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+
+                        match bite_outcome {
+                            BiteOutcome::Bitten { .. } => {
+                                set_phase(ctx, PondPhase::Reel, &mut phases_visited);
+                                let reel_outcome = run_reel_loop(
+                                    ctx,
+                                    &fishing_vision,
+                                    &dialogue_arc,
+                                    &stamina_arc,
+                                    &mut stop_guard,
+                                    Some(&pre_emit_guard),
+                                    &runtime_cfg.reel,
+                                )?;
+                                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                                match reel_outcome {
+                                    ReelOutcome::Caught { .. } => {
+                                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                                            break Some(trigger);
+                                        }
+                                    }
+                                    ReelOutcome::DialogueUnsettled { outcome, .. } => {
+                                        tracing::warn!(
+                                            ?outcome,
+                                            "catch dialogue remained unsettled; catch count not incremented"
+                                        );
+                                        let _ = reset_active_rod_with_guard(
+                                            ctx,
+                                            &fishing_vision,
+                                            Some(&stop_guard),
+                                            Some(&pre_emit_guard),
+                                            &runtime_cfg.rod,
+                                        )?;
+                                    }
+                                    ReelOutcome::TimedOut { .. } => {
+                                        skip_zones.record_target_failure(
+                                            target.cx,
+                                            target.cy,
+                                            ctx.now(),
+                                            SkipZoneReason::EscapedOrTimedOut,
+                                        );
+                                        skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                                        let _ = reset_active_rod_with_guard(
+                                            ctx,
+                                            &fishing_vision,
+                                            Some(&stop_guard),
+                                            Some(&pre_emit_guard),
+                                            &runtime_cfg.rod,
+                                        )?;
+                                    }
+                                    ReelOutcome::Stopped { reason, .. } => {
+                                        return Err(RuntimeError::Stopped(reason));
+                                    }
+                                }
+                            }
+                            BiteOutcome::EarlyDialogue { frame, .. } => {
+                                set_phase(ctx, PondPhase::Reel, &mut phases_visited);
+                                let dismiss = dismiss_catch_dialogue_with_guard(
+                                    ctx,
+                                    &fishing_vision,
+                                    &dialogue_arc,
+                                    Some(&stop_guard),
+                                    Some(&pre_emit_guard),
+                                    Some(frame),
+                                    &runtime_cfg.reel.dialogue,
+                                )?;
+                                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                                match dismiss {
+                                    DialogueDismissOutcome::Dismissed { steps } => {
+                                        if steps > 0 {
+                                            stop_guard.note_dialogue_dismissed();
+                                        }
+                                        stop_guard.note_catch(ctx.now(), true);
+                                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                                            break Some(trigger);
+                                        }
+                                    }
+                                    other => {
+                                        tracing::warn!(
+                                            ?other,
+                                            "early catch dialogue remained unsettled; catch count not incremented"
+                                        );
+                                    }
+                                }
+                            }
+                            BiteOutcome::Escaped { retracted }
+                            | BiteOutcome::TimedOut { retracted } => {
+                                skip_zones.record_target_failure(
+                                    target.cx,
+                                    target.cy,
+                                    ctx.now(),
+                                    SkipZoneReason::EscapedOrTimedOut,
+                                );
+                                skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                                if !retracted {
+                                    let _ = retract_cast_and_wait_with_guard(
+                                        ctx,
+                                        &fishing_vision,
+                                        Some(&stop_guard),
+                                        Some(&pre_emit_guard),
+                                        Duration::from_millis(runtime_cfg.rod.retract_timeout_ms),
+                                        runtime_cfg.rod.retract_retries,
+                                    )?;
+                                }
+                            }
+                            BiteOutcome::CastCancelled => {
+                                skip_zones.record_target_failure(
+                                    target.cx,
+                                    target.cy,
+                                    ctx.now(),
+                                    SkipZoneReason::AimCancelled,
+                                );
+                                skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                            }
+                            BiteOutcome::LimitReached(trigger) => {
+                                break Some(trigger);
+                            }
+                            BiteOutcome::Stopped(reason) => {
+                                return Err(RuntimeError::Stopped(reason));
+                            }
+                        }
+                    }
+                    FlickCastOutcome::Cancelled { reason, on_red, .. } => {
+                        let skip_reason = if on_red || reason == FlickCancelReason::OutOfRangeRed {
+                            SkipZoneReason::OutOfRangeRed
+                        } else {
+                            SkipZoneReason::AimCancelled
+                        };
+                        skip_zones.record_target_failure(
+                            target.cx,
+                            target.cy,
+                            ctx.now(),
+                            skip_reason,
+                        );
+                        skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+
+                        // Guarantee rod is idle before returning to route.
+                        let chk_view = FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        if fishing_vision.is_fishing_rod_active(&chk_view) {
+                            let _ = reset_active_rod_with_guard(
+                                ctx,
+                                &fishing_vision,
+                                Some(&stop_guard),
+                                Some(&pre_emit_guard),
+                                &runtime_cfg.rod,
+                            )?;
+                            cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                        }
+                    }
+                }
+            } else if trace.hit_airwall {
+                if let Some(ref blocked_tgt) = active_target {
+                    skip_zones.record_target_failure(
+                        blocked_tgt.cx,
+                        blocked_tgt.cy,
+                        ctx.now(),
+                        SkipZoneReason::ApproachBlocked,
+                    );
+                    skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                }
+            }
+
+            // Return to patrol line if approach displaced us off the white line / water-edge band.
+            if !trace.moved_pulses.is_empty() {
+                set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+                return_to_patrol_route(
+                    ctx,
+                    &stamina_arc,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    backend,
+                    &mut patrol,
+                    runtime_cfg,
+                    &trace,
+                    &mut cur_frame,
+                    &mut return_steps,
+                )?;
+            }
+
+            patrol.reset_transient_streaks();
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            continue;
+        }
+
+        // No ready fish detected: execute one walk-only patrol step (`WASD` + relative yaw).
+        patrol_ticks = patrol_ticks.saturating_add(1);
+        let cmd = patrol.decide_command(&plan);
+        match cmd {
+            PatrolCommand::Walk {
+                keys,
+                yaw_dx,
+                pulse_ms,
+            } => {
+                prev_patrol_720 = Some((**cur_720).clone());
+                if yaw_dx != 0 {
+                    emit_chunked_yaw(ctx, &cur_frame, yaw_dx, 0)?;
+                }
+                execute_walk_pulse(
+                    ctx,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    &cur_frame,
+                    &keys,
+                    pulse_ms,
+                    runtime_cfg.move_settle_ms,
+                )?;
+                last_step_walked = true;
+            }
+            PatrolCommand::Pivot { yaw_dx, settle_ms }
+            | PatrolCommand::Turnaround {
+                yaw_dx, settle_ms, ..
+            }
+            | PatrolCommand::SearchSweep { yaw_dx, settle_ms } => {
+                release_all_held_best_effort(ctx, &cur_frame);
+                prev_patrol_720 = None;
+                emit_chunked_yaw(ctx, &cur_frame, yaw_dx, settle_ms)?;
+            }
+        }
+
+        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+    };
+
+    release_all_held_best_effort(ctx, &cur_frame);
+    Ok(PondRunSummary {
+        core: stop_guard.outcome(stop_trigger),
+        active_patrol_mode: patrol.active_mode(),
+        patrol_ticks,
+        approach_attempts,
+        airwall_aborts,
+        return_steps,
+        skip_zones_recorded,
+        turnarounds: patrol.turnaround_count(),
+        phases_visited,
+    })
+}

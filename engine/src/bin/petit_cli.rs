@@ -33,6 +33,8 @@ use petit_engine::tasks::fishing::ai::{
 use petit_engine::tasks::fishing::vision::{
     FishingFrameReport, FishingModelSummary, FishingVisionBundle,
 };
+use petit_engine::tasks::fishing::TargetFishQuality;
+use petit_engine::tasks::pond::{PondPatrolMode, PondRouteMode};
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::{
@@ -229,35 +231,157 @@ impl From<CliCookMaxQuality> for CookMaxQuality {
     }
 }
 
-fn resolve_run_task_config(
-    task: CliTask,
-    config: &AppConfig,
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliTargetFishQuality {
+    All,
+    #[value(alias = "gold_only")]
+    GoldOnly,
+    #[value(alias = "normal_only")]
+    NormalOnly,
+}
+
+impl From<CliTargetFishQuality> for TargetFishQuality {
+    fn from(value: CliTargetFishQuality) -> Self {
+        match value {
+            CliTargetFishQuality::All => Self::All,
+            CliTargetFishQuality::GoldOnly => Self::GoldOnly,
+            CliTargetFishQuality::NormalOnly => Self::NormalOnly,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliPondPatrolMode {
+    Auto,
+    #[value(alias = "white_line")]
+    WhiteLine,
+    #[value(alias = "water_edge")]
+    WaterEdge,
+}
+
+impl From<CliPondPatrolMode> for PondPatrolMode {
+    fn from(value: CliPondPatrolMode) -> Self {
+        match value {
+            CliPondPatrolMode::Auto => Self::Auto,
+            CliPondPatrolMode::WhiteLine => Self::WhiteLine,
+            CliPondPatrolMode::WaterEdge => Self::WaterEdge,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliPondRouteMode {
+    Loop,
+    Turnaround,
+}
+
+impl From<CliPondRouteMode> for PondRouteMode {
+    fn from(value: CliPondRouteMode) -> Self {
+        match value {
+            CliPondRouteMode::Loop => Self::Loop,
+            CliPondRouteMode::Turnaround => Self::Turnaround,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RunTaskOverrides {
     max_rounds: Option<u32>,
     max_quality: Option<CliCookMaxQuality>,
     no_auto_max_batch: bool,
+    max_catches: Option<u32>,
+    max_duration_min: Option<u32>,
+    no_catch_timeout_min: Option<u32>,
+    target_quality: Option<CliTargetFishQuality>,
+    patrol_mode: Option<CliPondPatrolMode>,
+    route_mode: Option<CliPondRouteMode>,
+}
+
+fn resolve_run_task_config(
+    task: CliTask,
+    config: &AppConfig,
+    overrides: RunTaskOverrides,
 ) -> Result<TaskConfig, String> {
+    let has_cooking_only = overrides.max_rounds.is_some()
+        || overrides.max_quality.is_some()
+        || overrides.no_auto_max_batch;
+    let has_fishing_only = overrides.max_catches.is_some()
+        || overrides.max_duration_min.is_some()
+        || overrides.no_catch_timeout_min.is_some()
+        || overrides.target_quality.is_some();
+    let has_pond_only = overrides.patrol_mode.is_some() || overrides.route_mode.is_some();
+
     match task {
         CliTask::Cooking => {
+            if has_fishing_only || has_pond_only {
+                return Err(
+                    "--max-catches, --max-duration-min, --no-catch-timeout-min, --target-quality, --patrol-mode, and --route-mode are only valid for fishing tasks, not 'cooking'".into(),
+                );
+            }
             let mut cooking = config.cooking.clone();
-            if let Some(r) = max_rounds {
+            if let Some(r) = overrides.max_rounds {
                 cooking.max_rounds = r;
             }
-            if let Some(q) = max_quality {
+            if let Some(q) = overrides.max_quality {
                 cooking.max_quality = q.into();
             }
-            if no_auto_max_batch {
+            if overrides.no_auto_max_batch {
                 cooking.auto_max_batch = false;
             }
             Ok(TaskConfig::Cooking(cooking))
         }
-        CliTask::Pond | CliTask::Coastal => {
-            if max_rounds.is_some() || max_quality.is_some() || no_auto_max_batch {
-                return Err(format!(
-                    "--max-rounds, --max-quality, and --no-auto-max-batch are only valid for the 'cooking' task, not '{}'",
-                    task.as_str()
-                ));
+        CliTask::Pond => {
+            if has_cooking_only {
+                return Err(
+                    "--max-rounds, --max-quality, and --no-auto-max-batch are only valid for the 'cooking' task, not 'pond'".into(),
+                );
             }
-            Ok(task.into_task_config(config))
+            let mut pond = config.pond.clone();
+            if let Some(v) = overrides.max_catches {
+                pond.max_catches = v;
+            }
+            if let Some(v) = overrides.max_duration_min {
+                pond.max_duration_min = v;
+            }
+            if let Some(v) = overrides.no_catch_timeout_min {
+                pond.no_catch_timeout_min = v;
+            }
+            if let Some(q) = overrides.target_quality {
+                pond.target_quality = q.into();
+            }
+            if let Some(m) = overrides.patrol_mode {
+                pond.patrol_mode = m.into();
+            }
+            if let Some(r) = overrides.route_mode {
+                pond.route_mode = r.into();
+            }
+            Ok(TaskConfig::PondFishing(pond))
+        }
+        CliTask::Coastal => {
+            if has_cooking_only {
+                return Err(
+                    "--max-rounds, --max-quality, and --no-auto-max-batch are only valid for the 'cooking' task, not 'coastal'".into(),
+                );
+            }
+            if has_pond_only {
+                return Err(
+                    "--patrol-mode and --route-mode are only valid for the 'pond' task, not 'coastal'".into(),
+                );
+            }
+            let mut coastal = config.coastal.clone();
+            if let Some(v) = overrides.max_catches {
+                coastal.max_catches = v;
+            }
+            if let Some(v) = overrides.max_duration_min {
+                coastal.max_duration_min = v;
+            }
+            if let Some(v) = overrides.no_catch_timeout_min {
+                coastal.no_catch_timeout_min = v;
+            }
+            if let Some(q) = overrides.target_quality {
+                coastal.target_quality = q.into();
+            }
+            Ok(TaskConfig::CoastalFishing(coastal))
         }
     }
 }
@@ -305,6 +429,30 @@ enum Commands {
         /// Disable automatic per-round batch maximization (only valid for `cooking`; default enabled).
         #[arg(long)]
         no_auto_max_batch: bool,
+
+        /// Override fishing max catches (`0` = unlimited; only valid for `pond`/`coastal`).
+        #[arg(long)]
+        max_catches: Option<u32>,
+
+        /// Override fishing max duration in minutes (`0` = unlimited; only valid for `pond`/`coastal`).
+        #[arg(long)]
+        max_duration_min: Option<u32>,
+
+        /// Override fishing no-catch timeout in minutes (`0` = disabled; only valid for `pond`/`coastal`).
+        #[arg(long)]
+        no_catch_timeout_min: Option<u32>,
+
+        /// Override fishing target quality (`all|gold-only|normal-only`; only valid for `pond`/`coastal`).
+        #[arg(long, value_enum)]
+        target_quality: Option<CliTargetFishQuality>,
+
+        /// Override pond patrol tracking mode (`auto|white-line|water-edge`; only valid for `pond`).
+        #[arg(long, value_enum)]
+        patrol_mode: Option<CliPondPatrolMode>,
+
+        /// Override pond route topology (`loop|turnaround`; only valid for `pond`).
+        #[arg(long, value_enum)]
+        route_mode: Option<CliPondRouteMode>,
     },
 
     /// Record a Windows WGC 8-bit SDR PNG sequence with mandatory UID masking and `manifest.json`.
@@ -834,19 +982,15 @@ fn handle_run_start_error(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     task: CliTask,
     poll_ms: u64,
     max_duration: Option<u64>,
-    max_rounds: Option<u32>,
-    max_quality: Option<CliCookMaxQuality>,
-    no_auto_max_batch: bool,
+    overrides: RunTaskOverrides,
     config: AppConfig,
     asset_paths: AssetPaths,
 ) -> ExitCode {
-    let task_cfg =
-        match resolve_run_task_config(task, &config, max_rounds, max_quality, no_auto_max_batch) {
+    let task_cfg = match resolve_run_task_config(task, &config, overrides) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("invalid run arguments: {err}");
@@ -1609,16 +1753,34 @@ fn main() -> ExitCode {
             max_rounds,
             max_quality,
             no_auto_max_batch,
-        } => cmd_run(
-            task,
-            poll_ms,
-            max_duration,
-            max_rounds,
-            max_quality,
-            no_auto_max_batch,
-            config,
-            asset_paths,
-        ),
+            max_catches,
+            max_duration_min,
+            no_catch_timeout_min,
+            target_quality,
+            patrol_mode,
+            route_mode,
+        } => {
+            // Live runs persist `fishing_calibration.json` atomically beside `petit-kit.json`.
+            let live_assets = asset_paths.with_config_path(&cli.config);
+            cmd_run(
+                task,
+                poll_ms,
+                max_duration,
+                RunTaskOverrides {
+                    max_rounds,
+                    max_quality,
+                    no_auto_max_batch,
+                    max_catches,
+                    max_duration_min,
+                    no_catch_timeout_min,
+                    target_quality,
+                    patrol_mode,
+                    route_mode,
+                },
+                config,
+                live_assets,
+            )
+        }
         Commands::Record {
             fps,
             duration,
@@ -2127,9 +2289,12 @@ mod tests {
                 let tc = resolve_run_task_config(
                     task,
                     &cfg,
-                    max_rounds,
-                    max_quality,
-                    no_auto_max_batch,
+                    RunTaskOverrides {
+                        max_rounds,
+                        max_quality,
+                        no_auto_max_batch,
+                        ..Default::default()
+                    },
                 )
                 .expect("cooking overrides should succeed");
                 match tc {
@@ -2160,9 +2325,12 @@ mod tests {
                 let tc = resolve_run_task_config(
                     task,
                     &cfg,
-                    max_rounds,
-                    max_quality,
-                    no_auto_max_batch,
+                    RunTaskOverrides {
+                        max_rounds,
+                        max_quality,
+                        no_auto_max_batch,
+                        ..Default::default()
+                    },
                 )
                 .expect("cooking --no-auto-max-batch should succeed");
                 match tc {
@@ -2170,6 +2338,65 @@ mod tests {
                         assert!(!c.auto_max_batch);
                     }
                     _ => panic!("expected TaskConfig::Cooking"),
+                }
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run pond` with full pond overrides resolves cleanly.
+        let parsed_pond_ok = Cli::try_parse_from([
+            "petit-cli",
+            "run",
+            "pond",
+            "--max-catches",
+            "12",
+            "--max-duration-min",
+            "30",
+            "--no-catch-timeout-min",
+            "4",
+            "--target-quality",
+            "gold-only",
+            "--patrol-mode",
+            "water-edge",
+            "--route-mode",
+            "turnaround",
+        ])
+        .expect("parse pond run overrides");
+        match parsed_pond_ok.command {
+            Commands::Run {
+                task,
+                max_catches,
+                max_duration_min,
+                no_catch_timeout_min,
+                target_quality,
+                patrol_mode,
+                route_mode,
+                ..
+            } => {
+                let tc = resolve_run_task_config(
+                    task,
+                    &cfg,
+                    RunTaskOverrides {
+                        max_catches,
+                        max_duration_min,
+                        no_catch_timeout_min,
+                        target_quality,
+                        patrol_mode,
+                        route_mode,
+                        ..Default::default()
+                    },
+                )
+                .expect("pond overrides should succeed");
+                match tc {
+                    TaskConfig::PondFishing(p) => {
+                        assert_eq!(p.max_catches, 12);
+                        assert_eq!(p.max_duration_min, 30);
+                        assert_eq!(p.no_catch_timeout_min, 4);
+                        assert_eq!(p.target_quality, TargetFishQuality::GoldOnly);
+                        assert_eq!(p.patrol_mode, PondPatrolMode::WaterEdge);
+                        assert_eq!(p.route_mode, PondRouteMode::Turnaround);
+                    }
+                    _ => panic!("expected TaskConfig::PondFishing"),
                 }
             }
             _ => panic!("expected Commands::Run"),
@@ -2187,25 +2414,16 @@ mod tests {
                 no_auto_max_batch,
                 ..
             } => {
-                let err = resolve_run_task_config(
-                    task,
-                    &cfg,
+                let ov = RunTaskOverrides {
                     max_rounds,
                     max_quality,
                     no_auto_max_batch,
-                )
-                .expect_err("pond + --max-rounds must be rejected");
+                    ..Default::default()
+                };
+                let err = resolve_run_task_config(task, &cfg, ov)
+                    .expect_err("pond + --max-rounds must be rejected");
                 assert!(err.contains("cooking"), "unexpected error: {err}");
-                let code = cmd_run(
-                    task,
-                    500,
-                    None,
-                    max_rounds,
-                    max_quality,
-                    no_auto_max_batch,
-                    cfg.clone(),
-                    AssetPaths::default(),
-                );
+                let code = cmd_run(task, 500, None, ov, cfg.clone(), AssetPaths::default());
                 assert_eq!(code, ExitCode::FAILURE);
             }
             _ => panic!("expected Commands::Run"),
@@ -2215,14 +2433,19 @@ mod tests {
         let err_q = resolve_run_task_config(
             CliTask::Pond,
             &cfg,
-            None,
-            Some(CliCookMaxQuality::Gold),
-            false,
+            RunTaskOverrides {
+                max_quality: Some(CliCookMaxQuality::Gold),
+                ..Default::default()
+            },
         )
         .expect_err("pond + --max-quality must be rejected");
         assert!(err_q.contains("cooking"), "unexpected error: {err_q}");
 
-        let err_batch = resolve_run_task_config(CliTask::Pond, &cfg, None, None, true)
+        let ov_batch = RunTaskOverrides {
+            no_auto_max_batch: true,
+            ..Default::default()
+        };
+        let err_batch = resolve_run_task_config(CliTask::Pond, &cfg, ov_batch)
             .expect_err("pond + --no-auto-max-batch must be rejected");
         assert!(
             err_batch.contains("cooking"),
@@ -2232,44 +2455,76 @@ mod tests {
             CliTask::Pond,
             500,
             None,
-            None,
-            None,
-            true,
+            ov_batch,
             cfg.clone(),
             AssetPaths::default(),
         );
         assert_eq!(code_batch, ExitCode::FAILURE);
 
-        // `petit-cli run coastal` with cooking-only flags MUST also fail validation,
+        // `petit-cli run cooking` with fishing/pond flags MUST fail validation.
+        assert!(resolve_run_task_config(
+            CliTask::Cooking,
+            &cfg,
+            RunTaskOverrides {
+                patrol_mode: Some(CliPondPatrolMode::WaterEdge),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // `petit-cli run coastal` with cooking-only or pond-only flags MUST fail validation,
         // while plain `petit-cli run coastal` parses into `TaskConfig::CoastalFishing`.
         let parsed_coastal = Cli::try_parse_from(["petit-cli", "run", "coastal"])
             .expect("parse coastal run");
         match parsed_coastal.command {
             Commands::Run { task, .. } => {
                 assert_eq!(task, CliTask::Coastal);
-                let tc = resolve_run_task_config(task, &cfg, None, None, false)
+                let tc = resolve_run_task_config(task, &cfg, RunTaskOverrides::default())
                     .expect("plain coastal run should resolve");
                 assert!(matches!(tc, TaskConfig::CoastalFishing(_)));
             }
             _ => panic!("expected Commands::Run"),
         }
-        assert!(
-            resolve_run_task_config(CliTask::Coastal, &cfg, Some(2), None, false)
-                .unwrap_err()
-                .contains("cooking")
-        );
         assert!(resolve_run_task_config(
             CliTask::Coastal,
             &cfg,
-            None,
-            Some(CliCookMaxQuality::Purple),
-            false
+            RunTaskOverrides {
+                max_rounds: Some(2),
+                ..Default::default()
+            }
         )
         .unwrap_err()
         .contains("cooking"));
-        assert!(resolve_run_task_config(CliTask::Coastal, &cfg, None, None, true)
-            .unwrap_err()
-            .contains("cooking"));
+        assert!(resolve_run_task_config(
+            CliTask::Coastal,
+            &cfg,
+            RunTaskOverrides {
+                max_quality: Some(CliCookMaxQuality::Purple),
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("cooking"));
+        assert!(resolve_run_task_config(
+            CliTask::Coastal,
+            &cfg,
+            RunTaskOverrides {
+                no_auto_max_batch: true,
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("cooking"));
+        assert!(resolve_run_task_config(
+            CliTask::Coastal,
+            &cfg,
+            RunTaskOverrides {
+                patrol_mode: Some(CliPondPatrolMode::WhiteLine),
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("pond"));
 
         // `petit-cli replay --dir ... --task coastal --load-models` parses `--load-models`.
         let parsed_replay = Cli::try_parse_from([
