@@ -94,9 +94,9 @@ impl GrayImage {
             )));
         }
         let pixels = (width as usize) * (height as usize);
-        let mut data = Vec::with_capacity(pixels);
-        for px in bgr.chunks_exact(3) {
-            data.push(bgr_pixel_to_gray(px[0], px[1], px[2]));
+        let mut data = vec![0u8; pixels];
+        for (dst, px) in data.iter_mut().zip(bgr.chunks_exact(3)) {
+            *dst = bgr_pixel_to_gray(px[0], px[1], px[2]);
         }
         Ok(Self {
             width,
@@ -1080,38 +1080,67 @@ pub fn match_template_ncc(
     let mut best_ox = 0usize;
     let mut best_oy = 0usize;
     let mut best_score = f64::NEG_INFINITY;
+    let fast_u64 = n_u64 <= MAX_FAST_U64_PIXELS_3CH;
 
     for oy in 0..=max_oy {
         for ox in 0..=max_ox {
             let mut p_sum = [0u64; 3];
-            let mut p_nvar_sum = 0u128;
+            let mut p_sq = [0u64; 3];
             for c in 0..3 {
-                let s = rect_sum(&sat_sum[c], ox, oy, tw_u, th_u);
-                let s2 = rect_sum(&sat_sq[c], ox, oy, tw_u, th_u);
-                p_sum[c] = s;
-                p_nvar_sum += exact_scaled_var_u128(n_u64, s, s2);
+                p_sum[c] = rect_sum(&sat_sum[c], ox, oy, tw_u, th_u);
+                p_sq[c] = rect_sum(&sat_sq[c], ox, oy, tw_u, th_u);
             }
 
-            let score = if p_nvar_sum == 0 {
-                0.0
-            } else {
-                let mut sum_ti = 0u64;
-                for ty in 0..th_u {
-                    let h_off = ((ry as usize) + oy + ty) * h_stride + ((rx as usize) + ox) * 3;
-                    let t_off = ty * t_stride;
-                    let h_slice = &haystack.data[h_off..h_off + t_stride];
-                    let t_slice = &template.data[t_off..t_off + t_stride];
-                    sum_ti += dot_u8_slice_u64(t_slice, h_slice);
-                }
-                let cross_sum = i128::from(t_sum[0]) * i128::from(p_sum[0])
-                    + i128::from(t_sum[1]) * i128::from(p_sum[1])
-                    + i128::from(t_sum[2]) * i128::from(p_sum[2]);
-                let num_scaled = i128::from(n_u64) * i128::from(sum_ti) - cross_sum;
-                let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
-                if denom <= 0.0 || !denom.is_finite() {
+            let score = if fast_u64 {
+                let p_nvar_sum = exact_scaled_var_u64(n_u64, p_sum[0], p_sq[0])
+                    + exact_scaled_var_u64(n_u64, p_sum[1], p_sq[1])
+                    + exact_scaled_var_u64(n_u64, p_sum[2], p_sq[2]);
+                if p_nvar_sum == 0 {
                     0.0
                 } else {
-                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    let mut sum_ti = 0u64;
+                    for ty in 0..th_u {
+                        let h_off = ((ry as usize) + oy + ty) * h_stride + ((rx as usize) + ox) * 3;
+                        let t_off = ty * t_stride;
+                        let h_slice = &haystack.data[h_off..h_off + t_stride];
+                        let t_slice = &template.data[t_off..t_off + t_stride];
+                        sum_ti += dot_u8_slice_u64(t_slice, h_slice);
+                    }
+                    let cross_sum =
+                        t_sum[0] * p_sum[0] + t_sum[1] * p_sum[1] + t_sum[2] * p_sum[2];
+                    let num_scaled = (n_u64 * sum_ti) as i64 - cross_sum as i64;
+                    let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
+                }
+            } else {
+                let p_nvar_sum = exact_scaled_var_u128(n_u64, p_sum[0], p_sq[0])
+                    + exact_scaled_var_u128(n_u64, p_sum[1], p_sq[1])
+                    + exact_scaled_var_u128(n_u64, p_sum[2], p_sq[2]);
+                if p_nvar_sum == 0 {
+                    0.0
+                } else {
+                    let mut sum_ti = 0u64;
+                    for ty in 0..th_u {
+                        let h_off = ((ry as usize) + oy + ty) * h_stride + ((rx as usize) + ox) * 3;
+                        let t_off = ty * t_stride;
+                        let h_slice = &haystack.data[h_off..h_off + t_stride];
+                        let t_slice = &template.data[t_off..t_off + t_stride];
+                        sum_ti += dot_u8_slice_u64(t_slice, h_slice);
+                    }
+                    let cross_sum = i128::from(t_sum[0]) * i128::from(p_sum[0])
+                        + i128::from(t_sum[1]) * i128::from(p_sum[1])
+                        + i128::from(t_sum[2]) * i128::from(p_sum[2]);
+                    let num_scaled = i128::from(n_u64) * i128::from(sum_ti) - cross_sum;
+                    let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
                 }
             };
 
@@ -1136,6 +1165,21 @@ pub fn match_template_ncc(
     })
 }
 
+/// Maximum pixel count where `n * Σx²`, `(Σx)²`, and `n * Σ(T·I) - ΣT·ΣI` (single-channel)
+/// are guaranteed to fit without overflow in signed 64-bit `i64` / unsigned `u64`
+/// (`65_025 * n^2 <= i64::MAX` => `n <= 11_909_000`).
+const MAX_FAST_U64_PIXELS_1CH: u64 = 11_000_000;
+/// Maximum pixel count where the 3-channel summed `n * Σx²`, `(Σx)²`, and `n * Σ(T·I) - ΣT·ΣI`
+/// fit without overflow in `i64` / `u64` (`3 * 65_025 * n^2 <= i64::MAX` => `n <= 6_875_000`).
+const MAX_FAST_U64_PIXELS_3CH: u64 = 3_600_000;
+
+/// Exact non-negative scaled variance `n * Σx² - (Σx)²` in native `u64` (caller guarantees
+/// `n <= MAX_FAST_U64_PIXELS_1CH`).
+#[inline]
+fn exact_scaled_var_u64(n: u64, sum: u64, sum_sq: u64) -> u64 {
+    (n * sum_sq).saturating_sub(sum * sum)
+}
+
 /// Exact non-negative scaled variance `n * Σx² - (Σx)²` in `u128`.
 ///
 /// By Cauchy-Schwarz this equals `0` if and only if all `n` integer samples are identical,
@@ -1147,26 +1191,35 @@ fn exact_scaled_var_u128(n: u64, sum: u64, sum_sq: u64) -> u128 {
     lhs.saturating_sub(rhs)
 }
 
-/// SIMD-friendly exact integer dot product of two equal-length `u8` slices (`len <= 65_535`).
-/// Uses an 8-lane `[u32; 8]` accumulator so LLVM auto-vectorizes cleanly to NEON/AVX2 without
-/// loop-carried dependencies or bounds checks.
+/// Accumulate `Σ(a[i] * b[i])` into an 8-lane `[u32; 8]` SIMD accumulator without resetting or
+/// horizontally reducing per row.
+///
+/// Loads 16 bytes per iteration into 8 `u32` lanes (2 SIMD vector registers, zero register spills)
+/// using exact `u8×u8 -> u16` products (`255*255 = 65_025 <= u16::MAX`).
+/// Caller guarantees total accumulated elements across calls <= `65_535`.
 #[inline]
-fn dot_u8_slice(a: &[u8], b: &[u8]) -> u32 {
-    let mut acc = [0u32; 8];
+fn dot_u8_accum_u32(a: &[u8], b: &[u8], acc: &mut [u32; 8], rem_acc: &mut u32) {
     let a_chunks = a.chunks_exact(8);
     let b_chunks = b.chunks_exact(8);
     let a_rem = a_chunks.remainder();
     let b_rem = b_chunks.remainder();
     for (ac, bc) in a_chunks.zip(b_chunks) {
         for k in 0..8 {
-            acc[k] += u32::from(ac[k]) * u32::from(bc[k]);
+            acc[k] += u32::from(u16::from(ac[k]) * u16::from(bc[k]));
         }
     }
-    let mut total = acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
     for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
-        total += u32::from(x) * u32::from(y);
+        *rem_acc += u32::from(u16::from(x) * u16::from(y));
     }
-    total
+}
+
+/// SIMD-friendly exact integer dot product of two equal-length `u8` slices (`len <= 65_535`).
+#[inline]
+fn dot_u8_slice(a: &[u8], b: &[u8]) -> u32 {
+    let mut acc = [0u32; 8];
+    let mut rem = 0u32;
+    dot_u8_accum_u32(a, b, &mut acc, &mut rem);
+    acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7] + rem
 }
 
 /// Overflow-safe exact integer dot product of two equal-length `u8` slices of arbitrary length.
@@ -1241,27 +1294,29 @@ pub fn match_template_gray_ncc(
     }
     let t_nvar_f = t_nvar as f64;
 
-    // Build summed-area tables over the clamped ROI for O(1) ΣI and ΣI².
+    // Pack ROI into a contiguous L1-cache-friendly buffer and build a single interleaved `(ΣI, ΣI²)`
+    // summed-area table so both corner lookups hit the same cache line.
     let sat_w = rw_u + 1;
     let sat_len = sat_w * (rh_u + 1);
-    let mut sat_sum = vec![0u64; sat_len];
-    let mut sat_sq = vec![0u64; sat_len];
+    let mut roi_buf = Vec::with_capacity(rw_u * rh_u);
+    let mut sat = vec![(0u64, 0u64); sat_len];
     let h_stride = haystack.width as usize;
     let rx_u = rx as usize;
     let ry_u = ry as usize;
 
     for y in 0..rh_u {
         let h_row = &haystack.data[(ry_u + y) * h_stride + rx_u..][..rw_u];
+        roi_buf.extend_from_slice(h_row);
         let prev_row = y * sat_w;
         let cur_row = (y + 1) * sat_w;
         let mut row_s = 0u64;
         let mut row_sq = 0u64;
-        for x in 0..rw_u {
-            let v = u64::from(h_row[x]);
+        for (x, &px) in h_row.iter().enumerate() {
+            let v = u64::from(px);
             row_s += v;
             row_sq += v * v;
-            sat_sum[cur_row + x + 1] = sat_sum[prev_row + x + 1] + row_s;
-            sat_sq[cur_row + x + 1] = sat_sq[prev_row + x + 1] + row_sq;
+            let (ps, psq) = sat[prev_row + x + 1];
+            sat[cur_row + x + 1] = (ps + row_s, psq + row_sq);
         }
     }
 
@@ -1270,6 +1325,8 @@ pub fn match_template_gray_ncc(
     let mut best_ox = 0usize;
     let mut best_oy = 0usize;
     let mut best_score = f64::NEG_INFINITY;
+    let fast_u32_patch = n_u64 <= 65_535;
+    let fast_u64 = n_u64 <= MAX_FAST_U64_PIXELS_1CH;
 
     for oy in 0..=max_oy {
         let y0 = oy * sat_w;
@@ -1277,27 +1334,73 @@ pub fn match_template_gray_ncc(
         for ox in 0..=max_ox {
             let x0 = ox;
             let x1 = ox + tw_u;
-            let p_sum = sat_sum[y1 + x1] + sat_sum[y0 + x0] - sat_sum[y0 + x1] - sat_sum[y1 + x0];
-            let p_sq = sat_sq[y1 + x1] + sat_sq[y0 + x0] - sat_sq[y0 + x1] - sat_sq[y1 + x0];
-            let p_nvar = exact_scaled_var_u128(n_u64, p_sum, p_sq);
+            let (s11, q11) = sat[y1 + x1];
+            let (s00, q00) = sat[y0 + x0];
+            let (s01, q01) = sat[y0 + x1];
+            let (s10, q10) = sat[y1 + x0];
+            let p_sum = s11 + s00 - s01 - s10;
+            let p_sq = q11 + q00 - q01 - q10;
 
-            let score = if p_nvar == 0 {
-                0.0
-            } else {
-                let mut sum_ti = 0u64;
-                for ty in 0..th_u {
-                    let h_slice =
-                        &haystack.data[(ry_u + oy + ty) * h_stride + (rx_u + ox)..][..tw_u];
-                    let t_slice = &template.data[ty * tw_u..][..tw_u];
-                    sum_ti += dot_u8_slice_u64(t_slice, h_slice);
-                }
-                let num_scaled =
-                    i128::from(n_u64) * i128::from(sum_ti) - i128::from(t_sum) * i128::from(p_sum);
-                let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
-                if denom <= 0.0 || !denom.is_finite() {
+            let score = if fast_u64 {
+                let p_nvar = exact_scaled_var_u64(n_u64, p_sum, p_sq);
+                if p_nvar == 0 {
                     0.0
                 } else {
-                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    let sum_ti = if fast_u32_patch {
+                        let mut acc = [0u32; 8];
+                        let mut rem = 0u32;
+                        for ty in 0..th_u {
+                            let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
+                            let t_slice = &template.data[ty * tw_u..][..tw_u];
+                            dot_u8_accum_u32(t_slice, h_slice, &mut acc, &mut rem);
+                        }
+                        u64::from(
+                            acc[0]
+                                + acc[1]
+                                + acc[2]
+                                + acc[3]
+                                + acc[4]
+                                + acc[5]
+                                + acc[6]
+                                + acc[7]
+                                + rem,
+                        )
+                    } else {
+                        let mut total = 0u64;
+                        for ty in 0..th_u {
+                            let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
+                            let t_slice = &template.data[ty * tw_u..][..tw_u];
+                            total += dot_u8_slice_u64(t_slice, h_slice);
+                        }
+                        total
+                    };
+                    let num_scaled = (n_u64 * sum_ti) as i64 - (t_sum * p_sum) as i64;
+                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
+                }
+            } else {
+                let p_nvar = exact_scaled_var_u128(n_u64, p_sum, p_sq);
+                if p_nvar == 0 {
+                    0.0
+                } else {
+                    let mut sum_ti = 0u64;
+                    for ty in 0..th_u {
+                        let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
+                        let t_slice = &template.data[ty * tw_u..][..tw_u];
+                        sum_ti += dot_u8_slice_u64(t_slice, h_slice);
+                    }
+                    let num_scaled = i128::from(n_u64) * i128::from(sum_ti)
+                        - i128::from(t_sum) * i128::from(p_sum);
+                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
                 }
             };
 
@@ -1368,58 +1471,45 @@ pub fn match_template_bgr_masked_ncc(
     let rx_u = rx as usize;
     let ry_u = ry as usize;
 
-    // De-interleave the ROI into 3 contiguous planar channel buffers + 1D `u64` row prefix sums
-    // for overflow-free O(1) per-run `ΣI` and `ΣI²` at arbitrary ROI widths.
+    // Pack ROI tightly in interleaved BGR24 (for a single contiguous cross-channel dot product)
+    // and build a single packed `[u64; 6]` 1D row prefix table (`[sb, sg, sr, sqb, sqg, sqr]`)
+    // so each run endpoint touches 1 cache line instead of 6 while remaining overflow-free at
+    // arbitrary ROI widths.
     let row_pf_w = rw_u + 1;
-    let mut roi_b = Vec::with_capacity(rw_u * rh_u);
-    let mut roi_g = Vec::with_capacity(rw_u * rh_u);
-    let mut roi_r = Vec::with_capacity(rw_u * rh_u);
-    let mut pf_sum_b = vec![0u64; rh_u * row_pf_w];
-    let mut pf_sum_g = vec![0u64; rh_u * row_pf_w];
-    let mut pf_sum_r = vec![0u64; rh_u * row_pf_w];
-    let mut pf_sq_b = vec![0u64; rh_u * row_pf_w];
-    let mut pf_sq_g = vec![0u64; rh_u * row_pf_w];
-    let mut pf_sq_r = vec![0u64; rh_u * row_pf_w];
+    let roi_stride = rw_u * 3;
+    let t_stride = tw_u * 3;
+    let mut roi_bgr = Vec::with_capacity(rh_u * roi_stride);
+    let mut pf = vec![[0u64; 6]; rh_u * row_pf_w];
 
     for y in 0..rh_u {
-        let row = &haystack.data[(ry_u + y) * h_stride + rx_u * 3..][..rw_u * 3];
+        let row = &haystack.data[(ry_u + y) * h_stride + rx_u * 3..][..roi_stride];
+        roi_bgr.extend_from_slice(row);
         let pf_base = y * row_pf_w;
-        let (mut sb, mut sg, mut sr) = (0u64, 0u64, 0u64);
-        let (mut sqb, mut sqg, mut sqr) = (0u64, 0u64, 0u64);
+        let mut acc = [0u64; 6];
         for (x, px) in row.chunks_exact(3).enumerate() {
-            let (b, g, r) = (px[0], px[1], px[2]);
-            roi_b.push(b);
-            roi_g.push(g);
-            roi_r.push(r);
-            let (ub, ug, ur) = (u64::from(b), u64::from(g), u64::from(r));
-            sb += ub;
-            sg += ug;
-            sr += ur;
-            sqb += ub * ub;
-            sqg += ug * ug;
-            sqr += ur * ur;
-            pf_sum_b[pf_base + x + 1] = sb;
-            pf_sum_g[pf_base + x + 1] = sg;
-            pf_sum_r[pf_base + x + 1] = sr;
-            pf_sq_b[pf_base + x + 1] = sqb;
-            pf_sq_g[pf_base + x + 1] = sqg;
-            pf_sq_r[pf_base + x + 1] = sqr;
+            let (ub, ug, ur) = (u64::from(px[0]), u64::from(px[1]), u64::from(px[2]));
+            acc[0] += ub;
+            acc[1] += ug;
+            acc[2] += ur;
+            acc[3] += ub * ub;
+            acc[4] += ug * ug;
+            acc[5] += ur * ur;
+            pf[pf_base + x + 1] = acc;
         }
     }
 
-    // Group active mask pixels into contiguous horizontal runs stored in flat planar arrays
-    // (zero per-run heap indirection).
+    // Build zero-masked interleaved template (`T_masked[i] = 0` where `mask[i] == 0`) so that
+    // `Σ_{c, m!=0} T_c · I_c` is computed as a single contiguous interleaved BGR dot product
+    // without per-channel de-interleaving, while exact horizontal runs query `ΣI` and `ΣI²`.
     #[derive(Clone, Copy)]
     struct Run {
         ty: usize,
         tx0: usize,
         len: usize,
-        t_off: usize,
     }
     let mut runs: Vec<Run> = Vec::new();
-    let mut flat_tb: Vec<u8> = Vec::with_capacity(expected_mask);
-    let mut flat_tg: Vec<u8> = Vec::with_capacity(expected_mask);
-    let mut flat_tr: Vec<u8> = Vec::with_capacity(expected_mask);
+    let mut t_masked_bgr = vec![0u8; th_u * t_stride];
+    let mut active_count = 0u64;
     let mut t_sum = [0u64; 3];
     let mut t_sq = [0u64; 3];
 
@@ -1433,33 +1523,31 @@ pub fn match_template_bgr_masked_ncc(
                 break;
             }
             let tx0 = tx;
-            let t_off = flat_tb.len();
             while tx < tw_u && mask[ty * tw_u + tx] != 0 {
                 let off = (ty * tw_u + tx) * 3;
                 let b = template.data[off];
                 let g = template.data[off + 1];
                 let r = template.data[off + 2];
-                flat_tb.push(b);
-                flat_tg.push(g);
-                flat_tr.push(r);
+                t_masked_bgr[off] = b;
+                t_masked_bgr[off + 1] = g;
+                t_masked_bgr[off + 2] = r;
                 t_sum[0] += u64::from(b);
                 t_sum[1] += u64::from(g);
                 t_sum[2] += u64::from(r);
                 t_sq[0] += u64::from(b) * u64::from(b);
                 t_sq[1] += u64::from(g) * u64::from(g);
                 t_sq[2] += u64::from(r) * u64::from(r);
+                active_count += 1;
                 tx += 1;
             }
             runs.push(Run {
                 ty,
                 tx0,
                 len: tx - tx0,
-                t_off,
             });
         }
     }
 
-    let active_count = flat_tb.len() as u64;
     if active_count == 0 {
         return Ok(TemplateMatch {
             x: rx,
@@ -1490,50 +1578,97 @@ pub fn match_template_bgr_masked_ncc(
     let mut best_ox = 0usize;
     let mut best_oy = 0usize;
     let mut best_score = f64::NEG_INFINITY;
+    let total_template_bytes = th_u.saturating_mul(t_stride);
+    let fast_u32_patch = total_template_bytes <= 65_535;
+    let fast_u64 = active_count <= MAX_FAST_U64_PIXELS_3CH;
 
     for oy in 0..=max_oy {
         for ox in 0..=max_ox {
             let mut p_sum = [0u64; 3];
             let mut p_sq = [0u64; 3];
-            let mut sum_ti = [0u64; 3];
-
             for run in &runs {
-                let row_y = oy + run.ty;
+                let pf_row = (oy + run.ty) * row_pf_w;
                 let x0 = ox + run.tx0;
                 let x1 = x0 + run.len;
-                let pf_row = row_y * row_pf_w;
-
-                p_sum[0] += pf_sum_b[pf_row + x1] - pf_sum_b[pf_row + x0];
-                p_sum[1] += pf_sum_g[pf_row + x1] - pf_sum_g[pf_row + x0];
-                p_sum[2] += pf_sum_r[pf_row + x1] - pf_sum_r[pf_row + x0];
-                p_sq[0] += pf_sq_b[pf_row + x1] - pf_sq_b[pf_row + x0];
-                p_sq[1] += pf_sq_g[pf_row + x1] - pf_sq_g[pf_row + x0];
-                p_sq[2] += pf_sq_r[pf_row + x1] - pf_sq_r[pf_row + x0];
-
-                let start = row_y * rw_u + x0;
-                let end = start + run.len;
-                let t_end = run.t_off + run.len;
-                sum_ti[0] += dot_u8_slice_u64(&roi_b[start..end], &flat_tb[run.t_off..t_end]);
-                sum_ti[1] += dot_u8_slice_u64(&roi_g[start..end], &flat_tg[run.t_off..t_end]);
-                sum_ti[2] += dot_u8_slice_u64(&roi_r[start..end], &flat_tr[run.t_off..t_end]);
+                let a = pf[pf_row + x1];
+                let b = pf[pf_row + x0];
+                p_sum[0] += a[0] - b[0];
+                p_sum[1] += a[1] - b[1];
+                p_sum[2] += a[2] - b[2];
+                p_sq[0] += a[3] - b[3];
+                p_sq[1] += a[4] - b[4];
+                p_sq[2] += a[5] - b[5];
             }
 
-            let mut p_nvar_sum = 0u128;
-            let mut num_scaled = 0i128;
-            for c in 0..3 {
-                p_nvar_sum += exact_scaled_var_u128(active_count, p_sum[c], p_sq[c]);
-                num_scaled += i128::from(active_count) * i128::from(sum_ti[c])
-                    - i128::from(t_sum[c]) * i128::from(p_sum[c]);
-            }
-
-            let score = if p_nvar_sum == 0 {
-                0.0
-            } else {
-                let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
-                if denom <= 0.0 || !denom.is_finite() {
+            let score = if fast_u64 {
+                let p_nvar_sum = exact_scaled_var_u64(active_count, p_sum[0], p_sq[0])
+                    + exact_scaled_var_u64(active_count, p_sum[1], p_sq[1])
+                    + exact_scaled_var_u64(active_count, p_sum[2], p_sq[2]);
+                if p_nvar_sum == 0 {
                     0.0
                 } else {
-                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    let sum_ti_total = if fast_u32_patch {
+                        let mut acc = [0u32; 8];
+                        let mut rem = 0u32;
+                        for ty in 0..th_u {
+                            let h_slice = &roi_bgr[(oy + ty) * roi_stride + ox * 3..][..t_stride];
+                            let t_slice = &t_masked_bgr[ty * t_stride..][..t_stride];
+                            dot_u8_accum_u32(t_slice, h_slice, &mut acc, &mut rem);
+                        }
+                        u64::from(
+                            acc[0]
+                                + acc[1]
+                                + acc[2]
+                                + acc[3]
+                                + acc[4]
+                                + acc[5]
+                                + acc[6]
+                                + acc[7]
+                                + rem,
+                        )
+                    } else {
+                        let mut total = 0u64;
+                        for ty in 0..th_u {
+                            let h_slice = &roi_bgr[(oy + ty) * roi_stride + ox * 3..][..t_stride];
+                            let t_slice = &t_masked_bgr[ty * t_stride..][..t_stride];
+                            total += dot_u8_slice_u64(t_slice, h_slice);
+                        }
+                        total
+                    };
+                    let cross_sum =
+                        t_sum[0] * p_sum[0] + t_sum[1] * p_sum[1] + t_sum[2] * p_sum[2];
+                    let num_scaled = (active_count * sum_ti_total) as i64 - cross_sum as i64;
+                    let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
+                }
+            } else {
+                let p_nvar_sum = exact_scaled_var_u128(active_count, p_sum[0], p_sq[0])
+                    + exact_scaled_var_u128(active_count, p_sum[1], p_sq[1])
+                    + exact_scaled_var_u128(active_count, p_sum[2], p_sq[2]);
+                if p_nvar_sum == 0 {
+                    0.0
+                } else {
+                    let mut sum_ti_total = 0u64;
+                    for ty in 0..th_u {
+                        let h_slice = &roi_bgr[(oy + ty) * roi_stride + ox * 3..][..t_stride];
+                        let t_slice = &t_masked_bgr[ty * t_stride..][..t_stride];
+                        sum_ti_total += dot_u8_slice_u64(t_slice, h_slice);
+                    }
+                    let cross_sum = i128::from(t_sum[0]) * i128::from(p_sum[0])
+                        + i128::from(t_sum[1]) * i128::from(p_sum[1])
+                        + i128::from(t_sum[2]) * i128::from(p_sum[2]);
+                    let num_scaled =
+                        i128::from(active_count) * i128::from(sum_ti_total) - cross_sum;
+                    let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
                 }
             };
 
@@ -1774,6 +1909,7 @@ pub fn match_template_gray_masked_ncc(
     let mut best_ox = 0usize;
     let mut best_oy = 0usize;
     let mut best_score = f64::NEG_INFINITY;
+    let fast_u64 = active_count <= MAX_FAST_U64_PIXELS_1CH;
 
     for oy in 0..=max_oy {
         let row_base = (ry_u + oy) * h_stride;
@@ -1790,17 +1926,33 @@ pub fn match_template_gray_masked_ncc(
                 sum_ti += u64::from(tv) * iv;
             }
 
-            let p_nvar = exact_scaled_var_u128(active_count, p_sum, p_sq);
-            let score = if p_nvar == 0 {
-                0.0
-            } else {
-                let num_scaled = i128::from(active_count) * i128::from(sum_ti)
-                    - i128::from(t_sum) * i128::from(p_sum);
-                let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
-                if denom <= 0.0 || !denom.is_finite() {
+            let score = if fast_u64 {
+                let p_nvar = exact_scaled_var_u64(active_count, p_sum, p_sq);
+                if p_nvar == 0 {
                     0.0
                 } else {
-                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    let num_scaled =
+                        (active_count * sum_ti) as i64 - (t_sum * p_sum) as i64;
+                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
+                }
+            } else {
+                let p_nvar = exact_scaled_var_u128(active_count, p_sum, p_sq);
+                if p_nvar == 0 {
+                    0.0
+                } else {
+                    let num_scaled = i128::from(active_count) * i128::from(sum_ti)
+                        - i128::from(t_sum) * i128::from(p_sum);
+                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
                 }
             };
 

@@ -59,14 +59,18 @@ pub const SLOT_CENTER_X_CANDIDATES: [u32; 3] = [1206, 1204, 1208];
 pub const SLOT_SCAN_Y_MIN: u32 = 170;
 pub const SLOT_SCAN_Y_MAX: u32 = 560;
 pub const SLOT_PATCH_RADIUS: i32 = 36;
-pub const SLOT_OUTER_RADIUS_MIN: f64 = 37.5;
-pub const SLOT_OUTER_RADIUS_MAX: f64 = 40.5;
+pub const SLOT_RADIAL_INNER_R: f64 = 26.5;
+pub const SLOT_RADIAL_RIM_R: f64 = 33.5;
+pub const SLOT_RADIAL_OUTER_R: f64 = 39.0;
+pub const SLOT_RADIAL_SAMPLE_COUNT: usize = 28;
 pub const SLOT_NMS_MIN_DY: u32 = 70;
 pub const SLOT_MAX_CONSECUTIVE_DY: u32 = 135;
 pub const SLOT_RIM_MIN_RATIO: f64 = 0.62;
 pub const SLOT_RIM_MIN_CONTRAST: f64 = 24.0;
-pub const SLOT_WEAK_OCCLUDED_RIM_MIN_RATIO: f64 = 0.30;
-pub const SLOT_WEAK_DIMMED_RIM_MIN_RATIO: f64 = 0.55;
+pub const SLOT_WEAK_MIN_RIDGE_HITS: u32 = 9;
+pub const SLOT_WEAK_MIN_CONTIGUOUS_RUN: u32 = 7;
+pub const SLOT_WASHED_MIN_BRIGHT_HITS: u32 = 21;
+pub const SLOT_WASHED_MIN_CONTIGUOUS_RUN: u32 = 16;
 
 pub const SLOT_SWATCH_NORMAL_BGR: [f64; 3] = [198.0, 203.0, 203.0];
 pub const SLOT_SWATCH_BLUE_BGR: [f64; 3] = [187.0, 181.0, 132.0];
@@ -201,6 +205,9 @@ pub enum SlotRarity {
 pub struct IngredientSlotInspection {
     pub center: RefPoint,
     pub rarity: SlotRarity,
+    /// `true` for slots confirmed by the primary bright-rim detector; `false` for weak,
+    /// dimmed, partially occluded, washed-out, or missing-gap placeholders (always fail-closed).
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +292,13 @@ struct RewardTemplates {
     strips: Vec<(u32, GrayImage)>,
 }
 
+#[derive(Clone, Copy)]
+struct SlotRadialProbe {
+    inner: (i32, i32),
+    rim: (i32, i32),
+    outer: (i32, i32),
+}
+
 /// Pure-Rust Chinese 16:9 cooking vision detector suite.
 pub struct CookingVision {
     start_btn: GrayImage,
@@ -299,7 +313,7 @@ pub struct CookingVision {
     bag_full: Option<GrayImage>,
     slot_rim_offsets: Vec<(i32, i32)>,
     slot_bg_offsets: Vec<(i32, i32)>,
-    slot_outer_offsets: Vec<(i32, i32)>,
+    slot_radial_probes: Vec<SlotRadialProbe>,
 }
 
 impl CookingVision {
@@ -324,7 +338,8 @@ impl CookingVision {
         let continue_gray = load_template_gray_bytes(TPL_REWARD_CONTINUE_PNG)?;
         let strips = build_reward_title_strips(&title_gray)?;
 
-        let (slot_rim_offsets, slot_bg_offsets, slot_outer_offsets) = build_slot_annulus_offsets();
+        let (slot_rim_offsets, slot_bg_offsets) = build_slot_annulus_offsets();
+        let slot_radial_probes = build_slot_radial_probes();
 
         Ok(Self {
             start_btn,
@@ -348,7 +363,7 @@ impl CookingVision {
             bag_full: None,
             slot_rim_offsets,
             slot_bg_offsets,
-            slot_outer_offsets,
+            slot_radial_probes,
         })
     }
 
@@ -388,7 +403,7 @@ impl CookingVision {
     /// Detect bottom-right `开始烹饪` (normal or HQ-tinted) or disabled `食材不足` button.
     pub fn detect_cook_button(&self, view: &FrameView) -> Option<CookStartButton> {
         let gray = view.as_720_gray().ok()?;
-        let bgr = view.frame_720().as_image();
+        let bgr = view.as_720_bytes();
 
         let m_start = match_template_gray_ncc(gray, COOK_START_BTN_ROI, &self.start_btn).ok()?;
         let m_hq = match_template_gray_ncc(gray, COOK_START_BTN_ROI, &self.start_btn_hq).ok()?;
@@ -401,7 +416,7 @@ impl CookingVision {
         if best_m.score >= COOK_START_CC_THRESHOLD {
             let box_rect = RefRect::new(best_m.x, best_m.y, best_tpl.width(), best_tpl.height());
             let (yellow_ratio, dimmed_yellow_ratio) =
-                compute_cook_button_yellow_ratios(bgr, box_rect, false);
+                compute_cook_button_yellow_ratios_bytes(bgr, box_rect, false);
             return Some(CookStartButton {
                 click_point: best_m.center(),
                 box_rect,
@@ -417,7 +432,7 @@ impl CookingVision {
         // `UID_MASK_REF_RECT` (`x=1120..1280, y=692..720`) was zeroed out and clipped a slightly
         // lower-positioned button (`y=651..662`, `end_y=693..704`). Never activates on live frames
         // unless the entire UID rectangle is literally 0x00.
-        if is_uid_rect_zeroed(bgr) {
+        if is_uid_rect_zeroed_bytes(bgr) {
             if let Some(hit) = self.detect_cook_button_uid_masked_fallback(bgr, gray) {
                 return Some(hit);
             }
@@ -468,7 +483,7 @@ impl CookingVision {
 
     fn detect_cook_button_uid_masked_fallback(
         &self,
-        bgr: &BgrImage,
+        bgr: &[u8],
         gray: &GrayImage,
     ) -> Option<CookStartButton> {
         // Search strictly above `UID_MASK_REF_RECT.y` (692) using the exact top-strip height that
@@ -540,7 +555,7 @@ impl CookingVision {
         let (kind, x, y, tw, th, score) = best?;
         let box_rect = RefRect::new(x, y, tw, th);
         let (yellow_ratio, dimmed_yellow_ratio) =
-            compute_cook_button_yellow_ratios(bgr, box_rect, true);
+            compute_cook_button_yellow_ratios_bytes(bgr, box_rect, true);
         Some(CookStartButton {
             click_point: RefPoint::new(x + tw / 2, y + th / 2),
             box_rect,
@@ -555,12 +570,20 @@ impl CookingVision {
     /// Dynamically scan the right-column circular ingredient slots and evaluate fail-closed
     /// safety against `max_quality`.
     ///
-    /// In addition to primary bright-rim detection, performs fail-closed completeness checks:
-    /// - Retains suspected weak/dimmed/partially-occluded/washed-out circular slots along the
-    ///   ingredient column (distinguished from flat/smooth/textured backgrounds by dual-sided
-    ///   outer-ring vs interior circular ridge contrast) and marks unconfirmed slots fail-closed.
-    /// - Detects vertical spacing holes (`dy > SLOT_MAX_CONSECUTIVE_DY`) between discovered slots
-    ///   indicating a completely obscured middle slot.
+    /// Completeness & single-frame decidability boundary:
+    /// - Confirmed slots pass the primary bright-rim & interior-contrast detector (`confirmed: true`).
+    /// - Suspected dimmed, partially occluded, or washed-out circular slots are detected via
+    ///   same-angle radial triple sampling (`inner` r=26.5 / `rim` r=33.5 / `outer` r=39.0 across
+    ///   28 rays on the left arc, requiring a contiguous curved-arc ridge so straight rectangular
+    ///   edges or bright horizontal bars never false-trigger) and recorded with `confirmed: false`.
+    /// - Vertical column gaps (`dy > SLOT_MAX_CONSECUTIVE_DY`) inject an unconfirmed `Unknown`
+    ///   placeholder for an obscured middle slot.
+    /// - Every unconfirmed slot (`confirmed == false`) ALWAYS blocks fail-closed across ALL four
+    ///   `CookMaxQuality` tiers (`White`/`Blue`/`Purple`/`Gold`), while preserving inferred rarity
+    ///   for diagnostics.
+    /// - Note: a completely invisible (zero-contrast) terminal (top-most or bottom-most) slot is
+    ///   inherently undecidable from a single frame; cross-frame slot-count consistency belongs to
+    ///   the PR-3b state machine.
     pub fn inspect_slots(
         &self,
         view: &FrameView,
@@ -572,10 +595,10 @@ impl CookingVision {
         let stride = w * 3;
         let rim_len = self.slot_rim_offsets.len() as f64;
         let bg_len = self.slot_bg_offsets.len() as f64;
-        let outer_radius = SLOT_OUTER_RADIUS_MAX.ceil() as i32;
+        let outer_radius = (SLOT_RADIAL_OUTER_R.ceil() as i32) + 1;
 
         let mut strong_candidates: Vec<(f64, u32, u32)> = Vec::new();
-        let mut weak_candidates: Vec<(f64, u32, u32)> = Vec::new();
+        let mut weak_candidates: Vec<(u32, u32, u32)> = Vec::new();
 
         let mut cy = SLOT_SCAN_Y_MIN;
         while cy <= SLOT_SCAN_Y_MAX {
@@ -583,38 +606,21 @@ impl CookingVision {
             if cy_i - SLOT_PATCH_RADIUS >= 0 && cy_i + SLOT_PATCH_RADIUS < h as i32 {
                 let mut best_strong_score = 0.0f64;
                 let mut best_strong_cx = SLOT_CENTER_X_CANDIDATES[0];
-                let mut best_weak_score = 0.0f64;
-                let mut best_weak_cx = SLOT_CENTER_X_CANDIDATES[0];
 
+                // 1. Fast primary bright-rim detection (single-pixel bright anchor pre-filter).
                 for &cx in &SLOT_CENTER_X_CANDIDATES {
                     let cx_i = cx as i32;
                     let sample_x = cx_i - 34;
                     if sample_x < 0 || cx_i + SLOT_PATCH_RADIUS >= w as i32 {
                         continue;
                     }
-
-                    // Cheap 3-point left-arc probe: passes if ANY of top-left, mid-left, or
-                    // bottom-left arc points looks like a bright or dimmed cream rim pixel.
-                    let probe_hit = [(-34, 0), (-24, -24), (-24, 24)].iter().any(|&(dx, dy)| {
-                        let px = cx_i + dx;
-                        let py = cy_i + dy;
-                        if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
-                            return false;
-                        }
-                        let off = (py as usize) * stride + (px as usize) * 3;
-                        is_dimmed_or_bright_rim_pixel(bgr[off], bgr[off + 1], bgr[off + 2])
-                    });
-                    if !probe_hit {
+                    let s_off = (cy as usize) * stride + (sample_x as usize) * 3;
+                    if !(bgr[s_off] > 195 && bgr[s_off + 1] > 215 && bgr[s_off + 2] > 220) {
                         continue;
                     }
 
                     let mut bright_rim_cnt = 0u32;
-                    let mut bright_rim_sum = [0u64; 3];
-                    let mut dimmed_rim_cnt = 0u32;
                     let mut rim_sum = [0u64; 3];
-                    let mut rim_luma_sum = 0u64;
-                    let mut rim_luma_sq = 0u64;
-
                     for &(dx, dy) in &self.slot_rim_offsets {
                         let px = (cx_i + dx) as usize;
                         let py = (cy_i + dy) as usize;
@@ -624,27 +630,13 @@ impl CookingVision {
                         let r = bgr[off + 2];
                         if b > 200 && g > 220 && r > 225 {
                             bright_rim_cnt += 1;
-                            bright_rim_sum[0] += u64::from(b);
-                            bright_rim_sum[1] += u64::from(g);
-                            bright_rim_sum[2] += u64::from(r);
-                        }
-                        if is_dimmed_or_bright_rim_pixel(b, g, r) {
-                            dimmed_rim_cnt += 1;
                         }
                         rim_sum[0] += u64::from(b);
                         rim_sum[1] += u64::from(g);
                         rim_sum[2] += u64::from(r);
-                        let luma = (u64::from(b) + u64::from(g) + u64::from(r)) / 3;
-                        rim_luma_sum += luma;
-                        rim_luma_sq += luma * luma;
                     }
-
                     let bright_ratio = f64::from(bright_rim_cnt) / rim_len;
-                    let dimmed_ratio = f64::from(dimmed_rim_cnt) / rim_len;
-
-                    if bright_ratio < SLOT_WEAK_OCCLUDED_RIM_MIN_RATIO
-                        && dimmed_ratio < SLOT_WEAK_DIMMED_RIM_MIN_RATIO
-                    {
+                    if bright_ratio < SLOT_RIM_MIN_RATIO {
                         continue;
                     }
 
@@ -657,109 +649,117 @@ impl CookingVision {
                         bg_sum[1] += u64::from(bgr[off + 1]);
                         bg_sum[2] += u64::from(bgr[off + 2]);
                     }
-                    let rim_mean = [
-                        rim_sum[0] as f64 / rim_len,
-                        rim_sum[1] as f64 / rim_len,
-                        rim_sum[2] as f64 / rim_len,
-                    ];
-                    let bg_mean = [
-                        bg_sum[0] as f64 / bg_len,
-                        bg_sum[1] as f64 / bg_len,
-                        bg_sum[2] as f64 / bg_len,
-                    ];
-                    let contrast = bgr_dist(rim_mean[0], rim_mean[1], rim_mean[2], bg_mean);
-
-                    // Primary strong slot detection (preserves exact original threshold).
-                    let s_off = (cy as usize) * stride + (sample_x as usize) * 3;
-                    let anchor_bright =
-                        bgr[s_off] > 195 && bgr[s_off + 1] > 215 && bgr[s_off + 2] > 220;
-                    if anchor_bright
-                        && bright_ratio >= SLOT_RIM_MIN_RATIO
-                        && contrast >= SLOT_RIM_MIN_CONTRAST
-                    {
-                        if bright_ratio > best_strong_score {
-                            best_strong_score = bright_ratio;
-                            best_strong_cx = cx;
-                        }
+                    let rim_mean_b = rim_sum[0] as f64 / rim_len;
+                    let rim_mean_g = rim_sum[1] as f64 / rim_len;
+                    let rim_mean_r = rim_sum[2] as f64 / rim_len;
+                    let bg_mean_b = bg_sum[0] as f64 / bg_len;
+                    let bg_mean_g = bg_sum[1] as f64 / bg_len;
+                    let bg_mean_r = bg_sum[2] as f64 / bg_len;
+                    let db = rim_mean_b - bg_mean_b;
+                    let dg = rim_mean_g - bg_mean_g;
+                    let dr = rim_mean_r - bg_mean_r;
+                    let contrast = (db * db + dg * dg + dr * dr).sqrt();
+                    let rim_luma = (rim_mean_b + rim_mean_g + rim_mean_r) / 3.0;
+                    let bg_luma = (bg_mean_b + bg_mean_g + bg_mean_r) / 3.0;
+                    // On every real slot the bright cream rim is brighter than the interior disc;
+                    // rejecting `rim_luma <= bg_luma` prevents a bright rectangular block's bottom
+                    // edge from masquerading as a confirmed slot when its rim overhangs dark bg.
+                    if contrast < SLOT_RIM_MIN_CONTRAST || rim_luma <= bg_luma + 5.0 {
                         continue;
                     }
-
-                    // Secondary fail-closed weak/dimmed/occluded circular-ridge check.
-                    // Compute outer ring just outside the rim (`r = 37.5..=40.5`) so flat/smooth
-                    // walls or uniform bright regions never trigger false weak slots.
-                    if cy_i - outer_radius < 0
-                        || cy_i + outer_radius >= h as i32
-                        || cx_i - outer_radius < 0
-                        || cx_i + outer_radius >= w as i32
-                    {
-                        continue;
-                    }
-                    let mut outer_sum = [0u64; 3];
-                    let mut outer_cnt = 0u64;
-                    for &(dx, dy) in &self.slot_outer_offsets {
-                        let px = (cx_i + dx) as usize;
-                        let py = (cy_i + dy) as usize;
-                        let off = py * stride + px * 3;
-                        outer_sum[0] += u64::from(bgr[off]);
-                        outer_sum[1] += u64::from(bgr[off + 1]);
-                        outer_sum[2] += u64::from(bgr[off + 2]);
-                        outer_cnt += 1;
-                    }
-                    if outer_cnt == 0 {
-                        continue;
-                    }
-                    let outer_mean = [
-                        outer_sum[0] as f64 / outer_cnt as f64,
-                        outer_sum[1] as f64 / outer_cnt as f64,
-                        outer_sum[2] as f64 / outer_cnt as f64,
-                    ];
-                    let outer_luma = (outer_mean[0] + outer_mean[1] + outer_mean[2]) / 3.0;
-                    let rim_luma = (rim_luma_sum as f64) / rim_len;
-                    let rim_luma_var =
-                        ((rim_luma_sq as f64) / rim_len - rim_luma * rim_luma).max(0.0);
-                    let rim_luma_std = rim_luma_var.sqrt();
-
-                    // Case W1: partially occluded bright cream rim (30%..62% visible) or
-                    // washed-out bright rim (>=62% bright rim contrasting with outer background).
-                    let occluded_bright_slot = if bright_rim_cnt > 0
-                        && bright_ratio >= SLOT_WEAK_OCCLUDED_RIM_MIN_RATIO
-                    {
-                        let bn = f64::from(bright_rim_cnt);
-                        let b_mean = [
-                            bright_rim_sum[0] as f64 / bn,
-                            bright_rim_sum[1] as f64 / bn,
-                            bright_rim_sum[2] as f64 / bn,
-                        ];
-                        let b_luma = (b_mean[0] + b_mean[1] + b_mean[2]) / 3.0;
-                        let dist_outer = bgr_dist(b_mean[0], b_mean[1], b_mean[2], outer_mean);
-                        let dist_bg = bgr_dist(b_mean[0], b_mean[1], b_mean[2], bg_mean);
-                        let outer_ridge = dist_outer >= 20.0 && (b_luma - outer_luma) >= 12.0;
-                        outer_ridge && (dist_bg >= 18.0 || bright_ratio >= SLOT_RIM_MIN_RATIO)
-                    } else {
-                        false
-                    };
-
-                    // Case W2: dimmed/darkened coherent circular cream rim contrasting with BOTH
-                    // outer background and inner slot disc (prevents empty/gradient/textured walls).
-                    let dimmed_slot = dimmed_ratio >= SLOT_WEAK_DIMMED_RIM_MIN_RATIO
-                        && rim_luma_std <= 26.0
-                        && (rim_luma - outer_luma) >= 12.0
-                        && bgr_dist(rim_mean[0], rim_mean[1], rim_mean[2], outer_mean) >= 18.0
-                        && contrast >= 12.0;
-
-                    if occluded_bright_slot || dimmed_slot {
-                        let weak_score = bright_ratio.max(dimmed_ratio);
-                        if weak_score > best_weak_score {
-                            best_weak_score = weak_score;
-                            best_weak_cx = cx;
-                        }
+                    if bright_ratio > best_strong_score {
+                        best_strong_score = bright_ratio;
+                        best_strong_cx = cx;
                     }
                 }
 
                 if best_strong_score >= SLOT_RIM_MIN_RATIO {
                     strong_candidates.push((best_strong_score, best_strong_cx, cy));
-                } else if best_weak_score > 0.0 {
-                    weak_candidates.push((best_weak_score, best_weak_cx, cy));
+                } else if cy_i - outer_radius >= 0 && cy_i + outer_radius < h as i32 {
+                    // 2. Same-angle radial triple-sample circular ridge detector (brightness-invariant).
+                    // Pigeonhole pre-filter: any contiguous run >= 7 across 28 rays MUST hit at
+                    // least one of indices {3, 10, 17, 24} (max gap = 6).
+                    let mut best_weak_hits = 0u32;
+                    let mut best_weak_cx = SLOT_CENTER_X_CANDIDATES[0];
+
+                    for &cx in &SLOT_CENTER_X_CANDIDATES {
+                        let cx_i = cx as i32;
+                        if cx_i - outer_radius < 0 || cx_i + outer_radius >= w as i32 {
+                            continue;
+                        }
+                        let coarse_hit = [3usize, 10, 17, 24].iter().any(|&idx| {
+                            let p = self.slot_radial_probes[idx];
+                            let (ridge, bright_step, _) =
+                                eval_radial_probe(bgr, stride, cx_i, cy_i, p);
+                            ridge || bright_step
+                        });
+                        if !coarse_hit {
+                            continue;
+                        }
+
+                        let mut ridge_hits = 0u32;
+                        let mut ridge_run = 0u32;
+                        let mut max_ridge_run = 0u32;
+                        let mut ridge_luma_sum = 0u64;
+                        let mut ridge_luma_sq = 0u64;
+
+                        let mut bright_step_hits = 0u32;
+                        let mut bright_step_run = 0u32;
+                        let mut max_bright_step_run = 0u32;
+
+                        for &p in &self.slot_radial_probes {
+                            let (is_ridge, is_bright_step, rim_luma) =
+                                eval_radial_probe(bgr, stride, cx_i, cy_i, p);
+                            if is_ridge {
+                                ridge_hits += 1;
+                                ridge_run += 1;
+                                if ridge_run > max_ridge_run {
+                                    max_ridge_run = ridge_run;
+                                }
+                                let lu = u64::from(rim_luma);
+                                ridge_luma_sum += lu;
+                                ridge_luma_sq += lu * lu;
+                            } else {
+                                ridge_run = 0;
+                            }
+
+                            if is_bright_step {
+                                bright_step_hits += 1;
+                                bright_step_run += 1;
+                                if bright_step_run > max_bright_step_run {
+                                    max_bright_step_run = bright_step_run;
+                                }
+                            } else {
+                                bright_step_run = 0;
+                            }
+                        }
+
+                        let ridge_coherent = if ridge_hits >= SLOT_WEAK_MIN_RIDGE_HITS
+                            && max_ridge_run >= SLOT_WEAK_MIN_CONTIGUOUS_RUN
+                        {
+                            let n = f64::from(ridge_hits);
+                            let mean = (ridge_luma_sum as f64) / n;
+                            let var = ((ridge_luma_sq as f64) / n - mean * mean).max(0.0);
+                            var.sqrt() <= 26.0
+                        } else {
+                            false
+                        };
+
+                        let washed_out_full_rim = bright_step_hits >= SLOT_WASHED_MIN_BRIGHT_HITS
+                            && max_bright_step_run >= SLOT_WASHED_MIN_CONTIGUOUS_RUN;
+
+                        if ridge_coherent || washed_out_full_rim {
+                            let score_hits = ridge_hits.max(bright_step_hits);
+                            if score_hits > best_weak_hits {
+                                best_weak_hits = score_hits;
+                                best_weak_cx = cx;
+                            }
+                        }
+                    }
+
+                    if best_weak_hits > 0 {
+                        weak_candidates.push((best_weak_hits, best_weak_cx, cy));
+                    }
                 }
             }
             cy += 2;
@@ -767,13 +767,13 @@ impl CookingVision {
 
         // Vertical NMS: prioritize strong detections, then merge non-overlapping weak/suspected slots.
         strong_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut picked: Vec<(u32, u32, bool)> = Vec::new(); // (cx, cy, is_strong)
+        let mut picked: Vec<(u32, u32, bool)> = Vec::new(); // (cx, cy, confirmed)
         for &(_, cx, cy) in &strong_candidates {
             if picked.iter().all(|&(_, py, _)| cy.abs_diff(py) >= SLOT_NMS_MIN_DY) {
                 picked.push((cx, cy, true));
             }
         }
-        weak_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        weak_candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for &(_, cx, cy) in &weak_candidates {
             if picked.iter().all(|&(_, py, _)| cy.abs_diff(py) >= SLOT_NMS_MIN_DY) {
                 picked.push((cx, cy, false));
@@ -782,22 +782,13 @@ impl CookingVision {
         picked.sort_by_key(|&(_, cy, _)| cy);
 
         let mut inspected = Vec::with_capacity(picked.len());
-        for (cx, cy, is_strong) in picked {
-            let classified =
+        for (cx, cy, confirmed) in picked {
+            let rarity =
                 classify_slot_bg_pixels(bgr, stride, cx as i32, cy as i32, &self.slot_bg_offsets);
-            // Fail-closed: a weak/dimmed/occluded slot can NEVER be trusted as safe `Normal`/`Blue`.
-            // Preserve unambiguous rare blocks (`Gold`/`Purple`) if still visible, else `Unknown`.
-            let rarity = if is_strong {
-                classified
-            } else {
-                match classified {
-                    SlotRarity::Gold | SlotRarity::Purple => classified,
-                    _ => SlotRarity::Unknown,
-                }
-            };
             inspected.push(IngredientSlotInspection {
                 center: RefPoint::new(cx, cy),
                 rarity,
+                confirmed,
             });
         }
 
@@ -814,6 +805,7 @@ impl CookingVision {
                             (win[0].center.y + win[1].center.y) / 2,
                         ),
                         rarity: SlotRarity::Unknown,
+                        confirmed: false,
                     });
                 }
             }
@@ -861,7 +853,12 @@ impl CookingVision {
                 max_quality,
             };
         }
-        if inspected.iter().any(|s| !max_quality.allows(s.rarity)) {
+        // Fail-closed: ANY unconfirmed (dimmed/occluded/washed-out/gap) slot or disallowed rarity
+        // ALWAYS blocks regardless of `max_quality` (including `Purple` and `Gold` tiers).
+        if inspected
+            .iter()
+            .any(|s| !s.confirmed || !max_quality.allows(s.rarity))
+        {
             return SlotSafetyReport {
                 slots: inspected,
                 allowed: false,
@@ -937,10 +934,13 @@ impl CookingVision {
     /// Detect top-right `[Esc] 跳过 ⏭` cutscene skip prompt using 3-channel BGR masked CCOEFF+SQDIFF
     /// for `[Esc]` and grayscale masked CCOEFF + fill/outline contrast for `⏭`.
     pub fn detect_skip_prompt(&self, view: &FrameView) -> Option<CookingHit> {
-        let bgr = view.frame_720().as_image();
+        // Crop only SKIP_ROI (195x75 = 43 KB) directly from zero-copy 720p bytes instead of
+        // cloning the entire 2.76 MB frame on native 720p inputs.
+        let skip_crop = crop_720_bgr_roi(view.as_720_bytes(), SKIP_ROI)?;
+        let local_roi = RefRect::new(0, 0, SKIP_ROI.w, SKIP_ROI.h);
         let esc_m = match_template_bgr_masked_ncc(
-            bgr,
-            SKIP_ROI,
+            &skip_crop,
+            local_roi,
             &self.skip.esc.bgr,
             &self.skip.esc.mask,
         )
@@ -950,7 +950,7 @@ impl CookingVision {
         }
 
         let esc_sq = eval_bgr_masked_sqdiff_normed_at(
-            bgr,
+            &skip_crop,
             esc_m.x,
             esc_m.y,
             &self.skip.esc.bgr,
@@ -960,6 +960,8 @@ impl CookingVision {
         if esc_sq < SKIP_ESC_SQ_THRESHOLD {
             return None;
         }
+        let abs_esc_x = SKIP_ROI.x + esc_m.x;
+        let abs_esc_y = SKIP_ROI.y + esc_m.y;
 
         let gray = view.as_720_gray().ok()?;
         let ico_m = match_template_gray_masked_ncc(
@@ -973,8 +975,8 @@ impl CookingVision {
             return None;
         }
 
-        let dx = (ico_m.x as i32) - (esc_m.x as i32);
-        let dy = ((ico_m.y as i32) - (esc_m.y as i32)).abs();
+        let dx = (ico_m.x as i32) - (abs_esc_x as i32);
+        let dy = ((ico_m.y as i32) - (abs_esc_y as i32)).abs();
         if !(SKIP_DX_MIN..=SKIP_DX_MAX).contains(&dx) || dy > SKIP_DY_MAX {
             return None;
         }
@@ -996,9 +998,9 @@ impl CookingVision {
             }
         }
 
-        let click_x = (esc_m.x + self.skip.esc.width() + ico_m.x) / 2;
+        let click_x = (abs_esc_x + self.skip.esc.width() + ico_m.x) / 2;
         let click_y =
-            (esc_m.y + self.skip.esc.height() / 2 + ico_m.y + self.skip.icon.height() / 2) / 2;
+            (abs_esc_y + self.skip.esc.height() / 2 + ico_m.y + self.skip.icon.height() / 2) / 2;
 
         Some(CookingHit {
             kind: CookingHitKind::Skip,
@@ -1359,12 +1361,14 @@ impl CookingSkipController {
             self.cook_menu_armed_until = None;
         }
 
-        // Enforce active-sequence expiration BEFORE menu guards and Stage 1 skip detection so an
-        // expired sequence cannot re-authorize a stale `[Esc] 跳过` prompt.
-        let mut expired_active_sequence = false;
-        if self.phase != SkipPhase::Idle && self.armed_until.is_none_or(|until| now_sec > until) {
-            self.disarm_sequence();
-            expired_active_sequence = true;
+        // Enforce active-sequence expiration BEFORE Stage 1 skip detection.
+        // If an active sequence (Stage2 or RewardClosing) has timed out without returning to the
+        // cooking menu, strictly reset ALL residual authorization (including any menu arm window
+        // carried over from that expired sequence) and return `Done` immediately.
+        let expired_active_sequence = self.phase != SkipPhase::Idle
+            && self.armed_until.is_none_or(|until| now_sec > until);
+        if expired_active_sequence {
+            self.reset();
         }
 
         if opts.check_menu_guards {
@@ -1394,6 +1398,10 @@ impl CookingSkipController {
             }
         }
 
+        if expired_active_sequence {
+            return CookingStepDecision::none(SkipDecisionKind::Done);
+        }
+
         // Stage 1: `[Esc] 跳过 ⏭` strictly gated on prior cooking-menu detection or non-expired active sequence.
         if self.phase != SkipPhase::Idle || self.is_menu_armed(now_sec) {
             if let Some(skip_hit) = vision.detect_skip_prompt(view) {
@@ -1405,10 +1413,6 @@ impl CookingSkipController {
                     secondary_score: skip_hit.secondary_score,
                 };
             }
-        }
-
-        if expired_active_sequence {
-            return CookingStepDecision::none(SkipDecisionKind::Done);
         }
 
         if self.phase == SkipPhase::Idle {
@@ -1600,20 +1604,89 @@ fn build_reward_title_strips(title: &GrayImage) -> Result<Vec<(u32, GrayImage)>,
     Ok(strips)
 }
 
+/// Check whether a pixel has neutral/warm low-chroma slot-rim tint (independent of absolute
+/// brightness and overflow-free up to `255`).
 #[inline]
-fn is_dimmed_or_bright_rim_pixel(b: u8, g: u8, r: u8) -> bool {
+fn is_neutral_warm_rim_pixel(b: u8, g: u8, r: u8) -> bool {
     let max_c = b.max(g).max(r);
     let min_c = b.min(g).min(r);
-    b >= 80 && g >= 88 && r >= 92 && (max_c - min_c) <= 38 && r + 10 >= g && g + 10 >= b
+    (max_c - min_c) <= 40
+        && u16::from(r) + 10 >= u16::from(g)
+        && u16::from(g) + 10 >= u16::from(b)
 }
 
-fn build_slot_annulus_offsets() -> (Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, i32)>) {
-    let outer_r = SLOT_OUTER_RADIUS_MAX.ceil() as i32;
+#[inline]
+fn pixel_luma(b: u8, g: u8, r: u8) -> i32 {
+    (i32::from(b) + i32::from(g) + i32::from(r)) / 3
+}
+
+/// Evaluate one same-angle radial triple (`inner` r=26.5, `rim` r=33.5, `outer` r=39.0).
+/// Returns `(is_radial_ridge, is_bright_outer_step, rim_luma)`.
+#[inline]
+fn eval_radial_probe(
+    bgr: &[u8],
+    stride: usize,
+    cx: i32,
+    cy: i32,
+    p: SlotRadialProbe,
+) -> (bool, bool, u16) {
+    let r_off = ((cy + p.rim.1) as usize) * stride + ((cx + p.rim.0) as usize) * 3;
+    let rb = bgr[r_off];
+    let rg = bgr[r_off + 1];
+    let rr = bgr[r_off + 2];
+    if !is_neutral_warm_rim_pixel(rb, rg, rr) {
+        return (false, false, 0);
+    }
+
+    let o_off = ((cy + p.outer.1) as usize) * stride + ((cx + p.outer.0) as usize) * 3;
+    let i_off = ((cy + p.inner.1) as usize) * stride + ((cx + p.inner.0) as usize) * 3;
+
+    let r_luma = pixel_luma(rb, rg, rr);
+    let o_luma = pixel_luma(bgr[o_off], bgr[o_off + 1], bgr[o_off + 2]);
+    let i_luma = pixel_luma(bgr[i_off], bgr[i_off + 1], bgr[i_off + 2]);
+
+    let db_i = i32::from(rb) - i32::from(bgr[i_off]);
+    let dg_i = i32::from(rg) - i32::from(bgr[i_off + 1]);
+    let dr_i = i32::from(rr) - i32::from(bgr[i_off + 2]);
+    let inner_dist_sq = db_i * db_i + dg_i * dg_i + dr_i * dr_i;
+
+    // Brightness-invariant local circular peak: rim is brighter than outer AND distinct from inner.
+    let is_ridge = r_luma >= o_luma + 10 && (r_luma >= i_luma + 8 || inner_dist_sq >= 14 * 14);
+    // Washed-out bright circular rim stepping sharply up from darker exterior.
+    let is_bright_step = rb > 200 && rg > 220 && rr > 225 && r_luma >= o_luma + 25;
+
+    (is_ridge, is_bright_step, r_luma as u16)
+}
+
+fn build_slot_radial_probes() -> Vec<SlotRadialProbe> {
+    let mut probes = Vec::with_capacity(SLOT_RADIAL_SAMPLE_COUNT);
+    let step = 170.0 / ((SLOT_RADIAL_SAMPLE_COUNT - 1) as f64);
+    for i in 0..SLOT_RADIAL_SAMPLE_COUNT {
+        let rad = (100.0 + (i as f64) * step).to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        probes.push(SlotRadialProbe {
+            inner: (
+                (SLOT_RADIAL_INNER_R * cos_a).round() as i32,
+                (SLOT_RADIAL_INNER_R * sin_a).round() as i32,
+            ),
+            rim: (
+                (SLOT_RADIAL_RIM_R * cos_a).round() as i32,
+                (SLOT_RADIAL_RIM_R * sin_a).round() as i32,
+            ),
+            outer: (
+                (SLOT_RADIAL_OUTER_R * cos_a).round() as i32,
+                (SLOT_RADIAL_OUTER_R * sin_a).round() as i32,
+            ),
+        });
+    }
+    probes
+}
+
+fn build_slot_annulus_offsets() -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
     let mut rim = Vec::new();
     let mut bg = Vec::new();
-    let mut outer = Vec::new();
-    for dy in -outer_r..=outer_r {
-        for dx in -outer_r..=outer_r {
+    for dy in -SLOT_PATCH_RADIUS..=SLOT_PATCH_RADIUS {
+        for dx in -SLOT_PATCH_RADIUS..=SLOT_PATCH_RADIUS {
             let fx = f64::from(dx);
             let fy = f64::from(dy);
             let dist = fx.hypot(fy);
@@ -1626,12 +1699,10 @@ fn build_slot_annulus_offsets() -> (Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, 
                 rim.push((dx, dy));
             } else if (24.0..=29.0).contains(&dist) {
                 bg.push((dx, dy));
-            } else if (SLOT_OUTER_RADIUS_MIN..=SLOT_OUTER_RADIUS_MAX).contains(&dist) {
-                outer.push((dx, dy));
             }
         }
     }
-    (rim, bg, outer)
+    (rim, bg)
 }
 
 fn classify_slot_bg_pixels(
@@ -1784,22 +1855,35 @@ fn has_gold_title_ink(bgr: &BgrImage, rect: RefRect) -> bool {
     hsv_mask_ratio(bgr, rect, REWARD_GOLD_HSV) >= REWARD_TITLE_GOLD_MIN_RATIO
 }
 
-fn compute_cook_button_yellow_ratios(
-    bgr: &BgrImage,
+fn crop_720_bgr_roi(bgr: &[u8], rect: RefRect) -> Option<BgrImage> {
+    if rect.w == 0 || rect.h == 0 || rect.x + rect.w > REF_WIDTH || rect.y + rect.h > REF_HEIGHT {
+        return None;
+    }
+    let src_stride = (REF_WIDTH as usize) * 3;
+    let row_bytes = (rect.w as usize) * 3;
+    let mut out = Vec::with_capacity((rect.h as usize) * row_bytes);
+    for y in rect.y..(rect.y + rect.h) {
+        let start = (y as usize) * src_stride + (rect.x as usize) * 3;
+        out.extend_from_slice(&bgr[start..start + row_bytes]);
+    }
+    BgrImage::new(rect.w, rect.h, out).ok()
+}
+
+fn compute_cook_button_yellow_ratios_bytes(
+    data: &[u8],
     rect: RefRect,
     exclude_uid_rect: bool,
 ) -> (f64, f64) {
-    let x0 = rect.x.min(bgr.width());
-    let y0 = rect.y.min(bgr.height());
-    let x1 = rect.x.saturating_add(rect.w).min(bgr.width());
-    let y1 = rect.y.saturating_add(rect.h).min(bgr.height());
+    let x0 = rect.x.min(REF_WIDTH);
+    let y0 = rect.y.min(REF_HEIGHT);
+    let x1 = rect.x.saturating_add(rect.w).min(REF_WIDTH);
+    let y1 = rect.y.saturating_add(rect.h).min(REF_HEIGHT);
     let uid_x0 = UID_MASK_REF_RECT.x;
     let uid_x1 = UID_MASK_REF_RECT.x + UID_MASK_REF_RECT.w;
     let uid_y0 = UID_MASK_REF_RECT.y;
     let uid_y1 = UID_MASK_REF_RECT.y + UID_MASK_REF_RECT.h;
 
-    let stride = (bgr.width() as usize) * 3;
-    let data = bgr.data();
+    let stride = (REF_WIDTH as usize) * 3;
     let mut total = 0u64;
     let mut yellow = 0u64;
     let mut dimmed = 0u64;
@@ -1833,13 +1917,12 @@ fn compute_cook_button_yellow_ratios(
     (yellow as f64 / denom, dimmed as f64 / denom)
 }
 
-fn is_uid_rect_zeroed(bgr: &BgrImage) -> bool {
-    let stride = (bgr.width() as usize) * 3;
-    let data = bgr.data();
+fn is_uid_rect_zeroed_bytes(data: &[u8]) -> bool {
+    let stride = (REF_WIDTH as usize) * 3;
     let x0 = (UID_MASK_REF_RECT.x as usize) * 3;
-    let x1 = ((UID_MASK_REF_RECT.x + UID_MASK_REF_RECT.w).min(bgr.width()) as usize) * 3;
+    let x1 = ((UID_MASK_REF_RECT.x + UID_MASK_REF_RECT.w).min(REF_WIDTH) as usize) * 3;
     let y0 = UID_MASK_REF_RECT.y as usize;
-    let y1 = (UID_MASK_REF_RECT.y + UID_MASK_REF_RECT.h).min(bgr.height()) as usize;
+    let y1 = (UID_MASK_REF_RECT.y + UID_MASK_REF_RECT.h).min(REF_HEIGHT) as usize;
     for y in y0..y1 {
         let row = &data[y * stride + x0..y * stride + x1];
         if row.iter().any(|&b| b != 0) {
@@ -2831,73 +2914,160 @@ mod tests {
             }
         }
 
-        // 2. Negative A: Normal slot + dimmed Gold slot (50% darkened) MUST fail closed!
-        let mut img_dim_gold = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [50, 55, 60]).unwrap();
-        draw_slot(&mut img_dim_gold, 1206, 322, normal);
-        draw_dimmed_slot(&mut img_dim_gold, 1206, 415, [112, 120, 122], [30, 83, 103]);
-        let f_dg = make_frame_from_bgr(&img_dim_gold);
-        let v_dg = FrameView::new(&f_dg).unwrap();
-        let rep_dg = vision.inspect_slots(&v_dg, CookMaxQuality::Blue);
-        assert!(
-            !rep_dg.allowed,
-            "normal + dimmed gold slot must fail closed, got {:?}",
-            rep_dg
-        );
-        assert_eq!(rep_dg.slots.len(), 2);
-        assert_eq!(rep_dg.blocked_reason, Some(SlotBlockReason::UnknownSlot));
+        // 2. Negative A: Normal slot + dimmed Gold slot (50% darkened) & deeply dimmed terminal
+        //    Gold slot (Astra #3: bg [50,55,60], rim [75,80,82], gold [20,55,69]) MUST fail closed
+        //    across ALL 4 CookMaxQuality tiers (Astra #2)!
+        for (rim, interior, label) in [
+            ([112u8, 120, 122], [30u8, 83, 103], "50% dimmed gold"),
+            ([75u8, 80, 82], [20u8, 55, 69], "deeply dimmed terminal gold"),
+        ] {
+            let mut img_dim = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [50, 55, 60]).unwrap();
+            draw_slot(&mut img_dim, 1206, 322, normal);
+            draw_dimmed_slot(&mut img_dim, 1206, 415, rim, interior);
+            let f_dg = make_frame_from_bgr(&img_dim);
+            let v_dg = FrameView::new(&f_dg).unwrap();
+            for tier in [
+                CookMaxQuality::White,
+                CookMaxQuality::Blue,
+                CookMaxQuality::Purple,
+                CookMaxQuality::Gold,
+            ] {
+                let rep_dg = vision.inspect_slots(&v_dg, tier);
+                assert!(
+                    !rep_dg.allowed,
+                    "{label} must fail closed under tier={tier:?}, got {:?}",
+                    rep_dg
+                );
+                assert_eq!(rep_dg.slots.len(), 2, "{label} should retain 2 slots");
+                assert!(rep_dg.slots[0].confirmed);
+                assert!(!rep_dg.slots[1].confirmed);
+                assert_eq!(rep_dg.blocked_reason, Some(SlotBlockReason::UnknownSlot));
+            }
+        }
 
-        // 3. Negative B: Normal slot + partially occluded Gold slot (~55% of left arc covered,
-        //    dropping bright rim ratio below strong 0.62 threshold) MUST fail closed!
-        let mut img_occ = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
-        draw_slot(&mut img_occ, 1206, 322, normal);
-        draw_slot(&mut img_occ, 1206, 415, gold);
-        // Occlude the upper half + center-left of the gold slot with a dark tooltip bar.
-        paint_rect(&mut img_occ, 1165, 378, 1245, 422, [45, 50, 55]);
-        let f_occ = make_frame_from_bgr(&img_occ);
-        let v_occ = FrameView::new(&f_occ).unwrap();
-        let rep_occ = vision.inspect_slots(&v_occ, CookMaxQuality::Blue);
-        assert!(
-            !rep_occ.allowed,
-            "normal + partially occluded gold slot must fail closed, got {:?}",
-            rep_occ
-        );
-        assert_eq!(rep_occ.slots.len(), 2);
-        assert!(matches!(
-            rep_occ.blocked_reason,
-            Some(SlotBlockReason::GoldSlot | SlotBlockReason::UnknownSlot)
-        ));
+        // 3. Negative B: Normal slot + partially occluded Purple or Gold slot MUST fail closed
+        //    under ALL 4 tiers (including Purple and Gold tiers where confirmed slots would pass!).
+        let purple = [165u8, 133, 159];
+        for (swatch, label) in [(purple, "occluded purple"), (gold, "occluded gold")] {
+            let mut img_occ = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
+            draw_slot(&mut img_occ, 1206, 322, normal);
+            draw_slot(&mut img_occ, 1206, 415, swatch);
+            // Occlude the upper half + center-left of the second slot with a dark tooltip bar.
+            paint_rect(&mut img_occ, 1165, 378, 1245, 422, [45, 50, 55]);
+            let f_occ = make_frame_from_bgr(&img_occ);
+            let v_occ = FrameView::new(&f_occ).unwrap();
+            for tier in [
+                CookMaxQuality::White,
+                CookMaxQuality::Blue,
+                CookMaxQuality::Purple,
+                CookMaxQuality::Gold,
+            ] {
+                let rep_occ = vision.inspect_slots(&v_occ, tier);
+                assert!(
+                    !rep_occ.allowed,
+                    "{label} must fail closed under tier={tier:?}, got {:?}",
+                    rep_occ
+                );
+                assert_eq!(rep_occ.slots.len(), 2);
+                assert!(!rep_occ.slots[1].confirmed);
+            }
+        }
 
-        // 4. Negative C: Normal slot + washed-out low-contrast slot (bright rim fails contrast>=24)
+        // 4. Negative C: Normal slot + washed-out low-contrast slot (bright rim fails contrast>=24
+        //    while interior `[218, 232, 224]` is not itself mistaken for a bright rim pixel).
         let mut img_wash = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
         draw_slot(&mut img_wash, 1206, 322, normal);
-        draw_slot(&mut img_wash, 1206, 415, [218, 232, 238]);
+        draw_slot(&mut img_wash, 1206, 415, [218, 232, 224]);
         let f_wash = make_frame_from_bgr(&img_wash);
         let v_wash = FrameView::new(&f_wash).unwrap();
-        let rep_wash = vision.inspect_slots(&v_wash, CookMaxQuality::Blue);
-        assert!(!rep_wash.allowed);
-        assert_eq!(rep_wash.blocked_reason, Some(SlotBlockReason::UnknownSlot));
+        for tier in [CookMaxQuality::Blue, CookMaxQuality::Gold] {
+            let rep_wash = vision.inspect_slots(&v_wash, tier);
+            assert!(!rep_wash.allowed);
+            assert_eq!(rep_wash.blocked_reason, Some(SlotBlockReason::UnknownSlot));
+            assert!(!rep_wash.slots[1].confirmed);
+        }
 
         // 5. Negative D: Missing middle slot (y=229 Normal, y=322 completely erased, y=415 Normal)
-        //    creates a 186px vertical gap (> 135px) -> MUST fail closed!
+        //    creates a 186px vertical gap (> 135px) -> MUST fail closed under all tiers!
         let mut img_gap = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
         draw_slot(&mut img_gap, 1206, 229, normal);
         draw_slot(&mut img_gap, 1206, 415, normal);
         let f_gap = make_frame_from_bgr(&img_gap);
         let v_gap = FrameView::new(&f_gap).unwrap();
-        let rep_gap = vision.inspect_slots(&v_gap, CookMaxQuality::Blue);
-        assert!(
-            !rep_gap.allowed,
-            "missing middle slot gap must fail closed, got {:?}",
-            rep_gap
+        for tier in [CookMaxQuality::Blue, CookMaxQuality::Gold] {
+            let rep_gap = vision.inspect_slots(&v_gap, tier);
+            assert!(
+                !rep_gap.allowed,
+                "missing middle slot gap must fail closed under tier={tier:?}, got {:?}",
+                rep_gap
+            );
+            assert_eq!(rep_gap.blocked_reason, Some(SlotBlockReason::UnknownSlot));
+            assert_eq!(rep_gap.slots.len(), 3);
+            assert!(!rep_gap.slots[1].confirmed);
+        }
+
+        // 6. Astra #1 regression: high-brightness u8 boundary (245/246/255) & pure white background
+        //    MUST NEVER overflow or panic.
+        assert!(is_neutral_warm_rim_pixel(255, 255, 255));
+        assert!(is_neutral_warm_rim_pixel(245, 246, 255));
+        assert!(is_neutral_warm_rim_pixel(246, 246, 246));
+        assert!(is_neutral_warm_rim_pixel(255, 250, 245));
+        assert!(is_neutral_warm_rim_pixel(245, 255, 246));
+        let white_bg = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [255, 255, 255]).unwrap();
+        let f_white = make_frame_from_bgr(&white_bg);
+        let v_white = FrameView::new(&f_white).unwrap();
+        let rep_white = vision.inspect_slots(&v_white, CookMaxQuality::Blue);
+        assert!(!rep_white.allowed);
+        assert_eq!(rep_white.blocked_reason, Some(SlotBlockReason::NoSlots));
+
+        // 7. Astra #4 regression: bright horizontal bar (`y=465..=482`, `[225, 240, 245]`),
+        //    vertical bar, and rectangular panel edge MUST NOT generate phantom weak slots.
+        let mut bar_only = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
+        paint_rect(&mut bar_only, 1140, 465, 1275, 483, [225, 240, 245]);
+        let f_bar = make_frame_from_bgr(&bar_only);
+        let v_bar = FrameView::new(&f_bar).unwrap();
+        let rep_bar = vision.inspect_slots(&v_bar, CookMaxQuality::Blue);
+        assert_eq!(
+            rep_bar.blocked_reason,
+            Some(SlotBlockReason::NoSlots),
+            "bright horizontal bar alone must not create weak slot, got {:?}",
+            rep_bar
         );
-        assert_eq!(rep_gap.blocked_reason, Some(SlotBlockReason::UnknownSlot));
-        assert_eq!(rep_gap.slots.len(), 3);
+
+        let mut single_with_bar = bar_only.clone();
+        draw_slot(&mut single_with_bar, 1206, 322, normal);
+        let f_sb = make_frame_from_bgr(&single_with_bar);
+        let v_sb = FrameView::new(&f_sb).unwrap();
+        let rep_sb = vision.inspect_slots(&v_sb, CookMaxQuality::Blue);
+        assert!(
+            rep_sb.allowed,
+            "clean 1-slot + bright horizontal bar must stay allowed, got {:?}",
+            rep_sb
+        );
+        assert_eq!(rep_sb.slots.len(), 1);
+        assert!(rep_sb.slots[0].confirmed);
+
+        // Rectangular bright panel edge below a clean 1-slot recipe must also stay allowed.
+        let mut single_with_rect = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
+        draw_slot(&mut single_with_rect, 1206, 322, normal);
+        paint_rect(&mut single_with_rect, 1150, 440, 1270, 560, [225, 240, 245]);
+        let f_sr = make_frame_from_bgr(&single_with_rect);
+        let v_sr = FrameView::new(&f_sr).unwrap();
+        let rep_sr = vision.inspect_slots(&v_sr, CookMaxQuality::Blue);
+        assert!(
+            rep_sr.allowed,
+            "clean 1-slot + bright rectangle edge must stay allowed, got {:?}",
+            rep_sr
+        );
+        assert_eq!(rep_sr.slots.len(), 1);
     }
 
     #[test]
     fn skip_controller_blocks_timestamp_zero_and_expired_active_sequence() {
         let vision = CookingVision::new().unwrap();
         let start_bgr = load_template_bgr_bytes(TPL_START_BTN_PNG).unwrap();
+        let reward_title_bgr = load_template_bgr_bytes(TPL_REWARD_TITLE_PNG).unwrap();
+        let reward_cont_bgr = load_template_bgr_bytes(TPL_REWARD_CONTINUE_PNG).unwrap();
 
         let mut menu_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [90, 100, 110]).unwrap();
         paste_bgr(&mut menu_img, &start_bgr, 1052, 647);
@@ -2909,6 +3079,12 @@ mod tests {
         paste_rgba(&mut skip_img, &vision.skip.icon, 1229, 30, false);
         let f_skip = make_frame_from_bgr(&skip_img);
         let v_skip = FrameView::new(&f_skip).unwrap();
+
+        let mut rew_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [55, 78, 84]).unwrap();
+        paste_bgr(&mut rew_img, &reward_title_bgr, 600, 158);
+        paste_bgr(&mut rew_img, &reward_cont_bgr, 589, 649);
+        let f_rew = make_frame_from_bgr(&rew_img);
+        let v_rew = FrameView::new(&f_rew).unwrap();
 
         // R2a: Freshly initialized controller at now_sec == 0.0 MUST NOT bypass menu gate.
         let mut ctrl = CookingSkipController::new();
@@ -2926,8 +3102,8 @@ mod tests {
         assert_eq!(d_reset_zero.action, SkipAction::None);
         assert_eq!(d_reset_zero.kind, SkipDecisionKind::Idle);
 
-        // R3: Enter Stage2 after observing menu + skip, then jump past BOTH menu window (8s)
-        //     and post_skip_window (10s) with a skip prompt still visible -> MUST expire and NOT emit Esc.
+        // R3a: Enter Stage2 after observing menu + skip, then jump past post_skip_window (10s)
+        //      with a skip prompt visible -> MUST expire and NOT emit Esc.
         let d_menu = ctrl.step(&vision, &v_menu, 10.0);
         assert_eq!(d_menu.kind, SkipDecisionKind::CookMenu);
         let d_skip = ctrl.step(&vision, &v_skip, 11.0);
@@ -2936,17 +3112,38 @@ mod tests {
         ctrl.on_acted(&d_skip, 11.0);
         assert_eq!(ctrl.phase(), SkipPhase::Stage2);
 
-        // At t=25.0 (> 11.0 + 10.0 post_skip_window, and > 10.0 + 8.0 cook_menu_arm_window),
-        // even with `[Esc] 跳过` visible, sequence MUST disarm without issuing Esc.
         let d_expired = ctrl.step(&vision, &v_skip, 25.0);
         assert_eq!(d_expired.action, SkipAction::None);
         assert_eq!(d_expired.kind, SkipDecisionKind::Done);
         assert_eq!(ctrl.phase(), SkipPhase::Idle);
         assert!(!ctrl.is_menu_armed(25.0));
 
-        // Subsequent frame with skip prompt stays Idle (never re-authorized).
         let d_after = ctrl.step(&vision, &v_skip, 25.5);
         assert_eq!(d_after.action, SkipAction::None);
         assert_eq!(d_after.kind, SkipDecisionKind::Idle);
+
+        // R3b (Astra Round 2 #5): RewardClosing times out (armed_until=14.0) while the residual
+        //     cook_menu_armed_until (18.0) would still be active. At t=15.0 with `[Esc] 跳过`
+        //     visible, MUST immediately return Done (NOT Skip/Esc) and clear residual arming!
+        let mut ctrl_rew = CookingSkipController::new();
+        assert_eq!(ctrl_rew.step(&vision, &v_menu, 9.0).kind, SkipDecisionKind::CookMenu);
+        let d_s1 = ctrl_rew.step(&vision, &v_skip, 9.5);
+        assert_eq!(d_s1.kind, SkipDecisionKind::Skip);
+        ctrl_rew.on_acted(&d_s1, 9.5);
+        let d_r = ctrl_rew.step(&vision, &v_rew, 10.0);
+        assert_eq!(d_r.action, SkipAction::Esc);
+        assert_eq!(d_r.kind, SkipDecisionKind::Reward);
+        ctrl_rew.on_acted(&d_r, 10.0);
+        assert_eq!(ctrl_rew.phase(), SkipPhase::RewardClosing);
+        // At t=15.0: > armed_until (14.0), < old cook_menu_armed_until (18.0).
+        let d_rew_exp = ctrl_rew.step(&vision, &v_skip, 15.0);
+        assert_eq!(d_rew_exp.action, SkipAction::None);
+        assert_eq!(d_rew_exp.kind, SkipDecisionKind::Done);
+        assert_eq!(ctrl_rew.phase(), SkipPhase::Idle);
+        assert!(!ctrl_rew.is_menu_armed(15.0));
+        // Subsequent frame at t=15.5 stays Idle (no Esc).
+        let d_rew_after = ctrl_rew.step(&vision, &v_skip, 15.5);
+        assert_eq!(d_rew_after.action, SkipAction::None);
+        assert_eq!(d_rew_after.kind, SkipDecisionKind::Idle);
     }
 }
