@@ -3584,4 +3584,271 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn raii_hold_guards_concurrent_dual_thread_refcount_and_interleaved_exit_r4() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(24).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = Arc::new(TaskContext::new(
+            24,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+
+        let count_key_press_release = |events: &[RecordedInput], key: LogicalKey| -> (usize, usize) {
+            let mut downs = 0usize;
+            let mut ups = 0usize;
+            for ev in events {
+                if let RecordedInput::SetHeldDiff {
+                    keys_up, keys_down, ..
+                } = ev
+                {
+                    downs += keys_down.iter().filter(|&&k| k == key).count();
+                    ups += keys_up.iter().filter(|&&k| k == key).count();
+                }
+            }
+            (downs, ups)
+        };
+
+        let count_left_press_release = |events: &[RecordedInput]| -> (usize, usize) {
+            let mut downs = 0usize;
+            let mut ups = 0usize;
+            for ev in events {
+                if let RecordedInput::SetHeldDiff { left_change, .. } = ev {
+                    match left_change {
+                        Some(true) => downs += 1,
+                        Some(false) => ups += 1,
+                        None => {}
+                    }
+                }
+            }
+            (downs, ups)
+        };
+
+        // --- Part 1: Simultaneous barrier-synchronized entry (both `with_key_held` & `with_mouse_left_held`) ---
+        for round in 0..8 {
+            // 1a. `with_key_held(ToolWheel)`
+            let log_start = input.recorded().len();
+            let enter_barrier = Arc::new(Barrier::new(2));
+            let in_body_barrier = Arc::new(Barrier::new(2));
+            let (a_exited_tx, a_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_a = Arc::clone(&ctx);
+            let f_a = frame.clone();
+            let eb_a = Arc::clone(&enter_barrier);
+            let ib_a = Arc::clone(&in_body_barrier);
+            let ta = thread::spawn(move || {
+                eb_a.wait();
+                ctx_a
+                    .with_key_held(LogicalKey::ToolWheel, &f_a, || {
+                        ib_a.wait();
+                        Ok(())
+                    })
+                    .unwrap();
+                let _ = a_exited_tx.send(());
+            });
+
+            let ctx_b = Arc::clone(&ctx);
+            let inp_b = Arc::clone(&input);
+            let f_b = frame.clone();
+            let eb_b = Arc::clone(&enter_barrier);
+            let ib_b = Arc::clone(&in_body_barrier);
+            let tb = thread::spawn(move || {
+                eb_b.wait();
+                ctx_b
+                    .with_key_held(LogicalKey::ToolWheel, &f_b, || {
+                        ib_b.wait();
+                        recv_bounded(&a_exited_rx, "thread A exited simultaneous key scope");
+                        assert!(
+                            inp_b.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                            "ToolWheel must stay held until last active scope exits (round={round})"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            ta.join().unwrap();
+            tb.join().unwrap();
+
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            assert_eq!(
+                count_key_press_release(&input.recorded()[log_start..], LogicalKey::ToolWheel),
+                (1, 1),
+                "simultaneous dual-thread with_key_held must press once and release once (round={round})"
+            );
+
+            // 1b. `with_mouse_left_held`
+            let log_start_m = input.recorded().len();
+            let enter_m = Arc::new(Barrier::new(2));
+            let in_body_m = Arc::new(Barrier::new(2));
+            let (ma_exited_tx, ma_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_ma = Arc::clone(&ctx);
+            let f_ma = frame.clone();
+            let eb_ma = Arc::clone(&enter_m);
+            let ib_ma = Arc::clone(&in_body_m);
+            let tma = thread::spawn(move || {
+                eb_ma.wait();
+                ctx_ma
+                    .with_mouse_left_held(&f_ma, || {
+                        ib_ma.wait();
+                        Ok(())
+                    })
+                    .unwrap();
+                let _ = ma_exited_tx.send(());
+            });
+
+            let ctx_mb = Arc::clone(&ctx);
+            let inp_mb = Arc::clone(&input);
+            let f_mb = frame.clone();
+            let eb_mb = Arc::clone(&enter_m);
+            let ib_mb = Arc::clone(&in_body_m);
+            let tmb = thread::spawn(move || {
+                eb_mb.wait();
+                ctx_mb
+                    .with_mouse_left_held(&f_mb, || {
+                        ib_mb.wait();
+                        recv_bounded(&ma_exited_rx, "thread A exited simultaneous mouse scope");
+                        assert!(
+                            inp_mb.held_inputs().left_mouse,
+                            "left_mouse must stay held until last active scope exits (round={round})"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            tma.join().unwrap();
+            tmb.join().unwrap();
+
+            assert!(!input.held_inputs().left_mouse);
+            assert_eq!(
+                count_left_press_release(&input.recorded()[log_start_m..]),
+                (1, 1),
+                "simultaneous dual-thread with_mouse_left_held must press once and release once (round={round})"
+            );
+        }
+
+        // --- Part 2: Interleaved overlap — first entrant (A) exits BEFORE second entrant (B) ---
+        // 2a. `with_key_held(ToolWheel)`
+        {
+            let log_start = input.recorded().len();
+            let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (a_exited_tx, a_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_a = Arc::clone(&ctx);
+            let inp_a = Arc::clone(&input);
+            let f_a = frame.clone();
+            let ta = thread::spawn(move || {
+                ctx_a
+                    .with_key_held(LogicalKey::ToolWheel, &f_a, || {
+                        assert!(inp_a.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                        let _ = a_entered_tx.send(());
+                        recv_bounded(&b_entered_rx, "B entered key scope");
+                        Ok(())
+                    })
+                    .unwrap();
+                // A (the initial presser!) has now exited; B is still inside body -> MUST stay held!
+                assert!(
+                    inp_a.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                    "first entrant exiting early must not release ToolWheel while B is still active"
+                );
+                let _ = a_exited_tx.send(());
+            });
+
+            let ctx_b = Arc::clone(&ctx);
+            let inp_b = Arc::clone(&input);
+            let f_b = frame.clone();
+            let tb = thread::spawn(move || {
+                recv_bounded(&a_entered_rx, "A entered key scope");
+                ctx_b
+                    .with_key_held(LogicalKey::ToolWheel, &f_b, || {
+                        let _ = b_entered_tx.send(());
+                        recv_bounded(&a_exited_rx, "A exited key scope");
+                        assert!(
+                            inp_b.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                            "ToolWheel must remain held throughout B's body after A exited"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            ta.join().unwrap();
+            tb.join().unwrap();
+
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            assert_eq!(
+                count_key_press_release(&input.recorded()[log_start..], LogicalKey::ToolWheel),
+                (1, 1)
+            );
+        }
+
+        // 2b. `with_mouse_left_held`
+        {
+            let log_start = input.recorded().len();
+            let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (a_exited_tx, a_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_a = Arc::clone(&ctx);
+            let inp_a = Arc::clone(&input);
+            let f_a = frame.clone();
+            let ta = thread::spawn(move || {
+                ctx_a
+                    .with_mouse_left_held(&f_a, || {
+                        assert!(inp_a.held_inputs().left_mouse);
+                        let _ = a_entered_tx.send(());
+                        recv_bounded(&b_entered_rx, "B entered mouse scope");
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(
+                    inp_a.held_inputs().left_mouse,
+                    "first entrant exiting early must not release left_mouse while B is still active"
+                );
+                let _ = a_exited_tx.send(());
+            });
+
+            let ctx_b = Arc::clone(&ctx);
+            let inp_b = Arc::clone(&input);
+            let f_b = frame.clone();
+            let tb = thread::spawn(move || {
+                recv_bounded(&a_entered_rx, "A entered mouse scope");
+                ctx_b
+                    .with_mouse_left_held(&f_b, || {
+                        let _ = b_entered_tx.send(());
+                        recv_bounded(&a_exited_rx, "A exited mouse scope");
+                        assert!(
+                            inp_b.held_inputs().left_mouse,
+                            "left_mouse must remain held throughout B's body after A exited"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            ta.join().unwrap();
+            tb.join().unwrap();
+
+            assert!(!input.held_inputs().left_mouse);
+            assert_eq!(
+                count_left_press_release(&input.recorded()[log_start..]),
+                (1, 1)
+            );
+        }
+    }
 }

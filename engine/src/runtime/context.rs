@@ -21,6 +21,7 @@ use crate::runtime::config::{AssetPaths, DEFAULT_FREEZE_THRESHOLD_MS};
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
 use crate::tasks::cooking::vision::CookingVision;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -114,15 +115,22 @@ impl Drop for PressReleaseGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum HeldTarget {
     Key(LogicalKey),
     MouseLeft,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct HeldScopeEntry {
+    active_count: usize,
+    owned_by_scopes: bool,
+}
+
 /// RAII cleanup guard for compound hold scopes (`with_key_held` / `with_mouse_left_held`).
-/// Guarantees release of the held key/button across normal return, `Err`, and panic unwind;
-/// falls back immediately to `input.emergency_release_all()` if normal release fails.
+/// Tracks active overlapping/nested scopes via `TaskContext::held_scopes` and guarantees release
+/// when the final owning scope exits across normal return, `Err`, or panic unwind; falls back
+/// immediately to `input.emergency_release_all()` if normal release fails.
 struct HeldInputGuard<'a> {
     ctx: &'a TaskContext,
     source_frame: &'a Frame,
@@ -145,27 +153,7 @@ impl<'a> HeldInputGuard<'a> {
             return Ok(());
         }
         self.active = false;
-        // Build an exact keep-mask retaining every input except `self.target`, then release
-        // atomically inside HAL `io_lock` (`live_held ∩ keep`) so concurrent changes to other
-        // keys are preserved and ZERO Down events can ever be synthesized.
-        let mut keep = HeldInputs {
-            keys: LogicalKey::ALL.into_iter().collect(),
-            left_mouse: true,
-            right_mouse: true,
-        };
-        match self.target {
-            HeldTarget::Key(key) => {
-                keep.keys.remove(&key);
-            }
-            HeldTarget::MouseLeft => {
-                keep.left_mouse = false;
-            }
-        }
-        if let Err(err) = self.ctx.release_held_inputs_ttl_exempt(&keep, self.source_frame) {
-            self.ctx.input.emergency_release_all();
-            return Err(err);
-        }
-        Ok(())
+        self.ctx.release_held_scope(self.target, self.source_frame)
     }
 }
 
@@ -188,6 +176,7 @@ pub struct TaskContext {
     asset_paths: AssetPaths,
     preloaded_cooking_vision: Option<Arc<CookingVision>>,
     pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
+    held_scopes: Mutex<HashMap<HeldTarget, HeldScopeEntry>>,
     phase_updater: Option<PhaseUpdater>,
 }
 
@@ -212,6 +201,7 @@ impl TaskContext {
             asset_paths: AssetPaths::default(),
             preloaded_cooking_vision: None,
             pre_emit_hooks: Mutex::new(Vec::new()),
+            held_scopes: Mutex::new(HashMap::new()),
             phase_updater,
         }
     }
@@ -466,34 +456,121 @@ impl TaskContext {
         self.emit(action, source_frame, MOVE_REL_CONTINUATION_TTL)
     }
 
-    /// Hold `key` via differential `set_held_inputs` for the duration of `body` and guarantee
-    /// release via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind (intended for e.g.
-    /// holding `LogicalKey::ToolWheel` (`Tab`) while moving cursor and visually verifying slot).
+    /// Atomically acquire a reference-counted hold scope for `target` under a short-held
+    /// `held_scopes` mutex (never held across `body()`).
     ///
-    /// If `key` is already held before entering (e.g. pre-held or nested inside an outer
-    /// `with_key_held` for the same key), this inner scope does not emit a duplicate press and
-    /// does not release `key` on exit; only the scope that actually initiated the press owns
-    /// releasing it. If normal release fails, immediately triggers `input.emergency_release_all()`.
-    pub fn with_key_held<F, R>(
+    /// - If `active_count > 0`, increments `active_count` without emitting a duplicate press.
+    /// - If `active_count == 0` and `target` is already held externally, records
+    ///   `owned_by_scopes = false` so the scope group does not release the pre-held input.
+    /// - If `active_count == 0` and `target` is not held, emits the press via `set_held_inputs`
+    ///   and records `owned_by_scopes = true` only upon success.
+    fn acquire_held_scope<'a>(
+        &'a self,
+        target: HeldTarget,
+        source_frame: &'a Frame,
+    ) -> Result<HeldInputGuard<'a>, RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        let mut scopes = self
+            .held_scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = scopes.entry(target).or_default();
+        if entry.active_count > 0 {
+            entry.active_count += 1;
+            return Ok(HeldInputGuard::arm(self, source_frame, target));
+        }
+
+        let current = self.input.held_inputs();
+        let already_held = match target {
+            HeldTarget::Key(key) => current.keys.contains(&key),
+            HeldTarget::MouseLeft => current.left_mouse,
+        };
+        if already_held {
+            entry.active_count = 1;
+            entry.owned_by_scopes = false;
+            return Ok(HeldInputGuard::arm(self, source_frame, target));
+        }
+
+        let mut desired = current;
+        match target {
+            HeldTarget::Key(key) => {
+                desired.keys.insert(key);
+            }
+            HeldTarget::MouseLeft => {
+                desired.left_mouse = true;
+            }
+        }
+        self.set_held_inputs(&desired, source_frame)?;
+        entry.active_count = 1;
+        entry.owned_by_scopes = true;
+        Ok(HeldInputGuard::arm(self, source_frame, target))
+    }
+
+    /// Release one reference-counted hold scope under `held_scopes`.
+    /// Only when `active_count` reaches `0` AND `owned_by_scopes == true` is `target` physically
+    /// released (via atomic `release_held_inputs_ttl_exempt`, falling back to
+    /// `emergency_release_all()` on failure). Keeping the short `held_scopes` lock across the
+    /// non-sleeping HAL release prevents a concurrent entrant from racing with teardown.
+    fn release_held_scope(
         &self,
-        key: LogicalKey,
+        target: HeldTarget,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        let mut scopes = self
+            .held_scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let should_release = match scopes.get_mut(&target) {
+            Some(entry) if entry.active_count > 1 => {
+                entry.active_count -= 1;
+                false
+            }
+            Some(entry) => {
+                let owned = entry.owned_by_scopes;
+                scopes.remove(&target);
+                owned
+            }
+            None => false,
+        };
+        if !should_release {
+            return Ok(());
+        }
+
+        // Build an exact keep-mask retaining every input except `target`, then release atomically
+        // inside HAL `io_lock` (`live_held ∩ keep`) so concurrent changes to other keys are
+        // preserved and ZERO Down events can ever be synthesized.
+        let mut keep = HeldInputs {
+            keys: LogicalKey::ALL.into_iter().collect(),
+            left_mouse: true,
+            right_mouse: true,
+        };
+        match target {
+            HeldTarget::Key(key) => {
+                keep.keys.remove(&key);
+            }
+            HeldTarget::MouseLeft => {
+                keep.left_mouse = false;
+            }
+        }
+        if let Err(err) = self.release_held_inputs_ttl_exempt(&keep, source_frame) {
+            self.input.emergency_release_all();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn with_target_held<F, R>(
+        &self,
+        target: HeldTarget,
         source_frame: &Frame,
         body: F,
     ) -> Result<R, RuntimeError>
     where
         F: FnOnce() -> Result<R, RuntimeError>,
     {
-        if self.stop.is_stopped() {
-            return Err(RuntimeError::Stopped(self.stop.reason()));
-        }
-        let current = self.input.held_inputs();
-        if current.keys.contains(&key) {
-            return body();
-        }
-        let mut desired = current;
-        desired.keys.insert(key);
-        self.set_held_inputs(&desired, source_frame)?;
-        let mut guard = HeldInputGuard::arm(self, source_frame, HeldTarget::Key(key));
+        let mut guard = self.acquire_held_scope(target, source_frame)?;
         let body_res = body();
         let release_res = guard.release_now();
         match body_res {
@@ -505,14 +582,37 @@ impl TaskContext {
         }
     }
 
+    /// Hold `key` via differential `set_held_inputs` for the duration of `body` and guarantee
+    /// release via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind (intended for e.g.
+    /// holding `LogicalKey::ToolWheel` (`Tab`) while moving cursor and visually verifying slot).
+    ///
+    /// **Overlapping & nested scope reference counting**: per-target active scopes are tracked
+    /// atomically under a short-held mutex (never held across `body()`). Simultaneous or nested
+    /// callers emit at most one initial press, keep `key` held regardless of exit order until the
+    /// final active scope exits, and never release a `key` that was already pre-held outside the
+    /// scope group. If normal release fails, immediately triggers `input.emergency_release_all()`.
+    pub fn with_key_held<F, R>(
+        &self,
+        key: LogicalKey,
+        source_frame: &Frame,
+        body: F,
+    ) -> Result<R, RuntimeError>
+    where
+        F: FnOnce() -> Result<R, RuntimeError>,
+    {
+        self.with_target_held(HeldTarget::Key(key), source_frame, body)
+    }
+
     /// Hold the left mouse button via differential `set_held_inputs` (NEVER injecting `MoveAbs`,
     /// safe in 3D pointer-lock aiming/reeling) for the duration of `body` and guarantee release
     /// via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind.
     ///
-    /// If the left mouse button is already held before entering (pre-held or nested inside an
-    /// outer `with_mouse_left_held`), this inner scope does not release it on exit; only the
-    /// scope that initiated the press owns releasing it. If normal release fails, immediately
-    /// triggers `input.emergency_release_all()`.
+    /// **Overlapping & nested scope reference counting**: per-target active scopes are tracked
+    /// atomically under a short-held mutex (never held across `body()`). Simultaneous or nested
+    /// callers emit at most one initial press, keep the left button held regardless of exit order
+    /// until the final active scope exits, and never release a button that was already pre-held
+    /// outside the scope group. If normal release fails, immediately triggers
+    /// `input.emergency_release_all()`.
     pub fn with_mouse_left_held<F, R>(
         &self,
         source_frame: &Frame,
@@ -521,26 +621,7 @@ impl TaskContext {
     where
         F: FnOnce() -> Result<R, RuntimeError>,
     {
-        if self.stop.is_stopped() {
-            return Err(RuntimeError::Stopped(self.stop.reason()));
-        }
-        let current = self.input.held_inputs();
-        if current.left_mouse {
-            return body();
-        }
-        let mut desired = current;
-        desired.left_mouse = true;
-        self.set_held_inputs(&desired, source_frame)?;
-        let mut guard = HeldInputGuard::arm(self, source_frame, HeldTarget::MouseLeft);
-        let body_res = body();
-        let release_res = guard.release_now();
-        match body_res {
-            Ok(val) => {
-                release_res?;
-                Ok(val)
-            }
-            Err(err) => Err(err),
-        }
+        self.with_target_held(HeldTarget::MouseLeft, source_frame, body)
     }
 
     /// Orchestrated left click (`MouseLeftDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseLeftUp`).
