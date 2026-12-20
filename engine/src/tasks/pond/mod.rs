@@ -28,10 +28,11 @@ pub use runner::{
     PondAiBackend, PondAimStrategy, PondRunSummary, PondRuntimeConfig,
 };
 pub use target::{
-    choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes,
-    fish_has_pond_water, fish_in_inland_reach_envelope, is_fish_separated_by_land_barrier,
-    is_inside_player_exclusion, is_ready_to_cast_pond, measure_shore_distance_along_keys,
-    measure_shore_distance_px, SkipZone, SkipZoneReason, SkipZoneTracker,
+    bank_offset, choose_shore_approach_keys, effective_shore_distance_px,
+    filter_castable_pond_fishes, fish_has_pond_water, fish_in_inland_reach_envelope,
+    is_fish_separated_by_land_barrier, is_inside_player_exclusion, is_ready_to_cast_pond,
+    measure_shore_distance_along_keys, measure_shore_distance_px, SkipZone, SkipZoneReason,
+    SkipZoneTracker,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

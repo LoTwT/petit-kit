@@ -115,10 +115,30 @@ impl AssetPaths {
         self
     }
 
-    /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`).
-    pub fn with_config_path(mut self, config_path: &Path) -> Self {
-        self.calibration_path = Some(crate::tasks::fishing::calibration_path_beside(config_path));
-        self
+    /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`),
+    /// refusing when `config_path` itself resolves to that same calibration file (including
+    /// Windows case-insensitive filename collisions and symlinks) so calibration persistence can
+    /// never overwrite the user's configuration file.
+    pub fn try_with_config_path(mut self, config_path: &Path) -> Result<Self, RuntimeError> {
+        let cal_path = crate::tasks::fishing::calibration_path_beside(config_path);
+        if paths_conflict_for_calibration(config_path, &cal_path) {
+            return Err(RuntimeError::PreflightFailed(format!(
+                "config path '{}' conflicts with fishing calibration path '{}'; rename the config file so calibration persistence cannot overwrite it",
+                config_path.display(),
+                cal_path.display()
+            )));
+        }
+        self.calibration_path = Some(cal_path);
+        Ok(self)
+    }
+
+    /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`),
+    /// leaving `calibration_path` as `None` if the two paths conflict.
+    pub fn with_config_path(self, config_path: &Path) -> Self {
+        match self.clone().try_with_config_path(config_path) {
+            Ok(updated) => updated,
+            Err(_) => self,
+        }
     }
 
     /// Resolve asset locations using `CLI > env > default` precedence relative to `base_dir`.
@@ -169,4 +189,46 @@ impl AssetPaths {
             calibration_path: None,
         }
     }
+}
+
+fn normalize_path_components(path: &Path) -> Vec<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Some(last) = parts.last() {
+                    if last != "/" && !last.ends_with(':') {
+                        parts.pop();
+                    }
+                }
+            }
+            std::path::Component::RootDir => parts.push("/".to_string()),
+            std::path::Component::Prefix(p) => {
+                parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    parts
+}
+
+/// Returns `true` if `config_path` and `calibration_path` could refer to the same file on either
+/// case-sensitive Unix or case-insensitive Windows filesystems (including symlinks).
+pub fn paths_conflict_for_calibration(config_path: &Path, calibration_path: &Path) -> bool {
+    if let (Ok(c1), Ok(c2)) = (fs::canonicalize(config_path), fs::canonicalize(calibration_path)) {
+        if c1 == c2 || normalize_path_components(&c1) == normalize_path_components(&c2) {
+            return true;
+        }
+    }
+    normalize_path_components(config_path) == normalize_path_components(calibration_path)
 }

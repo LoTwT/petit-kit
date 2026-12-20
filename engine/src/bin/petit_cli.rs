@@ -1760,8 +1760,21 @@ fn main() -> ExitCode {
             patrol_mode,
             route_mode,
         } => {
-            // Live runs persist `fishing_calibration.json` atomically beside `petit-kit.json`.
-            let live_assets = asset_paths.with_config_path(&cli.config);
+            // Live fishing runs persist `fishing_calibration.json` atomically beside `petit-kit.json`.
+            // Fail closed BEFORE any OS/model/disk side effects if `--config` itself points at the
+            // calibration filename (case-insensitive to cover Windows filesystems).
+            let live_assets = match task {
+                CliTask::Pond | CliTask::Coastal => {
+                    match asset_paths.try_with_config_path(&cli.config) {
+                        Ok(assets) => assets,
+                        Err(err) => {
+                            eprintln!("invalid run configuration: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                CliTask::Cooking => asset_paths,
+            };
             cmd_run(
                 task,
                 poll_ms,

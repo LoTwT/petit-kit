@@ -11,6 +11,7 @@ use crate::tasks::fishing::ai::{
 };
 use crate::tasks::fishing::guard::TargetFishQuality;
 use crate::tasks::pond::patrol::{walk_keys_unit_vector, GROUND_FORESHORTENING_Y};
+use crate::vision::ops::{distance_transform_l2_3x3, resize_mask_nearest};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -236,6 +237,113 @@ pub fn fish_in_inland_reach_envelope(fish: &FishDetection) -> bool {
     false
 }
 
+/// Compute a water-side interior offset `(dx, dy)` in canonical 720p pixels from a coherent
+/// shoreline crossing a local `97×97` window around `(x_ref, y_ref)` (ported from MaaPetit's
+/// `adaptive_flick.py::bank_offset`).
+///
+/// Rejects isolated segmentation specks (`wet_mean < 0.34`), open water without a shoreline
+/// (`wet_mean > 0.85` or `depth >= 26`), and discontinuous jumps across dry gaps.
+pub fn bank_offset(
+    water_mask: &[u8],
+    width: u32,
+    height: u32,
+    x_ref: f64,
+    y_ref: f64,
+) -> Option<(i32, i32)> {
+    let w = width as usize;
+    let h = height as usize;
+    if water_mask.len() != w * h || w == 0 || h == 0 {
+        return None;
+    }
+    let cx = (x_ref * (w as f64) / f64::from(REF_WIDTH)).round() as isize;
+    let cy = (y_ref * (h as f64) / f64::from(REF_HEIGHT)).round() as isize;
+    let rx = ((48.0 * (w as f64) / f64::from(REF_WIDTH)).round() as isize).max(1);
+    let ry = ((48.0 * (h as f64) / f64::from(REF_HEIGHT)).round() as isize).max(1);
+    if cx < rx || cy < ry || cx >= (w as isize) - rx || cy >= (h as isize) - ry {
+        return None;
+    }
+
+    let pw = (2 * rx + 1) as usize;
+    let ph = (2 * ry + 1) as usize;
+    let mut raw_patch = vec![0u8; pw * ph];
+    let x0 = (cx - rx) as usize;
+    let y0 = (cy - ry) as usize;
+    for py in 0..ph {
+        let src_row = &water_mask[(y0 + py) * w + x0..(y0 + py) * w + x0 + pw];
+        let dst_row = &mut raw_patch[py * pw..(py + 1) * pw];
+        for (dst, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+            *dst = if v > 0 { 255 } else { 0 };
+        }
+    }
+
+    const PATCH_DIM: usize = 97;
+    let patch = if pw == PATCH_DIM && ph == PATCH_DIM {
+        raw_patch
+    } else {
+        resize_mask_nearest(&raw_patch, pw as u32, ph as u32, PATCH_DIM as u32, PATCH_DIM as u32)
+            .ok()?
+    };
+
+    let mut wet_count = 0usize;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut center_has_wet = false;
+    for y in 0..PATCH_DIM {
+        let row = &patch[y * PATCH_DIM..(y + 1) * PATCH_DIM];
+        for (x, &v) in row.iter().enumerate() {
+            if v > 0 {
+                wet_count += 1;
+                sum_x += x as f64;
+                sum_y += y as f64;
+                if (44..53).contains(&x) && (44..53).contains(&y) {
+                    center_has_wet = true;
+                }
+            }
+        }
+    }
+
+    let wet_mean = (wet_count as f64) / ((PATCH_DIM * PATCH_DIM) as f64);
+    if !(0.34..=0.85).contains(&wet_mean) || !center_has_wet || wet_count == 0 {
+        return None;
+    }
+
+    let nx = sum_x / (wet_count as f64) - 48.0;
+    let ny = sum_y / (wet_count as f64) - 48.0;
+    let length = nx.hypot(ny);
+    if !length.is_finite() || length < 6.0 {
+        return None;
+    }
+
+    let depth = distance_transform_l2_3x3(&patch, PATCH_DIM as u32, PATCH_DIM as u32).ok()?;
+    if depth[48 * PATCH_DIM + 48] >= 26.0 {
+        return None;
+    }
+
+    // Walk a short continuous wet ray toward the pond interior (no jumping across dry gaps).
+    let mut started = false;
+    for distance in 1..27i32 {
+        let dx = (f64::from(distance) * nx / length).round() as isize;
+        let dy = (f64::from(distance) * ny / length).round() as isize;
+        let gx = 48isize + dx;
+        let gy = 48isize + dy;
+        if !(0..PATCH_DIM as isize).contains(&gx) || !(0..PATCH_DIM as isize).contains(&gy) {
+            return None;
+        }
+        let idx = (gy as usize) * PATCH_DIM + (gx as usize);
+        if patch[idx] == 0 {
+            if started || distance > 5 {
+                return None;
+            }
+            continue;
+        }
+        started = true;
+        if depth[idx] >= 24.0 && distance >= 5 {
+            return Some((dx as i32, dy as i32));
+        }
+    }
+    None
+}
+
 /// `bank_aware` land-barrier ray check aligned with `inland_fishing_vision.py`.
 ///
 /// Samples `BARRIER_RAY_SAMPLES` (32) points along the straight line from `player_xy` to
@@ -245,8 +353,9 @@ pub fn fish_in_inland_reach_envelope(fish: &FishDetection) -> bool {
 /// 2. **Wide initial land peninsula (`> 180 px` before first water)**: rejects a fish sitting
 ///    in a far pond across a wide stretch of dry land.
 /// 3. When `bank_aware == true` and all samples along `0.06..0.96` were dry on a close fish
-///    (`total_dist <= 180 px`), allows the fish only if its own center pixel is wet in `water_mask`
-///    (handles a fish hugging a sloping shoreline right beside the player).
+///    (`total_dist <= 180 px`), allows the fish ONLY if its center pixel is wet AND
+///    [`bank_offset`] confirms a coherent shoreline whose water-side interior points away from
+///    the player (`(fx - px) * dx + (fy - py) * dy > 0`). Isolated water specks are rejected.
 pub fn is_fish_separated_by_land_barrier(
     fish: &FishDetection,
     water_mask: Option<&[u8]>,
@@ -348,7 +457,11 @@ pub fn is_fish_separated_by_land_barrier(
                 && (iy as usize) < h
                 && wm[(iy as usize) * w + (ix as usize)] > 0
             {
-                return false;
+                if let Some((dx, dy)) = bank_offset(wm, width, height, fx, fy) {
+                    if (fx - px) * f64::from(dx) + (fy - py) * f64::from(dy) > 0.0 {
+                        return false;
+                    }
+                }
             }
         }
         return true;

@@ -700,3 +700,45 @@ fn petit_cli_run_pond_validates_flags_and_fails_closed_on_unbounded_config() {
         "failed prestart must never create fishing_calibration.json"
     );
 }
+
+#[test]
+fn r3_petit_cli_refuses_config_colliding_with_calibration_and_preserves_file() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+    let tmp = make_temp_dir("r3_config_collision");
+    let original_json = r#"{
+  "estop_vk": 121,
+  "freeze_threshold_ms": 1500,
+  "pond": {
+    "max_catches": 7,
+    "patrol_mode": "auto",
+    "route_mode": "loop"
+  }
+}"#;
+
+    for filename in ["fishing_calibration.json", "Fishing_Calibration.JSON"] {
+        let cfg_path = tmp.0.join(filename);
+        fs::write(&cfg_path, original_json).expect("write test config");
+
+        let out = Command::new(bin)
+            .args(["--config"])
+            .arg(&cfg_path)
+            .args(["run", "pond", "--max-catches", "1"])
+            .output()
+            .expect("spawn petit-cli run pond with conflicting config name");
+
+        assert!(
+            !out.status.success(),
+            "expected failure when --config is {filename}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("conflicts with fishing calibration path"),
+            "expected explicit calibration collision error for {filename}, got:\n{stderr}"
+        );
+        let after = fs::read_to_string(&cfg_path).expect("re-read original config");
+        assert_eq!(
+            after, original_json,
+            "original config file {filename} must remain byte-for-byte intact"
+        );
+    }
+}

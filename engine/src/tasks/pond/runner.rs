@@ -39,8 +39,9 @@ use crate::tasks::fishing::rod::{
 };
 use crate::tasks::fishing::vision::{FishingVision, FishingVisionBundle, StaminaVision};
 use crate::tasks::pond::patrol::{
-    invert_walk_keys, measure_ground_shift_px, walk_only_held_inputs, ActivePatrolMode,
-    PatrolCommand, PatrolControllerConfig, PondPatrolController, DEFAULT_STALL_SHIFT_PX,
+    invert_walk_keys, measure_ground_shift_px, walk_keys_unit_vector, walk_only_held_inputs,
+    ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PondPatrolController,
+    DEFAULT_STALL_SHIFT_PX,
 };
 use crate::tasks::pond::target::{
     choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes,
@@ -59,6 +60,15 @@ const FISH_CONFIRM_MATCH_PX: f64 = 110.0;
 
 /// Maximum horizontal relative mouse chunk per camera rotation step.
 const YAW_CHUNK_DX: i32 = 260;
+
+/// Maximum age of a cached frame allowed to authorize a new press intent (`< DEFAULT_INTENT_TTL`).
+const FRESH_ACTION_FRAME_MAX_AGE: Duration = Duration::from_millis(80);
+
+/// Default cumulative visual displacement cap during shore approach (1280×720 px).
+pub const DEFAULT_MAX_APPROACH_DISPLACEMENT_PX: f64 = 220.0;
+
+/// Default maximum lateral distance from patrol white line permitted during shore approach (px).
+pub const DEFAULT_MAX_APPROACH_LINE_DIST_PX: f64 = 290.0;
 
 // ===========================================================================
 // 1. Pluggable AI Backend & PR-7b Aim Strategy Traits
@@ -188,6 +198,10 @@ pub struct PondRuntimeConfig {
     pub airwall_stall_px: f64,
     /// Consecutive stalled approach pulses required to declare an air wall / blocked bank.
     pub airwall_confirm_streak: usize,
+    /// Cumulative confirmed visual displacement cap during shore approach (1280×720 px).
+    pub max_approach_displacement_px: f64,
+    /// Maximum distance from patrol white line allowed during shore approach (1280×720 px).
+    pub max_approach_line_dist_px: f64,
     /// Distance-to-line threshold (px) below which returning to patrol route terminates early.
     pub return_done_line_dist_px: f64,
     /// Inland bobber escape monitor grace window after cast (ms).
@@ -225,6 +239,8 @@ impl PondRuntimeConfig {
             move_settle_ms: 60,
             airwall_stall_px: DEFAULT_STALL_SHIFT_PX,
             airwall_confirm_streak: 2,
+            max_approach_displacement_px: DEFAULT_MAX_APPROACH_DISPLACEMENT_PX,
+            max_approach_line_dist_px: DEFAULT_MAX_APPROACH_LINE_DIST_PX,
             return_done_line_dist_px: 55.0,
             bobber_escape_grace_ms: 2_600,
             bobber_escape_missing_frames: 4,
@@ -253,10 +269,21 @@ pub struct PondRunSummary {
 // 3. Internal Helpers (Guaranteed Pure-Release, Chunked Yaw, Approach/Return)
 // ===========================================================================
 
+/// One executed approach pulse, distinguishing visually confirmed motion from unmeasurable steps.
+#[derive(Debug, Clone)]
+struct ApproachPulseRecord {
+    keys: Vec<LogicalKey>,
+    pulse_ms: u64,
+    #[allow(dead_code)]
+    confirmed_motion: bool,
+}
+
 /// Records actual executed approach walk pulses so return-to-route reverses only real movement.
 #[derive(Debug, Default)]
 struct ApproachTrace {
-    moved_pulses: Vec<(Vec<LogicalKey>, u64)>,
+    moved_pulses: Vec<ApproachPulseRecord>,
+    cum_displacement_px: f64,
+    unmeasured_pulses: usize,
     hit_airwall: bool,
 }
 
@@ -290,6 +317,130 @@ fn capture_next_or_fresh(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Ensure `cur_frame` is fresh enough (`<= FRESH_ACTION_FRAME_MAX_AGE`) to authorize a press
+/// intent without triggering `IntentRejected("intent expired")` after long recovery waits.
+fn ensure_fresh_frame(
+    ctx: &TaskContext,
+    cur_frame: &mut Arc<Frame>,
+    timeout: Duration,
+) -> Result<(), RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    let now = ctx.now();
+    if let Some(latest) = ctx.latest_frame() {
+        if latest.seq >= cur_frame.seq
+            && now.saturating_duration_since(latest.captured_at) <= FRESH_ACTION_FRAME_MAX_AGE
+        {
+            *cur_frame = latest;
+            return Ok(());
+        }
+    }
+    if now.saturating_duration_since(cur_frame.captured_at) <= FRESH_ACTION_FRAME_MAX_AGE {
+        return Ok(());
+    }
+    let min_after = cur_frame
+        .captured_at
+        .max(now.checked_sub(Duration::from_millis(50)).unwrap_or(now));
+    let fresh = match ctx.capture_fresh_after(min_after, timeout) {
+        Ok(f) => f,
+        Err(RuntimeError::Stopped(r)) => return Err(RuntimeError::Stopped(r)),
+        Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        Err(err) => return Err(err),
+    };
+    *cur_frame = fresh;
+    Ok(())
+}
+
+/// Fail closed when rod reset/retraction cannot confirm an idle equipped rod (R2).
+fn require_idle_rod_recovery(
+    recovered: bool,
+    context: &str,
+    ctx: &TaskContext,
+    fallback_frame: &Arc<Frame>,
+) -> Result<(), RuntimeError> {
+    if recovered {
+        return Ok(());
+    }
+    release_all_held_best_effort(ctx, fallback_frame);
+    Err(RuntimeError::Other(format!(
+        "failed to confirm idle fishing rod after {context}; aborting before further movement or casts"
+    )))
+}
+
+/// Execute a bounded, interruptible incremental ~180° turnaround with visual reverse-route lock
+/// confirmation (aligned with `line_contour.py::smooth_white_line_turnaround`, R4).
+#[allow(clippy::too_many_arguments)]
+fn execute_turnaround(
+    ctx: &TaskContext,
+    stamina: &StaminaVision,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    backend: &mut dyn PondAiBackend,
+    patrol: &mut PondPatrolController,
+    turn_sign: i32,
+    step_dx: i32,
+    min_total_dx: i32,
+    max_total_dx: i32,
+    settle_ms: u64,
+    frame_timeout: Duration,
+    cur_frame: &mut Arc<Frame>,
+) -> Result<Option<FishingStopTrigger>, RuntimeError> {
+    release_all_held_best_effort(ctx, cur_frame);
+    ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+
+    let sign = if turn_sign >= 0 { 1 } else { -1 };
+    let step_abs = step_dx.abs().clamp(40, MAX_MOVE_REL_DX);
+    let min_dx = min_total_dx.max(step_abs);
+    let max_dx = max_total_dx.max(min_dx);
+    let mut total_dx = 0i32;
+
+    while total_dx < max_dx {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            patrol.commit_turnaround(false);
+            return Ok(Some(trigger));
+        }
+
+        ctx.move_rel(sign * step_abs, 0, cur_frame)?;
+        total_dx = total_dx.saturating_add(step_abs);
+        if settle_ms > 0 {
+            ctx.sleep_interruptible(Duration::from_millis(settle_ms))?;
+        }
+
+        if total_dx < min_dx {
+            continue;
+        }
+
+        let next = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+        *cur_frame = next;
+        let view = FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
+        let seg = backend
+            .segment_inland(view.frame_720())
+            .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
+        let candidate_plan = patrol.plan_frame_for_turnaround_check(&seg);
+        if patrol.is_turnaround_locked(&candidate_plan) {
+            patrol.commit_turnaround(true);
+            return Ok(None);
+        }
+    }
+
+    tracing::warn!(
+        total_dx,
+        max_dx,
+        "turnaround exhausted yaw budget without visually locking reverse route"
+    );
+    patrol.commit_turnaround(false);
+    Ok(None)
 }
 
 /// Emit chunked horizontal relative camera rotation (`ZERO MoveAbs`).
@@ -403,6 +554,11 @@ fn match_nearby_fish(
 
 /// Walk back along the reverse of recorded shore-approach pulses until returning to the white-line
 /// or water-edge patrol strip (pure walk-only `WASD`, ZERO `LShift`, ZERO `MoveAbs`).
+///
+/// Measures visual ground displacement on every return pulse and shifts active [`SkipZoneTracker`]
+/// regions accordingly (R1), refreshes stale frames before authorizing reverse keys (R7), and only
+/// terminates early when a real attached route ribbon (`plan.has_attached_route()`) is confirmed
+/// rather than a locked-water-side recovery turn plan (R9).
 #[allow(clippy::too_many_arguments)]
 fn return_to_patrol_route(
     ctx: &TaskContext,
@@ -411,6 +567,7 @@ fn return_to_patrol_route(
     pre_emit_guard: &FishingPreEmitGuard,
     backend: &mut dyn PondAiBackend,
     patrol: &mut PondPatrolController,
+    skip_zones: &mut SkipZoneTracker,
     runtime_cfg: &PondRuntimeConfig,
     trace: &ApproachTrace,
     cur_frame: &mut Arc<Frame>,
@@ -420,23 +577,30 @@ fn return_to_patrol_route(
         return Ok(());
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
-    for (keys, pulse_ms) in trace.moved_pulses.iter().rev() {
+    for pulse in trace.moved_pulses.iter().rev() {
         if ctx.is_stopped() {
             release_all_held_best_effort(ctx, cur_frame);
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
         pre_emit_guard.check_latched_stamina(ctx, guard)?;
-        let rev_keys = invert_walk_keys(keys);
+        ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+
+        let rev_keys = invert_walk_keys(&pulse.keys);
         if rev_keys.is_empty() {
             continue;
         }
+        let prev_720: BgrImage = (**FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
+            .frame_720())
+        .clone();
+
         execute_walk_pulse(
             ctx,
             guard,
             pre_emit_guard,
             cur_frame,
             &rev_keys,
-            *pulse_ms,
+            pulse.pulse_ms,
             runtime_cfg.move_settle_ms,
         )?;
         *return_steps_counter = return_steps_counter.saturating_add(1);
@@ -446,11 +610,18 @@ fn return_to_patrol_route(
         let view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         guard.check_stamina(ctx, stamina, cur_frame, &view)?;
+
+        if let Some((dx, dy)) = measure_ground_shift_px(&prev_720, view.frame_720()) {
+            skip_zones.shift(dx, dy);
+        }
+
         let seg = backend
             .segment_inland(view.frame_720())
             .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
         let plan = patrol.plan_frame(&seg);
-        if plan.found && plan.dist_to_line_px <= runtime_cfg.return_done_line_dist_px {
+        if plan.has_attached_route()
+            && plan.dist_to_line_px <= runtime_cfg.return_done_line_dist_px
+        {
             break;
         }
     }
@@ -683,6 +854,7 @@ pub fn run_pond_fishing_with_backend(
             let mut active_target = Some(initial_target);
             let mut active_seg = seg;
             let mut trace = ApproachTrace::default();
+            let mut approach_preview_deg = plan.preview_bearing_deg;
 
             // Check if shore approach is needed (far from water edge or outside immediate ready band).
             if let Some(ref tgt) = active_target {
@@ -716,6 +888,7 @@ pub fn run_pond_fishing_with_backend(
                     set_phase(ctx, PondPhase::Approach, &mut phases_visited);
                     approach_attempts = approach_attempts.saturating_add(1);
                     let mut airwall_streak = 0usize;
+                    let mut lost_line_streak = 0usize;
 
                     for _pulse in 0..runtime_cfg.max_approach_pulses {
                         if ctx.is_stopped() {
@@ -734,6 +907,10 @@ pub fn run_pond_fishing_with_backend(
                                 turnarounds: patrol.turnaround_count(),
                                 phases_visited,
                             });
+                        }
+
+                        if trace.cum_displacement_px >= runtime_cfg.max_approach_displacement_px {
+                            break;
                         }
 
                         let Some(ref cur_tgt) = active_target else {
@@ -771,6 +948,7 @@ pub fn run_pond_fishing_with_backend(
                             break;
                         }
 
+                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                         let prev_img: BgrImage = (**FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
                             .frame_720())
@@ -791,30 +969,57 @@ pub fn run_pond_fishing_with_backend(
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                         stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
+                        // R6: Check BOTH total displacement AND projection onto expected motion
+                        // direction (ground moves opposite to walk keys `(-vx, -vy)`), and
+                        // distinguish unmeasurable (`None`) from confirmed motion vs stall.
+                        let (vx, vy) = walk_keys_unit_vector(&step_keys);
                         let shift = measure_ground_shift_px(&prev_img, next_view.frame_720());
-                        let stalled = shift
-                            .is_some_and(|(dx, dy)| dx.hypot(dy) < runtime_cfg.airwall_stall_px);
-                        if stalled {
-                            airwall_streak += 1;
-                            if airwall_streak >= runtime_cfg.airwall_confirm_streak.max(1) {
-                                trace.hit_airwall = true;
-                                airwall_aborts = airwall_aborts.saturating_add(1);
-                                tracing::info!(
-                                    airwall_streak,
-                                    "shore approach stopped on air wall / zero visual motion"
-                                );
-                                break;
+                        match shift {
+                            Some((dx, dy)) => {
+                                let total_shift = dx.hypot(dy);
+                                let expected_proj = dx * (-vx) + dy * (-vy);
+                                if total_shift >= 1.0 {
+                                    skip_zones.shift(dx, dy);
+                                }
+                                let stalled = total_shift < runtime_cfg.airwall_stall_px
+                                    || expected_proj < runtime_cfg.airwall_stall_px * 0.5;
+                                if stalled {
+                                    airwall_streak += 1;
+                                    if airwall_streak >= runtime_cfg.airwall_confirm_streak.max(1) {
+                                        trace.hit_airwall = true;
+                                        airwall_aborts = airwall_aborts.saturating_add(1);
+                                        tracing::info!(
+                                            airwall_streak,
+                                            total_shift,
+                                            expected_proj,
+                                            "shore approach stopped on air wall / blocked directional motion"
+                                        );
+                                    }
+                                } else {
+                                    airwall_streak = 0;
+                                    trace.cum_displacement_px += expected_proj;
+                                    trace.moved_pulses.push(ApproachPulseRecord {
+                                        keys: step_keys,
+                                        pulse_ms: runtime_cfg.approach_pulse_ms,
+                                        confirmed_motion: true,
+                                    });
+                                }
                             }
-                        } else {
-                            airwall_streak = 0;
-                            trace
-                                .moved_pulses
-                                .push((step_keys, runtime_cfg.approach_pulse_ms));
-                            if let Some((dx, dy)) = shift {
-                                skip_zones.shift(dx, dy);
+                            None => {
+                                // Weak phase correlation is not proof of an air wall nor confirmed
+                                // displacement; track separately so we neither false-stall nor
+                                // inflate confirmed cumulative displacement.
+                                trace.unmeasured_pulses = trace.unmeasured_pulses.saturating_add(1);
+                                trace.moved_pulses.push(ApproachPulseRecord {
+                                    keys: step_keys,
+                                    pulse_ms: runtime_cfg.approach_pulse_ms,
+                                    confirmed_motion: false,
+                                });
                             }
                         }
 
+                        // R6: Always refresh segmentation and target fish on the final frame BEFORE
+                        // breaking on air wall so a vanished fish can never be cast at from a stale frame.
                         active_seg = backend
                             .segment_inland(next_view.frame_720())
                             .map_err(|e| {
@@ -843,14 +1048,34 @@ pub fn run_pond_fishing_with_backend(
                         )
                         .or_else(|| updated_castable.into_iter().next());
 
-                        if active_target.is_none() {
+                        if trace.hit_airwall || active_target.is_none() {
                             break;
+                        }
+
+                        // R5: Respect patrol-line distance & lost-line aborts during approach.
+                        let approach_plan = patrol.plan_frame(&active_seg);
+                        approach_preview_deg = approach_plan.preview_bearing_deg;
+                        if approach_plan.mode == ActivePatrolMode::WhiteLine {
+                            if !approach_plan.has_attached_route() {
+                                lost_line_streak += 1;
+                                if lost_line_streak >= 2 {
+                                    break;
+                                }
+                            } else {
+                                lost_line_streak = 0;
+                                if approach_plan.dist_to_line_px
+                                    > runtime_cfg.max_approach_line_dist_px
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Decide whether to cast after approach (if airwall blocked an unready target, skip it).
+            // R5: Always verify cast readiness on the final target after approach (never bypass
+            // readiness when pulse/displacement/off-line budgets expire).
             let cast_target = active_target
                 .as_ref()
                 .filter(|tgt| {
@@ -859,19 +1084,30 @@ pub fn run_pond_fishing_with_backend(
                     } else {
                         None
                     };
-                    if trace.hit_airwall {
-                        is_ready_to_cast_pond(
-                            tgt,
-                            w_opt,
-                            active_seg.width,
-                            active_seg.height,
-                            true,
-                            0.0,
-                            true,
-                        )
-                    } else {
-                        true
-                    }
+                    let check_keys = choose_shore_approach_keys(
+                        tgt,
+                        w_opt,
+                        active_seg.width,
+                        active_seg.height,
+                    );
+                    let shore_dist_now = effective_shore_distance_px(
+                        (tgt.cx, tgt.cy),
+                        &check_keys,
+                        w_opt,
+                        active_seg.width,
+                        active_seg.height,
+                    );
+                    let at_shore_now = trace.hit_airwall
+                        || shore_dist_now.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX);
+                    is_ready_to_cast_pond(
+                        tgt,
+                        w_opt,
+                        active_seg.width,
+                        active_seg.height,
+                        at_shore_now,
+                        approach_preview_deg,
+                        true,
+                    )
                 })
                 .cloned();
 
@@ -951,13 +1187,20 @@ pub fn run_pond_fishing_with_backend(
                                             ?outcome,
                                             "catch dialogue remained unsettled; catch count not incremented"
                                         );
-                                        let _ = reset_active_rod_with_guard(
+                                        let recovered = reset_active_rod_with_guard(
                                             ctx,
                                             &fishing_vision,
                                             Some(&stop_guard),
                                             Some(&pre_emit_guard),
                                             &runtime_cfg.rod,
                                         )?;
+                                        require_idle_rod_recovery(
+                                            recovered,
+                                            "unsettled catch dialogue",
+                                            ctx,
+                                            &cur_frame,
+                                        )?;
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
                                     ReelOutcome::TimedOut { .. } => {
                                         skip_zones.record_target_failure(
@@ -967,13 +1210,20 @@ pub fn run_pond_fishing_with_backend(
                                             SkipZoneReason::EscapedOrTimedOut,
                                         );
                                         skip_zones_recorded = skip_zones_recorded.saturating_add(1);
-                                        let _ = reset_active_rod_with_guard(
+                                        let recovered = reset_active_rod_with_guard(
                                             ctx,
                                             &fishing_vision,
                                             Some(&stop_guard),
                                             Some(&pre_emit_guard),
                                             &runtime_cfg.rod,
                                         )?;
+                                        require_idle_rod_recovery(
+                                            recovered,
+                                            "reel timeout",
+                                            ctx,
+                                            &cur_frame,
+                                        )?;
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
                                     ReelOutcome::Stopped { reason, .. } => {
                                         return Err(RuntimeError::Stopped(reason));
@@ -1007,6 +1257,25 @@ pub fn run_pond_fishing_with_backend(
                                             ?other,
                                             "early catch dialogue remained unsettled; catch count not incremented"
                                         );
+                                        let chk_view = FrameView::new(&cur_frame).map_err(|e| {
+                                            RuntimeError::Other(format!("frame view: {e}"))
+                                        })?;
+                                        if fishing_vision.is_fishing_rod_active(&chk_view) {
+                                            let recovered = reset_active_rod_with_guard(
+                                                ctx,
+                                                &fishing_vision,
+                                                Some(&stop_guard),
+                                                Some(&pre_emit_guard),
+                                                &runtime_cfg.rod,
+                                            )?;
+                                            require_idle_rod_recovery(
+                                                recovered,
+                                                "unsettled early dialogue",
+                                                ctx,
+                                                &cur_frame,
+                                            )?;
+                                        }
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
                                 }
                             }
@@ -1020,7 +1289,7 @@ pub fn run_pond_fishing_with_backend(
                                 );
                                 skip_zones_recorded = skip_zones_recorded.saturating_add(1);
                                 if !retracted {
-                                    let _ = retract_cast_and_wait_with_guard(
+                                    let recovered = retract_cast_and_wait_with_guard(
                                         ctx,
                                         &fishing_vision,
                                         Some(&stop_guard),
@@ -1028,7 +1297,14 @@ pub fn run_pond_fishing_with_backend(
                                         Duration::from_millis(runtime_cfg.rod.retract_timeout_ms),
                                         runtime_cfg.rod.retract_retries,
                                     )?;
+                                    require_idle_rod_recovery(
+                                        recovered,
+                                        "bite escape/timeout retraction",
+                                        ctx,
+                                        &cur_frame,
+                                    )?;
                                 }
+                                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                             }
                             BiteOutcome::CastCancelled => {
                                 skip_zones.record_target_failure(
@@ -1061,36 +1337,43 @@ pub fn run_pond_fishing_with_backend(
                         );
                         skip_zones_recorded = skip_zones_recorded.saturating_add(1);
 
-                        // Guarantee rod is idle before returning to route.
+                        // Guarantee rod is idle before returning to route (R2 + R7).
                         let chk_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                         if fishing_vision.is_fishing_rod_active(&chk_view) {
-                            let _ = reset_active_rod_with_guard(
+                            let recovered = reset_active_rod_with_guard(
                                 ctx,
                                 &fishing_vision,
                                 Some(&stop_guard),
                                 Some(&pre_emit_guard),
                                 &runtime_cfg.rod,
                             )?;
-                            cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                            require_idle_rod_recovery(
+                                recovered,
+                                "cancelled flick cast",
+                                ctx,
+                                &cur_frame,
+                            )?;
                         }
+                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                     }
                 }
-            } else if trace.hit_airwall {
-                if let Some(ref blocked_tgt) = active_target {
-                    skip_zones.record_target_failure(
-                        blocked_tgt.cx,
-                        blocked_tgt.cy,
-                        ctx.now(),
-                        SkipZoneReason::ApproachBlocked,
-                    );
-                    skip_zones_recorded = skip_zones_recorded.saturating_add(1);
-                }
+            } else if let Some(ref unready_tgt) = active_target {
+                // R5: Approach ended (air wall, pulse/displacement budget, or off-line abort)
+                // without bringing the fish into castable reach -> record skip zone & return.
+                skip_zones.record_target_failure(
+                    unready_tgt.cx,
+                    unready_tgt.cy,
+                    ctx.now(),
+                    SkipZoneReason::ApproachBlocked,
+                );
+                skip_zones_recorded = skip_zones_recorded.saturating_add(1);
             }
 
             // Return to patrol line if approach displaced us off the white line / water-edge band.
             if !trace.moved_pulses.is_empty() {
                 set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                 return_to_patrol_route(
                     ctx,
                     &stamina_arc,
@@ -1098,6 +1381,7 @@ pub fn run_pond_fishing_with_backend(
                     &pre_emit_guard,
                     backend,
                     &mut patrol,
+                    &mut skip_zones,
                     runtime_cfg,
                     &trace,
                     &mut cur_frame,
@@ -1135,13 +1419,36 @@ pub fn run_pond_fishing_with_backend(
                 last_step_walked = true;
             }
             PatrolCommand::Pivot { yaw_dx, settle_ms }
-            | PatrolCommand::Turnaround {
-                yaw_dx, settle_ms, ..
-            }
             | PatrolCommand::SearchSweep { yaw_dx, settle_ms } => {
                 release_all_held_best_effort(ctx, &cur_frame);
                 prev_patrol_720 = None;
                 emit_chunked_yaw(ctx, &cur_frame, yaw_dx, settle_ms)?;
+            }
+            PatrolCommand::Turnaround {
+                turn_sign,
+                step_dx,
+                min_total_dx,
+                max_total_dx,
+                settle_ms,
+            } => {
+                prev_patrol_720 = None;
+                if let Some(trigger) = execute_turnaround(
+                    ctx,
+                    &stamina_arc,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    backend,
+                    &mut patrol,
+                    turn_sign,
+                    step_dx,
+                    min_total_dx,
+                    max_total_dx,
+                    settle_ms,
+                    frame_timeout,
+                    &mut cur_frame,
+                )? {
+                    break Some(trigger);
+                }
             }
         }
 

@@ -51,7 +51,13 @@ pub const PIVOT_MAX_DX: i32 = 300;
 pub const PIVOT_MIN_DX: i32 = 40;
 pub const WALK_YAW_GAIN_PX_PER_DEG: f64 = 3.2;
 pub const WALK_YAW_MAX_DX: i32 = 180;
-pub const TURNAROUND_YAW_DX: i32 = 360;
+/// Bounded incremental 180° turnaround constants (aligned with `line_contour.py::smooth_white_line_turnaround`).
+pub const TURNAROUND_STEP_DX: i32 = 180;
+pub const TURNAROUND_MIN_DX: i32 = 900;
+pub const TURNAROUND_MAX_DX: i32 = 3_800;
+pub const TURNAROUND_LOCK_BEARING_DEG: f64 = 24.0;
+pub const TURNAROUND_LOCK_REACH_PX: f64 = 135.0;
+pub const TURNAROUND_WATER_EDGE_LOCK_REACH_PX: f64 = 80.0;
 pub const SEARCH_SWEEP_DX: i32 = 240;
 
 /// Default visual stall threshold in 1280×720 px per walk tick.
@@ -96,9 +102,18 @@ pub struct PatrolPlan {
     pub water_side: i32,
     /// `true` when pond water directly blocks the forward walking corridor.
     pub water_ahead: bool,
+    /// `true` when this plan is a pure in-place recovery/U-turn command without an attached
+    /// forward route (must NEVER be treated as having returned onto the patrol strip).
+    pub is_recovery_turn: bool,
 }
 
 impl PatrolPlan {
+    /// Returns `true` only when a real forward route ribbon is attached (never for in-place
+    /// locked-side search/U-turn recovery plans).
+    pub fn has_attached_route(&self) -> bool {
+        self.found && !self.is_recovery_turn && self.reach_px > 0.0
+    }
+
     pub fn missing(mode: ActivePatrolMode, rear_px: usize, mask_px: usize) -> Self {
         Self {
             mode,
@@ -121,6 +136,7 @@ impl PatrolPlan {
             mask_px,
             water_side: 0,
             water_ahead: false,
+            is_recovery_turn: false,
         }
     }
 }
@@ -142,10 +158,14 @@ pub enum PatrolCommand {
         yaw_dx: i32,
         settle_ms: u64,
     },
-    /// Reverse travel direction at an open route end or persistent stall (`Turnaround` mode).
+    /// Bounded, interruptible incremental 180° turnaround at an open route end or persistent stall
+    /// (`Turnaround` mode). Callers must confirm the reverse route visually before calling
+    /// [`PondPatrolController::commit_turnaround`].
     Turnaround {
-        direction_sign: i32,
-        yaw_dx: i32,
+        turn_sign: i32,
+        step_dx: i32,
+        min_total_dx: i32,
+        max_total_dx: i32,
         settle_ms: u64,
     },
     /// Rotate camera to reacquire a temporarily lost white-line or shoreline ribbon.
@@ -663,6 +683,7 @@ fn check_overshot_side_arm(
         mask_px,
         water_side: 0,
         water_ahead: false,
+        is_recovery_turn: false,
     })
 }
 
@@ -832,6 +853,7 @@ pub fn plan_white_line_patrol(
         mask_px,
         water_side,
         water_ahead,
+        is_recovery_turn: false,
     }
 }
 
@@ -1032,6 +1054,7 @@ pub fn plan_water_edge_patrol(
                 mask_px,
                 water_side,
                 water_ahead,
+                is_recovery_turn: true,
             };
         }
         if let Some(mut arm) = check_overshot_side_arm(
@@ -1106,6 +1129,7 @@ pub fn plan_water_edge_patrol(
                 mask_px,
                 water_side,
                 water_ahead,
+                is_recovery_turn: true,
             };
         }
     }
@@ -1125,6 +1149,7 @@ pub fn plan_water_edge_patrol(
         mask_px,
         water_side,
         water_ahead,
+        is_recovery_turn: false,
     }
 }
 
@@ -1463,25 +1488,68 @@ impl PondPatrolController {
         }
     }
 
-    fn trigger_turnaround(&mut self, water_side: i32) -> PatrolCommand {
-        self.direction_sign = -self.direction_sign;
-        if self.locked_water_side != 0 {
-            self.locked_water_side = -self.locked_water_side;
+    /// Plan a single frame while testing whether a reverse route has visually locked during a
+    /// `Turnaround` sweep (uses the tentative flipped water side without mutating controller state).
+    pub fn plan_frame_for_turnaround_check(&self, seg: &InlandSegResult) -> PatrolPlan {
+        let player_xy = (
+            f64::from(PLAYER_TILE_CENTER_XY.0),
+            f64::from(PLAYER_TILE_CENTER_XY.1),
+        );
+        let flipped_pref = -self.preferred_side_sign;
+        let flipped_water_side = -self.locked_water_side;
+        match self.active_mode {
+            ActivePatrolMode::WhiteLine => plan_white_line_patrol(seg, player_xy, flipped_pref),
+            ActivePatrolMode::WaterEdge => {
+                plan_water_edge_patrol(seg, player_xy, flipped_pref, flipped_water_side)
+            }
         }
-        self.preferred_side_sign = -self.preferred_side_sign;
+    }
+
+    /// Returns `true` when `plan` visually confirms the reverse route is locked ahead after a
+    /// turnaround rotation.
+    pub fn is_turnaround_locked(&self, plan: &PatrolPlan) -> bool {
+        let min_reach = match plan.mode {
+            ActivePatrolMode::WhiteLine => TURNAROUND_LOCK_REACH_PX,
+            ActivePatrolMode::WaterEdge => TURNAROUND_WATER_EDGE_LOCK_REACH_PX,
+        };
+        plan.has_attached_route()
+            && !plan.at_dead_end
+            && plan.reach_px >= min_reach
+            && plan.bearing_deg.abs() <= TURNAROUND_LOCK_BEARING_DEG
+    }
+
+    /// Commit or cancel a turnaround AFTER the runner finishes visual confirmation.
+    ///
+    /// Only when `confirmed == true` are `direction_sign`, `locked_water_side`, and
+    /// `turnaround_count` updated.
+    pub fn commit_turnaround(&mut self, confirmed: bool) {
         self.dead_end_streak = 0;
         self.missing_route_streak = 0;
         self.stall_streak = 0;
         self.search_step_idx = 0;
-        self.turnaround_count = self.turnaround_count.saturating_add(1);
+        if confirmed {
+            self.direction_sign = -self.direction_sign;
+            if self.locked_water_side != 0 {
+                self.locked_water_side = -self.locked_water_side;
+            }
+            self.preferred_side_sign = -self.preferred_side_sign;
+            self.turnaround_count = self.turnaround_count.saturating_add(1);
+        }
+    }
+
+    fn trigger_turnaround(&mut self, water_side: i32) -> PatrolCommand {
+        // Do NOT flip direction_sign or increment turnaround_count until the runner visually
+        // confirms the reverse route via `commit_turnaround(true)`.
         let turn_sign = if water_side != 0 {
             -water_side
         } else {
-            self.direction_sign
+            -self.direction_sign
         };
         PatrolCommand::Turnaround {
-            direction_sign: self.direction_sign,
-            yaw_dx: turn_sign * TURNAROUND_YAW_DX,
+            turn_sign,
+            step_dx: TURNAROUND_STEP_DX,
+            min_total_dx: TURNAROUND_MIN_DX,
+            max_total_dx: TURNAROUND_MAX_DX,
             settle_ms: self.cfg.pivot_settle_ms,
         }
     }
