@@ -608,3 +608,137 @@ fn petit_cli_replay_pond_and_coastal_emit_jsonl_annotations_offline() {
         assert!(jsonl_lines[1]["bite"].is_object());
     }
 }
+
+#[test]
+fn petit_cli_run_pond_validates_flags_and_fails_closed_on_unbounded_config() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+
+    // 1. Unbounded pond run (`--max-catches 0 --max-duration-min 0 --no-catch-timeout-min 0`)
+    //    MUST fail closed at prestart validation before OS/window/model side effects.
+    let out_unbounded = Command::new(bin)
+        .args([
+            "--models-dir",
+            "/nonexistent/petit/models",
+            "run",
+            "pond",
+            "--max-catches",
+            "0",
+            "--max-duration-min",
+            "0",
+            "--no-catch-timeout-min",
+            "0",
+            "--patrol-mode",
+            "water-edge",
+            "--route-mode",
+            "turnaround",
+            "--target-quality",
+            "gold-only",
+        ])
+        .output()
+        .expect("spawn petit-cli run pond unbounded");
+    assert!(
+        !out_unbounded.status.success(),
+        "unbounded pond config must fail closed"
+    );
+    let stderr_unbounded = String::from_utf8_lossy(&out_unbounded.stderr);
+    assert!(
+        stderr_unbounded.contains("unbounded"),
+        "expected unbounded prestart rejection before OS/model errors, got:\n{stderr_unbounded}"
+    );
+
+    // 2. Pond-only flags (`--patrol-mode`, `--route-mode`) MUST be rejected on `cooking` and `coastal`.
+    for (task, extra) in [
+        ("cooking", vec!["--patrol-mode", "auto"]),
+        ("cooking", vec!["--max-catches", "5"]),
+        ("coastal", vec!["--patrol-mode", "water-edge"]),
+        ("coastal", vec!["--route-mode", "turnaround"]),
+    ] {
+        let mut args = vec!["run", task];
+        args.extend(extra.iter().copied());
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("spawn petit-cli run flag validation");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {:?}",
+            args
+        );
+    }
+
+    // 3. Valid pond flags parse cleanly and must NEVER leak `fishing_calibration.json` into cwd.
+    let tmp = make_temp_dir("pond_prestart_no_leak");
+    let out_valid = Command::new(bin)
+        .current_dir(&tmp.0)
+        .args([
+            "--config",
+            "petit-kit.json",
+            "--models-dir",
+            "/nonexistent/petit/models",
+            "run",
+            "pond",
+            "--max-catches",
+            "3",
+            "--patrol-mode",
+            "auto",
+            "--route-mode",
+            "loop",
+            "--target-quality",
+            "all",
+        ])
+        .output()
+        .expect("spawn petit-cli run pond with valid flags");
+    // Expected to fail on missing models (Windows) or unsupported OS (macOS), never flag parsing.
+    assert!(!out_valid.status.success());
+    let stderr_valid = String::from_utf8_lossy(&out_valid.stderr);
+    assert!(
+        !stderr_valid.contains("invalid run arguments"),
+        "valid pond flags must parse cleanly, got:\n{stderr_valid}"
+    );
+    assert!(
+        !tmp.0.join("fishing_calibration.json").exists(),
+        "failed prestart must never create fishing_calibration.json"
+    );
+}
+
+#[test]
+fn r3_petit_cli_refuses_config_colliding_with_calibration_and_preserves_file() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+    let tmp = make_temp_dir("r3_config_collision");
+    let original_json = r#"{
+  "estop_vk": 121,
+  "freeze_threshold_ms": 1500,
+  "pond": {
+    "max_catches": 7,
+    "patrol_mode": "auto",
+    "route_mode": "loop"
+  }
+}"#;
+
+    for filename in ["fishing_calibration.json", "Fishing_Calibration.JSON"] {
+        let cfg_path = tmp.0.join(filename);
+        fs::write(&cfg_path, original_json).expect("write test config");
+
+        let out = Command::new(bin)
+            .args(["--config"])
+            .arg(&cfg_path)
+            .args(["run", "pond", "--max-catches", "1"])
+            .output()
+            .expect("spawn petit-cli run pond with conflicting config name");
+
+        assert!(
+            !out.status.success(),
+            "expected failure when --config is {filename}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("conflicts with fishing calibration path"),
+            "expected explicit calibration collision error for {filename}, got:\n{stderr}"
+        );
+        let after = fs::read_to_string(&cfg_path).expect("re-read original config");
+        assert_eq!(
+            after, original_json,
+            "original config file {filename} must remain byte-for-byte intact"
+        );
+    }
+}

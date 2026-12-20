@@ -337,8 +337,8 @@ pub fn default_task_runner() -> TaskRunnerFn {
                     crate::tasks::cooking::run(cfg, ctx, ctx.asset_paths())
                 }
             }
-            (TaskConfig::PondFishing(_), TaskModels::Pond(_)) => {
-                run_fishing_skeleton("pond_skeleton", ctx)
+            (TaskConfig::PondFishing(cfg), TaskModels::Pond(pool)) => {
+                crate::tasks::pond::run_pond_fishing(cfg, ctx, pool)
             }
             (TaskConfig::CoastalFishing(_), TaskModels::Coastal(_)) => {
                 run_fishing_skeleton("coastal_skeleton", ctx)

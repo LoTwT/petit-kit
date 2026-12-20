@@ -1,0 +1,4267 @@
+//! Comprehensive offline deterministic mock tests for Stage 2 PR-7a inland pond fishing.
+//!
+//! Strictly zero `.onnx` model files, zero real sleeps (`MockClock`), zero external paths,
+//! and explicit hard-invariant checks:
+//! - Walk-Only Q6: ZERO `LogicalKey::Sprint` (`LShift`) events anywhere in the recorded input log.
+//! - 3D Zero `MoveAbs`: ZERO `InputAction::MoveAbs` / `MouseLeftDown` / `MouseRightDown` events.
+//! - Zero stray `fishing_calibration.json` writes to the repository working directory.
+
+use super::*;
+use crate::game::{LogicalKey, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
+use crate::platform::{
+    Clock, Frame, FrameSource, InputAction, InputController, MockClock, MockInputController,
+    PlatformError, RecordedInput, WindowState,
+};
+use crate::runtime::{DiagnosticWriter, RuntimeError, StopReason, StopSignal, TaskContext};
+use crate::tasks::fishing::ai::{
+    FishDetOptions, FishDetection, InlandSegResult, ReticleClass, ReticleClassification,
+};
+use crate::tasks::fishing::calibration::{
+    AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
+};
+use crate::tasks::fishing::cast::{FlickCastConfig, FlickCastOutcome, ReticleClassifier};
+use crate::tasks::fishing::guard::{FishingStopGuard, FishingStopTrigger, TargetFishQuality};
+use crate::tasks::fishing::vision::{
+    FishingVision, StaminaVision, ARROW_ROI, BUBBLE_INTERIOR_ROI, LOW_STAMINA_TOAST_ROI, QUOTE_ROI,
+    ROD_ACTION_ACTIVE_ROI, ROD_ACTION_ROI, TOOL_TAB_ROI,
+};
+use crate::vision::cv::{
+    load_template_bgr_bytes, load_template_gray_bytes, load_template_rgba_bytes, BgrImage,
+    GrayImage, RgbaTemplate,
+};
+use crate::vision::VisionError;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ===========================================================================
+// Synthetic Scene & Template Helpers
+// ===========================================================================
+
+struct PondTestAssets {
+    rod_action: GrayImage,
+    tool_tab: BgrImage,
+    wheel_rod: GrayImage,
+    bite_icon: BgrImage,
+    bobber_hit: GrayImage,
+    quote: RgbaTemplate,
+    continue_cream: RgbaTemplate,
+    no_stamina: GrayImage,
+}
+
+impl PondTestAssets {
+    fn shared() -> &'static Self {
+        static ASSETS: OnceLock<PondTestAssets> = OnceLock::new();
+        ASSETS.get_or_init(|| Self {
+            rod_action: load_template_gray_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/rod_action_icon.png"
+            ))
+            .unwrap(),
+            tool_tab: load_template_bgr_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/tool_tab.png"
+            ))
+            .unwrap(),
+            wheel_rod: load_template_gray_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/wheel_rod_icon.png"
+            ))
+            .unwrap(),
+            bite_icon: load_template_bgr_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/bite_icon.png"
+            ))
+            .unwrap(),
+            bobber_hit: load_template_gray_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/cast_bobber_hit.png"
+            ))
+            .unwrap(),
+            quote: load_template_rgba_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/bubble_quote.png"
+            ))
+            .unwrap(),
+            continue_cream: load_template_rgba_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/continue_cream.png"
+            ))
+            .unwrap(),
+            no_stamina: load_template_gray_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/food_no_stamina.png"
+            ))
+            .unwrap(),
+        })
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_temp_dir(tag: &str) -> TempDirGuard {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "petit_pond_test_{tag}_{}_{seq}_{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    TempDirGuard(dir)
+}
+
+fn paste_bgr(dst: &mut BgrImage, src: &BgrImage, ox: u32, oy: u32) {
+    for y in 0..src.height() {
+        for x in 0..src.width() {
+            if let Some(px) = src.pixel(x, y) {
+                dst.set_pixel(ox + x, oy + y, px);
+            }
+        }
+    }
+}
+
+fn paste_rgba(dst: &mut BgrImage, tpl: &RgbaTemplate, ox: u32, oy: u32) {
+    let tw = tpl.width() as usize;
+    for y in 0..tpl.height() {
+        for x in 0..tpl.width() {
+            if tpl.mask[(y as usize) * tw + (x as usize)] != 0 {
+                if let Some(px) = tpl.bgr.pixel(x, y) {
+                    dst.set_pixel(ox + x, oy + y, px);
+                }
+            }
+        }
+    }
+}
+
+fn fill_rect(img: &mut BgrImage, rect: RefRect, color: [u8; 3]) {
+    let x1 = rect.x.saturating_add(rect.w).min(img.width());
+    let y1 = rect.y.saturating_add(rect.h).min(img.height());
+    for y in rect.y..y1 {
+        for x in rect.x..x1 {
+            img.set_pixel(x, y, color);
+        }
+    }
+}
+
+fn draw_line(
+    img: &mut BgrImage,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 3],
+    half_thick: i32,
+) {
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+    for i in 0..=steps {
+        let t = (i as f64) / (steps as f64);
+        let cx = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
+        let cy = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+        for dy in -half_thick..=half_thick {
+            for dx in -half_thick..=half_thick {
+                let px = cx + dx;
+                let py = cy + dy;
+                if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height() {
+                    img.set_pixel(px as u32, py as u32, color);
+                }
+            }
+        }
+    }
+}
+
+/// Cached textured base scene + fast row/column shift so `measure_ground_shift_px`
+/// (`phase_correlate_hann`) measures exact ground motion in < 1 ms even in debug builds.
+fn textured_scene(shift_x: i32, shift_y: i32) -> BgrImage {
+    static BASE: OnceLock<BgrImage> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 125, 70]).unwrap();
+        for y in 0..REF_HEIGHT {
+            for x in 0..REF_WIDTH {
+                let c1 = (((x / 23) ^ (y / 19)) % 5) as u8 * 16;
+                let c2 = (((x * 3 + y * 7) / 17) % 4) as u8 * 12;
+                let c3 = if (x % 67 < 14) && (y % 53 < 14) { 45u8 } else { 0u8 };
+                img.set_pixel(
+                    x,
+                    y,
+                    [
+                        75u8.saturating_add(c1).saturating_add(c3),
+                        95u8.saturating_add(c2).saturating_add(c3 / 2),
+                        42u8.saturating_add(c1 / 2),
+                    ],
+                );
+            }
+        }
+        img
+    });
+    if shift_x == 0 && shift_y == 0 {
+        return base.clone();
+    }
+    let w = REF_WIDTH as usize;
+    let h = REF_HEIGHT as usize;
+    let sx = (-shift_x).rem_euclid(REF_WIDTH as i32) as usize;
+    let sy = (-shift_y).rem_euclid(REF_HEIGHT as i32) as usize;
+    let src = base.data();
+    let mut dst = vec![0u8; src.len()];
+    let row_bytes = w * 3;
+    let split = (w - sx) * 3;
+    for y in 0..h {
+        let src_y = (y + sy) % h;
+        let src_row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        dst_row[..split].copy_from_slice(&src_row[sx * 3..]);
+        if split < row_bytes {
+            dst_row[split..].copy_from_slice(&src_row[..sx * 3]);
+        }
+    }
+    BgrImage::new(REF_WIDTH, REF_HEIGHT, dst).unwrap()
+}
+
+fn draw_tool_tab(img: &mut BgrImage) {
+    let assets = PondTestAssets::shared();
+    paste_bgr(img, &assets.tool_tab, TOOL_TAB_ROI.x + 20, TOOL_TAB_ROI.y + 20);
+}
+
+fn draw_white_rod_icon(img: &mut BgrImage, roi: RefRect) {
+    let assets = PondTestAssets::shared();
+    let ox = roi.x + 24;
+    let oy = roi.y + 20;
+    for y in 0..assets.rod_action.height() {
+        for x in 0..assets.rod_action.width() {
+            if assets.rod_action.pixel(x, y).unwrap_or(0) > 128 {
+                img.set_pixel(ox + x, oy + y, [242, 242, 242]);
+            }
+        }
+    }
+}
+
+fn draw_wheel_rod(img: &mut BgrImage, center: RefPoint, highlighted: bool) {
+    let assets = PondTestAssets::shared();
+    let wedge_color = if highlighted {
+        [30, 210, 245] // bright golden highlight (H in 14..=36, S >= 95, V >= 185)
+    } else {
+        [205, 215, 220] // light cream unselected wheel wedge
+    };
+    fill_rect(
+        img,
+        RefRect::new(
+            center.x.saturating_sub(45),
+            center.y.saturating_sub(45),
+            90,
+            90,
+        ),
+        wedge_color,
+    );
+    let ox = center.x.saturating_sub(assets.wheel_rod.width() / 2);
+    let oy = center.y.saturating_sub(assets.wheel_rod.height() / 2);
+    for y in 0..assets.wheel_rod.height() {
+        for x in 0..assets.wheel_rod.width() {
+            if assets.wheel_rod.pixel(x, y).unwrap_or(0) > 128 {
+                img.set_pixel(ox + x, oy + y, [40, 45, 50]);
+            }
+        }
+    }
+}
+
+fn draw_reticle_template(img: &mut BgrImage, center: RefPoint) {
+    let assets = PondTestAssets::shared();
+    let cx = center.x as i32;
+    let cy = center.y as i32;
+    // Calm pond water patch behind the reticle so ZNCC template matching locks cleanly.
+    fill_rect(
+        img,
+        RefRect::new(
+            center.x.saturating_sub(70),
+            center.y.saturating_sub(55),
+            140,
+            110,
+        ),
+        [140, 105, 40],
+    );
+    let ox = (cx - (assets.bobber_hit.width() as i32) / 2).max(0) as u32;
+    let oy = (cy - (assets.bobber_hit.height() as i32) / 2).max(0) as u32;
+    for y in 0..assets.bobber_hit.height() {
+        for x in 0..assets.bobber_hit.width() {
+            let g = assets.bobber_hit.pixel(x, y).unwrap_or(0);
+            if g > 10 {
+                let b = (110u16 + u16::from(g) * 145 / 255).min(255) as u8;
+                let gr = (95u16 + u16::from(g) * 160 / 255).min(255) as u8;
+                let r = (45u16 + u16::from(g) * 210 / 255).min(255) as u8;
+                if ox + x < REF_WIDTH && oy + y < REF_HEIGHT {
+                    img.set_pixel(ox + x, oy + y, [b, gr, r]);
+                }
+            }
+        }
+    }
+    let rx = 56.0_f64;
+    let ry = 36.0_f64;
+    let rcy = (cy + 8) as f64;
+    for deg in 0..360 {
+        let th = (deg as f64).to_radians();
+        for dr in [-1.0_f64, 0.0, 1.0] {
+            let px = (cx as f64 + (rx + dr) * th.cos()).round() as i32;
+            let py = (rcy + (ry + dr * 0.64) * th.sin()).round() as i32;
+            if px >= 0 && py >= 0 && (px as u32) < REF_WIDTH && (py as u32) < REF_HEIGHT {
+                img.set_pixel(px as u32, py as u32, [245, 245, 245]);
+            }
+        }
+    }
+}
+
+fn draw_bite(img: &mut BgrImage) {
+    let assets = PondTestAssets::shared();
+    paste_bgr(img, &assets.bite_icon, 560, 260);
+}
+
+fn draw_red_tension_line(img: &mut BgrImage) {
+    // Draw a crisp red taut fishing line inside `RED_LINE_ROI` (`x: 240..1040, y: 120..560`).
+    draw_line(img, 540, 210, 740, 360, [30, 35, 250], 1);
+}
+
+fn draw_catch_dialogue_teardrop(img: &mut BgrImage) {
+    let assets = PondTestAssets::shared();
+    fill_rect(img, BUBBLE_INTERIOR_ROI, [212, 234, 236]);
+    fill_rect(img, RefRect::new(420, 580, 260, 18), [60, 75, 95]);
+    paste_rgba(img, &assets.quote, QUOTE_ROI.x + 8, QUOTE_ROI.y + 8);
+    paste_rgba(
+        img,
+        &assets.continue_cream,
+        ARROW_ROI.x + 10,
+        ARROW_ROI.y + 8,
+    );
+}
+
+fn draw_no_stamina_toast(img: &mut BgrImage) {
+    let assets = PondTestAssets::shared();
+    fill_rect(img, RefRect::new(410, 162, 462, 46), [42, 44, 48]);
+    for y in 0..assets.no_stamina.height() {
+        for x in 0..assets.no_stamina.width() {
+            let v = assets.no_stamina.pixel(x, y).unwrap_or(0);
+            img.set_pixel(LOW_STAMINA_TOAST_ROI.x + 52 + x, 173 + y, [v, v, v]);
+        }
+    }
+}
+
+fn make_seg(white_line: Vec<u8>, water: Vec<u8>) -> InlandSegResult {
+    let white_line_px = white_line.iter().filter(|&&v| v > 0).count();
+    let water_px = water.iter().filter(|&&v| v > 0).count();
+    InlandSegResult {
+        width: REF_WIDTH,
+        height: REF_HEIGHT,
+        white_line_mask: white_line,
+        water_mask: water,
+        white_line_px,
+        water_px,
+        soil_mask: None,
+        soil_px: 0,
+    }
+}
+
+fn fill_mask_rect(mask: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32) {
+    let w = REF_WIDTH as usize;
+    for y in y0.min(REF_HEIGHT)..y1.min(REF_HEIGHT) {
+        let row = &mut mask[(y as usize) * w..(y as usize + 1) * w];
+        row[(x0.min(REF_WIDTH) as usize)..(x1.min(REF_WIDTH) as usize)].fill(255);
+    }
+}
+
+fn make_fish(cx: f64, cy: f64, is_gold: bool) -> FishDetection {
+    let dist = (cx - 640.0).hypot(cy - 420.0);
+    FishDetection {
+        cx,
+        cy,
+        area_px: 1200,
+        confidence: 0.85,
+        box_rect: [(cx - 25.0) as i32, (cy - 20.0) as i32, 50, 40],
+        dist_to_player: dist,
+        is_gold,
+    }
+}
+
+fn recorded_key_down_count(recorded: &[RecordedInput], key: LogicalKey) -> usize {
+    recorded
+        .iter()
+        .filter(|r| match r {
+            RecordedInput::Action(InputAction::KeyDown(k)) => *k == key,
+            RecordedInput::SetHeldDiff { keys_down, .. } => keys_down.contains(&key),
+            _ => false,
+        })
+        .count()
+}
+
+/// Hard-invariant auditor asserting ZERO `LShift` (`LogicalKey::Sprint`) and ZERO `MoveAbs` /
+/// absolute-coordinate mouse press events across an entire recorded input stream.
+fn assert_walk_only_and_zero_move_abs(recorded: &[RecordedInput]) {
+    let mut sprint_events = 0usize;
+    let mut move_abs_events = 0usize;
+    for item in recorded {
+        match item {
+            RecordedInput::Action(InputAction::KeyDown(LogicalKey::Sprint))
+            | RecordedInput::Action(InputAction::KeyUp(LogicalKey::Sprint)) => {
+                sprint_events += 1;
+            }
+            RecordedInput::SetHeldDiff {
+                keys_down, keys_up, ..
+            } => {
+                if keys_down.contains(&LogicalKey::Sprint) || keys_up.contains(&LogicalKey::Sprint)
+                {
+                    sprint_events += 1;
+                }
+            }
+            RecordedInput::Action(InputAction::MoveAbs(_))
+            | RecordedInput::Action(InputAction::MouseLeftDown(_))
+            | RecordedInput::Action(InputAction::MouseRightDown(_)) => {
+                move_abs_events += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        sprint_events, 0,
+        "Q6 violation: recorded {sprint_events} LShift/Sprint event(s) in walk-only pond fishing!"
+    );
+    assert_eq!(
+        move_abs_events, 0,
+        "3D zero-MoveAbs violation: recorded {move_abs_events} absolute mouse event(s)!"
+    );
+}
+
+// ===========================================================================
+// 1. White-Line Loop & Turnaround Patrol Tests
+// ===========================================================================
+
+#[test]
+fn white_line_patrol_loop_follows_straight_line_and_never_uses_sprint() {
+    let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    // Vertical white line straight ahead of player `(640, 450)`: x in 634..646, y in 120..620.
+    fill_mask_rect(&mut wl, 634, 120, 646, 620);
+    // Pond water on the left side.
+    fill_mask_rect(&mut water, 180, 120, 560, 620);
+    let seg = make_seg(wl, water);
+
+    let mut ctrl = PondPatrolController::new(PatrolControllerConfig {
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Loop,
+        ..Default::default()
+    });
+    let plan = ctrl.plan_frame(&seg);
+    assert!(plan.found, "straight white line must be found");
+    assert!(!plan.at_dead_end);
+    assert!(plan.bearing_deg.abs() < 10.0, "bearing={}", plan.bearing_deg);
+    assert_eq!(plan.water_side, -1, "pond water is on the left");
+
+    let cmd = ctrl.decide_command(&plan);
+    match cmd {
+        PatrolCommand::Walk { keys, .. } => {
+            assert!(keys.contains(&LogicalKey::MoveForward));
+            assert!(!keys.contains(&LogicalKey::Sprint));
+            let held = walk_only_held_inputs(&keys);
+            assert!(!held.keys.contains(&LogicalKey::Sprint));
+        }
+        other => panic!("expected Walk command on straight white line, got {other:?}"),
+    }
+}
+
+#[test]
+fn white_line_patrol_turnaround_reverses_direction_at_dead_end_and_stall() {
+    // Dead-end white line: only behind player feet (`y in 470..680`), none ahead.
+    let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    let water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut wl, 632, 470, 648, 680);
+    let seg = make_seg(wl, water);
+
+    // 1. In `Turnaround` mode, repeated dead-end observations emit bounded `Turnaround` without
+    //    prematurely flipping direction until visual lock commits it (`commit_turnaround(true)`).
+    let mut turnaround_ctrl = PondPatrolController::new(PatrolControllerConfig {
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Turnaround,
+        dead_end_confirm_ticks: 2,
+        ..Default::default()
+    });
+    let plan1 = turnaround_ctrl.plan_frame(&seg);
+    assert!(plan1.at_dead_end, "must detect dead end when rear_px={}", plan1.rear_px);
+    let cmd1 = turnaround_ctrl.decide_command(&plan1);
+    assert!(matches!(cmd1, PatrolCommand::SearchSweep { .. }));
+    let cmd2 = turnaround_ctrl.decide_command(&plan1);
+    assert!(
+        matches!(
+            cmd2,
+            PatrolCommand::Turnaround {
+                min_total_dx: 900,
+                max_total_dx: 3_800,
+                ..
+            }
+        ),
+        "expected bounded Turnaround command, got {cmd2:?}"
+    );
+    // Direction must NOT flip before visual lock confirmation.
+    assert_eq!(turnaround_ctrl.direction_sign(), 1);
+    assert_eq!(turnaround_ctrl.turnaround_count(), 0);
+    turnaround_ctrl.commit_turnaround(true);
+    assert_eq!(turnaround_ctrl.direction_sign(), -1);
+    assert_eq!(turnaround_ctrl.turnaround_count(), 1);
+
+    // 2. In `Loop` mode, the same dead end triggers `SearchSweep` instead of reversing.
+    let mut loop_ctrl = PondPatrolController::new(PatrolControllerConfig {
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Loop,
+        dead_end_confirm_ticks: 2,
+        ..Default::default()
+    });
+    let _ = loop_ctrl.decide_command(&plan1);
+    let loop_cmd = loop_ctrl.decide_command(&plan1);
+    assert!(matches!(loop_cmd, PatrolCommand::SearchSweep { .. }));
+    assert_eq!(loop_ctrl.turnaround_count(), 0);
+
+    // 3. Persistent zero-motion stall in `Turnaround` mode also triggers bounded Turnaround.
+    let mut stall_ctrl = PondPatrolController::new(PatrolControllerConfig {
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Turnaround,
+        stall_confirm_ticks: 2,
+        ..Default::default()
+    });
+    stall_ctrl.observe_walk_motion(Some((1.0, 0.5)));
+    stall_ctrl.observe_walk_motion(Some((0.0, 2.0)));
+    assert_eq!(stall_ctrl.stall_streak(), 2);
+    let stall_cmd = stall_ctrl.decide_command(&plan1);
+    assert!(matches!(stall_cmd, PatrolCommand::Turnaround { .. }));
+    stall_ctrl.commit_turnaround(false);
+    assert_eq!(stall_ctrl.turnaround_count(), 0, "unconfirmed turnaround must not increment count");
+    assert_eq!(stall_ctrl.direction_sign(), 1);
+}
+
+// ===========================================================================
+// 2. Auto Fallback to `water_edge` & Explicit `WaterEdge` Mode Tests
+// ===========================================================================
+
+#[test]
+fn auto_patrol_falls_back_to_water_edge_when_white_line_missing_and_respects_locked_side() {
+    let wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize]; // zero white line
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    // Pond occupying left half up to x = 585; player at (640, 450) is 55 px landward of edge.
+    fill_mask_rect(&mut water, 120, 120, 585, 650);
+    let seg = make_seg(wl, water);
+
+    let mut auto_ctrl = PondPatrolController::new(PatrolControllerConfig {
+        patrol_mode: PondPatrolMode::Auto,
+        route_mode: PondRouteMode::Loop,
+        ..Default::default()
+    });
+    let plan = auto_ctrl.plan_frame(&seg);
+    assert_eq!(auto_ctrl.active_mode(), ActivePatrolMode::WaterEdge);
+    assert_eq!(plan.mode, ActivePatrolMode::WaterEdge);
+    assert!(plan.found, "water-edge strip should be found beside left pond");
+    assert_eq!(plan.water_side, -1);
+    assert_eq!(auto_ctrl.locked_water_side(), -1);
+    let cmd = auto_ctrl.decide_command(&plan);
+    assert!(
+        matches!(cmd, PatrolCommand::Walk { ref keys, .. } if keys.contains(&LogicalKey::MoveForward)),
+        "expected forward walk along water edge, got {cmd:?}"
+    );
+
+    // Explicit `WaterEdge` mode when water flips to the RIGHT while locked to LEFT (-1)
+    // must command a loop-preserving U-turn (~±176° -> Pivot) rather than silently reversing.
+    let mut right_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut right_water, 695, 120, 1140, 650);
+    let seg_right = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], right_water);
+    let flipped = plan_water_edge_patrol(&seg_right, (640.0, 450.0), 0, -1);
+    assert!(flipped.found);
+    assert!(
+        flipped.bearing_deg.abs() >= 150.0,
+        "opposite water side must trigger U-turn bearing, got {}",
+        flipped.bearing_deg
+    );
+}
+
+// ===========================================================================
+// 3. `bank_aware` Land-Barrier Filtering & Skip Zone TTL Tests
+// ===========================================================================
+
+#[test]
+fn bank_aware_filter_rejects_land_bridge_and_peninsula_fish_and_respects_quality() {
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    // Near pond directly beside/in front of player `(640, 450)`: y in 330..440, x in 360..660.
+    fill_mask_rect(&mut water, 360, 330, 660, 440);
+    // Dry land dike separating two ponds: y in 260..330 is dry (0).
+    // Far pond across the dike: y in 140..260, x in 360..760.
+    fill_mask_rect(&mut water, 360, 140, 760, 260);
+
+    // Direct castable fish in near pond (continuous water from near bank).
+    let near_normal = make_fish(460.0, 410.0, false);
+    let near_gold = make_fish(490.0, 370.0, true);
+    // Fish across the dry dike in far pond (ray crosses near water -> dry dike -> far water).
+    let across_dike = make_fish(520.0, 210.0, true);
+    // Fish across a wide dry peninsula (> 180 px dry span straight right).
+    let mut pen_water = water.clone();
+    fill_mask_rect(&mut pen_water, 900, 340, 1120, 500);
+    let across_peninsula = make_fish(950.0, 410.0, false);
+
+    assert!(!is_fish_separated_by_land_barrier(
+        &near_normal,
+        Some(&water),
+        REF_WIDTH,
+        REF_HEIGHT,
+        (640.0, 450.0),
+        true
+    ));
+    assert!(
+        is_fish_separated_by_land_barrier(
+            &across_dike,
+            Some(&water),
+            REF_WIDTH,
+            REF_HEIGHT,
+            (640.0, 450.0),
+            true
+        ),
+        "fish across land bridge must be rejected"
+    );
+    assert!(
+        is_fish_separated_by_land_barrier(
+            &across_peninsula,
+            Some(&pen_water),
+            REF_WIDTH,
+            REF_HEIGHT,
+            (640.0, 450.0),
+            true
+        ),
+        "fish across >180px land peninsula must be rejected"
+    );
+
+    let now = Instant::now();
+    let skip = SkipZoneTracker::new();
+    let all_fishes = vec![
+        near_normal.clone(),
+        near_gold.clone(),
+        across_dike.clone(),
+        across_peninsula.clone(),
+    ];
+
+    let all_filtered = filter_castable_pond_fishes(
+        &all_fishes,
+        TargetFishQuality::All,
+        &skip,
+        now,
+        Some(&pen_water),
+        REF_WIDTH,
+        REF_HEIGHT,
+        true,
+    );
+    assert_eq!(all_filtered.len(), 2, "only the 2 unblocked near-pond fish should pass");
+
+    let gold_only = filter_castable_pond_fishes(
+        &all_fishes,
+        TargetFishQuality::GoldOnly,
+        &skip,
+        now,
+        Some(&pen_water),
+        REF_WIDTH,
+        REF_HEIGHT,
+        true,
+    );
+    assert_eq!(gold_only.len(), 1);
+    assert!(gold_only[0].is_gold);
+
+    let normal_only = filter_castable_pond_fishes(
+        &all_fishes,
+        TargetFishQuality::NormalOnly,
+        &skip,
+        now,
+        Some(&pen_water),
+        REF_WIDTH,
+        REF_HEIGHT,
+        true,
+    );
+    assert_eq!(normal_only.len(), 1);
+    assert!(!normal_only[0].is_gold);
+}
+
+#[test]
+fn skip_zone_suppresses_failed_target_and_expires_after_ttl() {
+    let t0 = Instant::now();
+    let mut tracker = SkipZoneTracker::new();
+    let fish = make_fish(480.0, 390.0, false);
+
+    tracker.record_target_failure(fish.cx, fish.cy, t0, SkipZoneReason::OutOfRangeRed);
+    assert_eq!(tracker.active_count(t0), 1);
+    assert!(tracker.is_skipped(fish.cx + 25.0, fish.cy - 20.0, t0 + Duration::from_secs(3)));
+    assert!(!tracker.is_skipped(fish.cx + 260.0, fish.cy, t0 + Duration::from_secs(3)));
+
+    // After TTL (8s for OutOfRangeRed), the zone expires automatically.
+    let after_ttl = t0 + Duration::from_secs(9);
+    assert!(!tracker.is_skipped(fish.cx, fish.cy, after_ttl));
+    tracker.prune_expired(after_ttl);
+    assert_eq!(tracker.active_count(after_ttl), 0);
+}
+
+// ===========================================================================
+// 4. Responsive Mock World for Full State-Machine End-to-End Tests
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimStage {
+    NeedEquipRod,
+    PatrolClear,
+    FishFarFromShore,
+    Aiming,
+    WaitingBite,
+    Reeling,
+    CatchDialogue,
+    IdleAfterCatch,
+    StaminaExhausted,
+}
+
+struct SimWorld {
+    clock: Arc<MockClock>,
+    input: Arc<MockInputController>,
+    stop: Arc<StopSignal>,
+    stage: SimStage,
+    frame_seq: u64,
+    last_frame: Option<Arc<Frame>>,
+    world_shift_x: i32,
+    world_shift_y: i32,
+    patrol_walk_steps: usize,
+    approach_steps: usize,
+    /// When true, approach pulses produce zero visual shift (simulating an air wall).
+    airwall_mode: bool,
+    /// When true, patrol never spawns a fish (for `no_catch_timeout_min` test).
+    never_spawn_fish: bool,
+    /// When `Some(n)`, triggers `StopReason::Hotkey` on the `n`-th patrol walk step.
+    hotkey_on_walk_step: Option<usize>,
+    /// When true, patrol shows no-stamina toast after 1 step.
+    stamina_fail_after_step: bool,
+    reticle_xy: RefPoint,
+    wait_bite_polls: usize,
+    reel_polls: usize,
+    red_release_observed: bool,
+    dialogue_tapped: bool,
+    wheel_nudged: bool,
+}
+
+impl SimWorld {
+    fn new(clock: Arc<MockClock>, input: Arc<MockInputController>, stop: Arc<StopSignal>) -> Self {
+        Self {
+            clock,
+            input,
+            stop,
+            stage: SimStage::PatrolClear,
+            frame_seq: 0,
+            last_frame: None,
+            world_shift_x: 0,
+            world_shift_y: 0,
+            patrol_walk_steps: 0,
+            approach_steps: 0,
+            airwall_mode: false,
+            never_spawn_fish: false,
+            hotkey_on_walk_step: None,
+            stamina_fail_after_step: false,
+            reticle_xy: RefPoint::new(500, 390),
+            wait_bite_polls: 0,
+            reel_polls: 0,
+            red_release_observed: false,
+            dialogue_tapped: false,
+            wheel_nudged: false,
+        }
+    }
+
+    fn render_current_frame(&mut self) -> Arc<Frame> {
+        self.frame_seq += 1;
+        let held = self.input.held_inputs();
+        let recorded = self.input.recorded();
+
+        // Advance simulation stage reactively based on real inputs emitted by the state machine!
+        match self.stage {
+            SimStage::NeedEquipRod => {
+                if held.keys.contains(&LogicalKey::ToolWheel) {
+                    if recorded.iter().any(|r| {
+                        matches!(r, RecordedInput::Action(InputAction::MoveRel3d { .. }))
+                    }) {
+                        self.wheel_nudged = true;
+                    }
+                } else if self.wheel_nudged {
+                    self.stage = SimStage::PatrolClear;
+                }
+            }
+            SimStage::PatrolClear => {
+                let walk_downs = recorded_key_down_count(&recorded, LogicalKey::MoveForward);
+                if walk_downs > self.patrol_walk_steps {
+                    self.patrol_walk_steps = walk_downs;
+                    self.world_shift_y += 28;
+                    if self.hotkey_on_walk_step == Some(self.patrol_walk_steps) {
+                        self.stop.trigger(StopReason::Hotkey);
+                    } else if self.stamina_fail_after_step {
+                        self.stage = SimStage::StaminaExhausted;
+                    } else if !self.never_spawn_fish && self.patrol_walk_steps >= 1 {
+                        self.stage = SimStage::FishFarFromShore;
+                    }
+                }
+            }
+            SimStage::FishFarFromShore => {
+                let left_downs = recorded_key_down_count(&recorded, LogicalKey::MoveLeft);
+                if left_downs > self.approach_steps {
+                    self.approach_steps = left_downs;
+                    if !self.airwall_mode {
+                        // Moving left shifts the world right on screen (+36 px), bringing shoreline closer.
+                        self.world_shift_x += 36;
+                    }
+                }
+                if held.left_mouse {
+                    self.stage = SimStage::Aiming;
+                }
+            }
+            SimStage::Aiming => {
+                if !held.left_mouse {
+                    self.stage = SimStage::WaitingBite;
+                    self.wait_bite_polls = 0;
+                }
+            }
+            SimStage::WaitingBite => {
+                self.wait_bite_polls += 1;
+                if held.left_mouse {
+                    self.stage = SimStage::Reeling;
+                    self.reel_polls = 0;
+                }
+            }
+            SimStage::Reeling => {
+                self.reel_polls += 1;
+                if self.reel_polls >= 2 && !held.left_mouse {
+                    self.red_release_observed = true;
+                }
+                if self.red_release_observed && held.left_mouse && self.reel_polls >= 6 {
+                    self.stage = SimStage::CatchDialogue;
+                }
+            }
+            SimStage::CatchDialogue => {
+                if recorded_key_down_count(&recorded, LogicalKey::Interact) > 0 {
+                    self.dialogue_tapped = true;
+                    self.stage = SimStage::IdleAfterCatch;
+                }
+            }
+            SimStage::IdleAfterCatch | SimStage::StaminaExhausted => {}
+        }
+
+        let mut img = textured_scene(self.world_shift_x, self.world_shift_y);
+        match self.stage {
+            SimStage::NeedEquipRod => {
+                if held.keys.contains(&LogicalKey::ToolWheel) {
+                    draw_wheel_rod(
+                        &mut img,
+                        crate::tasks::fishing::WHEEL_ROD_DEFAULT_XY,
+                        self.wheel_nudged,
+                    );
+                } else {
+                    draw_tool_tab(&mut img);
+                }
+            }
+            SimStage::PatrolClear | SimStage::FishFarFromShore | SimStage::IdleAfterCatch => {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            }
+            SimStage::Aiming => {
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                draw_reticle_template(&mut img, self.reticle_xy);
+            }
+            SimStage::WaitingBite => {
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                if self.wait_bite_polls >= 2 {
+                    draw_bite(&mut img);
+                }
+            }
+            SimStage::Reeling => {
+                // Smooth textured water background inside RED_LINE_ROI so ReelBackgroundModel
+                // locks cleanly and detects the dynamic red tension line on frames 2..=3.
+                for y in 120..560u32 {
+                    for x in 240..1040u32 {
+                        let wave = (((x / 19 + y / 13) % 6) as u8) * 7;
+                        let ripple = (((x * 3 + y * 5) % 17) as u8) * 2;
+                        img.set_pixel(
+                            x,
+                            y,
+                            [
+                                118u8.saturating_add(wave),
+                                88u8.saturating_add(ripple),
+                                32u8.saturating_add(wave / 2),
+                            ],
+                        );
+                    }
+                }
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                // Frames 2..=3 show taut red tension line -> triggers Q5 45 ms pure LMB release!
+                if (2..=3).contains(&self.reel_polls) {
+                    draw_red_tension_line(&mut img);
+                }
+            }
+            SimStage::CatchDialogue => {
+                draw_catch_dialogue_teardrop(&mut img);
+            }
+            SimStage::StaminaExhausted => {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_no_stamina_toast(&mut img);
+            }
+        }
+
+        let frame = Arc::new(Frame {
+            seq: self.frame_seq,
+            captured_at: self.clock.now(),
+            captured_at_reliable: true,
+            system_relative_time_100ns: Some((self.frame_seq as i64) * 333_333),
+            geometry_epoch: 1,
+            width: REF_WIDTH,
+            height: REF_HEIGHT,
+            bgr: img.data().to_vec(),
+        });
+        self.last_frame = Some(Arc::clone(&frame));
+        frame
+    }
+}
+
+struct ReactiveFrameSource {
+    world: Arc<Mutex<SimWorld>>,
+    clock: Arc<MockClock>,
+    closed: AtomicBool,
+}
+
+impl FrameSource for ReactiveFrameSource {
+    fn latest_frame(&self) -> Option<Arc<Frame>> {
+        let mut w = self.world.lock().unwrap();
+        if let Some(ref f) = w.last_frame {
+            return Some(Arc::clone(f));
+        }
+        Some(w.render_current_frame())
+    }
+
+    fn wait_frame_after_seq(
+        &self,
+        _prev_seq: u64,
+        _timeout: Duration,
+    ) -> Result<Arc<Frame>, PlatformError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PlatformError::WindowClosed);
+        }
+        self.clock.advance(Duration::from_millis(25));
+        let mut w = self.world.lock().unwrap();
+        Ok(w.render_current_frame())
+    }
+
+    fn capture_fresh_after(
+        &self,
+        after: Instant,
+        _timeout: Duration,
+    ) -> Result<Arc<Frame>, PlatformError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PlatformError::WindowClosed);
+        }
+        if self.clock.now() <= after {
+            let delta = after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5);
+            self.clock.advance(delta);
+        } else {
+            self.clock.advance(Duration::from_millis(20));
+        }
+        let mut w = self.world.lock().unwrap();
+        Ok(w.render_current_frame())
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+struct MockReticleClassifier {
+    world: Arc<Mutex<SimWorld>>,
+}
+
+impl ReticleClassifier for MockReticleClassifier {
+    fn classify(
+        &mut self,
+        _bgr_720: &BgrImage,
+        _cx: i32,
+        _cy: i32,
+    ) -> Result<ReticleClassification, VisionError> {
+        let _w = self.world.lock().unwrap();
+        Ok(ReticleClassification {
+            label: ReticleClass::Solid,
+            confidence: 0.96,
+            probs: [0.01, 0.02, 0.96, 0.01],
+        })
+    }
+}
+
+struct MockPondAiBackend {
+    world: Arc<Mutex<SimWorld>>,
+    reticle: MockReticleClassifier,
+}
+
+impl MockPondAiBackend {
+    fn new(world: Arc<Mutex<SimWorld>>) -> Self {
+        Self {
+            reticle: MockReticleClassifier {
+                world: Arc::clone(&world),
+            },
+            world,
+        }
+    }
+}
+
+impl PondAiBackend for MockPondAiBackend {
+    fn segment_inland(&mut self, _bgr_720: &BgrImage) -> Result<InlandSegResult, VisionError> {
+        let w = self.world.lock().unwrap();
+        let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        // White line shifts slightly with player lateral offset (`world_shift_x`).
+        let line_x = (640 + w.world_shift_x).clamp(400, 900) as u32;
+        fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+        // Pond shoreline on the left moves closer as player approaches left (`world_shift_x > 0`).
+        // In normal mode: start shore at x = 480 (160 px from player 640); after 2 left steps (+72 px) -> x = 552 (88 px <= 95 px!).
+        // In airwall mode: shore at x = 530 (110 px from player 640, < 180 px peninsula limit, > 95 px approach threshold).
+        let base_shore = if w.airwall_mode { 530 } else { 480 };
+        let shore_x = (base_shore + w.world_shift_x).clamp(200, 590) as u32;
+        fill_mask_rect(&mut water, 120, 140, shore_x, 620);
+        Ok(make_seg(wl, water))
+    }
+
+    fn detect_fish(
+        &mut self,
+        _bgr_720: &BgrImage,
+        _opts: &FishDetOptions<'_>,
+    ) -> Result<Vec<FishDetection>, VisionError> {
+        let w = self.world.lock().unwrap();
+        if w.stage == SimStage::FishFarFromShore {
+            if w.airwall_mode {
+                // Far unready fish inside the outer reach envelope (`cy = 240`, `dist = 376 > 335`)
+                // so hitting an air wall aborts approach and records `SkipZoneReason::ApproachBlocked`.
+                return Ok(vec![make_fish(310.0, 240.0, false)]);
+            }
+            let fx = (430 + w.world_shift_x).min(540) as f64;
+            let fy = 390.0;
+            return Ok(vec![make_fish(fx, fy, false)]);
+        }
+        Ok(Vec::new())
+    }
+
+    fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+        &mut self.reticle
+    }
+}
+
+fn build_test_harness(
+    world_init: impl FnOnce(&mut SimWorld),
+) -> (
+    TaskContext,
+    Arc<MockInputController>,
+    Arc<MockClock>,
+    Arc<StopSignal>,
+    Arc<Mutex<SimWorld>>,
+    TempDirGuard,
+) {
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let stop = Arc::new(StopSignal::new());
+    let world = Arc::new(Mutex::new(SimWorld::new(
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        Arc::clone(&stop),
+    )));
+    {
+        let mut w = world.lock().unwrap();
+        world_init(&mut w);
+    }
+    let frames: Arc<dyn FrameSource> = Arc::new(ReactiveFrameSource {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+        closed: AtomicBool::new(false),
+    });
+    let tmp = make_temp_dir("diag");
+    let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::clone(&stop),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        diag,
+        None,
+    );
+    (ctx, input, clock, stop, world, tmp)
+}
+
+#[test]
+fn pond_e2e_closed_loop_equip_patrol_approach_cast_bite_reel_red_release_dialogue_max_catches() {
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::NeedEquipRod;
+        w.reticle_xy = RefPoint::new(502, 390);
+    });
+    let mut backend = MockPondAiBackend::new(Arc::clone(&world));
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        patrol_mode: PondPatrolMode::Auto,
+        route_mode: PondRouteMode::Loop,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 3;
+    rcfg.pitch.step_delay_ms = 10;
+    rcfg.pitch.settle_ms = 20;
+    rcfg.rod.wheel_open_wait_ms = 20;
+    rcfg.rod.wheel_nudge_settle_ms = 20;
+    rcfg.rod.release_settle_ms = 20;
+    rcfg.cast.initial_appear_wait_ms = 20;
+    rcfg.cast.step_settle_ms = 20;
+    rcfg.cast.timeout_ms = 1_500;
+    rcfg.cast.tolerance_px = 40.0;
+    rcfg.cast.initial_hint = Some(RefPoint::new(502, 390));
+    rcfg.wait_bite.timeout_ms = 2_000;
+    rcfg.wait_bite.poll_interval_ms = 10;
+    rcfg.reel.timeout_ms = 2_000;
+    rcfg.reel.poll_interval_ms = 10;
+    rcfg.reel.red_cooldown_ms = 45;
+    rcfg.reel.dialogue.timeout_ms = 1_500;
+    rcfg.reel.dialogue.advance_settle_ms = 20;
+    rcfg.reel.dialogue.clear_confirm_ms = 20;
+    rcfg.max_patrol_ticks = Some(6);
+    rcfg.save_safety_diagnostics = false;
+
+    let cal_tmp = make_temp_dir("cal_e2e");
+    let cal_path = cal_tmp.0.join("fishing_calibration.json");
+    let store = CalibrationStore::new(CalibrationStoreMode::ReadWrite(cal_path.clone()));
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        store,
+        &rcfg,
+    )
+    .expect("e2e pond fishing must complete cleanly");
+
+    assert_eq!(summary.core.stats.catches, 1);
+    assert_eq!(summary.core.stats.casts, 1);
+    assert_eq!(
+        summary.core.stop_trigger,
+        Some(FishingStopTrigger::MaxCatches(1))
+    );
+    assert!(summary.core.stats.red_line_releases >= 1, "expected Q5 red-line fast release");
+    assert!(summary.core.stats.dialogues_dismissed >= 1, "expected zero-OCR dialogue dismissal");
+    assert!(summary.approach_attempts >= 1, "expected shore approach before casting");
+    assert!(summary.phases_visited.contains(&PondPhase::Patrol));
+    assert!(summary.phases_visited.contains(&PondPhase::Approach));
+    assert!(summary.phases_visited.contains(&PondPhase::Aim));
+    assert!(summary.phases_visited.contains(&PondPhase::WaitBite));
+    assert!(summary.phases_visited.contains(&PondPhase::Reel));
+    assert!(
+        cal_path.is_file(),
+        "ReadWrite calibration store should persist fishing_calibration.json in temp dir"
+    );
+    assert!(
+        !PathBuf::from("fishing_calibration.json").exists(),
+        "must NEVER leak fishing_calibration.json into repository working directory"
+    );
+    assert!(
+        input.held_inputs().is_empty(),
+        "all WASD and mouse inputs must be released on exit"
+    );
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn pond_approach_detects_airwall_records_skip_zone_and_returns_cleanly() {
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::FishFarFromShore;
+        w.airwall_mode = true; // Zero visual motion on every approach step!
+    });
+    let mut backend = MockPondAiBackend::new(Arc::clone(&world));
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.max_approach_pulses = 4;
+    rcfg.airwall_confirm_streak = 2;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("airwall test run finishes cleanly");
+
+    assert!(
+        summary.airwall_aborts >= 1,
+        "air-wall zero visual motion must abort shore approach"
+    );
+    assert!(
+        summary.skip_zones_recorded >= 1,
+        "unready fish blocked by air wall must be recorded into SkipZoneTracker"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn pond_approach_moves_toward_shore_and_returns_in_reverse_after_cancel() {
+    struct AlwaysCancelStrategy;
+    impl PondAimStrategy for AlwaysCancelStrategy {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: crate::tasks::fishing::FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                steps: 1,
+            })
+        }
+    }
+
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::FishFarFromShore;
+        w.airwall_mode = false;
+    });
+    let mut backend = MockPondAiBackend::new(Arc::clone(&world));
+    let mut strategy = AlwaysCancelStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.max_approach_pulses = 3;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("cancelled cast with return-to-route should finish cleanly");
+
+    assert!(summary.approach_attempts >= 1);
+    assert!(summary.return_steps >= 1, "expected reverse return walk back to white line");
+    assert!(summary.skip_zones_recorded >= 1, "cancelled red cast must record skip zone");
+    let recorded = input.recorded();
+    assert!(
+        recorded_key_down_count(&recorded, LogicalKey::MoveLeft) > 0,
+        "approach should walk left toward pond"
+    );
+    assert!(
+        recorded_key_down_count(&recorded, LogicalKey::MoveRight) > 0,
+        "return should walk right back to white line"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_and_zero_move_abs(&recorded);
+}
+
+#[test]
+fn pond_stamina_exhaustion_triggers_safety_stop_and_releases_all_inputs() {
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::PatrolClear;
+        w.stamina_fail_after_step = true;
+    });
+    let mut backend = MockPondAiBackend::new(Arc::clone(&world));
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 5,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.save_safety_diagnostics = false;
+
+    let err = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect_err("low stamina toast must trigger SafetyStop");
+
+    assert!(
+        matches!(err, RuntimeError::SafetyStop { ref code, .. } if code.starts_with("stamina_")),
+        "expected stamina SafetyStop, got {err:?}"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn pond_no_catch_timeout_stops_gracefully_with_zero_stuck_keys() {
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::PatrolClear;
+        w.never_spawn_fish = true;
+    });
+    let mut backend = MockPondAiBackend::new(Arc::clone(&world));
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 0,
+        max_duration_min: 0,
+        no_catch_timeout_min: 1,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    // Large simulated walk pulse advances MockClock fast without any real sleeping.
+    rcfg.patrol.walk_pulse_ms = 20_000;
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("no-catch timeout must exit gracefully");
+
+    assert_eq!(
+        summary.core.stop_trigger,
+        Some(FishingStopTrigger::NoCatchTimeoutMin(1))
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn pond_hotkey_estop_mid_patrol_immediately_releases_all_wasd_keys() {
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::PatrolClear;
+        w.never_spawn_fish = true;
+        w.hotkey_on_walk_step = Some(1);
+    });
+    let mut backend = MockPondAiBackend::new(Arc::clone(&world));
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 5,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.save_safety_diagnostics = false;
+
+    let err = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect_err("hotkey stop must return Stopped(Hotkey)");
+
+    assert!(
+        matches!(err, RuntimeError::Stopped(Some(StopReason::Hotkey))),
+        "expected Stopped(Hotkey), got {err:?}"
+    );
+    assert!(
+        input.held_inputs().is_empty(),
+        "hotkey emergency stop must leave zero held WASD/mouse keys"
+    );
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+// ===========================================================================
+// 5. `PondFishingConfig` Backward Compatibility & Fail-Closed Tests
+// ===========================================================================
+
+#[test]
+fn pond_config_legacy_json_compat_unknown_field_rejection_and_unbounded_fail_closed() {
+    // Legacy JSON without `patrol_mode` / `route_mode` / `target_quality` loads with defaults.
+    let legacy = r#"{
+        "intra_threads": 4,
+        "inter_threads": 1,
+        "use_directml": false,
+        "max_catches": 20,
+        "max_duration_min": 0,
+        "no_catch_timeout_min": 5
+    }"#;
+    let parsed: PondFishingConfig =
+        serde_json::from_str(legacy).expect("legacy pond JSON must deserialize");
+    assert_eq!(parsed.max_catches, 20);
+    assert_eq!(parsed.target_quality, TargetFishQuality::All);
+    assert_eq!(parsed.patrol_mode, PondPatrolMode::Auto);
+    assert_eq!(parsed.route_mode, PondRouteMode::Loop);
+    assert!(parsed.validate_prestart().is_ok());
+
+    // Explicit new fields deserialize cleanly.
+    let modern = r#"{
+        "patrol_mode": "water_edge",
+        "route_mode": "turnaround",
+        "target_quality": "gold_only"
+    }"#;
+    let parsed_modern: PondFishingConfig =
+        serde_json::from_str(modern).expect("modern pond JSON must deserialize");
+    assert_eq!(parsed_modern.patrol_mode, PondPatrolMode::WaterEdge);
+    assert_eq!(parsed_modern.route_mode, PondRouteMode::Turnaround);
+    assert_eq!(parsed_modern.target_quality, TargetFishQuality::GoldOnly);
+
+    // Unknown field MUST be rejected (`deny_unknown_fields`).
+    let bad = r#"{"patrol_mode": "auto", "enable_sprint": true}"#;
+    assert!(serde_json::from_str::<PondFishingConfig>(bad).is_err());
+
+    // Unbounded configuration MUST fail-closed before any OS/backend side effects.
+    let unbounded = PondFishingConfig {
+        max_catches: 0,
+        max_duration_min: 0,
+        no_catch_timeout_min: 0,
+        ..Default::default()
+    };
+    assert!(unbounded.validate_prestart().is_err());
+}
+
+// ===========================================================================
+// 6. Round 1 Regression Tests (R1–R9)
+// ===========================================================================
+
+#[test]
+fn r1_return_to_patrol_shifts_skip_zone_across_roundtrip_exceeding_radius() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingCancelStrategy(Arc<AtomicUsize>);
+    impl PondAimStrategy for CountingCancelStrategy {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: crate::tasks::fishing::FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                steps: 1,
+            })
+        }
+    }
+
+    // Track exact left/right roundtrip displacement: 4 steps × 36 px = 144 px (> 110 px skip radius!).
+    struct RoundTripWorld {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_steps: usize,
+        right_steps: usize,
+        shift_x: i32,
+    }
+    impl RoundTripWorld {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            let r = recorded_key_down_count(&rec, LogicalKey::MoveRight);
+            if l > self.left_steps {
+                self.shift_x += ((l - self.left_steps) as i32) * 60;
+                self.left_steps = l;
+            }
+            if r > self.right_steps {
+                self.shift_x -= ((r - self.right_steps) as i32) * 60;
+                self.right_steps = r;
+            }
+            let mut img = textured_scene(self.shift_x, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct RoundTripFrames {
+        world: Arc<Mutex<RoundTripWorld>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for RoundTripFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Red,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.02, 0.95],
+            })
+        }
+    }
+    struct RoundTripBackend {
+        world: Arc<Mutex<RoundTripWorld>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for RoundTripBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let shift_x = self.world.lock().unwrap().shift_x;
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            // White line starts at x = 640 and moves right as player walks left.
+            let line_x = (640 + shift_x).clamp(300, 1000) as u32;
+            fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+            // Shoreline starts at x = 480 (160 px <= 180 px peninsula limit; 2 steps of 60 px = 120 px > 110 px skip radius!).
+            let shore_x = (480 + shift_x).clamp(200, 610) as u32;
+            fill_mask_rect(&mut water, 80, 140, shore_x, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let shift_x = self.world.lock().unwrap().shift_x;
+            // Same fish world-locked at base (350, 390): after +120 px approach -> (470, 390); after -120 px return -> (350, 390).
+            Ok(vec![make_fish((350 + shift_x) as f64, 390.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let stop = Arc::new(StopSignal::new());
+    let world = Arc::new(Mutex::new(RoundTripWorld {
+        clock: Arc::clone(&clock),
+        input: Arc::clone(&input),
+        seq: 0,
+        last_frame: None,
+        left_steps: 0,
+        right_steps: 0,
+        shift_x: 0,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(RoundTripFrames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+    });
+    let tmp = make_temp_dir("r1_skip_shift");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        stop,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let aim_calls = Arc::new(AtomicUsize::new(0));
+    let mut backend = RoundTripBackend {
+        world: Arc::clone(&world),
+        reticle: DummyReticle,
+    };
+    let mut strategy = CountingCancelStrategy(Arc::clone(&aim_calls));
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.max_approach_pulses = 4;
+    rcfg.max_approach_displacement_px = 200.0;
+    rcfg.max_patrol_ticks = Some(2);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("R1 roundtrip should complete cleanly");
+
+    assert_eq!(
+        aim_calls.load(Ordering::SeqCst),
+        1,
+        "R1: skip zone shifted during return must suppress the exact same fish at (350,390)"
+    );
+    assert!(summary.return_steps >= 2, "expected full multi-step return back to white line");
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn r2_failed_rod_retract_aborts_before_return_movement() {
+    struct StuckCastStrategy;
+    impl PondAimStrategy for StuckCastStrategy {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cast();
+            Ok(FlickCastOutcome::CastReleased {
+                drop_xy: RefPoint::new(500, 390),
+                steps: 1,
+                calibration_saved: false,
+            })
+        }
+    }
+
+    struct StuckRodWorld {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_steps: usize,
+        shift_x: i32,
+        cast_started: Arc<AtomicBool>,
+    }
+    impl StuckRodWorld {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            if l > self.left_steps {
+                self.shift_x += ((l - self.left_steps) as i32) * 36;
+                self.left_steps = l;
+            }
+            let mut img = textured_scene(self.shift_x, 0);
+            if self.cast_started.load(Ordering::SeqCst) {
+                // Permanently stuck in active cast state (never returns to idle HUD on retract!).
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            } else {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            }
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct StuckFrames {
+        world: Arc<Mutex<StuckRodWorld>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for StuckFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(60));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct FlaggingCastStrategy {
+        flag: Arc<AtomicBool>,
+        inner: StuckCastStrategy,
+    }
+    impl PondAimStrategy for FlaggingCastStrategy {
+        fn aim_and_cast(
+            &mut self,
+            ctx: &TaskContext,
+            vision: &FishingVision,
+            stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            classifier: &mut dyn ReticleClassifier,
+            tracker: &mut AdaptiveFlickTracker,
+            target: &FishDetection,
+            seg: &InlandSegResult,
+            cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            self.flag.store(true, Ordering::SeqCst);
+            self.inner
+                .aim_and_cast(ctx, vision, stamina, guard, classifier, tracker, target, seg, cast_cfg)
+        }
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.9,
+                probs: [0.02, 0.04, 0.90, 0.04],
+            })
+        }
+    }
+    struct StuckBackend {
+        world: Arc<Mutex<StuckRodWorld>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for StuckBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let shift_x = self.world.lock().unwrap().shift_x;
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let line_x = (640 + shift_x) as u32;
+            fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+            let shore_x = (500 + shift_x).min(580) as u32;
+            fill_mask_rect(&mut water, 120, 140, shore_x, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let shift_x = self.world.lock().unwrap().shift_x;
+            Ok(vec![make_fish((450 + shift_x) as f64, 390.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let cast_started = Arc::new(AtomicBool::new(false));
+    let world = Arc::new(Mutex::new(StuckRodWorld {
+        clock: Arc::clone(&clock),
+        input: Arc::clone(&input),
+        seq: 0,
+        last_frame: None,
+        left_steps: 0,
+        shift_x: 0,
+        cast_started: Arc::clone(&cast_started),
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(StuckFrames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+    });
+    let tmp = make_temp_dir("r2_retract_fail");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = StuckBackend {
+        world: Arc::clone(&world),
+        reticle: DummyReticle,
+    };
+    let mut strategy = FlaggingCastStrategy {
+        flag: cast_started,
+        inner: StuckCastStrategy,
+    };
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.wait_bite.timeout_ms = 120;
+    rcfg.wait_bite.poll_interval_ms = 20;
+    rcfg.wait_bite.retract_timeout_ms = 200;
+    rcfg.wait_bite.retract_retries = 1;
+    rcfg.rod.retract_timeout_ms = 200;
+    rcfg.rod.retract_retries = 1;
+    rcfg.save_safety_diagnostics = false;
+
+    let err = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect_err("R2: repeated retract failure must return an explicit error");
+
+    assert!(
+        err.to_string().contains("idle fishing rod"),
+        "expected clear idle-rod recovery failure error, got: {err}"
+    );
+    let rec = input.recorded();
+    assert!(
+        recorded_key_down_count(&rec, LogicalKey::MoveLeft) >= 1,
+        "should have approached left before casting"
+    );
+    assert_eq!(
+        recorded_key_down_count(&rec, LogicalKey::MoveRight),
+        0,
+        "R2: must NOT emit return movement keys after failed rod retraction"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_and_zero_move_abs(&rec);
+}
+
+#[test]
+fn r3_calibration_path_conflict_rejects_same_and_case_insensitive_config() {
+    use crate::runtime::config::{paths_conflict_for_calibration, AssetPaths};
+    use std::path::Path;
+
+    assert!(paths_conflict_for_calibration(
+        Path::new("fishing_calibration.json"),
+        Path::new("fishing_calibration.json")
+    ));
+    assert!(paths_conflict_for_calibration(
+        Path::new("./FISHING_CALIBRATION.JSON"),
+        Path::new("fishing_calibration.json")
+    ));
+    assert!(paths_conflict_for_calibration(
+        Path::new("cfg/sub/../Fishing_Calibration.Json"),
+        Path::new("cfg/fishing_calibration.json")
+    ));
+    assert!(!paths_conflict_for_calibration(
+        Path::new("petit-kit.json"),
+        Path::new("fishing_calibration.json")
+    ));
+
+    let err = AssetPaths::default()
+        .try_with_config_path(Path::new("FISHING_CALIBRATION.JSON"))
+        .expect_err("case-insensitive collision with fishing_calibration.json must be rejected");
+    assert!(err.to_string().contains("conflicts with fishing calibration path"));
+
+    let ok = AssetPaths::default()
+        .try_with_config_path(Path::new("cfg/petit-kit.json"))
+        .expect("normal config path must succeed");
+    assert_eq!(
+        ok.calibration_path,
+        Some(PathBuf::from("cfg/fishing_calibration.json"))
+    );
+}
+
+#[test]
+fn r4_turnaround_requires_visual_lock_after_min_yaw_and_never_commits_early() {
+    struct TurnaroundWorld {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        cum_yaw_dx: i32,
+        /// Cumulative `|yaw_dx|` required before the reverse white line rotates into view (`None` = never locks).
+        lock_at_yaw_dx: Option<i32>,
+    }
+    impl TurnaroundWorld {
+        fn sync_yaw(&mut self) {
+            let total: i32 = self
+                .input
+                .recorded()
+                .iter()
+                .filter_map(|r| match r {
+                    RecordedInput::Action(InputAction::MoveRel3d { dx, .. }) => Some(dx.abs()),
+                    _ => None,
+                })
+                .sum();
+            self.cum_yaw_dx = total;
+        }
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            self.sync_yaw();
+            let mut img = textured_scene(0, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct TurnFrames {
+        world: Arc<Mutex<TurnaroundWorld>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for TurnFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }
+    }
+    struct TurnBackend {
+        world: Arc<Mutex<TurnaroundWorld>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for TurnBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut w = self.world.lock().unwrap();
+            w.sync_yaw();
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let locked = w.lock_at_yaw_dx.is_some_and(|thr| w.cum_yaw_dx >= thr);
+            if locked {
+                // Reverse white line locked straight ahead (`reach_px > 200`, `|bearing| ~ 0°`).
+                fill_mask_rect(&mut wl, 634, 140, 646, 440);
+            } else {
+                // Dead-end white line strictly behind player feet (`rear_px >= 650`).
+                fill_mask_rect(&mut wl, 632, 470, 648, 680);
+            }
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(Vec::new())
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    // Subcase A: 5 dx/deg sensitivity -> reverse line appears only after >= 900 dx (180 deg).
+    let run_case = |lock_at: Option<i32>| -> (PondRunSummary, i32) {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(TurnaroundWorld {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            seq: 0,
+            last_frame: None,
+            cum_yaw_dx: 0,
+            lock_at_yaw_dx: lock_at,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(TurnFrames {
+            world: Arc::clone(&world),
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("r4_turnaround");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = TurnBackend {
+            world: Arc::clone(&world),
+            reticle: DummyReticle,
+        };
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            patrol_mode: PondPatrolMode::WhiteLine,
+            route_mode: PondRouteMode::Turnaround,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.patrol.dead_end_confirm_ticks = 1;
+        rcfg.patrol.pivot_settle_ms = 10;
+        rcfg.max_patrol_ticks = Some(2);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("turnaround test run succeeds");
+        assert_walk_only_and_zero_move_abs(&input.recorded());
+        let total_yaw = world.lock().unwrap().cum_yaw_dx;
+        (summary, total_yaw)
+    };
+
+    let (ok_summary, ok_yaw) = run_case(Some(900));
+    assert!(
+        ok_yaw >= 900,
+        "R4: turnaround must rotate at least TURNAROUND_MIN_DX (900), got {ok_yaw}"
+    );
+    assert_eq!(
+        ok_summary.turnarounds, 1,
+        "R4: turnaround must commit once reverse line visually locks"
+    );
+
+    let (fail_summary, fail_yaw) = run_case(None);
+    assert!(
+        fail_yaw >= 3_800,
+        "R4: unconfirmed turnaround must sweep up to max budget before aborting, got {fail_yaw}"
+    );
+    assert_eq!(
+        fail_summary.turnarounds, 0,
+        "R4: must NOT commit turnaround when reverse white line never locks"
+    );
+}
+
+#[test]
+fn r5_exhausted_approach_budget_rechecks_cast_readiness_and_skips_unready_fish() {
+    // Fish remains unready at (310, 240) (`dist = 376 px`) even after 3 real moving approach pulses.
+    let (ctx, input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::FishFarFromShore;
+        w.airwall_mode = false;
+    });
+    struct UnreadyFishBackend {
+        world: Arc<Mutex<SimWorld>>,
+        reticle: MockReticleClassifier,
+    }
+    impl PondAiBackend for UnreadyFishBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let shift_x = self.world.lock().unwrap().world_shift_x;
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let line_x = (640 + shift_x).clamp(300, 900) as u32;
+            fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+            let shore_x = (530 + shift_x).clamp(200, 590) as u32;
+            fill_mask_rect(&mut water, 120, 140, shore_x, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            // Stays outside cast-ready band (`cy = 240`, `dist = 376 > 335`) on every frame!
+            Ok(vec![make_fish(310.0, 240.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let mut backend = UnreadyFishBackend {
+        reticle: MockReticleClassifier {
+            world: Arc::clone(&world),
+        },
+        world: Arc::clone(&world),
+    };
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.max_approach_pulses = 3;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("R5 unready fish after budget exhaustion must exit cleanly");
+
+    assert_eq!(summary.airwall_aborts, 0, "steps actually moved (>9 px), not airwall");
+    assert_eq!(summary.core.stats.casts, 0, "R5: must NEVER blind-cast at an unready fish");
+    assert!(
+        !summary.phases_visited.contains(&PondPhase::Aim),
+        "R5: must not enter Aim when fish remains unready after approach budget exhaustion"
+    );
+    assert!(
+        summary.skip_zones_recorded >= 1,
+        "R5: unready fish after budget exhaustion must be added to SkipZoneTracker"
+    );
+    assert!(summary.return_steps >= 1, "R5: must return to patrol route after abort");
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn r6_airwall_detects_perpendicular_slide_and_refreshes_vanished_fish_on_final_frame() {
+    // Subcase A: Pressing `MoveLeft` causes ONLY vertical slide `(0, +24 px)` (zero projection
+    // along expected `+X` ground shift) AND on the 2nd stalled frame the ready fish disappears!
+    struct SlideWorld {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_steps: usize,
+        shift_y: i32,
+    }
+    impl SlideWorld {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            if l > self.left_steps {
+                // Pure vertical slide `(0, +24)` while holding `MoveLeft`!
+                self.shift_y += ((l - self.left_steps) as i32) * 24;
+                self.left_steps = l;
+            }
+            let mut img = textured_scene(0, self.shift_y);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct SlideFrames {
+        world: Arc<Mutex<SlideWorld>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for SlideFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.95, 0.02],
+            })
+        }
+    }
+    struct SlideBackend {
+        world: Arc<Mutex<SlideWorld>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for SlideBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(&mut wl, 634, 120, 646, 640);
+            fill_mask_rect(&mut water, 120, 140, 480, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let left_steps = self.world.lock().unwrap().left_steps;
+            if left_steps < 2 {
+                // Ready fish present before & on 1st stalled pulse, vanishes on 2nd stalled pulse!
+                Ok(vec![make_fish(450.0, 390.0, false)])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let world = Arc::new(Mutex::new(SlideWorld {
+        clock: Arc::clone(&clock),
+        input: Arc::clone(&input),
+        seq: 0,
+        last_frame: None,
+        left_steps: 0,
+        shift_y: 0,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(SlideFrames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+    });
+    let tmp = make_temp_dir("r6_slide_vanish");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = SlideBackend {
+        world: Arc::clone(&world),
+        reticle: DummyReticle,
+    };
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.airwall_confirm_streak = 2;
+    rcfg.max_approach_pulses = 4;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("R6 slide+vanish test must exit cleanly");
+
+    let rec = input.recorded();
+    assert!(
+        summary.airwall_aborts >= 1,
+        "R6: perpendicular slide (0, +24) while pressing MoveLeft must be detected as air wall"
+    );
+    assert_eq!(
+        recorded_key_down_count(&rec, LogicalKey::MoveRight),
+        0,
+        "R6: stalled perpendicular slide must NOT be recorded as real MoveLeft progress requiring MoveRight return"
+    );
+    assert_eq!(
+        summary.core.stats.casts, 0,
+        "R6: fish vanished on final air-wall frame must NOT be cast at from stale previous frame"
+    );
+    assert!(
+        !summary.phases_visited.contains(&PondPhase::Aim),
+        "R6: must not enter Aim when final air-wall frame shows fish disappeared"
+    );
+    assert_walk_only_and_zero_move_abs(&rec);
+}
+
+#[test]
+fn r7_return_after_slow_rod_reset_refreshes_stale_frame_past_intent_ttl() {
+    // Approach 1 step left -> cast -> bite -> reel times out -> `reset_active_rod_with_guard`
+    // waits `active_reset_wait_ms = 350 ms` (> DEFAULT_INTENT_TTL = 250 ms) while `latest_frame`
+    // stays aged past 250 ms. Verify `return_to_patrol_route` refreshes a fresh frame and succeeds!
+    struct QuickCastStrategy;
+    impl PondAimStrategy for QuickCastStrategy {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cast();
+            Ok(FlickCastOutcome::CastReleased {
+                drop_xy: RefPoint::new(500, 390),
+                steps: 1,
+                calibration_saved: false,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum R7Stage {
+        Approach,
+        WaitBite,
+        ReelTimeout,
+        IdleAfterReset,
+    }
+    struct R7World {
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        stage: R7Stage,
+        left_steps: usize,
+        shift_x: i32,
+        reset_started: bool,
+    }
+    impl R7World {
+        fn render(&mut self, captured_at: Instant) -> Arc<Frame> {
+            self.seq += 1;
+            let rec = self.input.recorded();
+            let held = self.input.held_inputs();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            if l > self.left_steps {
+                self.shift_x += ((l - self.left_steps) as i32) * 36;
+                self.left_steps = l;
+            }
+            if self.stage == R7Stage::WaitBite && held.left_mouse {
+                self.stage = R7Stage::ReelTimeout;
+            } else if self.stage == R7Stage::ReelTimeout && !held.left_mouse {
+                self.reset_started = true;
+                self.stage = R7Stage::IdleAfterReset;
+            }
+            let mut img = textured_scene(self.shift_x, 0);
+            match self.stage {
+                R7Stage::Approach | R7Stage::IdleAfterReset => {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                R7Stage::WaitBite => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    draw_bite(&mut img);
+                }
+                R7Stage::ReelTimeout => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                }
+            }
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at,
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct R7Frames {
+        world: Arc<Mutex<R7World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for R7Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            let now = self.clock.now();
+            Some(w.render(now))
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(60));
+            let now = self.clock.now();
+            Ok(self.world.lock().unwrap().render(now))
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            let now = self.clock.now();
+            Ok(self.world.lock().unwrap().render(now))
+        }
+        fn close(&self) {}
+    }
+    struct R7Cast {
+        world: Arc<Mutex<R7World>>,
+    }
+    impl PondAimStrategy for R7Cast {
+        fn aim_and_cast(
+            &mut self,
+            ctx: &TaskContext,
+            vision: &FishingVision,
+            stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            classifier: &mut dyn ReticleClassifier,
+            tracker: &mut AdaptiveFlickTracker,
+            target: &FishDetection,
+            seg: &InlandSegResult,
+            cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            self.world.lock().unwrap().stage = R7Stage::WaitBite;
+            QuickCastStrategy.aim_and_cast(
+                ctx, vision, stamina, guard, classifier, tracker, target, seg, cast_cfg,
+            )
+        }
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.9,
+                probs: [0.02, 0.04, 0.90, 0.04],
+            })
+        }
+    }
+    struct R7Backend {
+        world: Arc<Mutex<R7World>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for R7Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let shift_x = self.world.lock().unwrap().shift_x;
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let line_x = (640 + shift_x) as u32;
+            fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+            let shore_x = (500 + shift_x).min(580) as u32;
+            fill_mask_rect(&mut water, 120, 140, shore_x, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let w = self.world.lock().unwrap();
+            if w.stage == R7Stage::Approach {
+                Ok(vec![make_fish((450 + w.shift_x) as f64, 390.0, false)])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let world = Arc::new(Mutex::new(R7World {
+        input: Arc::clone(&input),
+        seq: 0,
+        last_frame: None,
+        stage: R7Stage::Approach,
+        left_steps: 0,
+        shift_x: 0,
+        reset_started: false,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(R7Frames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+    });
+    let tmp = make_temp_dir("r7_fresh_return");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = R7Backend {
+        world: Arc::clone(&world),
+        reticle: DummyReticle,
+    };
+    let mut strategy = R7Cast {
+        world: Arc::clone(&world),
+    };
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.reel.timeout_ms = 120;
+    rcfg.reel.poll_interval_ms = 20;
+    rcfg.rod.active_reset_wait_ms = 350; // > DEFAULT_INTENT_TTL (250 ms)
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("R7: return after 350 ms rod reset must refresh frame and NOT expire intent");
+
+    assert!(world.lock().unwrap().reset_started);
+    assert!(
+        summary.return_steps >= 1,
+        "R7: reverse return step must succeed with refreshed frame"
+    );
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn r8_bank_aware_rejects_isolated_water_speck_and_allows_real_sloping_shore() {
+    let player_xy = (640.0, 450.0);
+    let fish = make_fish(490.0, 450.0, false); // 150 px <= 180 px limit
+
+    // 1. Negative: isolated 5×5 water segmentation speck at fish center, dry everywhere else.
+    let mut speck_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut speck_water, 488, 448, 493, 453);
+    assert!(
+        bank_offset(&speck_water, REF_WIDTH, REF_HEIGHT, fish.cx, fish.cy).is_none(),
+        "isolated speck must NOT produce a valid bank_offset"
+    );
+    assert!(
+        is_fish_separated_by_land_barrier(
+            &fish,
+            Some(&speck_water),
+            REF_WIDTH,
+            REF_HEIGHT,
+            player_xy,
+            true
+        ),
+        "R8: isolated water speck must be conservatively rejected even with bank_aware=true"
+    );
+
+    // 2. Positive: real coherent shoreline extending to the left of x = 491 (`x in 340..492`,
+    //    `y in 360..540`). The 32-point ray from (640,450) to (490,450) ends at t=0.96 (x=496, dry),
+    //    fish center at (490,450) is wet on the sloping shore, and `bank_offset` points left (`dx < 0`).
+    let mut shore_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut shore_water, 340, 360, 492, 540);
+    let offset = bank_offset(&shore_water, REF_WIDTH, REF_HEIGHT, fish.cx, fish.cy)
+        .expect("real coherent shoreline must produce a valid bank_offset");
+    assert!(
+        offset.0 < 0,
+        "bank_offset on left shoreline must point into water interior (dx < 0), got {offset:?}"
+    );
+    assert!(
+        !is_fish_separated_by_land_barrier(
+            &fish,
+            Some(&shore_water),
+            REF_WIDTH,
+            REF_HEIGHT,
+            player_xy,
+            true
+        ),
+        "R8: fish on real sloping shoreline with aligned bank_offset must be allowed"
+    );
+
+    // 3. Negative (opposite direction): shoreline lies to the RIGHT of fish (between player and fish
+    //    is dry, water interior is toward player rather than away from player) -> dot product < 0 -> rejected.
+    let mut reversed_shore = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    // Place water strictly at x = 489..491? No, use a narrow coastal strip on the wrong side of (490,450)
+    // by testing a fish at (490,450) with water strictly below/behind player side (x in 488..600 would hit ray).
+    // Test bank_offset direction directly: water on right (`x in 490..620`) gives dx > 0, opposite to (fx-px) = -150.
+    fill_mask_rect(&mut reversed_shore, 490, 360, 620, 540);
+    let rev_off = bank_offset(&reversed_shore, REF_WIDTH, REF_HEIGHT, fish.cx, fish.cy);
+    assert!(rev_off.is_some_and(|(dx, _)| dx > 0));
+}
+
+#[test]
+fn r9_water_edge_recovery_turn_plan_does_not_truncate_return_steps() {
+    // 1. Direct planner check: locked water side (-1) with no attachable forward strip produces
+    //    a recovery turn plan (`found=true`, `dist_to_line_px=0`, `is_recovery_turn=true`,
+    //    `has_attached_route() == false`).
+    let mut far_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut far_water, 100, 140, 320, 580); // > 220 px attach limit from player (640,450)
+    let far_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], far_water);
+    let rec_plan = plan_water_edge_patrol(&far_seg, (640.0, 450.0), 0, -1);
+    assert!(rec_plan.found);
+    assert_eq!(rec_plan.dist_to_line_px, 0.0);
+    assert_eq!(rec_plan.reach_px, 0.0);
+    assert!(rec_plan.is_recovery_turn);
+    assert!(
+        !rec_plan.has_attached_route(),
+        "R9: recovery turn plan must NOT report has_attached_route() == true"
+    );
+
+    // 2. End-to-end return check: approach 3 steps left in WaterEdge mode, cancel cast, then
+    //    during return step 1 & 2 water produces a locked-side recovery turn plan (`dist=0`,
+    //    `is_recovery_turn=true`). Runner MUST NOT stop early after step 1 and must finish all 3 steps!
+    struct CancelOnce;
+    impl PondAimStrategy for CancelOnce {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: crate::tasks::fishing::FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                steps: 1,
+            })
+        }
+    }
+    struct R9World {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_steps: usize,
+        right_steps: usize,
+        shift_x: i32,
+        returning: bool,
+    }
+    impl R9World {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            let r = recorded_key_down_count(&rec, LogicalKey::MoveRight);
+            if l > self.left_steps {
+                self.shift_x += ((l - self.left_steps) as i32) * 24;
+                self.left_steps = l;
+            }
+            if r > self.right_steps {
+                self.returning = true;
+                self.shift_x -= ((r - self.right_steps) as i32) * 24;
+                self.right_steps = r;
+            }
+            let mut img = textured_scene(self.shift_x, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct R9Frames {
+        world: Arc<Mutex<R9World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for R9Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Red,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.02, 0.95],
+            })
+        }
+    }
+    struct R9Backend {
+        world: Arc<Mutex<R9World>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for R9Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let w = self.world.lock().unwrap();
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if w.returning {
+                // During return, pond is far left (> 220 px attach dist) so `plan_water_edge_patrol`
+                // emits the locked-side recovery turn plan (`found=true, dist=0, is_recovery_turn=true`).
+                fill_mask_rect(&mut water, 80, 140, 300, 600);
+            } else {
+                // Start shoreline at x = 480 (160 px <= 180 px peninsula limit; locks water_side = -1
+                // and takes 3 left pulses of 24 px to reach 88 px <= 95 px).
+                let shore_x = (480 + w.shift_x).clamp(200, 600) as u32;
+                fill_mask_rect(&mut water, 80, 140, shore_x, 620);
+            }
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let w = self.world.lock().unwrap();
+            if !w.returning {
+                Ok(vec![make_fish((420 + w.shift_x) as f64, 390.0, false)])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let world = Arc::new(Mutex::new(R9World {
+        clock: Arc::clone(&clock),
+        input: Arc::clone(&input),
+        seq: 0,
+        last_frame: None,
+        left_steps: 0,
+        right_steps: 0,
+        shift_x: 0,
+        returning: false,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(R9Frames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+    });
+    let tmp = make_temp_dir("r9_return_no_truncate");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = R9Backend {
+        world: Arc::clone(&world),
+        reticle: DummyReticle,
+    };
+    let mut strategy = CancelOnce;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        patrol_mode: PondPatrolMode::WaterEdge,
+        route_mode: PondRouteMode::Loop,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.max_approach_pulses = 3;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("R9 return test must succeed");
+
+    assert_eq!(
+        summary.return_steps, 3,
+        "R9: locked-side recovery turn plan must NOT truncate 3-step return early"
+    );
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+// ===========================================================================
+// 7. Round 2 Regression Tests (RR1–RR5)
+// ===========================================================================
+
+#[test]
+fn rr1_wait_for_bite_limit_reached_with_failed_retract_fails_closed() {
+    // Cast succeeds -> enters WaitBite -> during WaitBite, `no_catch_timeout_min = 1` triggers ->
+    // rod remains permanently active so `retract_cast_and_wait_with_guard` returns `Ok(false)`.
+    // Must fail closed with explicit error instead of reporting Completed with a live line!
+    struct CastAndStick {
+        cast_active: Arc<AtomicBool>,
+    }
+    impl PondAimStrategy for CastAndStick {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            self.cast_active.store(true, Ordering::SeqCst);
+            guard.note_cast();
+            Ok(FlickCastOutcome::CastReleased {
+                drop_xy: RefPoint::new(520, 390),
+                steps: 1,
+                calibration_saved: false,
+            })
+        }
+    }
+    struct Rr1World {
+        clock: Arc<MockClock>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        cast_active: Arc<AtomicBool>,
+    }
+    impl Rr1World {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let mut img = textured_scene(0, 0);
+            if self.cast_active.load(Ordering::SeqCst) {
+                // Permanently stuck active rod (never returns to idle HUD on retract).
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            } else {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            }
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rr1Frames {
+        world: Arc<Mutex<Rr1World>>,
+        clock: Arc<MockClock>,
+        cast_active: Arc<AtomicBool>,
+    }
+    impl FrameSource for Rr1Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            // Once cast is active in WaitBite, jump MockClock past 60s to trigger `no_catch_timeout_min = 1`.
+            if self.cast_active.load(Ordering::SeqCst) {
+                self.clock.advance(Duration::from_secs(65));
+            } else {
+                self.clock.advance(Duration::from_millis(25));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.9,
+                probs: [0.02, 0.04, 0.90, 0.04],
+            })
+        }
+    }
+    struct Rr1Backend {
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for Rr1Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(&mut wl, 634, 120, 646, 640);
+            fill_mask_rect(&mut water, 120, 140, 560, 620); // 80 px <= 95 px -> ready immediately
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(vec![make_fish(520.0, 390.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let cast_active = Arc::new(AtomicBool::new(false));
+    let world = Arc::new(Mutex::new(Rr1World {
+        clock: Arc::clone(&clock),
+        seq: 0,
+        last_frame: None,
+        cast_active: Arc::clone(&cast_active),
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(Rr1Frames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+        cast_active: Arc::clone(&cast_active),
+    });
+    let tmp = make_temp_dir("rr1_limit_retract_fail");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = Rr1Backend {
+        reticle: DummyReticle,
+    };
+    let mut strategy = CastAndStick {
+        cast_active: Arc::clone(&cast_active),
+    };
+    let cfg = PondFishingConfig {
+        max_catches: 0,
+        max_duration_min: 0,
+        no_catch_timeout_min: 1,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    // Keep wait_bite timeout longer than `no_catch_timeout_min = 1` (60s) so the limit-reached
+    // branch inside `wait_for_bite` triggers before `BiteOutcome::TimedOut`.
+    rcfg.wait_bite.timeout_ms = 120_000;
+    rcfg.wait_bite.retract_timeout_ms = 200;
+    rcfg.wait_bite.retract_retries = 1;
+    rcfg.rod.retract_timeout_ms = 200;
+    rcfg.rod.retract_retries = 1;
+    rcfg.save_safety_diagnostics = false;
+
+    let err = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect_err("RR1: limit-reached retract failure during wait_for_bite must fail closed");
+
+    assert!(
+        err.to_string().contains("wait_for_bite reached limit")
+            && err.to_string().contains("failed to confirm idle rod retraction"),
+        "expected explicit limit-retract failure error, got: {err}"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn rr2_low_texture_unmeasured_pulses_do_not_drift_off_line_or_bridge_stalls() {
+    // Subcase A: Low-texture flat frames (`measure_ground_shift_px == None`) while blocked on
+    // the white line (`dist_to_line_px == 0`). Unconfirmed approach pulses must NOT trigger
+    // blind reverse `MoveRight` steps that walk the character off the white line!
+    // Subcase B: Sequence `Stall (textured static) -> Unmeasured (flat None) -> Stall (textured static)`
+    // must reset `airwall_streak` on `None` so it does NOT falsely trip `airwall_aborts`!
+    #[derive(Clone, Copy)]
+    enum Rr2Mode {
+        AllLowTexture,
+        StallNoneStall,
+    }
+    struct Rr2World {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        mode: Rr2Mode,
+    }
+    impl Rr2World {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let left_count = recorded_key_down_count(&self.input.recorded(), LogicalKey::MoveLeft);
+            let use_flat = match self.mode {
+                Rr2Mode::AllLowTexture => true,
+                // RRR3: 4 pulses form `Stall -> None -> None -> Stall`:
+                //   Pulse 0->1: textured -> textured => Stall #1 (`airwall_streak`: 0 -> 1)
+                //   Pulse 1->2: textured -> flat     => None     (`airwall_streak`: 1 -> 0)
+                //   Pulse 2->3: flat     -> textured => None     (`airwall_streak`: 0 -> 0)
+                //   Pulse 3->4: textured -> textured => Stall #2 (`airwall_streak`: 0 -> 1, NOT 2!)
+                // If `None` failed to reset `airwall_streak`, Pulse 4 would trip `airwall_aborts = 1`.
+                Rr2Mode::StallNoneStall => left_count == 2,
+            };
+            let mut img = if use_flat {
+                BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 125, 70]).unwrap()
+            } else {
+                textured_scene(0, 0)
+            };
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rr2Frames {
+        world: Arc<Mutex<Rr2World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for Rr2Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }
+    }
+    struct Rr2Backend {
+        reticle: DummyReticle,
+        input: Arc<MockInputController>,
+        actually_moves: bool,
+    }
+    impl PondAiBackend for Rr2Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let shift_x = if self.actually_moves {
+                let rec = self.input.recorded();
+                let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft) as i32;
+                let r = recorded_key_down_count(&rec, LogicalKey::MoveRight) as i32;
+                (l - r) * 60
+            } else {
+                0
+            };
+            let line_x = (640 + shift_x).clamp(300, 960) as u32;
+            fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+            fill_mask_rect(&mut water, 120, 140, 530, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            // Unready distant fish (`cy = 240`, `dist = 376`) so approach runs and then aborts to return.
+            Ok(vec![make_fish(310.0, 240.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let run_rr2 = |mode: Rr2Mode, max_pulses: usize, actually_moves: bool| -> (PondRunSummary, Vec<RecordedInput>) {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(Rr2World {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            seq: 0,
+            last_frame: None,
+            mode,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(Rr2Frames {
+            world,
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("rr2_low_tex");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = Rr2Backend {
+            reticle: DummyReticle,
+            input: Arc::clone(&input),
+            actually_moves,
+        };
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.max_approach_pulses = max_pulses;
+        rcfg.airwall_confirm_streak = 2;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("RR2 run must exit cleanly");
+        let rec = input.recorded();
+        assert_walk_only_and_zero_move_abs(&rec);
+        (summary, rec)
+    };
+
+    // Subcase A: 2 low-texture (`None`) pulses while blocked on the white line -> 0 reverse MoveRight steps!
+    let (sum_a, rec_a) = run_rr2(Rr2Mode::AllLowTexture, 2, false);
+    assert_eq!(recorded_key_down_count(&rec_a, LogicalKey::MoveLeft), 2);
+    assert_eq!(
+        sum_a.return_steps, 0,
+        "RR2: unconfirmed low-texture pulses while still on patrol line must NOT trigger reverse return steps"
+    );
+    assert_eq!(
+        recorded_key_down_count(&rec_a, LogicalKey::MoveRight),
+        0,
+        "RR2: must not drift right off the white line on unconfirmed pulses"
+    );
+
+    // Subcase B (RRR3): `Stall -> None -> None -> Stall` across 4 pulses genuinely produces TWO
+    // confirmed stalls separated by `None` frames; `airwall_streak = 0` on `None` prevents false
+    // 2-consecutive airwall abort on pulse 4!
+    let (sum_b, rec_b) = run_rr2(Rr2Mode::StallNoneStall, 4, false);
+    assert_eq!(recorded_key_down_count(&rec_b, LogicalKey::MoveLeft), 4);
+    assert_eq!(
+        sum_b.airwall_aborts, 0,
+        "RR2/RRR3: unmeasurable frame (`None`) must reset airwall_streak so Stall -> None -> None -> Stall does not false-abort on pulse 4"
+    );
+    assert_eq!(sum_b.return_steps, 0);
+
+    // Subcase C: Low-texture (`None`) pulses where segmentation proves the player actually moved
+    // off the white line (`+120 px`) MUST still execute reverse steps until back on the line!
+    let (sum_c, rec_c) = run_rr2(Rr2Mode::AllLowTexture, 2, true);
+    assert_eq!(recorded_key_down_count(&rec_c, LogicalKey::MoveLeft), 2);
+    assert_eq!(
+        sum_c.return_steps, 2,
+        "RR2: unconfirmed pulses MUST still return when segmentation proves player stepped off the white line"
+    );
+    assert_eq!(recorded_key_down_count(&rec_c, LogicalKey::MoveRight), 2);
+}
+
+#[test]
+fn rr3_overshot_rear_side_arm_does_not_truncate_return_steps() {
+    // 1. Direct planner check: rear-left white-line arm (`x=400..550, y=490..510`) with no forward
+    //    line triggers `check_overshot_side_arm`, which MUST mark `is_recovery_turn = true` and
+    //    `has_attached_route() == false`.
+    let mut rear_arm_wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut rear_arm_wl, 400, 490, 550, 510);
+    let rear_seg = make_seg(rear_arm_wl, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize]);
+    let arm_plan = plan_white_line_patrol(&rear_seg, (640.0, 450.0), 0);
+    assert!(arm_plan.found, "overshot side arm should still produce a recovery pivot plan");
+    assert!(arm_plan.is_recovery_turn, "RR3: synthetic overshot side arm must be marked is_recovery_turn=true");
+    assert!(
+        !arm_plan.has_attached_route(),
+        "RR3: synthetic overshot side arm must NOT report has_attached_route() == true"
+    );
+
+    // 2. End-to-end return check: approach 3 steps left, cancel cast, and during return show ONLY
+    //    a rear-left white-line arm (`x=400..550, y=490..510`). Runner must finish all 3 return steps!
+    struct CancelOnce;
+    impl PondAimStrategy for CancelOnce {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: crate::tasks::fishing::FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                steps: 1,
+            })
+        }
+    }
+    struct Rr3World {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_steps: usize,
+        right_steps: usize,
+        shift_x: i32,
+        returning: bool,
+    }
+    impl Rr3World {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            let r = recorded_key_down_count(&rec, LogicalKey::MoveRight);
+            if l > self.left_steps {
+                self.shift_x += ((l - self.left_steps) as i32) * 24;
+                self.left_steps = l;
+            }
+            if r > self.right_steps {
+                self.returning = true;
+                self.shift_x -= ((r - self.right_steps) as i32) * 24;
+                self.right_steps = r;
+            }
+            let mut img = textured_scene(self.shift_x, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rr3Frames {
+        world: Arc<Mutex<Rr3World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for Rr3Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Red,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.02, 0.95],
+            })
+        }
+    }
+    struct Rr3Backend {
+        world: Arc<Mutex<Rr3World>>,
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for Rr3Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let w = self.world.lock().unwrap();
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if w.returning {
+                // Only a rear-left overshot side arm exists during return!
+                fill_mask_rect(&mut wl, 400, 490, 550, 510);
+            } else {
+                let line_x = (640 + w.shift_x).clamp(300, 900) as u32;
+                fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+                let shore_x = (480 + w.shift_x).clamp(200, 600) as u32;
+                fill_mask_rect(&mut water, 80, 140, shore_x, 620);
+            }
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let w = self.world.lock().unwrap();
+            if !w.returning {
+                Ok(vec![make_fish((420 + w.shift_x) as f64, 390.0, false)])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let world = Arc::new(Mutex::new(Rr3World {
+        clock: Arc::clone(&clock),
+        input: Arc::clone(&input),
+        seq: 0,
+        last_frame: None,
+        left_steps: 0,
+        right_steps: 0,
+        shift_x: 0,
+        returning: false,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(Rr3Frames {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+    });
+    let tmp = make_temp_dir("rr3_side_arm");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = Rr3Backend {
+        world: Arc::clone(&world),
+        reticle: DummyReticle,
+    };
+    let mut strategy = CancelOnce;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Loop,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.max_approach_pulses = 3;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("RR3 side-arm return test must succeed");
+
+    assert_eq!(
+        summary.return_steps, 3,
+        "RR3: rear-left overshot side arm must NOT prematurely terminate remaining return steps"
+    );
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn rr4_turnaround_visual_lock_rejects_pre_rotation_buffered_frame_via_capture_fresh_after() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Simulate a realistic `FrameSlot` holding a buffered frame from rotation #4 (timestamp BEFORE
+    // rotation #5 + settle) that happens to contain a misleadingly aligned white line (encoded via
+    // pixel marker B=200 at (0,0)).
+    // - If runner erroneously used `wait_frame_after_seq`, it would receive the stale rotation #4
+    //   buffered frame (`seq > prev_seq`!) and prematurely lock turnaround at 900 dx (5 steps).
+    // - Because runner uses `capture_fresh_after(move_done_at + settle)`, the stale buffered frame
+    //   is skipped, post-rotation #5 shows dead-end (not aligned), and only post-rotation #6
+    //   (1080 dx) genuinely locks the reverse line!
+    struct DelayedSlotFrames {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: AtomicU64,
+        stale_slot_returned: Arc<AtomicUsize>,
+        fresh_after_calls: Arc<AtomicUsize>,
+        latest: Mutex<Option<Arc<Frame>>>,
+    }
+    impl DelayedSlotFrames {
+        fn total_yaw_dx(&self) -> i32 {
+            self.input
+                .recorded()
+                .iter()
+                .filter_map(|r| match r {
+                    RecordedInput::Action(InputAction::MoveRel3d { dx, .. }) => Some(dx.abs()),
+                    _ => None,
+                })
+                .sum()
+        }
+        fn build_frame(&self, captured_at: Instant, aligned_marker: bool) -> Arc<Frame> {
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut img = textured_scene(0, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            // Encode alignment state in top-left pixel (0,0) so backend decodes frame-bound state
+            // rather than peeking at live yaw (proving which frame was actually consumed!).
+            img.set_pixel(0, 0, if aligned_marker { [200, 10, 10] } else { [10, 10, 10] });
+            let f = Arc::new(Frame {
+                seq,
+                captured_at,
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+            f
+        }
+    }
+    impl FrameSource for DelayedSlotFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            if let Some(ref f) = *self.latest.lock().unwrap() {
+                return Some(Arc::clone(f));
+            }
+            Some(self.build_frame(self.clock.now(), false))
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            let yaw = self.total_yaw_dx();
+            if yaw == 900 {
+                // Trap: if turnaround called `wait_frame_after_seq` at 900 dx, return the stale
+                // rotation-#4 buffered frame (captured BEFORE rotation #5) with aligned_marker=true!
+                self.stale_slot_returned.fetch_add(1, Ordering::SeqCst);
+                let stale_ts = self
+                    .clock
+                    .now()
+                    .checked_sub(Duration::from_millis(40))
+                    .unwrap_or_else(|| self.clock.now());
+                return Ok(self.build_frame(stale_ts, true));
+            }
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.build_frame(self.clock.now(), yaw >= 1080))
+        }
+        fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.fresh_after_calls.fetch_add(1, Ordering::SeqCst);
+            // Strictly advance clock PAST `after`, skipping any pre-action buffered frame!
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+            }
+            let yaw = self.total_yaw_dx();
+            // Post-rotation #5 (900 dx) is NOT yet aligned; post-rotation #6 (1080 dx) IS aligned!
+            Ok(self.build_frame(self.clock.now(), yaw >= 1080))
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(&mut self, _: &BgrImage, _: i32, _: i32) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }
+    }
+    struct FrameBoundBackend {
+        reticle: DummyReticle,
+    }
+    impl PondAiBackend for FrameBoundBackend {
+        fn segment_inland(&mut self, bgr_720: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let aligned = bgr_720.pixel(0, 0).is_some_and(|px| px[0] >= 180);
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if aligned {
+                fill_mask_rect(&mut wl, 634, 140, 646, 440);
+            } else {
+                fill_mask_rect(&mut wl, 632, 470, 648, 680);
+            }
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(Vec::new())
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+    let stale_slot_returned = Arc::new(AtomicUsize::new(0));
+    let fresh_after_calls = Arc::new(AtomicUsize::new(0));
+    let frames_impl = Arc::new(DelayedSlotFrames {
+        clock: Arc::clone(&clock),
+        input: Arc::clone(&input),
+        seq: AtomicU64::new(0),
+        stale_slot_returned: Arc::clone(&stale_slot_returned),
+        fresh_after_calls: Arc::clone(&fresh_after_calls),
+        latest: Mutex::new(None),
+    });
+    let frames: Arc<dyn FrameSource> = frames_impl.clone();
+    let tmp = make_temp_dir("rr4_causal_turnaround");
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+        None,
+    );
+
+    let mut backend = FrameBoundBackend {
+        reticle: DummyReticle,
+    };
+    let mut strategy = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Turnaround,
+        ..Default::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.patrol.dead_end_confirm_ticks = 1;
+    rcfg.patrol.pivot_settle_ms = 20;
+    rcfg.max_patrol_ticks = Some(2);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("RR4 turnaround causal test must succeed");
+
+    assert_eq!(
+        stale_slot_returned.load(Ordering::SeqCst),
+        0,
+        "RR4: turnaround visual lock must use capture_fresh_after and NEVER consume stale wait_frame_after_seq slot at 900 dx"
+    );
+    assert!(
+        fresh_after_calls.load(Ordering::SeqCst) >= 2,
+        "RR4: turnaround must call capture_fresh_after after rotation #5 and #6"
+    );
+    assert!(
+        frames_impl.total_yaw_dx() >= 1080,
+        "RR4: must continue to rotation #6 (1080 dx) after post-rotation-#5 frame is not aligned, got {}",
+        frames_impl.total_yaw_dx()
+    );
+    assert_eq!(summary.turnarounds, 1);
+    assert_walk_only_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn rr5_with_config_path_clears_preexisting_conflicting_calibration_path() {
+    use crate::runtime::config::AssetPaths;
+
+    for raw in ["fishing_calibration.json", "Fishing_Calibration.JSON"] {
+        let path = PathBuf::from(raw);
+        let assets = AssetPaths::default()
+            .with_calibration_path(Some(path.clone()))
+            .with_config_path(&path);
+        assert_eq!(
+            assets.calibration_path, None,
+            "RR5: with_config_path must explicitly clear pre-existing calibration_path on conflict ({raw})"
+        );
+    }
+
+    let ok_assets = AssetPaths::default()
+        .with_calibration_path(Some(PathBuf::from("old_cal.json")))
+        .with_config_path(&PathBuf::from("dir/petit-kit.json"));
+    assert_eq!(
+        ok_assets.calibration_path,
+        Some(PathBuf::from("dir/fishing_calibration.json"))
+    );
+}
+
+// ===========================================================================
+// 8. Round 3 Regression Tests (RRR1–RRR3)
+// ===========================================================================
+
+#[test]
+fn rrr1_distant_horizontal_white_line_does_not_truncate_return_while_centered_vertical_does() {
+    // Negative case (RRR1 counterexample): After approaching 3 confirmed left steps, return step 1
+    // sees ONLY a distant horizontal white line (`x=440..840, y=280..292`, ~140 px above player
+    // anchor, lateral offset ~0, NOT occluded by the player sprite). Return MUST NOT truncate
+    // early and must finish all 3 reverse steps!
+    // Positive case: After approaching 3 confirmed left steps, return step 1 lands on a centered
+    // vertical white line (`x=634..646, y=120..640`) genuinely occluded by the avatar sprite.
+    // Return SHOULD recognize arrival on the vertical white line after 1 reverse step.
+    #[derive(Clone, Copy)]
+    enum ReturnLineKind {
+        HorizontalAhead,
+        CenteredVertical,
+    }
+    struct CancelOnce;
+    impl PondAimStrategy for CancelOnce {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: crate::tasks::fishing::FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                steps: 1,
+            })
+        }
+    }
+    struct Rrr1World {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_seen: usize,
+        right_seen: usize,
+        shift_x: i32,
+        returning: bool,
+    }
+    impl Rrr1World {
+        fn sync(&mut self) {
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            let r = recorded_key_down_count(&rec, LogicalKey::MoveRight);
+            if l > self.left_seen {
+                self.shift_x += ((l - self.left_seen) as i32) * 32;
+                self.left_seen = l;
+            }
+            if r > self.right_seen {
+                self.shift_x -= ((r - self.right_seen) as i32) * 32;
+                self.right_seen = r;
+                self.returning = true;
+            }
+        }
+        fn render(&mut self) -> Arc<Frame> {
+            self.sync();
+            self.seq += 1;
+            let mut img = textured_scene(self.shift_x, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rrr1Frames {
+        world: Arc<Mutex<Rrr1World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for Rrr1Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock.advance(
+                    after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5),
+                );
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(
+            &mut self,
+            _: &BgrImage,
+            _: i32,
+            _: i32,
+        ) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Red,
+                confidence: 0.9,
+                probs: [0.02, 0.03, 0.05, 0.90],
+            })
+        }
+    }
+    struct Rrr1Backend {
+        world: Arc<Mutex<Rrr1World>>,
+        reticle: DummyReticle,
+        kind: ReturnLineKind,
+    }
+    impl PondAiBackend for Rrr1Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut w = self.world.lock().unwrap();
+            w.sync();
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if w.returning {
+                match self.kind {
+                    ReturnLineKind::HorizontalAhead => {
+                        // Distant horizontal white line strictly above the player sprite cutout
+                        // (`y=280..292`, `x=440..840`): lateral offset ~0, dist ~132-140 px.
+                        fill_mask_rect(&mut wl, 440, 280, 840, 292);
+                    }
+                    ReturnLineKind::CenteredVertical => {
+                        // Centered vertical white line passing directly through the player sprite.
+                        fill_mask_rect(&mut wl, 634, 120, 646, 640);
+                    }
+                }
+            } else {
+                let line_x = (640 + w.shift_x).clamp(300, 900) as u32;
+                fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+                let shore_x = (480 + w.shift_x).clamp(200, 600) as u32;
+                fill_mask_rect(&mut water, 80, 140, shore_x, 620);
+            }
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            let w = self.world.lock().unwrap();
+            Ok(vec![make_fish((420 + w.shift_x) as f64, 390.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let run_case = |kind: ReturnLineKind| -> PondRunSummary {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(Rrr1World {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            seq: 0,
+            last_frame: None,
+            left_seen: 0,
+            right_seen: 0,
+            shift_x: 0,
+            returning: false,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(Rrr1Frames {
+            world: Arc::clone(&world),
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("rrr1_return");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = Rrr1Backend {
+            world,
+            reticle: DummyReticle,
+            kind,
+        };
+        let mut strategy = CancelOnce;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.max_approach_pulses = 3;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("RRR1 return case must exit cleanly");
+        assert_walk_only_and_zero_move_abs(&input.recorded());
+        summary
+    };
+
+    let horiz = run_case(ReturnLineKind::HorizontalAhead);
+    assert_eq!(
+        horiz.return_steps, 3,
+        "RRR1: distant horizontal white line (x=440..840, y=280..292) must NOT be misclassified as sprite occlusion or truncate 3-step return"
+    );
+
+    let vert = run_case(ReturnLineKind::CenteredVertical);
+    assert_eq!(
+        vert.return_steps, 1,
+        "RRR1: centered vertical white line genuinely occluded by avatar sprite should still confirm return arrival on step 1"
+    );
+}
+
+#[test]
+fn rrr2_preexisting_off_route_blocked_unconfirmed_pulses_do_not_drift_away() {
+    // Subcase A (RRR2 counterexample): Pre-approach vertical white line is already 120 px to the
+    // LEFT (`x=520`). Player attempts 2 `MoveLeft` approach pulses while blocked on low-texture
+    // flat frames (`measure_ground_shift_px == None`); white line stays at `x=520`. Return MUST
+    // NOT press `MoveRight` (which would walk FURTHER away from the left white line!).
+    // Subcase B: Pre-approach vertical white line is already 120 px to the RIGHT (`x=760`),
+    // blocked `MoveLeft` on low-texture frames leaves line unchanged at `x=760` (zero pre/post
+    // offset growth). Return MUST ALSO skip unconfirmed `MoveRight` pulses!
+    struct Rrr2World {
+        clock: Arc<MockClock>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+    }
+    impl Rrr2World {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 125, 70]).unwrap();
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rrr2Frames {
+        world: Arc<Mutex<Rrr2World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for Rrr2Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock.advance(
+                    after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5),
+                );
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(
+            &mut self,
+            _: &BgrImage,
+            _: i32,
+            _: i32,
+        ) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }
+    }
+    struct Rrr2Backend {
+        reticle: DummyReticle,
+        static_line_x: u32,
+    }
+    impl PondAiBackend for Rrr2Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(
+                &mut wl,
+                self.static_line_x.saturating_sub(6),
+                120,
+                self.static_line_x + 6,
+                640,
+            );
+            fill_mask_rect(&mut water, 120, 140, 500, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(vec![make_fish(310.0, 240.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    for (label, static_line_x) in [
+        ("pre-existing left white line (x=520)", 520u32),
+        ("pre-existing right white line unchanged (x=760)", 760u32),
+    ] {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(Rrr2World {
+            clock: Arc::clone(&clock),
+            seq: 0,
+            last_frame: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(Rrr2Frames {
+            world,
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("rrr2_off_route");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = Rrr2Backend {
+            reticle: DummyReticle,
+            static_line_x,
+        };
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.max_approach_pulses = 2;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("RRR2 blocked off-route test must exit cleanly");
+        let rec = input.recorded();
+        let pure_left_pulses = rec
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    RecordedInput::SetHeldDiff { keys_down, .. }
+                        if keys_down.len() == 1 && keys_down.contains(&LogicalKey::MoveLeft)
+                )
+            })
+            .count();
+        let pure_right_pulses = rec
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    RecordedInput::SetHeldDiff { keys_down, .. }
+                        if keys_down.len() == 1 && keys_down.contains(&LogicalKey::MoveRight)
+                )
+            })
+            .count();
+        assert_eq!(
+            summary.approach_attempts, 1,
+            "RRR2 ({label}): expected 1 approach attempt"
+        );
+        assert_eq!(
+            pure_left_pulses, 2,
+            "RRR2 ({label}): expected 2 attempted pure-MoveLeft approach pulses"
+        );
+        assert_eq!(
+            summary.return_steps, 0,
+            "RRR2 ({label}): blocked unconfirmed pulses with unchanged off-route line must NOT emit reverse return steps"
+        );
+        assert_eq!(
+            pure_right_pulses, 0,
+            "RRR2 ({label}): must NOT emit reverse pure-MoveRight return pulses when blocked off-route"
+        );
+        if static_line_x < 640 {
+            assert_eq!(
+                recorded_key_down_count(&rec, LogicalKey::MoveRight),
+                0,
+                "RRR2 ({label}): must NEVER press MoveRight away from a left-side white line"
+            );
+        }
+        assert_walk_only_and_zero_move_abs(&rec);
+    }
+}
