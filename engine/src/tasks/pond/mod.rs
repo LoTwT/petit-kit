@@ -3,6 +3,7 @@
 //! Single-threaded synchronous control loop with explicit phase transitions.
 
 use crate::runtime::RuntimeError;
+use crate::tasks::fishing::TargetFishQuality;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,8 @@ pub struct PondFishingConfig {
     pub max_duration_min: u32,
     /// Stop automatically if no fish is caught within this many minutes (`default = 5`, `0` = disabled).
     pub no_catch_timeout_min: u32,
+    /// Target fish quality filter (`all` by default).
+    pub target_quality: TargetFishQuality,
 }
 
 impl Default for PondFishingConfig {
@@ -38,6 +41,7 @@ impl Default for PondFishingConfig {
             max_catches: 0,
             max_duration_min: 0,
             no_catch_timeout_min: 5,
+            target_quality: TargetFishQuality::All,
         }
     }
 }

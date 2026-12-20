@@ -4,6 +4,7 @@
 //! strongly-typed configuration contract and fail-closed startup guardrails.
 
 use crate::runtime::RuntimeError;
+use crate::tasks::fishing::TargetFishQuality;
 use serde::{Deserialize, Serialize};
 
 /// Strongly-typed configuration for coastal automatic fishing (`petit-kit.json`).
@@ -19,6 +20,8 @@ pub struct CoastalFishingConfig {
     pub max_duration_min: u32,
     /// Stop automatically if no fish is caught within this many minutes (`default = 5`, `0` = disabled).
     pub no_catch_timeout_min: u32,
+    /// Target fish quality filter (`all` by default).
+    pub target_quality: TargetFishQuality,
 }
 
 impl Default for CoastalFishingConfig {
@@ -30,6 +33,7 @@ impl Default for CoastalFishingConfig {
             max_catches: 0,
             max_duration_min: 0,
             no_catch_timeout_min: 5,
+            target_quality: TargetFishQuality::All,
         }
     }
 }
