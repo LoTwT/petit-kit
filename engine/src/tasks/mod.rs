@@ -5,6 +5,7 @@
 
 pub mod coastal;
 pub mod cooking;
+pub mod fishing;
 pub mod pond;
 
 use serde::{Deserialize, Serialize};

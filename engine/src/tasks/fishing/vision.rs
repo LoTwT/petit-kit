@@ -1,0 +1,3213 @@
+//! Pure-Rust Stage 2 shared fishing vision, zero-OCR dialogue detector, and zero-OCR stamina
+//! detector (`16:9` / `1280×720`).
+//!
+//! Strictly zero OS input side effects, zero OpenCV dependency, zero OCR.
+//! All 14 templates (6 fishing core, 5 dialogue settlement, 3 low-stamina stop) are compiled in
+//! via `include_bytes!`.
+//!
+//! **UID Mask Consistency (Sunna M3)**: Every bottom-right HUD ROI overlapping `UID_MASK_REF_RECT`
+//! (`ROD_ACTION_ROI`, `ROD_ACTION_ACTIVE_ROI`, `SPRINT_GLOW_ROI`) masks its working copy via
+//! `mask_uid_in_720_crop` before computing any HSV/threshold mask or template match so live
+//! unmasked captures and UID-masked replay recordings produce bit-for-bit identical scores.
+
+use crate::game::{RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
+use crate::tasks::fishing::ai::{
+    build_cast_hud_mask, build_player_sprite_mask, PierObstacle, ReticleClassification,
+    WaterLighting, PLAYER_TILE_CENTER_XY,
+};
+use crate::vision::cv::{
+    bgr_pixel_to_gray, bgr_to_hsv, crop_roi, eval_bgr_masked_sqdiff_normed_at,
+    load_template_bgr_bytes, load_template_gray_bytes, load_template_rgba_bytes,
+    mask_uid_in_720_crop, match_template_bgr_masked_ncc, match_template_gray_ncc,
+    match_template_ncc, resize_bgr, resize_bgr_area, BgrImage, FrameView, GrayImage, HsvRange,
+    RgbaTemplate,
+};
+use crate::vision::ops::{
+    box_blur_u8, connected_components_8, detect_line_segments, dilate_u8, morph_close_u8,
+    morph_ellipse_kernel, morph_tophat_u8, phase_correlate_hann, LineDetectConfig, MorphKernel,
+};
+use crate::vision::VisionError;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::f64::consts::PI;
+
+// ===========================================================================
+// Embedded 14 Templates (`include_bytes!`, sourced from MaaPetit)
+// ===========================================================================
+
+// 6 fishing core templates
+const TPL_BITE_ICON_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/bite_icon.png");
+const TPL_CAST_BOBBER_HIT_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/cast_bobber_hit.png");
+const TPL_CAST_BOBBER_MISS_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/cast_bobber_miss.png");
+const TPL_ROD_ACTION_ICON_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/rod_action_icon.png");
+const TPL_TOOL_TAB_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/tool_tab.png");
+const TPL_WHEEL_ROD_ICON_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/wheel_rod_icon.png");
+
+// 5 zero-OCR dialogue settlement templates
+const TPL_BUBBLE_QUOTE_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/bubble_quote.png");
+const TPL_CONTINUE_CREAM_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/continue_cream.png");
+const TPL_CONTINUE_DOTS_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/continue_dots.png");
+const TPL_CONTINUE_GOLD_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/continue_gold.png");
+const TPL_INTERACT_F_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/interact_f.png");
+
+// 3 zero-OCR low-stamina stop templates
+const TPL_FOOD_NO_STAMINA_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/food_no_stamina.png");
+const TPL_FOOD_ZERO_MASK_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/food_zero_mask.png");
+const TPL_FOOD_EMPTY_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/food_empty.png");
+
+// ===========================================================================
+// Canonical 16:9 (1280×720) ROIs & Thresholds
+// ===========================================================================
+
+pub const BITE_SEARCH_ROI: RefRect = RefRect::new(80, 40, 1120, 620);
+pub const TOOL_TAB_ROI: RefRect = RefRect::new(1160, 535, 110, 95);
+pub const ROD_ACTION_ROI: RefRect = RefRect::new(1104, 598, 108, 114);
+pub const ROD_ACTION_ACTIVE_ROI: RefRect = RefRect::new(1176, 598, 90, 114);
+pub const SPRINT_GLOW_ROI: RefRect = RefRect::new(1205, 655, 43, 40);
+pub const WHEEL_SEARCH_ROI: RefRect = RefRect::new(390, 115, 500, 485);
+pub const RED_LINE_ROI: RefRect = RefRect::new(80, 100, 1120, 480);
+
+pub const BITE_SCALES: [f64; 8] = [0.72, 0.80, 0.88, 0.96, 1.00, 1.08, 1.18, 1.30];
+pub const BITE_CC_THRESHOLD: f64 = 0.78;
+pub const BITE_SQ_THRESHOLD: f64 = 0.70;
+
+pub const TOOL_TAB_CC_THRESHOLD: f64 = 0.75;
+pub const TOOL_TAB_SQ_THRESHOLD: f64 = 0.75;
+pub const ROD_ACTION_CC_THRESHOLD: f64 = 0.62;
+pub const ROD_ACTION_SCALES: [f64; 4] = [1.0, 0.95, 0.90, 0.85];
+pub const WHEEL_ROD_SCALES: [f64; 5] = [1.05, 1.0, 0.95, 0.90, 0.85];
+pub const DIM_ROD_MIN_BRIGHTNESS: u8 = 170;
+pub const DIM_ROD_CC_THRESHOLD: f64 = 0.80;
+pub const WHEEL_ROD_CC_THRESHOLD: f64 = 0.62;
+
+pub const BOBBER_RETICLE_SCALES: [f64; 6] = [0.80, 0.88, 0.96, 1.0, 1.08, 1.16];
+pub const BOBBER_RETICLE_MATCH_THRESHOLD: f64 = 0.56;
+
+// Dialogue ROIs & thresholds (1280×720)
+pub const BUBBLE_INTERIOR_ROI: RefRect = RefRect::new(360, 535, 560, 145);
+pub const QUOTE_ROI: RefRect = RefRect::new(890, 512, 52, 42);
+pub const CHOICE_ROI: RefRect = RefRect::new(820, 60, 420, 430);
+pub const ARROW_ROI: RefRect = RefRect::new(615, 682, 50, 36);
+pub const DOTS_ROI: RefRect = RefRect::new(605, 662, 70, 33);
+pub const DOTS_BLOB_ROI: RefRect = RefRect::new(610, 666, 62, 22);
+pub const DIALOGUE_INTERACT_F_ROI: RefRect = RefRect::new(820, 220, 70, 300);
+
+pub const MIN_BUBBLE_CREAM_RATIO: f64 = 0.62;
+pub const MIN_BUBBLE_TEXT_RATIO: f64 = 0.003;
+pub const QUOTE_SQ_THRESHOLD: f64 = 0.95;
+pub const QUOTE_CC_THRESHOLD: f64 = 0.88;
+pub const ARROW_SQ_THRESHOLD: f64 = 0.91;
+pub const ARROW_CC_THRESHOLD: f64 = 0.72;
+pub const DOTS_SQ_THRESHOLD: f64 = 0.91;
+pub const DOTS_CC_THRESHOLD: f64 = 0.75;
+pub const INTERACT_F_CC_THRESHOLD: f64 = 0.84;
+pub const DIALOGUE_INTERACT_F_SQ_THRESHOLD: f64 = 0.80;
+
+// Stamina ROIs & thresholds (1280×720)
+pub const HUNGER_ZERO_ROI: RefRect = RefRect::new(1006, 560, 38, 32);
+pub const FOOD_SLOT_ROI: RefRect = RefRect::new(1066, 554, 52, 46);
+pub const LOW_STAMINA_TOAST_ROI: RefRect = RefRect::new(380, 136, 520, 108);
+pub const LOW_STAMINA_STRIP_ROI: RefRect = RefRect::new(585, 136, 110, 108);
+
+pub const ZERO_MASK_CC_THRESHOLD: f64 = 0.76;
+pub const EMPTY_SLOT_GRAY_CC_THRESHOLD: f64 = 0.78;
+pub const LOW_STAMINA_TOAST_CC_THRESHOLD: f64 = 0.78;
+
+// Bobber ripple constants
+const RIPPLE_INNER_RADIUS_PX: f64 = 14.0;
+const RIPPLE_OUTER_RADIUS_PX: f64 = 45.0;
+const RIPPLE_WHITE_S_MAX: u8 = 120;
+const RIPPLE_WHITE_V_MIN: u8 = 140;
+const RIPPLE_MIN_RATIO: f64 = 0.11;
+
+// ===========================================================================
+// Internal Helpers
+// ===========================================================================
+
+/// Crop `roi` from a `1280×720` frame and unconditionally zero out any pixels overlapping
+/// `UID_MASK_REF_RECT` (`1120, 692, 160×28`).
+fn crop_uid_masked_720(bgr_720: &BgrImage, roi: RefRect) -> Result<BgrImage, VisionError> {
+    let mut crop = crop_roi(bgr_720, roi)?;
+    mask_uid_in_720_crop(&mut crop, roi);
+    Ok(crop)
+}
+
+/// Bilinear resize of a `GrayImage` using OpenCV pixel-center `INTER_LINEAR`.
+fn resize_gray_bilinear(src: &GrayImage, dst_w: u32, dst_h: u32) -> Result<GrayImage, VisionError> {
+    if src.width() == dst_w && src.height() == dst_h {
+        return Ok(src.clone());
+    }
+    if dst_w == 0 || dst_h == 0 {
+        return Err(VisionError::InvalidImage(format!(
+            "target gray dimensions must be non-zero (got {dst_w}x{dst_h})"
+        )));
+    }
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let scale_x = (src.width() as f64) / (dst_w as f64);
+    let scale_y = (src.height() as f64) / (dst_h as f64);
+    let max_sx = (src.width() - 1) as f64;
+    let max_sy = (src.height() - 1) as f64;
+
+    let mut x_table = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let fx = (sx - x0 as f64) as f32;
+        x_table.push((x0, x1, fx));
+    }
+
+    let sdata = src.data();
+    let mut out = vec![0u8; dw * dh];
+    for dy in 0..dh {
+        let sy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy - y0 as f64) as f32;
+        let inv_fy = 1.0 - fy;
+        let row0 = &sdata[y0 * sw..(y0 + 1) * sw];
+        let row1 = &sdata[y1 * sw..(y1 + 1) * sw];
+        let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+        for (dx, &(x0, x1, fx)) in x_table.iter().enumerate() {
+            let inv_fx = 1.0 - fx;
+            let v = inv_fx * inv_fy * f32::from(row0[x0])
+                + fx * inv_fy * f32::from(row0[x1])
+                + inv_fx * fy * f32::from(row1[x0])
+                + fx * fy * f32::from(row1[x1]);
+            dst_row[dx] = (v + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+    GrayImage::new(dst_w, dst_h, out)
+}
+
+/// Box-area downsampling for a `GrayImage` (falling back to bilinear if upscaling).
+fn resize_gray_area(src: &GrayImage, dst_w: u32, dst_h: u32) -> Result<GrayImage, VisionError> {
+    if src.width() == dst_w && src.height() == dst_h {
+        return Ok(src.clone());
+    }
+    if dst_w >= src.width() || dst_h >= src.height() {
+        return resize_gray_bilinear(src, dst_w, dst_h);
+    }
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    let build_spans = |src_n: usize, dst_n: usize| -> Vec<(usize, Vec<f32>)> {
+        let scale = (src_n as f64) / (dst_n as f64);
+        let inv_scale = 1.0 / scale;
+        let mut spans = Vec::with_capacity(dst_n);
+        for d in 0..dst_n {
+            let f0 = (d as f64) * scale;
+            let f1 = ((d + 1) as f64) * scale;
+            let i0 = (f0.floor() as usize).min(src_n - 1);
+            let i1 = (f1.ceil() as usize).min(src_n);
+            let mut weights = Vec::with_capacity(i1.saturating_sub(i0).max(1));
+            for s in i0..i1 {
+                let lo = (s as f64).max(f0);
+                let hi = ((s + 1) as f64).min(f1);
+                weights.push(((hi - lo).max(0.0) * inv_scale) as f32);
+            }
+            spans.push((i0, weights));
+        }
+        spans
+    };
+
+    let x_spans = build_spans(sw, dw);
+    let y_spans = build_spans(sh, dh);
+    let sdata = src.data();
+    let mut tmp = vec![0.0f32; sh * dw];
+    for sy in 0..sh {
+        let srow = &sdata[sy * sw..(sy + 1) * sw];
+        let trow = &mut tmp[sy * dw..(sy + 1) * dw];
+        for (dx, (sx0, weights)) in x_spans.iter().enumerate() {
+            let mut acc = 0.0f32;
+            for (k, &w) in weights.iter().enumerate() {
+                acc += f32::from(srow[*sx0 + k]) * w;
+            }
+            trow[dx] = acc;
+        }
+    }
+
+    let mut out = vec![0u8; dw * dh];
+    for (dy, (sy0, weights)) in y_spans.iter().enumerate() {
+        let drow = &mut out[dy * dw..(dy + 1) * dw];
+        for dx in 0..dw {
+            let mut acc = 0.0f32;
+            for (k, &w) in weights.iter().enumerate() {
+                acc += tmp[(*sy0 + k) * dw + dx] * w;
+            }
+            drow[dx] = (acc + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+    GrayImage::new(dst_w, dst_h, out)
+}
+
+/// Evaluate unmasked 3-channel `1.0 - TM_SQDIFF_NORMED` at `(x, y)` inside `haystack`.
+fn eval_bgr_sqdiff_similarity_at(
+    haystack: &BgrImage,
+    x: u32,
+    y: u32,
+    template: &BgrImage,
+) -> f64 {
+    let tw = template.width() as usize;
+    let th = template.height() as usize;
+    if x.saturating_add(template.width()) > haystack.width()
+        || y.saturating_add(template.height()) > haystack.height()
+    {
+        return 0.0;
+    }
+    let h_stride = (haystack.width() as usize) * 3;
+    let t_stride = tw * 3;
+    let h_data = haystack.data();
+    let t_data = template.data();
+    let x_u = x as usize;
+    let y_u = y as usize;
+
+    let mut sqdiff = 0u64;
+    let mut t_energy = 0u64;
+    let mut i_energy = 0u64;
+    for ty in 0..th {
+        let h_slice = &h_data[(y_u + ty) * h_stride + x_u * 3..][..t_stride];
+        let t_slice = &t_data[ty * t_stride..][..t_stride];
+        for k in 0..t_stride {
+            let iv = i64::from(h_slice[k]);
+            let tv = i64::from(t_slice[k]);
+            let d = iv - tv;
+            sqdiff += (d * d) as u64;
+            t_energy += (tv * tv) as u64;
+            i_energy += (iv * iv) as u64;
+        }
+    }
+    if t_energy == 0 || i_energy == 0 {
+        return 0.0;
+    }
+    let denom = ((t_energy as f64) * (i_energy as f64)).sqrt();
+    if denom <= 1e-12 || !denom.is_finite() {
+        return 0.0;
+    }
+    let sim = 1.0 - (sqdiff as f64) / denom;
+    if sim.is_finite() {
+        sim
+    } else {
+        0.0
+    }
+}
+
+/// Evaluate masked `1.0 - TM_SQDIFF_NORMED` and masked ZNCC (`TM_CCOEFF_NORMED`) over `crop`.
+///
+/// Mirrors `DialogueDetector._match_masked`, evaluating `SQDIFF` at the NCC peak and also
+/// scanning `SQDIFF` over the small ROI so both match OpenCV's independent `minMaxLoc` peaks.
+fn match_bgr_masked_sq_and_cc(crop: &BgrImage, tpl: &RgbaTemplate) -> (f64, f64) {
+    let cw = crop.width();
+    let ch = crop.height();
+    let tw = tpl.width();
+    let th = tpl.height();
+    if cw < tw || ch < th {
+        return (0.0, 0.0);
+    }
+    let full_roi = RefRect::new(0, 0, cw, ch);
+    let cc_match = match match_template_bgr_masked_ncc(crop, full_roi, &tpl.bgr, &tpl.mask) {
+        Ok(m) => m,
+        Err(_) => return (0.0, 0.0),
+    };
+    let mut best_sq = eval_bgr_masked_sqdiff_normed_at(
+        crop,
+        cc_match.x,
+        cc_match.y,
+        &tpl.bgr,
+        &tpl.mask,
+    )
+    .unwrap_or(0.0);
+    // For small dialogue ROIs (e.g. 52×42), check the full offset grid for best SQDIFF too
+    // in case illumination shifts shift the SQDIFF minimum by 1-2 px relative to NCC peak.
+    let max_ox = cw - tw;
+    let max_oy = ch - th;
+    if (max_ox as usize + 1) * (max_oy as usize + 1) <= 1024 {
+        for oy in 0..=max_oy {
+            for ox in 0..=max_ox {
+                if ox == cc_match.x && oy == cc_match.y {
+                    continue;
+                }
+                if let Ok(sq) =
+                    eval_bgr_masked_sqdiff_normed_at(crop, ox, oy, &tpl.bgr, &tpl.mask)
+                {
+                    if sq > best_sq {
+                        best_sq = sq;
+                    }
+                }
+            }
+        }
+    }
+    (best_sq, cc_match.score)
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+fn percentile_u8_slice(values: &[u8], pct: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut hist = [0usize; 256];
+    for &v in values {
+        hist[v as usize] += 1;
+    }
+    let n = values.len();
+    let pos = (pct.clamp(0.0, 100.0) / 100.0) * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - (lo as f64);
+    let nth = |target: usize| -> f64 {
+        let mut acc = 0usize;
+        for (val, &cnt) in hist.iter().enumerate() {
+            acc += cnt;
+            if acc > target {
+                return val as f64;
+            }
+        }
+        255.0
+    };
+    let v0 = nth(lo);
+    if lo == hi {
+        v0
+    } else {
+        v0 + (nth(hi) - v0) * frac
+    }
+}
+
+fn shift_u8_plane(img: &[u8], w: usize, h: usize, dx: i32, dy: i32) -> Vec<u8> {
+    if dx == 0 && dy == 0 {
+        return img.to_vec();
+    }
+    let mut out = vec![0u8; w * h];
+    let sx0 = (-dx).max(0) as usize;
+    let sx1 = ((w as i32) - dx).clamp(0, w as i32) as usize;
+    let sy0 = (-dy).max(0) as usize;
+    let sy1 = ((h as i32) - dy).clamp(0, h as i32) as usize;
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return out;
+    }
+    let dx0 = dx.max(0) as usize;
+    let dy0 = dy.max(0) as usize;
+    let span = sx1 - sx0;
+    for r in 0..(sy1 - sy0) {
+        let src_start = (sy0 + r) * w + sx0;
+        let dst_start = (dy0 + r) * w + dx0;
+        out[dst_start..dst_start + span].copy_from_slice(&img[src_start..src_start + span]);
+    }
+    out
+}
+
+// ===========================================================================
+// Fishing Vision Types (Bite, Reticle, Red Line, ReelBackgroundModel, Lock)
+// ===========================================================================
+
+/// Detected golden hook bite icon in `1280×720` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BiteHit {
+    pub scale: f64,
+    pub cc_score: f64,
+    pub sq_score: f64,
+    pub rect: RefRect,
+}
+
+/// Template-detected cast reticle state (`hit` = solid ring, `miss` = dashed ring).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReticleTemplateKind {
+    Hit,
+    Miss,
+}
+
+/// Detected cast reticle from embedded `cast_bobber_hit.png` / `cast_bobber_miss.png` + ring analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReticleTemplateHit {
+    pub kind: ReticleTemplateKind,
+    pub center: RefPoint,
+    pub scale: f64,
+    pub score: f64,
+    pub coverage: f64,
+    pub transitions: usize,
+    pub inner_bright: usize,
+}
+
+/// Detected taut thin red fishing line segment in `1280×720` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RedLineHit {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+    pub length: f64,
+}
+
+impl RedLineHit {
+    pub fn as_tuple(self) -> (i32, i32, i32, i32) {
+        (self.x1, self.y1, self.x2, self.y2)
+    }
+}
+
+fn lines_compatible(
+    a: (i32, i32, i32, i32),
+    b: (i32, i32, i32, i32),
+    max_angle_deg: f64,
+    max_perp_px: f64,
+) -> bool {
+    let avx = (a.2 - a.0) as f64;
+    let avy = (a.3 - a.1) as f64;
+    let bvx = (b.2 - b.0) as f64;
+    let bvy = (b.3 - b.1) as f64;
+    let alen = avx.hypot(avy);
+    if alen < 1.0 {
+        return false;
+    }
+    let angle_a = avy.atan2(avx);
+    let angle_b = bvy.atan2(bvx);
+    let diff = ((angle_b - angle_a + PI * 0.5).rem_euclid(PI) - PI * 0.5).abs();
+    if diff >= max_angle_deg.to_radians() {
+        return false;
+    }
+    let mx = (b.0 + b.2) as f64 * 0.5 - a.0 as f64;
+    let my = (b.1 + b.3) as f64 * 0.5 - a.1 as f64;
+    let perp = (avx * my - avy * mx).abs() / alen;
+    perp <= max_perp_px
+}
+
+fn segments_match_static_bg(seg: (i32, i32, i32, i32), bg_seg: (i32, i32, i32, i32)) -> bool {
+    if !lines_compatible(seg, bg_seg, 18.0, 28.0) {
+        return false;
+    }
+    let bvx = (bg_seg.2 - bg_seg.0) as f64;
+    let bvy = (bg_seg.3 - bg_seg.1) as f64;
+    let blen = bvx.hypot(bvy);
+    if blen < 1.0 {
+        return false;
+    }
+    let ux = bvx / blen;
+    let uy = bvy / blen;
+    let p1 = (seg.0 - bg_seg.0) as f64 * ux + (seg.1 - bg_seg.1) as f64 * uy;
+    let p2 = (seg.2 - bg_seg.0) as f64 * ux + (seg.3 - bg_seg.1) as f64 * uy;
+    let (lo, hi) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };
+    hi >= -36.0 && lo <= blen + 36.0
+}
+
+/// Latches a padded search ROI around the active fishing line once two geometrically compatible
+/// line observations confirm its location during a reel round.
+#[derive(Debug, Clone)]
+pub struct RoundLineLock {
+    bounds: RefRect,
+    region: Option<RefRect>,
+    anchor: Option<(i32, i32, i32, i32)>,
+    bbox: Option<(i32, i32, i32, i32)>,
+    samples: usize,
+}
+
+impl Default for RoundLineLock {
+    fn default() -> Self {
+        Self::new(RED_LINE_ROI)
+    }
+}
+
+impl RoundLineLock {
+    pub fn new(bounds: RefRect) -> Self {
+        Self {
+            bounds,
+            region: None,
+            anchor: None,
+            bbox: None,
+            samples: 0,
+        }
+    }
+
+    pub fn region(&self) -> Option<RefRect> {
+        self.region
+    }
+
+    pub fn reset(&mut self) {
+        self.region = None;
+        self.anchor = None;
+        self.bbox = None;
+        self.samples = 0;
+    }
+
+    pub fn observe(&mut self, line: Option<RedLineHit>) -> Option<RefRect> {
+        if self.region.is_some() {
+            return self.region;
+        }
+        let line = line?.as_tuple();
+        let seg_box = (
+            line.0.min(line.2),
+            line.1.min(line.3),
+            line.0.max(line.2),
+            line.1.max(line.3),
+        );
+        if let Some(anchor) = self.anchor {
+            if lines_compatible(anchor, line, 18.0, 24.0) {
+                let prev = self.bbox.unwrap_or(seg_box);
+                self.bbox = Some((
+                    prev.0.min(seg_box.0),
+                    prev.1.min(seg_box.1),
+                    prev.2.max(seg_box.2),
+                    prev.3.max(seg_box.3),
+                ));
+                self.samples += 1;
+            } else {
+                self.anchor = Some(line);
+                self.bbox = Some(seg_box);
+                self.samples = 1;
+            }
+        } else {
+            self.anchor = Some(line);
+            self.bbox = Some(seg_box);
+            self.samples = 1;
+        }
+
+        if self.samples >= 2 {
+            if let Some(b) = self.bbox {
+                let bx0 = self.bounds.x as i32;
+                let by0 = self.bounds.y as i32;
+                let bx1 = (self.bounds.x + self.bounds.w) as i32;
+                let by1 = (self.bounds.y + self.bounds.h) as i32;
+                let x0 = (b.0 - 110).max(bx0);
+                let y0 = (b.1 - 75).max(by0);
+                let x1 = (b.2 + 110).min(bx1);
+                let y1 = (b.3 + 75).min(by1);
+                if x1 - x0 >= 140 && y1 - y0 >= 60 {
+                    self.region = Some(RefRect::new(
+                        x0 as u32,
+                        y0 as u32,
+                        (x1 - x0) as u32,
+                        (y1 - y0) as u32,
+                    ));
+                }
+            }
+        }
+        self.region
+    }
+}
+
+/// Camera-aligned static redness baseline returned by [`ReelBackgroundModel::aligned_bg`].
+#[derive(Debug, Clone)]
+pub struct AlignedReelBg {
+    pub red_pos: Vec<u8>,
+    pub rg_pos: Vec<u8>,
+    pub bounds: RefRect,
+}
+
+struct SafeSnapshot {
+    ts: f64,
+    small_gray: Vec<f32>,
+    red_pos: Vec<u8>,
+    rg_pos: Vec<u8>,
+}
+
+/// Camera-aligned dual-snapshot static redness baseline for side-view reeling (`280×120` 1/4-res
+/// Hann-windowed phase correlation via `vision::ops::phase_correlate_hann`).
+///
+/// Fails open (`None`) on low phase-correlation confidence or large camera jumps so single-frame
+/// red detection always protects against line snaps.
+pub struct ReelBackgroundModel {
+    bounds: RefRect,
+    small_w: u32,
+    small_h: u32,
+    dilate_kernel: MorphKernel,
+    history: VecDeque<SafeSnapshot>,
+    locked_bg: Option<(Vec<f32>, Vec<u8>, Vec<u8>)>,
+    last_observe_ts: f64,
+    pub last_shift: (i32, i32),
+    pub last_response: f64,
+}
+
+impl Default for ReelBackgroundModel {
+    fn default() -> Self {
+        Self::new(RED_LINE_ROI)
+    }
+}
+
+impl ReelBackgroundModel {
+    const SUBSAMPLE: u32 = 4;
+    const OBSERVE_INTERVAL_S: f64 = 0.16;
+    const MIN_SPAN_S: f64 = 0.30;
+    const DILATE_KSIZE: u32 = 9;
+    const MIN_PHASE_RESPONSE: f64 = 0.15;
+    const MAX_SHIFT_X: i32 = 120;
+    const MAX_SHIFT_Y: i32 = 90;
+    pub const MIN_DELTA_RED: u8 = 28;
+
+    pub fn new(bounds: RefRect) -> Self {
+        let small_w = (bounds.w / Self::SUBSAMPLE).max(16);
+        let small_h = (bounds.h / Self::SUBSAMPLE).max(16);
+        let dilate_kernel =
+            morph_ellipse_kernel(Self::DILATE_KSIZE, Self::DILATE_KSIZE).expect("9x9 ellipse");
+        Self {
+            bounds,
+            small_w,
+            small_h,
+            dilate_kernel,
+            history: VecDeque::with_capacity(16),
+            locked_bg: None,
+            last_observe_ts: -1e9,
+            last_shift: (0, 0),
+            last_response: 0.0,
+        }
+    }
+
+    pub fn bounds(&self) -> RefRect {
+        self.bounds
+    }
+
+    pub fn has_background(&self) -> bool {
+        self.locked_bg.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.locked_bg = None;
+        self.last_observe_ts = -1e9;
+        self.last_shift = (0, 0);
+        self.last_response = 0.0;
+    }
+
+    fn valid_frame(&self, bgr: &BgrImage) -> bool {
+        self.bounds.w >= 32
+            && self.bounds.h >= 32
+            && self.bounds.x.saturating_add(self.bounds.w) <= bgr.width()
+            && self.bounds.y.saturating_add(self.bounds.h) <= bgr.height()
+    }
+
+    fn small_gray_f32(&self, bgr: &BgrImage) -> Vec<f32> {
+        let step = Self::SUBSAMPLE as usize;
+        let rx = self.bounds.x as usize;
+        let ry = self.bounds.y as usize;
+        let rw = self.bounds.w as usize;
+        let rh = self.bounds.h as usize;
+        let sw = self.small_w as usize;
+        let sh = self.small_h as usize;
+        let stride = (bgr.width() as usize) * 3;
+        let data = bgr.data();
+
+        let sub_w = rw.div_ceil(step);
+        let sub_h = rh.div_ceil(step);
+        let mut sub_gray = vec![0u8; sub_w * sub_h];
+        for (sy, y) in (ry..ry + rh).step_by(step).enumerate() {
+            let row_off = y * stride;
+            for (sx, x) in (rx..rx + rw).step_by(step).enumerate() {
+                let off = row_off + x * 3;
+                sub_gray[sy * sub_w + sx] =
+                    bgr_pixel_to_gray(data[off], data[off + 1], data[off + 2]);
+            }
+        }
+        let final_gray = if sub_w == sw && sub_h == sh {
+            sub_gray
+        } else {
+            let g = GrayImage::new(sub_w as u32, sub_h as u32, sub_gray)
+                .expect("subsampled gray dimensions valid");
+            resize_gray_area(&g, self.small_w, self.small_h)
+                .map(GrayImage::into_data)
+                .unwrap_or_else(|_| vec![0u8; sw * sh])
+        };
+        final_gray.into_iter().map(f32::from).collect()
+    }
+
+    fn extract_red_maps(&self, bgr: &BgrImage) -> (Vec<u8>, Vec<u8>) {
+        let rx = self.bounds.x as usize;
+        let ry = self.bounds.y as usize;
+        let rw = self.bounds.w as usize;
+        let rh = self.bounds.h as usize;
+        let stride = (bgr.width() as usize) * 3;
+        let data = bgr.data();
+        let total = rw * rh;
+        let mut red_pos = vec![0u8; total];
+        let mut rg_pos = vec![0u8; total];
+        for dy in 0..rh {
+            let row_off = (ry + dy) * stride + rx * 3;
+            let dst_off = dy * rw;
+            for dx in 0..rw {
+                let off = row_off + dx * 3;
+                let b = data[off];
+                let g = data[off + 1];
+                let r = data[off + 2];
+                red_pos[dst_off + dx] = r.saturating_sub(g.max(b));
+                rg_pos[dst_off + dx] = r.saturating_sub(g);
+            }
+        }
+        (red_pos, rg_pos)
+    }
+
+    fn align_shift(&self, src_small: &[f32], dst_small: &[f32]) -> (i32, i32, f64, bool) {
+        let Ok(res) = phase_correlate_hann(src_small, dst_small, self.small_w, self.small_h) else {
+            return (0, 0, 0.0, false);
+        };
+        if !(res.shift_x.is_finite() && res.shift_y.is_finite() && res.response.is_finite()) {
+            return (0, 0, 0.0, false);
+        }
+        let dx = (res.shift_x * Self::SUBSAMPLE as f64).round() as i32;
+        let dy = (res.shift_y * Self::SUBSAMPLE as f64).round() as i32;
+        let ok = res.response >= Self::MIN_PHASE_RESPONSE
+            && dx.abs() <= Self::MAX_SHIFT_X
+            && dy.abs() <= Self::MAX_SHIFT_Y;
+        (dx, dy, res.response, ok)
+    }
+
+    /// Record a non-red safe frame at timestamp `ts_secs` and refresh the dilated dual-snapshot
+    /// static redness floor.
+    pub fn observe_safe(&mut self, ts_secs: f64, view: &FrameView<'_>) -> bool {
+        if (ts_secs - self.last_observe_ts) < Self::OBSERVE_INTERVAL_S {
+            return false;
+        }
+        let bgr = view.frame_720();
+        if !self.valid_frame(bgr) {
+            return false;
+        }
+        self.last_observe_ts = ts_secs;
+        let small = self.small_gray_f32(bgr);
+        let (red_pos, rg_pos) = self.extract_red_maps(bgr);
+
+        if self.history.len() == 16 {
+            self.history.pop_front();
+        }
+        self.history.push_back(SafeSnapshot {
+            ts: ts_secs,
+            small_gray: small.clone(),
+            red_pos: red_pos.clone(),
+            rg_pos: rg_pos.clone(),
+        });
+
+        let mut old_idx = 0usize;
+        for (idx, item) in self.history.iter().enumerate() {
+            if (ts_secs - item.ts) >= Self::MIN_SPAN_S {
+                old_idx = idx;
+            }
+        }
+        let last_idx = self.history.len() - 1;
+        let (min_red, min_rg) = if old_idx == last_idx {
+            (red_pos, rg_pos)
+        } else {
+            let old = &self.history[old_idx];
+            let (dx, dy, _, ok) = self.align_shift(&old.small_gray, &small);
+            if ok {
+                let rw = self.bounds.w as usize;
+                let rh = self.bounds.h as usize;
+                let s_red = shift_u8_plane(&old.red_pos, rw, rh, dx, dy);
+                let s_rg = shift_u8_plane(&old.rg_pos, rw, rh, dx, dy);
+                let mr: Vec<u8> = s_red
+                    .iter()
+                    .zip(red_pos.iter())
+                    .map(|(&a, &b)| a.min(b))
+                    .collect();
+                let mrg: Vec<u8> = s_rg
+                    .iter()
+                    .zip(rg_pos.iter())
+                    .map(|(&a, &b)| a.min(b))
+                    .collect();
+                (mr, mrg)
+            } else {
+                (red_pos, rg_pos)
+            }
+        };
+
+        let dil_red = dilate_u8(&min_red, self.bounds.w, self.bounds.h, &self.dilate_kernel)
+            .unwrap_or(min_red);
+        let dil_rg = dilate_u8(&min_rg, self.bounds.w, self.bounds.h, &self.dilate_kernel)
+            .unwrap_or(min_rg);
+        self.locked_bg = Some((small, dil_red, dil_rg));
+        true
+    }
+
+    /// Align the static redness baseline to `view` via phase correlation, or fail open (`None`).
+    pub fn aligned_bg(&mut self, view: &FrameView<'_>) -> Option<AlignedReelBg> {
+        let bgr = view.frame_720();
+        if !self.valid_frame(bgr) {
+            return None;
+        }
+        let small_cur = self.small_gray_f32(bgr);
+        let (dx, dy, resp, ok) = {
+            let (ref_small, _, _) = self.locked_bg.as_ref()?;
+            self.align_shift(ref_small, &small_cur)
+        };
+        self.last_shift = (dx, dy);
+        self.last_response = resp;
+        if !ok {
+            return None;
+        }
+        let (_, dil_red, dil_rg) = self.locked_bg.as_ref()?;
+        let rw = self.bounds.w as usize;
+        let rh = self.bounds.h as usize;
+        Some(AlignedReelBg {
+            red_pos: shift_u8_plane(dil_red, rw, rh, dx, dy),
+            rg_pos: shift_u8_plane(dil_rg, rw, rh, dx, dy),
+            bounds: self.bounds,
+        })
+    }
+}
+
+// ===========================================================================
+// `FishingVision` (6 embedded core fishing templates + red line + bobber)
+// ===========================================================================
+
+struct ScaledBobberTemplate {
+    kind: ReticleTemplateKind,
+    scale: f64,
+    full: GrayImage,
+    half: GrayImage,
+}
+
+/// Shared pure-Rust fishing HUD, bite, reticle, red-line, and inland bobber vision detectors.
+pub struct FishingVision {
+    bite_templates: Vec<(f64, BgrImage)>,
+    bite_templates_half: Vec<(f64, BgrImage)>,
+    max_bite_dim: u32,
+    tool_tab: BgrImage,
+    tool_tab_keycap_scales: Vec<BgrImage>,
+    rod_action_templates: Vec<GrayImage>,
+    wheel_rod_templates: Vec<GrayImage>,
+    bobber_templates: Vec<ScaledBobberTemplate>,
+}
+
+impl FishingVision {
+    /// Decode and pre-scale all 6 embedded fishing templates (`include_bytes!`).
+    pub fn new() -> Result<Self, VisionError> {
+        let bite_base = load_template_bgr_bytes(TPL_BITE_ICON_PNG)?;
+        let bw = bite_base.width();
+        let bh = bite_base.height();
+        let mut bite_templates = Vec::with_capacity(BITE_SCALES.len());
+        let mut bite_templates_half = Vec::with_capacity(BITE_SCALES.len());
+        let mut max_bite_dim = 0u32;
+        for &scale in &BITE_SCALES {
+            let sw = ((bw as f64 * scale).round() as u32).max(8);
+            let sh = ((bh as f64 * scale).round() as u32).max(8);
+            let scaled = if sw == bw && sh == bh {
+                bite_base.clone()
+            } else if scale < 1.0 {
+                resize_bgr_area(bite_base.data(), bw, bh, sw, sh)?
+            } else {
+                resize_bgr(bite_base.data(), bw, bh, sw, sh)?
+            };
+            max_bite_dim = max_bite_dim.max(sw).max(sh);
+            let hw = ((sw as f64 * 0.5).round() as u32).max(5);
+            let hh = ((sh as f64 * 0.5).round() as u32).max(5);
+            let half = resize_bgr_area(scaled.data(), sw, sh, hw, hh)?;
+            bite_templates.push((scale, scaled));
+            bite_templates_half.push((scale, half));
+        }
+
+        let tool_tab = load_template_bgr_bytes(TPL_TOOL_TAB_PNG)?;
+        let mut tool_tab_keycap_scales = Vec::new();
+        if tool_tab.height() > 12 {
+            let keycap = crop_roi(
+                &tool_tab,
+                RefRect::new(0, 12, tool_tab.width(), tool_tab.height() - 12),
+            )?;
+            for &s in &[1.0_f64, 0.90, 1.10] {
+                let kh = ((keycap.height() as f64 * s).round() as u32).max(1);
+                let scaled = if kh == keycap.height() {
+                    keycap.clone()
+                } else {
+                    resize_bgr(keycap.data(), keycap.width(), keycap.height(), keycap.width(), kh)?
+                };
+                tool_tab_keycap_scales.push(scaled);
+            }
+        }
+
+        let rod_base = load_template_gray_bytes(TPL_ROD_ACTION_ICON_PNG)?;
+        let mut rod_action_templates = Vec::with_capacity(ROD_ACTION_SCALES.len());
+        for &s in &ROD_ACTION_SCALES {
+            let sw = ((rod_base.width() as f64 * s).round() as u32).max(2);
+            let sh = ((rod_base.height() as f64 * s).round() as u32).max(2);
+            rod_action_templates.push(resize_gray_area(&rod_base, sw, sh)?);
+        }
+
+        let wheel_base = load_template_gray_bytes(TPL_WHEEL_ROD_ICON_PNG)?;
+        let mut wheel_rod_templates = Vec::with_capacity(WHEEL_ROD_SCALES.len());
+        for &s in &WHEEL_ROD_SCALES {
+            let sw = ((wheel_base.width() as f64 * s).round() as u32).max(2);
+            let sh = ((wheel_base.height() as f64 * s).round() as u32).max(2);
+            let scaled = if s < 1.0 {
+                resize_gray_area(&wheel_base, sw, sh)?
+            } else {
+                resize_gray_bilinear(&wheel_base, sw, sh)?
+            };
+            wheel_rod_templates.push(scaled);
+        }
+
+        let mut bobber_templates = Vec::new();
+        for (kind, bytes) in [
+            (ReticleTemplateKind::Miss, TPL_CAST_BOBBER_MISS_PNG),
+            (ReticleTemplateKind::Hit, TPL_CAST_BOBBER_HIT_PNG),
+        ] {
+            let base = load_template_gray_bytes(bytes)?;
+            let tw = base.width();
+            let th = base.height();
+            for &scale in &BOBBER_RETICLE_SCALES {
+                let sw = ((tw as f64 * scale).round() as u32).max(8);
+                let sh = ((th as f64 * scale).round() as u32).max(8);
+                let full = if sw == tw && sh == th {
+                    base.clone()
+                } else if sw <= tw && sh <= th {
+                    resize_gray_area(&base, sw, sh)?
+                } else {
+                    resize_gray_bilinear(&base, sw, sh)?
+                };
+                let hw = ((sw as f64 * 0.5).round() as u32).max(5);
+                let hh = ((sh as f64 * 0.5).round() as u32).max(5);
+                let half = resize_gray_area(&full, hw, hh)?;
+                bobber_templates.push(ScaledBobberTemplate {
+                    kind,
+                    scale,
+                    full,
+                    half,
+                });
+            }
+        }
+
+        Ok(Self {
+            bite_templates,
+            bite_templates_half,
+            max_bite_dim: max_bite_dim.max(32),
+            tool_tab,
+            tool_tab_keycap_scales,
+            rod_action_templates,
+            wheel_rod_templates,
+            bobber_templates,
+        })
+    }
+
+    /// Compute `(cc_score, sq_score)` for the idle bottom-right `[Tab]` tool indicator.
+    pub fn tool_tab_scores(&self, view: &FrameView<'_>) -> (f64, f64) {
+        let f720 = view.frame_720();
+        let eval_in = |roi: RefRect, tpl: &BgrImage| -> (f64, f64) {
+            let Ok(m) = match_template_ncc(f720, roi, tpl) else {
+                return (0.0, 0.0);
+            };
+            let sq = eval_bgr_sqdiff_similarity_at(f720, m.x, m.y, tpl);
+            (m.score, sq)
+        };
+
+        let full = eval_in(TOOL_TAB_ROI, &self.tool_tab);
+        if full.0 >= TOOL_TAB_CC_THRESHOLD && full.1 >= TOOL_TAB_SQ_THRESHOLD {
+            return full;
+        }
+
+        let keycap_roi = RefRect::new(
+            TOOL_TAB_ROI.x,
+            TOOL_TAB_ROI.y,
+            TOOL_TAB_ROI.w,
+            660u32.saturating_sub(TOOL_TAB_ROI.y),
+        );
+        for tpl in &self.tool_tab_keycap_scales {
+            let (cc, sq) = eval_in(keycap_roi, tpl);
+            if cc >= 0.82 && sq >= 0.85 {
+                return (cc, sq);
+            }
+        }
+        full
+    }
+
+    /// Return `true` when the bottom-right `Tab` tool indicator is visible (idle / not fishing).
+    pub fn is_tool_visible(&self, view: &FrameView<'_>) -> bool {
+        let (cc, sq) = self.tool_tab_scores(view);
+        cc >= TOOL_TAB_CC_THRESHOLD && sq >= TOOL_TAB_SQ_THRESHOLD
+    }
+
+    /// Match the skin-independent bottom-right white fishing-rod action silhouette.
+    ///
+    /// Always applies `mask_uid_in_720_crop` to the working crop before HSV thresholding so live
+    /// frames and UID-masked replay recordings produce strictly identical scores.
+    pub fn rod_action_score(
+        &self,
+        view: &FrameView<'_>,
+        roi: RefRect,
+        min_brightness: u8,
+    ) -> f64 {
+        let Ok(crop) = crop_uid_masked_720(view.frame_720(), roi) else {
+            return 0.0;
+        };
+        let cw = crop.width();
+        let ch = crop.height();
+        let total = (cw as usize) * (ch as usize);
+        let data = crop.data();
+
+        let mut v_plane = vec![0u8; total];
+        let mut s_plane = vec![0u8; total];
+        let mut white_mask = vec![0u8; total];
+        let mut nz = 0usize;
+        for i in 0..total {
+            let (_, s, v) = bgr_to_hsv(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]);
+            v_plane[i] = v;
+            s_plane[i] = s;
+            if v >= min_brightness && s <= 60 {
+                white_mask[i] = 255;
+                nz += 1;
+            }
+        }
+
+        let match_mask = |mask: Vec<u8>| -> f64 {
+            if mask.iter().filter(|&&x| x != 0).count() < 80 {
+                return 0.0;
+            }
+            let Ok(gray) = GrayImage::new(cw, ch, mask) else {
+                return 0.0;
+            };
+            let full_roi = RefRect::new(0, 0, cw, ch);
+            let mut best = 0.0_f64;
+            for tpl in &self.rod_action_templates {
+                if tpl.width() <= cw && tpl.height() <= ch {
+                    if let Ok(m) = match_template_gray_ncc(&gray, full_roi, tpl) {
+                        if m.score > best {
+                            best = m.score;
+                        }
+                    }
+                }
+            }
+            best
+        };
+
+        let mut best = if nz >= 80 {
+            match_mask(white_mask)
+        } else {
+            0.0
+        };
+        if best >= ROD_ACTION_CC_THRESHOLD {
+            return best;
+        }
+
+        let fill_ratio = (nz as f64) / (total.max(1) as f64);
+        if fill_ratio >= 0.14 {
+            let hi_v = min_brightness.saturating_add(30).max(225);
+            let hi_mask: Vec<u8> = (0..total)
+                .map(|i| if v_plane[i] >= hi_v && s_plane[i] <= 55 { 255 } else { 0 })
+                .collect();
+            best = best.max(match_mask(hi_mask));
+            if best < ROD_ACTION_CC_THRESHOLD {
+                if let Ok(k9) = morph_ellipse_kernel(9, 9) {
+                    if let Ok(th) = morph_tophat_u8(&v_plane, cw, ch, &k9) {
+                        let th_mask: Vec<u8> = (0..total)
+                            .map(|i| {
+                                if th[i] >= 12 && v_plane[i] >= min_brightness && s_plane[i] <= 65 {
+                                    255
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect();
+                        best = best.max(match_mask(th_mask));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Return `true` when the bottom-right HUD shows the fishing rod as the idle equipped tool.
+    pub fn is_fishing_rod_equipped(&self, view: &FrameView<'_>) -> bool {
+        if self.rod_action_score(view, ROD_ACTION_ROI, 195) >= ROD_ACTION_CC_THRESHOLD {
+            return true;
+        }
+        self.is_tool_visible(view)
+            && self.rod_action_score(view, ROD_ACTION_ROI, DIM_ROD_MIN_BRIGHTNESS)
+                >= DIM_ROD_CC_THRESHOLD
+    }
+
+    /// Return `true` when the rod icon is in its shifted active slot (aiming or cast in water).
+    pub fn is_fishing_rod_active(&self, view: &FrameView<'_>) -> bool {
+        if self.is_tool_visible(view) {
+            return false;
+        }
+        if self.rod_action_score(view, ROD_ACTION_ACTIVE_ROI, 195) >= ROD_ACTION_CC_THRESHOLD {
+            return true;
+        }
+        self.rod_action_score(view, ROD_ACTION_ACTIVE_ROI, DIM_ROD_MIN_BRIGHTNESS)
+            >= DIM_ROD_CC_THRESHOLD
+    }
+
+    /// Detect the golden sprint glow behind the bottom-right sprint icon (UID-masked for consistency).
+    pub fn is_sprinting(&self, view: &FrameView<'_>) -> bool {
+        let Ok(crop) = crop_uid_masked_720(view.frame_720(), SPRINT_GLOW_ROI) else {
+            return false;
+        };
+        let total = (crop.width() as usize) * (crop.height() as usize);
+        if total == 0 {
+            return false;
+        }
+        let mut matched = 0usize;
+        for px in crop.data().chunks_exact(3) {
+            let (h, s, v) = bgr_to_hsv(px[0], px[1], px[2]);
+            if (15..=38).contains(&h) && s >= 60 && v >= 140 {
+                matched += 1;
+            }
+        }
+        (matched as f64) / (total as f64) >= 0.08
+    }
+
+    /// Locate the fishing rod icon inside an open `Tab` radial tool wheel (`1280×720`).
+    pub fn find_wheel_rod_slot(&self, view: &FrameView<'_>) -> Option<RefPoint> {
+        let crop = crop_roi(view.frame_720(), WHEEL_SEARCH_ROI).ok()?;
+        let cw = crop.width();
+        let ch = crop.height();
+        let total = (cw as usize) * (ch as usize);
+        let data = crop.data();
+
+        let mut v_plane = vec![0u8; total];
+        let mut bright_bg = vec![0u8; total];
+        for i in 0..total {
+            let (_, _, v) = bgr_to_hsv(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]);
+            v_plane[i] = v;
+            if v >= 170 {
+                bright_bg[i] = 255;
+            }
+        }
+        let k15 = morph_ellipse_kernel(15, 15).ok()?;
+        let bright_dil = dilate_u8(&bright_bg, cw, ch, &k15).ok()?;
+        let mut glyph_mask = vec![0u8; total];
+        let mut nz = 0usize;
+        for i in 0..total {
+            if v_plane[i] < 135 && bright_dil[i] > 0 {
+                glyph_mask[i] = 255;
+                nz += 1;
+            }
+        }
+        if nz < 120 {
+            return None;
+        }
+        let gray = GrayImage::new(cw, ch, glyph_mask).ok()?;
+        let full_roi = RefRect::new(0, 0, cw, ch);
+
+        let mut best_val = -1.0_f64;
+        let mut best_center: Option<RefPoint> = None;
+        for tpl in &self.wheel_rod_templates {
+            if tpl.width() > cw || tpl.height() > ch {
+                continue;
+            }
+            if let Ok(m) = match_template_gray_ncc(&gray, full_roi, tpl) {
+                if m.score > best_val {
+                    best_val = m.score;
+                    best_center = Some(RefPoint::new(
+                        WHEEL_SEARCH_ROI.x + m.x + tpl.width() / 2,
+                        WHEEL_SEARCH_ROI.y + m.y + tpl.height() / 2,
+                    ));
+                }
+            }
+        }
+        if best_val >= WHEEL_ROD_CC_THRESHOLD {
+            best_center
+        } else {
+            None
+        }
+    }
+
+    /// Return `true` when the `Tab` wheel slot at `slot_xy` displays the bright golden selection fill.
+    pub fn is_wheel_slot_highlighted(&self, view: &FrameView<'_>, slot_xy: RefPoint) -> bool {
+        let f720 = view.frame_720();
+        let x0 = slot_xy.x.saturating_sub(48);
+        let y0 = slot_xy.y.saturating_sub(48);
+        let x1 = slot_xy.x.saturating_add(48).min(REF_WIDTH);
+        let y1 = slot_xy.y.saturating_add(48).min(REF_HEIGHT);
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        let stride = (f720.width() as usize) * 3;
+        let data = f720.data();
+        let mut gold_cnt = 0usize;
+        for y in (y0 as usize)..(y1 as usize) {
+            let row = y * stride;
+            for x in (x0 as usize)..(x1 as usize) {
+                let off = row + x * 3;
+                let (h, s, v) = bgr_to_hsv(data[off], data[off + 1], data[off + 2]);
+                if (14..=36).contains(&h) && s >= 95 && v >= 185 {
+                    gold_cnt += 1;
+                }
+            }
+        }
+        gold_cnt >= 900
+    }
+
+    fn match_bite_in_crop(
+        &self,
+        f720: &BgrImage,
+        roi: RefRect,
+        mut best: Option<BiteHit>,
+    ) -> Option<BiteHit> {
+        for (scale, tpl) in &self.bite_templates {
+            if roi.w < tpl.width() || roi.h < tpl.height() {
+                continue;
+            }
+            let Ok(m) = match_template_ncc(f720, roi, tpl) else {
+                continue;
+            };
+            if m.score < BITE_CC_THRESHOLD {
+                continue;
+            }
+            let sq_score = eval_bgr_sqdiff_similarity_at(f720, m.x, m.y, tpl);
+            if sq_score < BITE_SQ_THRESHOLD {
+                continue;
+            }
+            if best.is_none_or(|b| m.score > b.cc_score) {
+                best = Some(BiteHit {
+                    scale: *scale,
+                    cc_score: m.score,
+                    sq_score,
+                    rect: RefRect::new(m.x, m.y, tpl.width(), tpl.height()),
+                });
+            }
+        }
+        best
+    }
+
+    /// Multi-scale shape + color match for the golden hook bite icon (`BITE_SEARCH_ROI`).
+    pub fn detect_bite(&self, view: &FrameView<'_>) -> Option<BiteHit> {
+        let f720 = view.frame_720();
+        let crop = crop_roi(f720, BITE_SEARCH_ROI).ok()?;
+        let cw = crop.width();
+        let ch = crop.height();
+        if cw < 16 || ch < 16 {
+            return None;
+        }
+
+        let hw_c = (cw / 2).max(8);
+        let hh_c = (ch / 2).max(8);
+        let crop_half = resize_bgr_area(crop.data(), cw, ch, hw_c, hh_c).ok()?;
+        let sx = (cw as f64) / (hw_c as f64);
+        let sy = (ch as f64) / (hh_c as f64);
+
+        let half_len = (hw_c as usize) * (hh_c as usize);
+        let mut gold_half = vec![0u8; half_len];
+        let mut gold_cnt = 0usize;
+        for (idx, px) in crop_half.data().chunks_exact(3).enumerate() {
+            let b = i16::from(px[0]);
+            let g = i16::from(px[1]);
+            let r = i16::from(px[2]);
+            if r >= 200 && g >= 150 && (r - b) >= 65 && (g - b) >= 35 {
+                gold_half[idx] = 255;
+                gold_cnt += 1;
+            }
+        }
+        if gold_cnt < 8 {
+            return None;
+        }
+
+        let k15 = morph_ellipse_kernel(15, 15).ok()?;
+        let gold_dil = dilate_u8(&gold_half, hw_c, hh_c, &k15).ok()?;
+        let cc = connected_components_8(&gold_dil, hw_c, hh_c).ok()?;
+        let pad = self.max_bite_dim + 12;
+
+        let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for st in &cc.stats {
+            let mut raw_px = 0usize;
+            for y in st.top..(st.top + st.height) {
+                let row = (y as usize) * (hw_c as usize);
+                for x in st.left..(st.left + st.width) {
+                    if gold_half[row + (x as usize)] > 0 {
+                        raw_px += 1;
+                    }
+                }
+            }
+            if raw_px < 8 {
+                continue;
+            }
+            let x0 = ((st.left as f64 * sx) as u32).saturating_sub(pad);
+            let y0 = ((st.top as f64 * sy) as u32).saturating_sub(pad);
+            let x1 = (((st.left + st.width) as f64 * sx) as u32 + 1 + pad).min(cw);
+            let y1 = (((st.top + st.height) as f64 * sy) as u32 + 1 + pad).min(ch);
+            if x1 > x0 && y1 > y0 {
+                boxes.push((x0, y0, x1, y1));
+            }
+        }
+        if boxes.is_empty() {
+            return None;
+        }
+
+        boxes.sort_unstable();
+        let mut merged: Vec<[u32; 4]> = Vec::new();
+        for (x0, y0, x1, y1) in boxes {
+            let mut placed = false;
+            for mb in &mut merged {
+                if x0 <= mb[2] && x1 >= mb[0] && y0 <= mb[3] && y1 >= mb[1] {
+                    mb[0] = mb[0].min(x0);
+                    mb[1] = mb[1].min(y0);
+                    mb[2] = mb[2].max(x1);
+                    mb[3] = mb[3].max(y1);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                merged.push([x0, y0, x1, y1]);
+            }
+        }
+
+        let total_area: u64 = merged
+            .iter()
+            .map(|b| u64::from(b[2] - b[0]) * u64::from(b[3] - b[1]))
+            .sum();
+        let mut best: Option<BiteHit> = None;
+        if total_area <= (u64::from(cw) * u64::from(ch)) / 5 && merged.len() <= 10 {
+            for b in merged {
+                let roi = RefRect::new(
+                    BITE_SEARCH_ROI.x + b[0],
+                    BITE_SEARCH_ROI.y + b[1],
+                    b[2] - b[0],
+                    b[3] - b[1],
+                );
+                best = self.match_bite_in_crop(f720, roi, best);
+            }
+            return best;
+        }
+
+        // Coarse-to-fine 0.5x fallback when bright warm sand fills >20% of ROI.
+        let coarse_thresh = BITE_CC_THRESHOLD - 0.16;
+        let half_roi = RefRect::new(0, 0, hw_c, hh_c);
+        let mut peaks: Vec<(f64, u32, u32)> = Vec::new();
+        for (_, tpl_h) in &self.bite_templates_half {
+            if hw_c < tpl_h.width() || hh_c < tpl_h.height() {
+                continue;
+            }
+            if let Ok(m) = match_template_ncc(&crop_half, half_roi, tpl_h) {
+                if m.score >= coarse_thresh {
+                    peaks.push((
+                        m.score,
+                        (m.x as f64 * sx).round() as u32,
+                        (m.y as f64 * sy).round() as u32,
+                    ));
+                }
+            }
+        }
+        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut chosen: Vec<(u32, u32)> = Vec::new();
+        for (_, px, py) in peaks {
+            if chosen
+                .iter()
+                .all(|&(ox, oy)| px.abs_diff(ox) > 24 || py.abs_diff(oy) > 24)
+            {
+                chosen.push((px, py));
+                if chosen.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        for (px, py) in chosen {
+            let x0 = px.saturating_sub(pad);
+            let y0 = py.saturating_sub(pad);
+            let x1 = (px + self.max_bite_dim + pad).min(cw);
+            let y1 = (py + self.max_bite_dim + pad).min(ch);
+            if x1 > x0 && y1 > y0 {
+                let roi = RefRect::new(
+                    BITE_SEARCH_ROI.x + x0,
+                    BITE_SEARCH_ROI.y + y0,
+                    x1 - x0,
+                    y1 - y0,
+                );
+                best = self.match_bite_in_crop(f720, roi, best);
+            }
+        }
+        best
+    }
+
+    fn whiteness_highpass(bgr: &BgrImage) -> Result<GrayImage, VisionError> {
+        let w = bgr.width();
+        let h = bgr.height();
+        let total = (w as usize) * (h as usize);
+        let mut wmap = vec![0u8; total];
+        for (dst, px) in wmap.iter_mut().zip(bgr.data().chunks_exact(3)) {
+            let (_, s, v) = bgr_to_hsv(px[0], px[1], px[2]);
+            let val = (f32::from(v) - 0.45 * f32::from(s)).clamp(0.0, 255.0);
+            *dst = val as u8;
+        }
+        let wmap_img = GrayImage::new(w, h, wmap)?;
+        let sw = (w / 2).max(8);
+        let sh = (h / 2).max(8);
+        let small = resize_gray_area(&wmap_img, sw, sh)?;
+        // 11×11 box blur at 0.5x approximates Gaussian sigma=2.5 (5.0 at full-res).
+        let bg_small_data = box_blur_u8(small.data(), sw, sh, 11, 11)?;
+        let bg_small = GrayImage::new(sw, sh, bg_small_data)?;
+        let bg = resize_gray_bilinear(&bg_small, w, h)?;
+        let hp: Vec<u8> = wmap_img
+            .data()
+            .iter()
+            .zip(bg.data().iter())
+            .map(|(&a, &b)| a.saturating_sub(b))
+            .collect();
+        GrayImage::new(w, h, hp)
+    }
+
+    fn match_bobber_in_hp(
+        &self,
+        hp: &GrayImage,
+        roi: RefRect,
+        mut best: Option<(f64, f64, u32, u32, ReticleTemplateKind)>,
+    ) -> Option<(f64, f64, u32, u32, ReticleTemplateKind)> {
+        for tpl in &self.bobber_templates {
+            if roi.w < tpl.full.width() || roi.h < tpl.full.height() {
+                continue;
+            }
+            if let Ok(m) = match_template_gray_ncc(hp, roi, &tpl.full) {
+                if best.is_none_or(|b| m.score > b.0) {
+                    let cx = m.x + tpl.full.width() / 2;
+                    let cy = m.y + tpl.full.height() / 2;
+                    best = Some((m.score, tpl.scale, cx, cy, tpl.kind));
+                }
+            }
+        }
+        best
+    }
+
+    fn classify_bobber_ring(
+        bgr_720: &BgrImage,
+        score: f64,
+        scale: f64,
+        cx: u32,
+        cy: u32,
+    ) -> Option<ReticleTemplateHit> {
+        let rx0 = cx.saturating_sub(105);
+        let ry0 = cy.saturating_sub(105);
+        let rx1 = cx.saturating_add(105).min(REF_WIDTH);
+        let ry1 = cy.saturating_add(105).min(REF_HEIGHT);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return None;
+        }
+        let rw = (rx1 - rx0) as usize;
+        let rh = (ry1 - ry0) as usize;
+        let lx = (cx - rx0) as f64;
+        let ly = (cy - ry0) as f64;
+        let y_offset = (8.0 * scale).round() as i32;
+        let ry_center_l = ly + f64::from(y_offset);
+
+        let stride = (bgr_720.width() as usize) * 3;
+        let data = bgr_720.data();
+        let mut ring_map = vec![0.0_f32; rw * rh];
+        let mut v_map = vec![0.0_f32; rw * rh];
+        let mut s_map = vec![0.0_f32; rw * rh];
+        for dy in 0..rh {
+            let row_off = ((ry0 as usize) + dy) * stride + (rx0 as usize) * 3;
+            let dst = dy * rw;
+            for dx in 0..rw {
+                let off = row_off + dx * 3;
+                let (_, s, v) = bgr_to_hsv(data[off], data[off + 1], data[off + 2]);
+                let vf = f32::from(v);
+                let sf = f32::from(s);
+                v_map[dst + dx] = vf;
+                s_map[dst + dx] = sf;
+                ring_map[dst + dx] = (vf - 0.35 * sf).clamp(0.0, 255.0);
+            }
+        }
+
+        const ANGLES: usize = 72;
+        let mut cos_a = [0.0_f64; ANGLES];
+        let mut sin_a = [0.0_f64; ANGLES];
+        for i in 0..ANGLES {
+            let th = (i as f64) * 2.0 * PI / (ANGLES as f64);
+            cos_a[i] = th.cos();
+            sin_a[i] = th.sin();
+        }
+
+        let rx_lo = ((48.0 * scale).round() as i32).max(36);
+        let rx_hi = ((72.0 * scale).round() as i32).min(92);
+        let mut best_ring: Option<(f64, f64, usize, f64)> = None; // (mean_c, cov72, tr, p50)
+        let mut contrasts = [0.0_f64; ANGLES];
+        let mut on_flags = [false; ANGLES];
+
+        let mut rx_i = rx_lo;
+        while rx_i < rx_hi {
+            let rx_f = rx_i as f64;
+            for &aspect in &[0.48_f64, 0.56, 0.64, 0.72, 0.80] {
+                let ry_f = rx_f * aspect;
+                let mut sum_c = 0.0_f64;
+                let mut on_cnt = 0usize;
+                for i in 0..ANGLES {
+                    let mut best_val = 0.0_f32;
+                    for &dr in &[-2.0_f64, -1.0, 0.0, 1.0, 2.0] {
+                        let px = (lx + (rx_f + dr) * cos_a[i])
+                            .round()
+                            .clamp(0.0, (rw - 1) as f64) as usize;
+                        let py = (ry_center_l + (ry_f + dr * aspect) * sin_a[i])
+                            .round()
+                            .clamp(0.0, (rh - 1) as f64) as usize;
+                        let val = ring_map[py * rw + px];
+                        if val > best_val {
+                            best_val = val;
+                        }
+                    }
+                    let ix = (lx + rx_f * 0.72 * cos_a[i])
+                        .round()
+                        .clamp(0.0, (rw - 1) as f64) as usize;
+                    let iy = (ry_center_l + ry_f * 0.72 * sin_a[i])
+                        .round()
+                        .clamp(0.0, (rh - 1) as f64) as usize;
+                    let c = f64::from(best_val - ring_map[iy * rw + ix]);
+                    contrasts[i] = c;
+                    sum_c += c;
+                    let on = c >= 32.0 && best_val >= 145.0;
+                    on_flags[i] = on;
+                    if on {
+                        on_cnt += 1;
+                    }
+                }
+                let mean_c = sum_c / (ANGLES as f64);
+                if best_ring.is_none_or(|b| mean_c > b.0) {
+                    let cov72 = (on_cnt as f64) / (ANGLES as f64);
+                    let mut tr = 0usize;
+                    for i in 0..ANGLES {
+                        if on_flags[i] != on_flags[(i + ANGLES - 1) % ANGLES] {
+                            tr += 1;
+                        }
+                    }
+                    let mut c_copy = contrasts;
+                    let p50 = median_f64(&mut c_copy);
+                    best_ring = Some((mean_c, cov72, tr, p50));
+                }
+            }
+            rx_i += 2;
+        }
+
+        let (mean_c, cov, tr, p50) = best_ring?;
+        if cov < 0.30 || mean_c < 22.0 {
+            return None;
+        }
+        let ly_i = ly as usize;
+        let lx_i = lx as usize;
+        let py0 = ly_i.saturating_sub(12);
+        let py1 = (ly_i + 13).min(rh);
+        let px0 = lx_i.saturating_sub(12);
+        let px1 = (lx_i + 13).min(rw);
+        let mut inner_bright = 0usize;
+        for y in py0..py1 {
+            for x in px0..px1 {
+                let idx = y * rw + x;
+                if v_map[idx] >= 200.0 && s_map[idx] <= 130.0 {
+                    inner_bright += 1;
+                }
+            }
+        }
+        let is_hit = (cov >= 0.58 && tr <= 10)
+            || (cov >= 0.50 && tr <= 6)
+            || (tr <= 10 && inner_bright >= 170 && p50 >= 65.0);
+        let out_cy = (cy as i32 + y_offset).clamp(0, (REF_HEIGHT - 1) as i32) as u32;
+        Some(ReticleTemplateHit {
+            kind: if is_hit {
+                ReticleTemplateKind::Hit
+            } else {
+                ReticleTemplateKind::Miss
+            },
+            center: RefPoint::new(cx, out_cy),
+            scale,
+            score,
+            coverage: cov,
+            transitions: tr,
+            inner_bright,
+        })
+    }
+
+    /// Template-based cast reticle detector (`cast_bobber_hit.png` / `cast_bobber_miss.png`)
+    /// with 0.5× coarse-to-fine search and elliptical ring continuity classification.
+    pub fn detect_cast_reticle_template(&self, view: &FrameView<'_>) -> Option<ReticleTemplateHit> {
+        self.detect_cast_reticle_template_with_hint(view, None)
+    }
+
+    /// Variant of [`Self::detect_cast_reticle_template`] with an optional local search `hint`.
+    pub fn detect_cast_reticle_template_with_hint(
+        &self,
+        view: &FrameView<'_>,
+        hint: Option<RefPoint>,
+    ) -> Option<ReticleTemplateHit> {
+        let f720 = view.frame_720();
+        let hud = build_cast_hud_mask(REF_WIDTH, REF_HEIGHT);
+
+        if let Some(hpt) = hint {
+            let x0 = hpt.x.saturating_sub(180);
+            let y0 = hpt.y.saturating_sub(140);
+            let x1 = hpt.x.saturating_add(180).min(REF_WIDTH);
+            let y1 = hpt.y.saturating_add(140).min(REF_HEIGHT);
+            if x1 - x0 >= 80 && y1 - y0 >= 80 {
+                let sub_roi = RefRect::new(x0, y0, x1 - x0, y1 - y0);
+                if let Ok(sub_bgr) = crop_roi(f720, sub_roi) {
+                    if let Ok(mut sub_hp) = Self::whiteness_highpass(&sub_bgr) {
+                        let sw = sub_hp.width() as usize;
+                        let sh = sub_hp.height() as usize;
+                        let data = sub_hp.data_mut();
+                        for dy in 0..sh {
+                            for dx in 0..sw {
+                                if hud[((y0 as usize) + dy) * (REF_WIDTH as usize) + (x0 as usize) + dx] > 0 {
+                                    data[dy * sw + dx] = 0;
+                                }
+                            }
+                        }
+                        if let Some((score, scale, lx, ly, _)) = self.match_bobber_in_hp(
+                            &sub_hp,
+                            RefRect::new(0, 0, sub_hp.width(), sub_hp.height()),
+                            None,
+                        ) {
+                            if score >= BOBBER_RETICLE_MATCH_THRESHOLD {
+                                if let Some(hit) = Self::classify_bobber_ring(
+                                    f720,
+                                    score,
+                                    scale,
+                                    x0 + lx,
+                                    y0 + ly,
+                                ) {
+                                    return Some(hit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut hp = Self::whiteness_highpass(f720).ok()?;
+        for (dst, &h_px) in hp.data_mut().iter_mut().zip(hud.iter()) {
+            if h_px > 0 {
+                *dst = 0;
+            }
+        }
+
+        let hw = REF_WIDTH / 2;
+        let hh = REF_HEIGHT / 2;
+        let hp_half = resize_gray_area(&hp, hw, hh).ok()?;
+        let half_roi = RefRect::new(0, 0, hw, hh);
+        let coarse_floor = BOBBER_RETICLE_MATCH_THRESHOLD - 0.16;
+        let mut peaks: Vec<(f64, u32, u32)> = Vec::new();
+        for (idx, tpl) in self.bobber_templates.iter().enumerate() {
+            if self.bobber_templates.len() >= 12 && idx % 2 == 1 {
+                continue;
+            }
+            if hw < tpl.half.width() || hh < tpl.half.height() {
+                continue;
+            }
+            if let Ok(m) = match_template_gray_ncc(&hp_half, half_roi, &tpl.half) {
+                if m.score >= coarse_floor {
+                    peaks.push((
+                        m.score,
+                        (m.x + tpl.half.width() / 2) * 2,
+                        (m.y + tpl.half.height() / 2) * 2,
+                    ));
+                }
+            }
+        }
+        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut chosen: Vec<(u32, u32)> = Vec::new();
+        for (_, px, py) in peaks {
+            if chosen
+                .iter()
+                .all(|&(ox, oy)| px.abs_diff(ox) > 28 || py.abs_diff(oy) > 28)
+            {
+                chosen.push((px, py));
+                if chosen.len() >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let mut best: Option<(f64, f64, u32, u32, ReticleTemplateKind)> = None;
+        for (px, py) in chosen {
+            let x0 = px.saturating_sub(52);
+            let y0 = py.saturating_sub(52);
+            let x1 = px.saturating_add(52).min(REF_WIDTH);
+            let y1 = py.saturating_add(52).min(REF_HEIGHT);
+            if x1 > x0 && y1 > y0 {
+                best = self.match_bobber_in_hp(&hp, RefRect::new(x0, y0, x1 - x0, y1 - y0), best);
+            }
+        }
+
+        let (score, scale, cx, cy, _) = best?;
+        if score < BOBBER_RETICLE_MATCH_THRESHOLD {
+            return None;
+        }
+        Self::classify_bobber_ring(f720, score, scale, cx, cy)
+    }
+
+    /// Detect the taut thin red fishing line (anti-snap signal) using 6 HSV red ranges,
+    /// optional camera-aligned `ReelBackgroundModel` subtraction, 11×11 ellipse redness Top-Hat,
+    /// 3×3 dilation, deterministic Hough line segment detection, and two-sided ridge verification.
+    pub fn detect_red_line(
+        &self,
+        view: &FrameView<'_>,
+        bg_model: Option<&mut ReelBackgroundModel>,
+        line_lock: Option<&mut RoundLineLock>,
+    ) -> Option<RedLineHit> {
+        let region = line_lock
+            .as_deref()
+            .and_then(RoundLineLock::region)
+            .unwrap_or(RED_LINE_ROI);
+        let hit = self.detect_red_line_in_region(view, region, &[], bg_model);
+        if let Some(lock) = line_lock {
+            lock.observe(hit);
+        }
+        hit
+    }
+
+    /// Region- and static-segment-configurable entry point for [`Self::detect_red_line`].
+    pub fn detect_red_line_in_region(
+        &self,
+        view: &FrameView<'_>,
+        region: RefRect,
+        ignore_segments: &[(i32, i32, i32, i32)],
+        bg_model: Option<&mut ReelBackgroundModel>,
+    ) -> Option<RedLineHit> {
+        let f720 = view.frame_720();
+        let rx = region.x.min(REF_WIDTH - 1);
+        let ry = region.y.min(REF_HEIGHT - 1);
+        let rw = region.w.min(REF_WIDTH - rx).max(1);
+        let rh = region.h.min(REF_HEIGHT - ry).max(1);
+        let clamped_region = RefRect::new(rx, ry, rw, rh);
+        let roi = crop_roi(f720, clamped_region).ok()?;
+        let rw_u = rw as usize;
+        let rh_u = rh as usize;
+        let total = rw_u * rh_u;
+        let data = roi.data();
+
+        // 6 exact MaaPetit HSV red ranges.
+        const HIGH_VIVID: HsvRange = HsvRange::new(166, 179, 110, 255, 140, 255);
+        const PURE_VIVID: HsvRange = HsvRange::new(0, 2, 130, 255, 150, 255);
+        const WARM_VIVID: HsvRange = HsvRange::new(3, 8, 185, 255, 180, 255);
+        const HIGH_AA: HsvRange = HsvRange::new(170, 179, 75, 255, 165, 255);
+        const PURE_AA: HsvRange = HsvRange::new(0, 2, 95, 255, 180, 255);
+        const COOL_HSV: HsvRange = HsvRange::new(146, 165, 85, 255, 165, 255);
+
+        let mut raw_red_mask = vec![0u8; total];
+        let mut mask_cool_crimson = vec![0u8; total];
+        let mut redness = vec![0i16; total];
+        let mut redness_u8 = vec![0u8; total];
+        let mut raw_cnt = 0usize;
+        let mut cool_cnt = 0usize;
+
+        for i in 0..total {
+            let b = data[i * 3];
+            let g = data[i * 3 + 1];
+            let r = data[i * 3 + 2];
+            let red_val = i16::from(r) - i16::from(g.max(b));
+            redness[i] = red_val;
+            redness_u8[i] = (red_val + 128).clamp(0, 255) as u8;
+
+            let (h, s, v) = bgr_to_hsv(b, g, r);
+            let is_core = HIGH_VIVID.contains(h, s, v)
+                || PURE_VIVID.contains(h, s, v)
+                || WARM_VIVID.contains(h, s, v)
+                || HIGH_AA.contains(h, s, v)
+                || PURE_AA.contains(h, s, v);
+            let is_cool = COOL_HSV.contains(h, s, v) && (i16::from(r) - i16::from(g)) >= 50;
+            if is_cool {
+                mask_cool_crimson[i] = 255;
+                cool_cnt += 1;
+            }
+            if is_core || is_cool {
+                raw_red_mask[i] = 255;
+                raw_cnt += 1;
+            }
+        }
+        if raw_cnt < 60 {
+            return None;
+        }
+
+        if let Some(bg) = bg_model {
+            if let Some(aligned) = bg.aligned_bg(view) {
+                let br = aligned.bounds;
+                if rx >= br.x
+                    && ry >= br.y
+                    && rx + rw <= br.x + br.w
+                    && ry + rh <= br.y + br.h
+                {
+                    let ox = (rx - br.x) as usize;
+                    let oy = (ry - br.y) as usize;
+                    let brw = br.w as usize;
+                    let mut remaining = 0usize;
+                    for dy in 0..rh_u {
+                        let bg_row = (oy + dy) * brw + ox;
+                        let roi_row = dy * rw_u;
+                        for dx in 0..rw_u {
+                            let idx = roi_row + dx;
+                            if raw_red_mask[idx] == 0 {
+                                continue;
+                            }
+                            let b = data[idx * 3];
+                            let g = data[idx * 3 + 1];
+                            let r = data[idx * 3 + 2];
+                            let red_pos = r.saturating_sub(g.max(b));
+                            let delta_red = red_pos.saturating_sub(aligned.red_pos[bg_row + dx]);
+                            let mut ok = delta_red >= ReelBackgroundModel::MIN_DELTA_RED;
+                            if !ok && cool_cnt > 0 && mask_cool_crimson[idx] > 0 {
+                                let rg_pos = r.saturating_sub(g);
+                                let delta_rg = rg_pos.saturating_sub(aligned.rg_pos[bg_row + dx]);
+                                ok = delta_rg >= ReelBackgroundModel::MIN_DELTA_RED;
+                            }
+                            if ok {
+                                remaining += 1;
+                            } else {
+                                raw_red_mask[idx] = 0;
+                            }
+                        }
+                    }
+                    if remaining < 60 {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        let k11 = morph_ellipse_kernel(11, 11).ok()?;
+        let red_tophat = morph_tophat_u8(&redness_u8, rw, rh, &k11).ok()?;
+        let mut red_mask = vec![0u8; total];
+        let mut red_cnt = 0usize;
+        for i in 0..total {
+            if raw_red_mask[i] > 0 && red_tophat[i] >= 28 {
+                red_mask[i] = 255;
+                red_cnt += 1;
+            }
+        }
+        if red_cnt < 60 {
+            return None;
+        }
+
+        let k3_rect = MorphKernel::rect(3, 3).ok()?;
+        let dilated = dilate_u8(&red_mask, rw, rh, &k3_rect).ok()?;
+        let segments = detect_line_segments(
+            &dilated,
+            rw,
+            rh,
+            LineDetectConfig {
+                rho_step: 1.0,
+                theta_steps: 180,
+                vote_threshold: 22,
+                min_line_length: 55.0,
+                max_line_gap: 16.0,
+            },
+        )
+        .ok()?;
+        if segments.is_empty() {
+            return None;
+        }
+
+        let mut nz_pts: Option<Vec<(f32, f32)>> = None;
+        let mut checked = 0usize;
+
+        for seg in segments {
+            if seg.length < 75.0 || checked >= 12 {
+                break;
+            }
+            let global_seg = (
+                rx as i32 + seg.x1,
+                ry as i32 + seg.y1,
+                rx as i32 + seg.x2,
+                ry as i32 + seg.y2,
+            );
+            if ignore_segments
+                .iter()
+                .any(|&bg| segments_match_static_bg(global_seg, bg))
+            {
+                continue;
+            }
+            checked += 1;
+
+            let best_len = seg.length;
+            let ux = (seg.x2 - seg.x1) as f64 / best_len;
+            let uy = (seg.y2 - seg.y1) as f64 / best_len;
+            let nx = -uy;
+            let ny = ux;
+
+            const SAMPLE_COUNT: usize = 40;
+            let mut thicknesses: Vec<f64> = Vec::with_capacity(SAMPLE_COUNT);
+            let mut ridges: Vec<f64> = Vec::with_capacity(SAMPLE_COUNT);
+            let mut hit_samples = 0usize;
+            let mut flank_red_hits = 0usize;
+
+            for i in 0..SAMPLE_COUNT {
+                let t = (i as f64 + 0.5) / (SAMPLE_COUNT as f64);
+                let cx = seg.x1 as f64 + (seg.x2 - seg.x1) as f64 * t;
+                let cy = seg.y1 as f64 + (seg.y2 - seg.y1) as f64 * t;
+                let center_x = cx.round() as i32;
+                let center_y = cy.round() as i32;
+                if center_x < 0 || center_x >= rw as i32 || center_y < 0 || center_y >= rh as i32 {
+                    continue;
+                }
+                let mut found_center = false;
+                let mut center_red = -999i16;
+                let mut peak_d = 0i32;
+                for d in [0, -1, 1, -2, 2] {
+                    let px = (cx + nx * d as f64).round() as i32;
+                    let py = (cy + ny * d as f64).round() as i32;
+                    if px >= 0 && px < rw as i32 && py >= 0 && py < rh as i32 {
+                        let idx = (py as usize) * rw_u + (px as usize);
+                        let rv = redness[idx];
+                        if rv > center_red {
+                            center_red = rv;
+                            peak_d = d;
+                        }
+                        if red_mask[idx] > 0 {
+                            found_center = true;
+                        }
+                    }
+                }
+                if !found_center {
+                    continue;
+                }
+                hit_samples += 1;
+                let pcx = cx + nx * peak_d as f64;
+                let pcy = cy + ny * peak_d as f64;
+                let mut width = 1usize;
+                for dir in [1.0_f64, -1.0] {
+                    for step in 1..11 {
+                        let px = (pcx + nx * dir * step as f64).round() as i32;
+                        let py = (pcy + ny * dir * step as f64).round() as i32;
+                        if px >= 0
+                            && px < rw as i32
+                            && py >= 0
+                            && py < rh as i32
+                            && red_mask[(py as usize) * rw_u + (px as usize)] > 0
+                        {
+                            width += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                thicknesses.push(width as f64);
+
+                let mut pos_flank = Vec::with_capacity(3);
+                let mut neg_flank = Vec::with_capacity(3);
+                for d in [7.0_f64, 9.0, 12.0] {
+                    let px_p = (pcx + nx * d).round() as i32;
+                    let py_p = (pcy + ny * d).round() as i32;
+                    if px_p >= 0 && px_p < rw as i32 && py_p >= 0 && py_p < rh as i32 {
+                        let idx = (py_p as usize) * rw_u + (px_p as usize);
+                        if red_mask[idx] > 0 {
+                            flank_red_hits += 1;
+                        }
+                        pos_flank.push(f64::from(redness[idx]));
+                    }
+                    let px_n = (pcx - nx * d).round() as i32;
+                    let py_n = (pcy - ny * d).round() as i32;
+                    if px_n >= 0 && px_n < rw as i32 && py_n >= 0 && py_n < rh as i32 {
+                        let idx = (py_n as usize) * rw_u + (px_n as usize);
+                        if red_mask[idx] > 0 {
+                            flank_red_hits += 1;
+                        }
+                        neg_flank.push(f64::from(redness[idx]));
+                    }
+                }
+                if !pos_flank.is_empty() && !neg_flank.is_empty() {
+                    let r_pos = f64::from(center_red) - median_f64(&mut pos_flank);
+                    let r_neg = f64::from(center_red) - median_f64(&mut neg_flank);
+                    ridges.push(r_pos.min(r_neg));
+                }
+            }
+
+            if hit_samples < 26 || thicknesses.is_empty() || ridges.is_empty() {
+                continue;
+            }
+            if median_f64(&mut thicknesses) > 6.5 {
+                continue;
+            }
+            if (flank_red_hits as f64) / ((hit_samples * 6).max(1) as f64) > 0.18 {
+                continue;
+            }
+            if median_f64(&mut ridges) < 45.0 {
+                continue;
+            }
+
+            let pts = nz_pts.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(red_cnt);
+                for y in 0..rh_u {
+                    let row = y * rw_u;
+                    for x in 0..rw_u {
+                        if red_mask[row + x] > 0 {
+                            v.push((x as f32, y as f32));
+                        }
+                    }
+                }
+                v
+            });
+            if pts.is_empty() {
+                return None;
+            }
+
+            const BINS: usize = 9;
+            let mut bin_counts = [0usize; BINS];
+            let mut near_total = 0usize;
+            for &(px, py) in pts.iter() {
+                let dx = f64::from(px) - seg.x1 as f64;
+                let dy = f64::from(py) - seg.y1 as f64;
+                let proj = dx * ux + dy * uy;
+                let perp = (dx * nx + dy * ny).abs();
+                if perp <= 6.0 && proj >= 0.0 && proj <= best_len {
+                    near_total += 1;
+                    let b_idx = ((proj / best_len * (BINS as f64)) as isize)
+                        .clamp(0, (BINS - 1) as isize) as usize;
+                    bin_counts[b_idx] += 1;
+                }
+            }
+            if near_total < 25 {
+                continue;
+            }
+            let min_bin_px = if best_len < 130.0 { 4 } else { 5 };
+            let min_active_bins = if best_len < 130.0 { 6 } else { 4 };
+            let active_bins = bin_counts.iter().filter(|&&c| c >= min_bin_px).count();
+            if active_bins < min_active_bins {
+                continue;
+            }
+
+            return Some(RedLineHit {
+                x1: global_seg.0,
+                y1: global_seg.1,
+                x2: global_seg.2,
+                y2: global_seg.3,
+                length: best_len,
+            });
+        }
+        None
+    }
+
+    /// Locate the floating red-and-white fishing bobber inside `water_mask` (`1280×720`).
+    pub fn detect_inland_bobber(
+        &self,
+        view: &FrameView<'_>,
+        water_mask: &[u8],
+    ) -> Option<RefPoint> {
+        let w = REF_WIDTH as usize;
+        let h = REF_HEIGHT as usize;
+        if water_mask.len() != w * h {
+            return None;
+        }
+        let f720 = view.frame_720();
+        let mut wm_roi = water_mask.to_vec();
+
+        // Clip outer margins and bottom-right food/tool HUD slots.
+        for y in 0..110 {
+            wm_roi[y * w..(y + 1) * w].fill(0);
+        }
+        for y in 635..h {
+            wm_roi[y * w..(y + 1) * w].fill(0);
+        }
+        for y in 110..635 {
+            let row = &mut wm_roi[y * w..(y + 1) * w];
+            row[..160].fill(0);
+            row[1160..w].fill(0);
+        }
+        for y in 525..h {
+            wm_roi[y * w + 1005..y * w + w].fill(0);
+        }
+
+        // Exclude character sprite + 78 px circle around player tile center.
+        let mut player_excl = build_player_sprite_mask(REF_WIDTH, REF_HEIGHT);
+        let pcx = PLAYER_TILE_CENTER_XY.0 as i32;
+        let pcy = PLAYER_TILE_CENTER_XY.1 as i32;
+        let r2 = 78 * 78;
+        for y in (pcy - 78).max(0)..=(pcy + 78).min(h as i32 - 1) {
+            let dy = y - pcy;
+            for x in (pcx - 78).max(0)..=(pcx + 78).min(w as i32 - 1) {
+                let dx = x - pcx;
+                if dx * dx + dy * dy <= r2 {
+                    player_excl[(y as usize) * w + (x as usize)] = 255;
+                }
+            }
+        }
+        let mut water_cnt = 0usize;
+        for i in 0..wm_roi.len() {
+            if player_excl[i] > 0 {
+                wm_roi[i] = 0;
+            } else if wm_roi[i] > 0 {
+                water_cnt += 1;
+            }
+        }
+        if water_cnt < 1500 {
+            return None;
+        }
+
+        let k29 = morph_ellipse_kernel(29, 29).ok()?;
+        let mut wm_dil = dilate_u8(&wm_roi, REF_WIDTH, REF_HEIGHT, &k29).ok()?;
+        for i in 0..wm_dil.len() {
+            if player_excl[i] > 0 {
+                wm_dil[i] = 0;
+            }
+        }
+
+        let data = f720.data();
+        let mut red = vec![0u8; w * h];
+        for i in 0..(w * h) {
+            if wm_dil[i] == 0 {
+                continue;
+            }
+            let (hv, sv, vv) = bgr_to_hsv(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]);
+            if (hv <= 15 || hv >= 166) && sv >= 75 && vv >= 85 {
+                red[i] = 255;
+            }
+        }
+        let k5 = morph_ellipse_kernel(5, 5).ok()?;
+        let red_closed = morph_close_u8(&red, REF_WIDTH, REF_HEIGHT, &k5).ok()?;
+        let cc = connected_components_8(&red_closed, REF_WIDTH, REF_HEIGHT).ok()?;
+
+        let rect_water_mean = |x0: usize, x1: usize, y0: usize, y1: usize| -> f64 {
+            if x1 <= x0 || y1 <= y0 {
+                return 0.0;
+            }
+            let mut cnt = 0usize;
+            for y in y0..y1 {
+                let row = &wm_roi[y * w..(y + 1) * w];
+                for &v in &row[x0..x1] {
+                    if v > 0 {
+                        cnt += 1;
+                    }
+                }
+            }
+            (cnt as f64) / (((x1 - x0) * (y1 - y0)) as f64)
+        };
+
+        let mut best_xy: Option<RefPoint> = None;
+        let mut best_score = 0.0_f64;
+
+        for st in &cc.stats {
+            if !(35..=380).contains(&st.area)
+                || !(6..=30).contains(&st.width)
+                || !(6..=30).contains(&st.height)
+            {
+                continue;
+            }
+            let aspect = (st.width.max(st.height) as f64) / (st.width.min(st.height).max(1) as f64);
+            if aspect > 2.2 {
+                continue;
+            }
+            let ix = st.cx.round() as usize;
+            let iy = st.cy.round() as usize;
+            let x0 = ix.saturating_sub(56);
+            let x1 = (ix + 57).min(w);
+            let y0 = iy.saturating_sub(56);
+            let y1 = (iy + 57).min(h);
+            let water_ring = rect_water_mean(x0, x1, y0, y1);
+            if water_ring < 0.52 {
+                continue;
+            }
+
+            let sides = [
+                (ix.saturating_sub(56), ix.saturating_sub(14), iy.saturating_sub(18), (iy + 19).min(h)),
+                ((ix + 14).min(w), (ix + 56).min(w), iy.saturating_sub(18), (iy + 19).min(h)),
+                (ix.saturating_sub(18), (ix + 19).min(w), iy.saturating_sub(56), iy.saturating_sub(14)),
+                (ix.saturating_sub(18), (ix + 19).min(w), (iy + 14).min(h), (iy + 56).min(h)),
+            ];
+            let sides_in_water = sides
+                .iter()
+                .filter(|&&(sx0, sx1, sy0, sy1)| rect_water_mean(sx0, sx1, sy0, sy1) >= 0.22)
+                .count();
+            if sides_in_water < 4 {
+                continue;
+            }
+
+            let lx0 = (st.cx as usize).saturating_sub(24);
+            let lx1 = ((st.cx as usize) + 25).min(w);
+            let ly0 = (st.cy as usize).saturating_sub(24);
+            let ly1 = ((st.cy as usize) + 25).min(h);
+            let mut white_px = 0usize;
+            for y in ly0..ly1 {
+                let row = y * w;
+                for x in lx0..lx1 {
+                    let off = (row + x) * 3;
+                    let (_, sv, vv) = bgr_to_hsv(data[off], data[off + 1], data[off + 2]);
+                    if sv <= 70 && vv >= 155 {
+                        white_px += 1;
+                    }
+                }
+            }
+            if white_px < 40 {
+                continue;
+            }
+
+            let score = (st.area as f64).min(180.0)
+                + (white_px as f64).min(240.0)
+                + water_ring * 120.0;
+            if score > best_score {
+                best_score = score;
+                best_xy = Some(RefPoint::new(ix as u32, iy as u32));
+            }
+        }
+        best_xy
+    }
+
+    /// Detect water-ripple rings around `bobber_xy` inside `water_mask` (`1280×720`):
+    /// 1. Inner/outer annulus (`r = 14..45 px`) bright low-sat white ratio in `[0.11, 0.75)`
+    ///    (rejects uniform glare `>= 0.75`);
+    /// 2. 9×9 `box_blur_u8` local-contrast cyan arc detection across 12 angular sectors (`>= 7/12`).
+    pub fn detect_inland_bobber_ripple(
+        &self,
+        view: &FrameView<'_>,
+        water_mask: &[u8],
+        bobber_xy: RefPoint,
+    ) -> bool {
+        let w = REF_WIDTH as usize;
+        let h = REF_HEIGHT as usize;
+        if water_mask.len() != w * h {
+            return false;
+        }
+        let f720 = view.frame_720();
+        let cx = bobber_xy.x as i32;
+        let cy = bobber_xy.y as i32;
+        let rin = RIPPLE_INNER_RADIUS_PX;
+        let rout = RIPPLE_OUTER_RADIUS_PX;
+        let rin2 = rin * rin;
+        let rout2 = rout * rout;
+
+        let x0 = ((cx as f64 - rout).floor() as i32).max(0) as usize;
+        let x1 = ((cx as f64 + rout).ceil() as i32 + 1).min(w as i32) as usize;
+        let y0 = ((cy as f64 - rout).floor() as i32).max(0) as usize;
+        let y1 = ((cy as f64 + rout).ceil() as i32 + 1).min(h as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let data = f720.data();
+
+        let mut total_annulus = 0usize;
+        let mut white_annulus = 0usize;
+        let mut v_roi = vec![0u8; rw * rh];
+        let mut blue_water = vec![false; rw * rh];
+        let mut blue_cnt = 0usize;
+
+        for dy in 0..rh {
+            let gy = y0 + dy;
+            let fdy = (gy as i32 - cy) as f64;
+            for dx in 0..rw {
+                let gx = x0 + dx;
+                let idx_full = gy * w + gx;
+                let idx_roi = dy * rw + dx;
+                let off = idx_full * 3;
+                let (hv, sv, vv) = bgr_to_hsv(data[off], data[off + 1], data[off + 2]);
+                v_roi[idx_roi] = vv;
+                let in_water = water_mask[idx_full] > 0;
+                if in_water {
+                    let fdx = (gx as i32 - cx) as f64;
+                    let dist2 = fdx * fdx + fdy * fdy;
+                    if dist2 >= rin2 && dist2 <= rout2 {
+                        total_annulus += 1;
+                        if sv <= RIPPLE_WHITE_S_MAX && vv >= RIPPLE_WHITE_V_MIN {
+                            white_annulus += 1;
+                        }
+                    }
+                    if (86..=116).contains(&hv) && sv >= 42 && vv >= 145 {
+                        blue_water[idx_roi] = true;
+                        blue_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        let min_total = (0.4 * PI * (rout2 - rin2)).max(64.0);
+        if (total_annulus as f64) < min_total {
+            return false;
+        }
+
+        let ratio = (white_annulus as f64) / (total_annulus as f64);
+        if ratio >= 0.75 {
+            return false;
+        }
+        if ratio >= RIPPLE_MIN_RATIO {
+            return true;
+        }
+
+        // Cyan contact arc check using 9×9 local box blur and 12 angular sectors.
+        if blue_cnt < 12 {
+            return false;
+        }
+        let Ok(local) = box_blur_u8(&v_roi, rw as u32, rh as u32, 9, 9) else {
+            return false;
+        };
+        let mut bright_pts: Vec<(f64, f64)> = Vec::new();
+        for dy in 0..rh {
+            for dx in 0..rw {
+                let idx = dy * rw + dx;
+                if blue_water[idx] && v_roi[idx].saturating_sub(local[idx]) >= 18 {
+                    bright_pts.push(((x0 + dx) as f64 - cx as f64, (y0 + dy) as f64 - cy as f64));
+                }
+            }
+        }
+        if bright_pts.len() < 30 {
+            return false;
+        }
+
+        for offset in [0.0_f64, 7.0, 14.0, 21.0] {
+            for inner in [7.0_f64, 12.0, 17.0, 22.0, 27.0, 32.0] {
+                let outer = inner + 10.0;
+                let mut bins = [0usize; 12];
+                for &(dx, dy_raw) in &bright_pts {
+                    let dy_s = (dy_raw + offset) * 1.35;
+                    let radius = dx.hypot(dy_s);
+                    if radius >= inner && radius < outer {
+                        let sector =
+                            ((dy_s.atan2(dx) * (6.0 / PI)).floor() as i32).rem_euclid(12) as usize;
+                        bins[sector] += 1;
+                    }
+                }
+                if bins.iter().filter(|&&c| c >= 3).count() >= 7 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+// ===========================================================================
+// `DialogueDetector` (5 embedded zero-OCR dialogue templates)
+// ===========================================================================
+
+/// Detected zero-OCR dialogue state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueKind {
+    Choice,
+    Teardrop,
+    Waiting,
+    Typing,
+}
+
+/// Zero-OCR dialogue detection hit (used by PR-6 to recognize and dismiss catch dialogues).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueHit {
+    pub kind: DialogueKind,
+    pub template: String,
+    pub sq_score: f64,
+    pub cc_score: f64,
+    pub box_rect: Option<RefRect>,
+    pub choice_count: usize,
+    pub choice_boxes: Vec<RefRect>,
+}
+
+impl DialogueHit {
+    /// Returns `true` when pressing advance (`F` / click) is appropriate (`Teardrop` or `Typing`).
+    pub const fn should_advance(&self) -> bool {
+        matches!(self.kind, DialogueKind::Teardrop | DialogueKind::Typing)
+    }
+}
+
+/// Zero-OCR dialogue bubble / continue arrow / waiting dots / `[F]` prompt detector (`1280×720`).
+pub struct DialogueDetector {
+    quote_tpl: RgbaTemplate,
+    arrow_tpls: Vec<(&'static str, RgbaTemplate)>,
+    dots_tpl: RgbaTemplate,
+    interact_f_tpl: BgrImage,
+}
+
+impl DialogueDetector {
+    /// Decode all 5 embedded dialogue templates (`include_bytes!`).
+    pub fn new() -> Result<Self, VisionError> {
+        let quote_tpl = load_template_rgba_bytes(TPL_BUBBLE_QUOTE_PNG)?;
+        let cream_tpl = load_template_rgba_bytes(TPL_CONTINUE_CREAM_PNG)?;
+        let gold_tpl = load_template_rgba_bytes(TPL_CONTINUE_GOLD_PNG)?;
+        let dots_tpl = load_template_rgba_bytes(TPL_CONTINUE_DOTS_PNG)?;
+        let interact_f_tpl = load_template_bgr_bytes(TPL_INTERACT_F_PNG)?;
+        Ok(Self {
+            quote_tpl,
+            arrow_tpls: vec![
+                ("continue_cream.png", cream_tpl),
+                ("continue_gold.png", gold_tpl),
+            ],
+            dots_tpl,
+            interact_f_tpl,
+        })
+    }
+
+    /// Return `true` when the warm-cream dialogue bubble interior with ink text is present.
+    pub fn has_bubble_body(&self, view: &FrameView<'_>) -> bool {
+        let Ok(crop) = crop_roi(view.frame_720(), BUBBLE_INTERIOR_ROI) else {
+            return false;
+        };
+        let total = (crop.width() as usize) * (crop.height() as usize);
+        if total == 0 {
+            return false;
+        }
+        let mut cream_cnt = 0usize;
+        let mut ink_cnt = 0usize;
+        for px in crop.data().chunks_exact(3) {
+            let b = i16::from(px[0]);
+            let g = i16::from(px[1]);
+            let r = i16::from(px[2]);
+            if (190..=238).contains(&b)
+                && (215..=252).contains(&g)
+                && (220..=254).contains(&r)
+                && r >= b + 10
+            {
+                cream_cnt += 1;
+            }
+            let diff = (b - 212).abs().max((g - 234).abs()).max((r - 236).abs());
+            if diff > 35 {
+                ink_cnt += 1;
+            }
+        }
+        let cream_ratio = (cream_cnt as f64) / (total as f64);
+        let ink_ratio = (ink_cnt as f64) / (total as f64);
+        cream_ratio >= MIN_BUBBLE_CREAM_RATIO && ink_ratio >= MIN_BUBBLE_TEXT_RATIO
+    }
+
+    /// Return `true` when an overworld `[F]` interact prompt is visible (`DIALOGUE_INTERACT_F_ROI`).
+    pub fn has_overworld_interact_f(&self, view: &FrameView<'_>) -> bool {
+        let f720 = view.frame_720();
+        let Ok(m) = match_template_ncc(f720, DIALOGUE_INTERACT_F_ROI, &self.interact_f_tpl) else {
+            return false;
+        };
+        if m.score < INTERACT_F_CC_THRESHOLD {
+            return false;
+        }
+        let sq = eval_bgr_sqdiff_similarity_at(f720, m.x, m.y, &self.interact_f_tpl);
+        sq >= DIALOGUE_INTERACT_F_SQ_THRESHOLD
+    }
+
+    fn match_bubble_quote(&self, f720: &BgrImage) -> Option<(f64, f64)> {
+        let crop = crop_roi(f720, QUOTE_ROI).ok()?;
+        let (sq, cc) = match_bgr_masked_sq_and_cc(&crop, &self.quote_tpl);
+        if sq >= QUOTE_SQ_THRESHOLD && cc >= QUOTE_CC_THRESHOLD {
+            Some((sq, cc))
+        } else {
+            None
+        }
+    }
+
+    fn extract_pill_boxes(mask: &[u8], w: u32, h: u32) -> Vec<RefRect> {
+        const MIN_H: u32 = 30;
+        const MAX_H: u32 = 96;
+        const MIN_W: u32 = 85;
+        const MIN_ROW_PX: usize = 32;
+
+        let Ok(cc) = connected_components_8(mask, w, h) else {
+            return Vec::new();
+        };
+        let wu = w as usize;
+        let mut boxes = Vec::new();
+        for st in &cc.stats {
+            if st.width < MIN_W {
+                continue;
+            }
+            let fill = (st.area as f64) / ((st.width as f64) * (st.height as f64));
+            if st.height >= MIN_H && st.height <= MAX_H && fill >= 0.50 {
+                boxes.push(RefRect::new(st.left, st.top, st.width, st.height));
+                continue;
+            }
+            if st.height > MAX_H || fill < 0.50 {
+                let sw = st.width as usize;
+                let sh = st.height as usize;
+                let mut pruned = vec![0u8; sw * sh];
+                let mut had_thin = false;
+                for dy in 0..sh {
+                    let gy = (st.top as usize) + dy;
+                    let mut row_cnt = 0usize;
+                    for dx in 0..sw {
+                        if cc.labels[gy * wu + (st.left as usize) + dx] == st.label {
+                            pruned[dy * sw + dx] = 1;
+                            row_cnt += 1;
+                        }
+                    }
+                    if row_cnt < MIN_ROW_PX {
+                        pruned[dy * sw..(dy + 1) * sw].fill(0);
+                        had_thin = true;
+                    }
+                }
+                if !had_thin {
+                    continue;
+                }
+                if let Ok(sub_cc) = connected_components_8(&pruned, st.width, st.height) {
+                    for sub in &sub_cc.stats {
+                        let sfill = (sub.area as f64) / ((sub.width as f64) * (sub.height as f64));
+                        if sub.width >= MIN_W
+                            && sub.height >= MIN_H
+                            && sub.height <= MAX_H
+                            && sfill >= 0.50
+                        {
+                            boxes.push(RefRect::new(
+                                st.left + sub.left,
+                                st.top + sub.top,
+                                sub.width,
+                                sub.height,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        boxes
+    }
+
+    fn find_choice_pills(&self, f720: &BgrImage) -> Vec<RefRect> {
+        let Ok(roi) = crop_roi(f720, CHOICE_ROI) else {
+            return Vec::new();
+        };
+        let rw = roi.width();
+        let rh = roi.height();
+        let rwu = rw as usize;
+        let total = rwu * (rh as usize);
+        let data = roi.data();
+
+        let mut gold_mask = vec![0u8; total];
+        let mut char_mask = vec![0u8; total];
+        for i in 0..total {
+            let b = i16::from(data[i * 3]);
+            let g = i16::from(data[i * 3 + 1]);
+            let r = i16::from(data[i * 3 + 2]);
+            if (b - 106).abs() <= 4 && (g - 211).abs() <= 4 && (r - 244).abs() <= 4 {
+                gold_mask[i] = 1;
+            }
+            if (b - 42).abs() <= 5 && (g - 46).abs() <= 5 && (r - 53).abs() <= 5 {
+                char_mask[i] = 1;
+            }
+        }
+
+        let mut found: Vec<(u8, RefRect)> = Vec::new();
+        for rect in Self::extract_pill_boxes(&gold_mask, rw, rh) {
+            let mut dark = 0usize;
+            let area = (rect.w as usize) * (rect.h as usize);
+            for y in rect.y..(rect.y + rect.h) {
+                for x in rect.x..(rect.x + rect.w) {
+                    let off = ((y as usize) * rwu + (x as usize)) * 3;
+                    if data[off] < 120 && data[off + 1] < 120 && data[off + 2] < 130 {
+                        dark += 1;
+                    }
+                }
+            }
+            if (dark as f64) / (area.max(1) as f64) >= 0.015 {
+                found.push((
+                    0,
+                    RefRect::new(CHOICE_ROI.x + rect.x, CHOICE_ROI.y + rect.y, rect.w, rect.h),
+                ));
+            }
+        }
+        for rect in Self::extract_pill_boxes(&char_mask, rw, rh) {
+            let mut white = 0usize;
+            let area = (rect.w as usize) * (rect.h as usize);
+            for y in rect.y..(rect.y + rect.h) {
+                for x in rect.x..(rect.x + rect.w) {
+                    let off = ((y as usize) * rwu + (x as usize)) * 3;
+                    if data[off] > 190 && data[off + 1] > 190 && data[off + 2] > 190 {
+                        white += 1;
+                    }
+                }
+            }
+            if (white as f64) / (area.max(1) as f64) >= 0.015 {
+                found.push((
+                    1,
+                    RefRect::new(CHOICE_ROI.x + rect.x, CHOICE_ROI.y + rect.y, rect.w, rect.h),
+                ));
+            }
+        }
+
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.y.cmp(&b.1.y)));
+        found.into_iter().map(|(_, r)| r).collect()
+    }
+
+    fn has_waiting_dots(&self, f720: &BgrImage) -> bool {
+        if let Ok(crop) = crop_roi(f720, DOTS_BLOB_ROI) {
+            let cw = crop.width();
+            let ch = crop.height();
+            let mut mask = vec![0u8; (cw as usize) * (ch as usize)];
+            for (dst, px) in mask.iter_mut().zip(crop.data().chunks_exact(3)) {
+                let diff = (i16::from(px[0]) - 212)
+                    .abs()
+                    .max((i16::from(px[1]) - 234).abs())
+                    .max((i16::from(px[2]) - 236).abs());
+                if diff > 25 {
+                    *dst = 1;
+                }
+            }
+            if let Ok(cc) = connected_components_8(&mask, cw, ch) {
+                let dots: Vec<u32> = cc
+                    .stats
+                    .iter()
+                    .filter(|s| {
+                        (8..=18).contains(&s.width)
+                            && (8..=18).contains(&s.height)
+                            && s.area >= 50
+                    })
+                    .map(|s| s.top)
+                    .collect();
+                if dots.len() >= 3 {
+                    let min_y = *dots.iter().min().unwrap();
+                    let max_y = *dots.iter().max().unwrap();
+                    if max_y - min_y <= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if let Ok(dots_crop) = crop_roi(f720, DOTS_ROI) {
+            let (sq, cc) = match_bgr_masked_sq_and_cc(&dots_crop, &self.dots_tpl);
+            if sq >= DOTS_SQ_THRESHOLD && cc >= DOTS_CC_THRESHOLD {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Detect active dialogue state (`Choice`, `Waiting`, `Teardrop`, or `Typing`),
+    /// returning `None` when no dialogue bubble is present or an overworld `[F]` prompt
+    /// suppresses a fading bubble.
+    pub fn detect_dialogue(&self, view: &FrameView<'_>) -> Option<DialogueHit> {
+        self.detect_dialogue_with_waiting(view, true)
+    }
+
+    /// Same as [`Self::detect_dialogue`] with explicit control over returning `Waiting` hits.
+    pub fn detect_dialogue_with_waiting(
+        &self,
+        view: &FrameView<'_>,
+        include_waiting: bool,
+    ) -> Option<DialogueHit> {
+        let f720 = view.frame_720();
+        if !self.has_bubble_body(view) {
+            return None;
+        }
+        let quote_scores = self.match_bubble_quote(f720)?;
+        if self.has_overworld_interact_f(view) {
+            return None;
+        }
+
+        let pills = self.find_choice_pills(f720);
+        if !pills.is_empty() {
+            return Some(DialogueHit {
+                kind: DialogueKind::Choice,
+                template: format!("choice_{}", pills.len()),
+                sq_score: 1.0,
+                cc_score: 1.0,
+                box_rect: Some(pills[0]),
+                choice_count: pills.len(),
+                choice_boxes: pills,
+            });
+        }
+
+        if self.has_waiting_dots(f720) {
+            return if include_waiting {
+                Some(DialogueHit {
+                    kind: DialogueKind::Waiting,
+                    template: "continue_dots.png".to_string(),
+                    sq_score: 1.0,
+                    cc_score: 1.0,
+                    box_rect: Some(DOTS_ROI),
+                    choice_count: 0,
+                    choice_boxes: Vec::new(),
+                })
+            } else {
+                None
+            };
+        }
+
+        if let Ok(arrow_crop) = crop_roi(f720, ARROW_ROI) {
+            let mut best_arrow: Option<DialogueHit> = None;
+            for (name, tpl) in &self.arrow_tpls {
+                let (sq, cc) = match_bgr_masked_sq_and_cc(&arrow_crop, tpl);
+                if sq >= ARROW_SQ_THRESHOLD && cc >= ARROW_CC_THRESHOLD {
+                    let better = best_arrow.as_ref().is_none_or(|b| {
+                        (cc, sq) > (b.cc_score, b.sq_score)
+                    });
+                    if better {
+                        best_arrow = Some(DialogueHit {
+                            kind: DialogueKind::Teardrop,
+                            template: (*name).to_string(),
+                            sq_score: sq,
+                            cc_score: cc,
+                            box_rect: Some(ARROW_ROI),
+                            choice_count: 0,
+                            choice_boxes: Vec::new(),
+                        });
+                    }
+                }
+            }
+            if best_arrow.is_some() {
+                return best_arrow;
+            }
+        }
+
+        Some(DialogueHit {
+            kind: DialogueKind::Typing,
+            template: "bubble_quote.png".to_string(),
+            sq_score: quote_scores.0,
+            cc_score: quote_scores.1,
+            box_rect: Some(QUOTE_ROI),
+            choice_count: 0,
+            choice_boxes: Vec::new(),
+        })
+    }
+}
+
+// ===========================================================================
+// `StaminaVision` (3 embedded zero-OCR low-stamina stop templates)
+// ===========================================================================
+
+/// Zero-OCR low-stamina / zero-hunger / empty-food-slot / center-toast-pill detector (`1280×720`).
+pub struct StaminaVision {
+    no_stamina_tpls: Vec<GrayImage>,
+    zero_shape: GrayImage,
+    empty_tpls: Vec<GrayImage>,
+}
+
+impl StaminaVision {
+    /// Decode all 3 embedded stamina templates (`include_bytes!`).
+    pub fn new() -> Result<Self, VisionError> {
+        let no_stamina = load_template_gray_bytes(TPL_FOOD_NO_STAMINA_PNG)?;
+        let compact_h = ((no_stamina.height() as f64 * 0.90).round() as u32).max(1);
+        let no_stamina_compact = resize_gray_bilinear(&no_stamina, no_stamina.width(), compact_h)?;
+
+        let zero_raw = load_template_gray_bytes(TPL_FOOD_ZERO_MASK_PNG)?;
+        let zero_shape = Self::crop_nonzero_bbox(&zero_raw)?;
+
+        let empty_base = load_template_gray_bytes(TPL_FOOD_EMPTY_PNG)?;
+        let mut empty_tpls = vec![empty_base.clone()];
+        for &sy in &[0.90_f64, 1.06] {
+            let eh = ((empty_base.height() as f64 * sy).round() as u32).max(1);
+            empty_tpls.push(resize_gray_bilinear(&empty_base, empty_base.width(), eh)?);
+        }
+
+        Ok(Self {
+            no_stamina_tpls: vec![no_stamina, no_stamina_compact],
+            zero_shape,
+            empty_tpls,
+        })
+    }
+
+    fn crop_nonzero_bbox(gray: &GrayImage) -> Result<GrayImage, VisionError> {
+        let w = gray.width();
+        let h = gray.height();
+        let data = gray.data();
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut any = false;
+        for y in 0..h {
+            for x in 0..w {
+                if data[(y as usize) * (w as usize) + (x as usize)] > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return Ok(gray.clone());
+        }
+        gray.crop_roi(RefRect::new(
+            min_x,
+            min_y,
+            max_x - min_x + 1,
+            max_y - min_y + 1,
+        ))
+    }
+
+    fn dark_toast_strip(f720: &BgrImage) -> Option<(Vec<bool>, usize, usize)> {
+        let strip = crop_roi(f720, LOW_STAMINA_STRIP_ROI).ok()?;
+        let sw = strip.width() as usize;
+        let sh = strip.height() as usize;
+        let total = sw * sh;
+        if total == 0 {
+            return None;
+        }
+        let mut dark = vec![false; total];
+        let mut cnt = 0usize;
+        for (idx, px) in strip.data().chunks_exact(3).enumerate() {
+            let b = i16::from(px[0]);
+            let g = i16::from(px[1]);
+            let r = i16::from(px[2]);
+            if b < 118 && g < 118 && r < 122 && (r - b).abs() < 35 {
+                dark[idx] = true;
+                cnt += 1;
+            }
+        }
+        if (cnt as f64) / (total as f64) < 0.16 {
+            return None;
+        }
+        Some((dark, sw, sh))
+    }
+
+    /// Return the hollow orange `0` ZNCC score in `HUNGER_ZERO_ROI`.
+    pub fn zero_hunger_score(&self, view: &FrameView<'_>) -> f64 {
+        let Ok(patch) = crop_roi(view.frame_720(), HUNGER_ZERO_ROI) else {
+            return 0.0;
+        };
+        let pw = patch.width();
+        let ph = patch.height();
+        let pwu = pw as usize;
+        let phu = ph as usize;
+        let mut orange = vec![0u8; pwu * phu];
+        let mut nz = 0usize;
+        for (idx, px) in patch.data().chunks_exact(3).enumerate() {
+            let (h, s, v) = bgr_to_hsv(px[0], px[1], px[2]);
+            if (4..=22).contains(&h) && s >= 135 && v >= 135 {
+                orange[idx] = 255;
+                nz += 1;
+            }
+        }
+        if nz < 45 {
+            return 0.0;
+        }
+        let Ok(cc) = connected_components_8(&orange, pw, ph) else {
+            return 0.0;
+        };
+        let mut best = 0.0_f64;
+        for st in &cc.stats {
+            if !(45..=135).contains(&st.area)
+                || !(7..=16).contains(&st.width)
+                || !(11..=21).contains(&st.height)
+            {
+                continue;
+            }
+            // Reject multi-digit numbers (adjacent orange pixels within 7 px horizontally).
+            let sx = st.left as usize;
+            let sy = st.top as usize;
+            let sw = st.width as usize;
+            let sh = st.height as usize;
+            let left_x0 = sx.saturating_sub(7);
+            let right_x1 = (sx + sw + 7).min(pwu);
+            let mut neighbor_px = 0usize;
+            for y in sy..(sy + sh) {
+                let row = y * pwu;
+                for x in left_x0..sx {
+                    if orange[row + x] > 0 {
+                        neighbor_px += 1;
+                    }
+                }
+                for x in (sx + sw)..right_x1 {
+                    if orange[row + x] > 0 {
+                        neighbor_px += 1;
+                    }
+                }
+            }
+            if neighbor_px > 8 {
+                continue;
+            }
+
+            // Require hollow center (middle third fill <= 0.35).
+            let mut glyph = vec![0u8; sw * sh];
+            for dy in 0..sh {
+                for dx in 0..sw {
+                    if cc.labels[(sy + dy) * pwu + (sx + dx)] == st.label {
+                        glyph[dy * sw + dx] = 255;
+                    }
+                }
+            }
+            let cy0 = sh / 3;
+            let cy1 = (2 * sh) / 3;
+            let cx0 = sw / 3;
+            let cx1 = (2 * sw) / 3;
+            let inner_area = cy1.saturating_sub(cy0) * cx1.saturating_sub(cx0);
+            if inner_area > 0 {
+                let mut inner_on = 0usize;
+                for dy in cy0..cy1 {
+                    for dx in cx0..cx1 {
+                        if glyph[dy * sw + dx] > 0 {
+                            inner_on += 1;
+                        }
+                    }
+                }
+                if (inner_on as f64) / (inner_area as f64) > 0.35 {
+                    continue;
+                }
+            }
+
+            let Ok(glyph_img) = GrayImage::new(st.width, st.height, glyph) else {
+                continue;
+            };
+            let Ok(norm) =
+                resize_gray_bilinear(&glyph_img, self.zero_shape.width(), self.zero_shape.height())
+            else {
+                continue;
+            };
+            if let Ok(m) = match_template_gray_ncc(
+                &norm,
+                RefRect::new(0, 0, norm.width(), norm.height()),
+                &self.zero_shape,
+            ) {
+                if m.score > best {
+                    best = m.score;
+                }
+            }
+        }
+        best
+    }
+
+    /// Return `true` when the bottom-right hunger gauge displays a standalone bright orange `0`.
+    pub fn is_zero_hunger(&self, view: &FrameView<'_>) -> bool {
+        self.zero_hunger_score(view) >= ZERO_MASK_CC_THRESHOLD
+    }
+
+    /// Compute the verified ZNCC score of the top-center `"没有力气"` toast template.
+    pub fn no_stamina_toast_score(&self, view: &FrameView<'_>) -> f64 {
+        let f720 = view.frame_720();
+        let Some((dark, sw, sh)) = Self::dark_toast_strip(f720) else {
+            return 0.0;
+        };
+        let Ok(crop_bgr) = crop_roi(f720, LOW_STAMINA_TOAST_ROI) else {
+            return 0.0;
+        };
+        let crop_gray = GrayImage::from_bgr(&crop_bgr);
+        let full_roi = RefRect::new(0, 0, crop_gray.width(), crop_gray.height());
+        let mut best = 0.0_f64;
+
+        for tpl in &self.no_stamina_tpls {
+            if crop_gray.width() < tpl.width() || crop_gray.height() < tpl.height() {
+                continue;
+            }
+            let Ok(m) = match_template_gray_ncc(&crop_gray, full_roi, tpl) else {
+                continue;
+            };
+            if m.score < LOW_STAMINA_TOAST_CC_THRESHOLD {
+                best = best.max(m.score);
+                continue;
+            }
+            let ly = m.y as usize;
+            let th = tpl.height() as usize;
+            let row_end = (ly + th).min(sh);
+            if row_end <= ly {
+                continue;
+            }
+            let mut dark_in_rows = 0usize;
+            for r in ly..row_end {
+                for c in 0..sw {
+                    if dark[r * sw + c] {
+                        dark_in_rows += 1;
+                    }
+                }
+            }
+            if (dark_in_rows as f64) / (((row_end - ly) * sw) as f64) < 0.45 {
+                continue;
+            }
+            let Ok(patch) = crop_gray.crop_roi(RefRect::new(m.x, m.y, tpl.width(), tpl.height()))
+            else {
+                continue;
+            };
+            let pw = patch.width() as usize;
+            let ph = patch.height() as usize;
+            let pdata = patch.data();
+            let top_rows = ph.min(3);
+            let bot_start = ph.saturating_sub(3);
+            let mut margin = Vec::with_capacity((top_rows + (ph - bot_start)) * pw);
+            margin.extend_from_slice(&pdata[..top_rows * pw]);
+            margin.extend_from_slice(&pdata[bot_start * pw..]);
+            if percentile_u8_slice(&margin, 50.0) > 115.0 {
+                continue;
+            }
+            let contrast = percentile_u8_slice(pdata, 96.0) - percentile_u8_slice(pdata, 15.0);
+            if contrast < 65.0 {
+                continue;
+            }
+            best = best.max(m.score);
+        }
+        best
+    }
+
+    /// Return `true` when the top-center `"没有力气"` low-stamina toast is matched and verified.
+    pub fn has_no_stamina_icon(&self, view: &FrameView<'_>) -> bool {
+        self.no_stamina_toast_score(view) >= LOW_STAMINA_TOAST_CC_THRESHOLD
+    }
+
+    /// Language-agnostic visual precheck for a top-center dark charcoal toast pill containing
+    /// bright text (catches non-zh-CN toasts and short-lived stamina notices without OCR).
+    pub fn has_center_toast_pill(&self, view: &FrameView<'_>) -> bool {
+        let f720 = view.frame_720();
+        let Some((dark, sw, sh)) = Self::dark_toast_strip(f720) else {
+            return false;
+        };
+        let Ok(crop_bgr) = crop_roi(f720, LOW_STAMINA_TOAST_ROI) else {
+            return false;
+        };
+        let band_h = 32usize.min(sh);
+        if band_h == 0 || sh < band_h {
+            return false;
+        }
+        let mut row_dark = vec![0.0_f64; sh];
+        for r in 0..sh {
+            let mut cnt = 0usize;
+            for c in 0..sw {
+                if dark[r * sw + c] {
+                    cnt += 1;
+                }
+            }
+            row_dark[r] = (cnt as f64) / (sw as f64);
+        }
+        let mut first_q: Option<usize> = None;
+        let mut last_q: usize = 0;
+        for start in 0..=(sh - band_h) {
+            let avg = row_dark[start..start + band_h].iter().sum::<f64>() / (band_h as f64);
+            if avg >= 0.45 {
+                if first_q.is_none() {
+                    first_q = Some(start);
+                }
+                last_q = start;
+            }
+        }
+        let Some(y0) = first_q else {
+            return false;
+        };
+        let y1 = (last_q + band_h).min(crop_bgr.height() as usize);
+        if y1 <= y0 {
+            return false;
+        }
+        let Ok(band_bgr) = crop_roi(
+            &crop_bgr,
+            RefRect::new(0, y0 as u32, crop_bgr.width(), (y1 - y0) as u32),
+        ) else {
+            return false;
+        };
+        let band_gray = GrayImage::from_bgr(&band_bgr);
+        let gdata = band_gray.data();
+        let bright_px = gdata.iter().filter(|&&v| v >= 165).count();
+        if bright_px < 20 {
+            return false;
+        }
+        let contrast = percentile_u8_slice(gdata, 98.0) - percentile_u8_slice(gdata, 20.0);
+        contrast >= 65.0
+    }
+
+    /// Grayscale ZNCC score against the crossed spoon-and-fork empty food slot placeholder.
+    pub fn empty_slot_score(&self, view: &FrameView<'_>) -> f64 {
+        let Ok(crop_bgr) = crop_roi(view.frame_720(), FOOD_SLOT_ROI) else {
+            return 0.0;
+        };
+        let crop_gray = GrayImage::from_bgr(&crop_bgr);
+        let full_roi = RefRect::new(0, 0, crop_gray.width(), crop_gray.height());
+        let mut best = 0.0_f64;
+        for tpl in &self.empty_tpls {
+            if crop_gray.width() < tpl.width() || crop_gray.height() < tpl.height() {
+                continue;
+            }
+            if let Ok(m) = match_template_gray_ncc(&crop_gray, full_roi, tpl) {
+                if m.score > best {
+                    best = m.score;
+                }
+            }
+        }
+        best
+    }
+
+    /// Return `true` when the bottom-right quick-eat food slot displays the empty placeholder icon.
+    pub fn is_food_slot_empty(&self, view: &FrameView<'_>) -> bool {
+        self.empty_slot_score(view) >= EMPTY_SLOT_GRAY_CC_THRESHOLD
+    }
+}
+
+// ===========================================================================
+// Unified `FishingFrameReport` (`Serialize`, used by `petit-cli replay`)
+// ===========================================================================
+
+/// Optional ONNX model summary attached to [`FishingFrameReport`] when fishing models are loaded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FishingModelSummary {
+    pub mode: String,
+    pub water_px: usize,
+    pub white_line_px: Option<usize>,
+    pub soil_px: Option<usize>,
+    pub pier_px: Option<usize>,
+    pub pier_obstacle: Option<PierObstacle>,
+    pub fish_count: usize,
+    pub gold_fish_count: usize,
+    pub nearest_fish_xy: Option<[f64; 2]>,
+    pub bobber_xy: Option<RefPoint>,
+    pub bobber_ripple: Option<bool>,
+    pub reticle_cls: Option<ReticleClassification>,
+    pub water_lighting: Option<WaterLighting>,
+}
+
+/// Unified serializable per-frame fishing vision report combining template/CV detectors
+/// (HUD, rod, bite, reticle, red line, dialogue, stamina) and optional ONNX model summaries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FishingFrameReport {
+    pub tool_visible: bool,
+    pub rod_equipped: bool,
+    pub rod_active: bool,
+    pub sprinting: bool,
+    pub wheel_rod_slot: Option<RefPoint>,
+    pub wheel_rod_highlighted: bool,
+    pub bite: Option<BiteHit>,
+    pub reticle_template: Option<ReticleTemplateHit>,
+    pub red_line: Option<RedLineHit>,
+    pub dialogue: Option<DialogueHit>,
+    pub overworld_interact_f: bool,
+    pub zero_hunger: bool,
+    pub no_stamina_icon: bool,
+    pub center_toast_pill: bool,
+    pub food_slot_empty: bool,
+    pub models: Option<FishingModelSummary>,
+}
+
+/// Convenience bundle combining `FishingVision`, `DialogueDetector`, and `StaminaVision`.
+pub struct FishingVisionBundle {
+    pub fishing: FishingVision,
+    pub dialogue: DialogueDetector,
+    pub stamina: StaminaVision,
+}
+
+impl FishingVisionBundle {
+    pub fn new() -> Result<Self, VisionError> {
+        Ok(Self {
+            fishing: FishingVision::new()?,
+            dialogue: DialogueDetector::new()?,
+            stamina: StaminaVision::new()?,
+        })
+    }
+
+    /// Run all pure-Rust template & CV detectors on one `FrameView`, attaching optional
+    /// model-derived `FishingModelSummary`.
+    pub fn inspect_frame(
+        &self,
+        view: &FrameView<'_>,
+        bg_model: Option<&mut ReelBackgroundModel>,
+        line_lock: Option<&mut RoundLineLock>,
+        models: Option<FishingModelSummary>,
+    ) -> FishingFrameReport {
+        let tool_visible = self.fishing.is_tool_visible(view);
+        let rod_equipped = self.fishing.is_fishing_rod_equipped(view);
+        let rod_active = self.fishing.is_fishing_rod_active(view);
+        let sprinting = self.fishing.is_sprinting(view);
+        let wheel_rod_slot = self.fishing.find_wheel_rod_slot(view);
+        let wheel_rod_highlighted = wheel_rod_slot
+            .map(|pt| self.fishing.is_wheel_slot_highlighted(view, pt))
+            .unwrap_or(false);
+        let bite = self.fishing.detect_bite(view);
+        let reticle_template = self.fishing.detect_cast_reticle_template(view);
+        let red_line = self.fishing.detect_red_line(view, bg_model, line_lock);
+        let dialogue = self.dialogue.detect_dialogue(view);
+        let overworld_interact_f = self.dialogue.has_overworld_interact_f(view);
+        let zero_hunger = self.stamina.is_zero_hunger(view);
+        let no_stamina_icon = self.stamina.has_no_stamina_icon(view);
+        let center_toast_pill = self.stamina.has_center_toast_pill(view);
+        let food_slot_empty = self.stamina.is_food_slot_empty(view);
+
+        FishingFrameReport {
+            tool_visible,
+            rod_equipped,
+            rod_active,
+            sprinting,
+            wheel_rod_slot,
+            wheel_rod_highlighted,
+            bite,
+            reticle_template,
+            red_line,
+            dialogue,
+            overworld_interact_f,
+            zero_hunger,
+            no_stamina_icon,
+            center_toast_pill,
+            food_slot_empty,
+            models,
+        }
+    }
+}
