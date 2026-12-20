@@ -15,8 +15,9 @@ use crate::game::{LogicalKey, RefPoint, REF_HEIGHT, REF_WIDTH};
 use crate::platform::{Frame, HeldInputs, PlatformError};
 use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX};
 use crate::tasks::fishing::ai::{
-    build_fish_hud_mask, run_fish_det_with_lighting_norm, run_inland_seg, FishDetOptions,
-    FishDetection, InlandSegOptions, InlandSegResult,
+    build_fish_hud_mask, build_player_sprite_mask, run_fish_det_with_lighting_norm,
+    run_inland_seg, FishDetOptions, FishDetection, InlandSegOptions, InlandSegResult,
+    PLAYER_TILE_CENTER_XY,
 };
 use crate::tasks::fishing::calibration::{
     AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
@@ -40,7 +41,7 @@ use crate::tasks::fishing::rod::{
 use crate::tasks::fishing::vision::{FishingVision, FishingVisionBundle, StaminaVision};
 use crate::tasks::pond::patrol::{
     invert_walk_keys, measure_ground_shift_px, walk_keys_unit_vector, walk_only_held_inputs,
-    ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PondPatrolController,
+    ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PatrolPlan, PondPatrolController,
     DEFAULT_STALL_SHIFT_PX,
 };
 use crate::tasks::pond::target::{
@@ -284,6 +285,9 @@ struct ApproachTrace {
     cum_displacement_px: f64,
     unmeasured_pulses: usize,
     hit_airwall: bool,
+    /// Snapshot of the patrol plan immediately before shore approach began (used by RRR2 to verify
+    /// whether unconfirmed low-texture pulses actually displaced the character away from the route).
+    pre_approach_plan: Option<PatrolPlan>,
 }
 
 fn set_phase(ctx: &TaskContext, phase: PondPhase, visited: &mut Vec<PondPhase>) {
@@ -581,21 +585,105 @@ fn match_nearby_fish(
         .cloned()
 }
 
+/// Returns `true` when raw (unmasked) `white_line_mask` has white-line pixels directly inside the
+/// canonical avatar sprite mask (`build_player_sprite_mask`), proving sprite occlusion of the line.
+fn has_white_line_in_player_sprite_box(seg: &InlandSegResult) -> bool {
+    let expected = (seg.width as usize).saturating_mul(seg.height as usize);
+    if seg.white_line_mask.len() != expected || expected == 0 {
+        return false;
+    }
+    let sprite = build_player_sprite_mask(seg.width, seg.height);
+    let mut hits = 0usize;
+    for (&wl, &sp) in seg.white_line_mask.iter().zip(sprite.iter()) {
+        if wl > 0 && sp > 0 {
+            hits += 1;
+            if hits >= 16 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` when `plan` confirms the character is back on a real attached patrol strip.
 ///
-/// Accounts for `build_player_sprite_mask` occluding `[607..679, 306..459]` directly over the
-/// avatar when standing dead-center on a vertical white line (which makes `dist_to_line_px` ~120 px
-/// ahead of `anchor_y = 424` even while `signed_lateral_px == 0`).
-fn is_plan_on_patrol_route(plan: &crate::tasks::pond::patrol::PatrolPlan, max_dist_px: f64) -> bool {
+/// RRR1: Narrows avatar-sprite occlusion compensation strictly to centered longitudinal white
+/// lines genuinely occluded by `build_player_sprite_mask` (`[607..679, 306..459]`):
+/// - laterally inside the avatar occlusion band (`|signed_lateral_px| <= min(max_dist_px, 40)`),
+/// - nearest visible seed immediately above the sprite cutout (`dist_to_line_px <= 136`),
+/// - heading longitudinally forward (`|bearing_deg| <= 28°`) and extending forward past the
+///   sprite top (`target_xy.1 <= 265 px`), rejecting distant horizontal cross-lines,
+/// - backed by occlusion continuity (either `rear_px >= 16` behind the avatar's feet or raw
+///   white-line pixels inside `build_player_sprite_mask`).
+fn is_plan_on_patrol_route(plan: &PatrolPlan, seg: &InlandSegResult, max_dist_px: f64) -> bool {
     if !plan.has_attached_route() {
         return false;
     }
     if plan.dist_to_line_px <= max_dist_px {
         return true;
     }
-    plan.mode == ActivePatrolMode::WhiteLine
-        && plan.signed_lateral_px.abs() <= max_dist_px
-        && plan.dist_to_line_px <= 165.0
+    if plan.mode != ActivePatrolMode::WhiteLine {
+        return false;
+    }
+    let sprite_half_x = max_dist_px.min(40.0);
+    let aligned_longitudinal = plan.signed_lateral_px.abs() <= sprite_half_x
+        && plan.dist_to_line_px <= 136.0
+        && plan.bearing_deg.abs() <= 28.0
+        && plan.target_xy.1 <= 265.0;
+    if !aligned_longitudinal {
+        return false;
+    }
+    plan.rear_px >= 16 || has_white_line_in_player_sprite_box(seg)
+}
+
+/// RRR2: Decide whether an unconfirmed low-texture approach pulse (`confirmed_motion == false`)
+/// should be reversed during `return_to_patrol_route`.
+///
+/// Requires ALL of:
+/// 1. Current segmentation shows a real attached route and the character is currently off-route.
+/// 2. `rev_keys` actually points TOWARD the attached route (shortening the offset, never walking
+///    further away from a route on the opposite side).
+/// 3. If a valid attached route existed right before approach (`pre_plan`), visual segmentation
+///    confirms that approach actually increased offset away from the route along the approach
+///    direction (preventing drift when an already off-route character was blocked and never moved).
+fn should_reverse_unconfirmed_pulse(
+    rev_keys: &[LogicalKey],
+    cur_plan: &PatrolPlan,
+    cur_seg: &InlandSegResult,
+    pre_plan: Option<&PatrolPlan>,
+    return_done_line_dist_px: f64,
+) -> bool {
+    if !cur_plan.has_attached_route()
+        || is_plan_on_patrol_route(cur_plan, cur_seg, return_done_line_dist_px)
+    {
+        return false;
+    }
+    let (rx, ry) = walk_keys_unit_vector(rev_keys);
+    let moves_toward_route = if rx.abs() > 0.1 {
+        rx * cur_plan.signed_lateral_px > 0.0
+            && cur_plan.signed_lateral_px.abs() > return_done_line_dist_px * 0.5
+    } else if ry.abs() > 0.1 {
+        let player_y = f64::from(PLAYER_TILE_CENTER_XY.1);
+        ry * (cur_plan.target_xy.1 - player_y) > 0.0
+    } else {
+        false
+    };
+    if !moves_toward_route {
+        return false;
+    }
+
+    const MIN_PROVEN_OFFSET_GROWTH_PX: f64 = 12.0;
+    if let Some(pre) = pre_plan.filter(|p| p.has_attached_route()) {
+        if rx.abs() > 0.1 {
+            let lat_shift_along_rev = (cur_plan.signed_lateral_px - pre.signed_lateral_px) * rx;
+            if lat_shift_along_rev < MIN_PROVEN_OFFSET_GROWTH_PX {
+                return false;
+            }
+        } else if cur_plan.dist_to_line_px - pre.dist_to_line_px < MIN_PROVEN_OFFSET_GROWTH_PX {
+            return false;
+        }
+    }
+    true
 }
 
 /// Walk back along the reverse of recorded shore-approach pulses until returning to the white-line
@@ -603,11 +691,13 @@ fn is_plan_on_patrol_route(plan: &crate::tasks::pond::patrol::PatrolPlan, max_di
 ///
 /// - Measures visual ground displacement on causal post-settle frames (`capture_fresh_settled_after`,
 ///   RR4) and shifts active [`SkipZoneTracker`] regions accordingly (R1).
-/// - Uses `pulse.confirmed_motion` + current route distance before executing unconfirmed
-///   low-texture pulses so an unmoved blocked character never walks away from the patrol line (RR2).
+/// - Uses `pulse.confirmed_motion`, route-direction alignment, and pre/post approach offset growth
+///   before executing unconfirmed low-texture pulses so an unmoved blocked character never walks
+///   away from the patrol line (RR2 + RRR2).
 /// - Refreshes stale frames before authorizing reverse keys (R7).
-/// - Only terminates early when a real attached route ribbon (`plan.has_attached_route()`) is
-///   confirmed rather than synthetic side-arm or locked-water-side recovery turns (R9 + RR3).
+/// - Only terminates early when a real attached route ribbon (`is_plan_on_patrol_route`) is
+///   confirmed rather than synthetic side-arm/locked-side recovery turns or distant horizontal
+///   cross-lines (R9 + RR3 + RRR1).
 #[allow(clippy::too_many_arguments)]
 fn return_to_patrol_route(
     ctx: &TaskContext,
@@ -626,7 +716,7 @@ fn return_to_patrol_route(
         return Ok(());
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
-    let mut latest_plan: Option<crate::tasks::pond::patrol::PatrolPlan> = None;
+    let mut latest_route: Option<(PatrolPlan, InlandSegResult)> = None;
 
     for pulse in trace.moved_pulses.iter().rev() {
         if ctx.is_stopped() {
@@ -636,35 +726,37 @@ fn return_to_patrol_route(
         pre_emit_guard.check_latched_stamina(ctx, guard)?;
         ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
 
-        // RR2: For pulses whose displacement was unmeasurable (`confirmed_motion == false`), only
-        // execute reverse movement when current visual segmentation proves we actually stand off
-        // an attached patrol route. If we are already on the route or have no offset evidence,
-        // skip the unconfirmed pulse instead of drifting off the white line.
-        if !pulse.confirmed_motion {
-            let plan = match latest_plan.as_ref() {
-                Some(p) => p.clone(),
-                None => {
-                    let cur_view = FrameView::new(cur_frame)
-                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                    let cur_seg = backend
-                        .segment_inland(cur_view.frame_720())
-                        .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
-                    let p = patrol.plan_frame(&cur_seg);
-                    latest_plan = Some(p.clone());
-                    p
-                }
-            };
-            let proven_off_route = plan.has_attached_route()
-                && !is_plan_on_patrol_route(&plan, runtime_cfg.return_done_line_dist_px);
-            if !proven_off_route {
-                continue;
-            }
-        }
-
         let rev_keys = invert_walk_keys(&pulse.keys);
         if rev_keys.is_empty() {
             continue;
         }
+
+        // RR2 + RRR2: For pulses whose displacement was unmeasurable (`confirmed_motion == false`),
+        // only execute reverse movement when current visual segmentation proves we stand off an
+        // attached route, `rev_keys` moves TOWARD that route, and (if pre-approach route existed)
+        // the offset actually grew in the approach direction.
+        if !pulse.confirmed_motion {
+            if latest_route.is_none() {
+                let cur_view = FrameView::new(cur_frame)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                let cur_seg = backend
+                    .segment_inland(cur_view.frame_720())
+                    .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
+                let cur_plan = patrol.plan_frame(&cur_seg);
+                latest_route = Some((cur_plan, cur_seg));
+            }
+            let (cur_plan, cur_seg) = latest_route.as_ref().expect("populated above");
+            if !should_reverse_unconfirmed_pulse(
+                &rev_keys,
+                cur_plan,
+                cur_seg,
+                trace.pre_approach_plan.as_ref(),
+                runtime_cfg.return_done_line_dist_px,
+            ) {
+                continue;
+            }
+        }
+
         let prev_720: BgrImage = (**FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
             .frame_720())
@@ -696,8 +788,8 @@ fn return_to_patrol_route(
             .segment_inland(view.frame_720())
             .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
         let plan = patrol.plan_frame(&seg);
-        let done = is_plan_on_patrol_route(&plan, runtime_cfg.return_done_line_dist_px);
-        latest_plan = Some(plan);
+        let done = is_plan_on_patrol_route(&plan, &seg, runtime_cfg.return_done_line_dist_px);
+        latest_route = Some((plan, seg));
         if done {
             break;
         }
@@ -930,7 +1022,10 @@ pub fn run_pond_fishing_with_backend(
 
             let mut active_target = Some(initial_target);
             let mut active_seg = seg;
-            let mut trace = ApproachTrace::default();
+            let mut trace = ApproachTrace {
+                pre_approach_plan: Some(plan.clone()),
+                ..ApproachTrace::default()
+            };
             let mut approach_preview_deg = plan.preview_bearing_deg;
 
             // Check if shore approach is needed (far from water edge or outside immediate ready band).

@@ -3151,9 +3151,12 @@ fn rr2_low_texture_unmeasured_pulses_do_not_drift_off_line_or_bridge_stalls() {
             let left_count = recorded_key_down_count(&self.input.recorded(), LogicalKey::MoveLeft);
             let use_flat = match self.mode {
                 Rr2Mode::AllLowTexture => true,
-                // Pulse 1 (left_count==1): textured static -> Stall #1
-                // Pulse 2 (left_count==2): flat -> None (resets airwall_streak!)
-                // Pulse 3 (left_count==3): textured static -> Stall #1 (not 2 consecutive!)
+                // RRR3: 4 pulses form `Stall -> None -> None -> Stall`:
+                //   Pulse 0->1: textured -> textured => Stall #1 (`airwall_streak`: 0 -> 1)
+                //   Pulse 1->2: textured -> flat     => None     (`airwall_streak`: 1 -> 0)
+                //   Pulse 2->3: flat     -> textured => None     (`airwall_streak`: 0 -> 0)
+                //   Pulse 3->4: textured -> textured => Stall #2 (`airwall_streak`: 0 -> 1, NOT 2!)
+                // If `None` failed to reset `airwall_streak`, Pulse 4 would trip `airwall_aborts = 1`.
                 Rr2Mode::StallNoneStall => left_count == 2,
             };
             let mut img = if use_flat {
@@ -3322,12 +3325,14 @@ fn rr2_low_texture_unmeasured_pulses_do_not_drift_off_line_or_bridge_stalls() {
         "RR2: must not drift right off the white line on unconfirmed pulses"
     );
 
-    // Subcase B: Stall -> None -> Stall across 3 pulses must NOT trigger a 2-consecutive airwall abort!
-    let (sum_b, rec_b) = run_rr2(Rr2Mode::StallNoneStall, 3, false);
-    assert_eq!(recorded_key_down_count(&rec_b, LogicalKey::MoveLeft), 3);
+    // Subcase B (RRR3): `Stall -> None -> None -> Stall` across 4 pulses genuinely produces TWO
+    // confirmed stalls separated by `None` frames; `airwall_streak = 0` on `None` prevents false
+    // 2-consecutive airwall abort on pulse 4!
+    let (sum_b, rec_b) = run_rr2(Rr2Mode::StallNoneStall, 4, false);
+    assert_eq!(recorded_key_down_count(&rec_b, LogicalKey::MoveLeft), 4);
     assert_eq!(
         sum_b.airwall_aborts, 0,
-        "RR2: unmeasurable frame (`None`) must reset airwall_streak so Stall -> None -> Stall does not false-abort"
+        "RR2/RRR3: unmeasurable frame (`None`) must reset airwall_streak so Stall -> None -> None -> Stall does not false-abort on pulse 4"
     );
     assert_eq!(sum_b.return_steps, 0);
 
@@ -3788,4 +3793,475 @@ fn rr5_with_config_path_clears_preexisting_conflicting_calibration_path() {
         ok_assets.calibration_path,
         Some(PathBuf::from("dir/fishing_calibration.json"))
     );
+}
+
+// ===========================================================================
+// 8. Round 3 Regression Tests (RRR1–RRR3)
+// ===========================================================================
+
+#[test]
+fn rrr1_distant_horizontal_white_line_does_not_truncate_return_while_centered_vertical_does() {
+    // Negative case (RRR1 counterexample): After approaching 3 confirmed left steps, return step 1
+    // sees ONLY a distant horizontal white line (`x=440..840, y=280..292`, ~140 px above player
+    // anchor, lateral offset ~0, NOT occluded by the player sprite). Return MUST NOT truncate
+    // early and must finish all 3 reverse steps!
+    // Positive case: After approaching 3 confirmed left steps, return step 1 lands on a centered
+    // vertical white line (`x=634..646, y=120..640`) genuinely occluded by the avatar sprite.
+    // Return SHOULD recognize arrival on the vertical white line after 1 reverse step.
+    #[derive(Clone, Copy)]
+    enum ReturnLineKind {
+        HorizontalAhead,
+        CenteredVertical,
+    }
+    struct CancelOnce;
+    impl PondAimStrategy for CancelOnce {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: crate::tasks::fishing::FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                steps: 1,
+            })
+        }
+    }
+    struct Rrr1World {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+        left_seen: usize,
+        right_seen: usize,
+        shift_x: i32,
+        returning: bool,
+    }
+    impl Rrr1World {
+        fn sync(&mut self) {
+            let rec = self.input.recorded();
+            let l = recorded_key_down_count(&rec, LogicalKey::MoveLeft);
+            let r = recorded_key_down_count(&rec, LogicalKey::MoveRight);
+            if l > self.left_seen {
+                self.shift_x += ((l - self.left_seen) as i32) * 32;
+                self.left_seen = l;
+            }
+            if r > self.right_seen {
+                self.shift_x -= ((r - self.right_seen) as i32) * 32;
+                self.right_seen = r;
+                self.returning = true;
+            }
+        }
+        fn render(&mut self) -> Arc<Frame> {
+            self.sync();
+            self.seq += 1;
+            let mut img = textured_scene(self.shift_x, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rrr1Frames {
+        world: Arc<Mutex<Rrr1World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for Rrr1Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock.advance(
+                    after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5),
+                );
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(
+            &mut self,
+            _: &BgrImage,
+            _: i32,
+            _: i32,
+        ) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::Red,
+                confidence: 0.9,
+                probs: [0.02, 0.03, 0.05, 0.90],
+            })
+        }
+    }
+    struct Rrr1Backend {
+        world: Arc<Mutex<Rrr1World>>,
+        reticle: DummyReticle,
+        kind: ReturnLineKind,
+    }
+    impl PondAiBackend for Rrr1Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut w = self.world.lock().unwrap();
+            w.sync();
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if w.returning {
+                match self.kind {
+                    ReturnLineKind::HorizontalAhead => {
+                        // Distant horizontal white line strictly above the player sprite cutout
+                        // (`y=280..292`, `x=440..840`): lateral offset ~0, dist ~132-140 px.
+                        fill_mask_rect(&mut wl, 440, 280, 840, 292);
+                    }
+                    ReturnLineKind::CenteredVertical => {
+                        // Centered vertical white line passing directly through the player sprite.
+                        fill_mask_rect(&mut wl, 634, 120, 646, 640);
+                    }
+                }
+            } else {
+                let line_x = (640 + w.shift_x).clamp(300, 900) as u32;
+                fill_mask_rect(&mut wl, line_x.saturating_sub(6), 120, line_x + 6, 640);
+                let shore_x = (480 + w.shift_x).clamp(200, 600) as u32;
+                fill_mask_rect(&mut water, 80, 140, shore_x, 620);
+            }
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            let w = self.world.lock().unwrap();
+            Ok(vec![make_fish((420 + w.shift_x) as f64, 390.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let run_case = |kind: ReturnLineKind| -> PondRunSummary {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(Rrr1World {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            seq: 0,
+            last_frame: None,
+            left_seen: 0,
+            right_seen: 0,
+            shift_x: 0,
+            returning: false,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(Rrr1Frames {
+            world: Arc::clone(&world),
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("rrr1_return");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = Rrr1Backend {
+            world,
+            reticle: DummyReticle,
+            kind,
+        };
+        let mut strategy = CancelOnce;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.max_approach_pulses = 3;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("RRR1 return case must exit cleanly");
+        assert_walk_only_and_zero_move_abs(&input.recorded());
+        summary
+    };
+
+    let horiz = run_case(ReturnLineKind::HorizontalAhead);
+    assert_eq!(
+        horiz.return_steps, 3,
+        "RRR1: distant horizontal white line (x=440..840, y=280..292) must NOT be misclassified as sprite occlusion or truncate 3-step return"
+    );
+
+    let vert = run_case(ReturnLineKind::CenteredVertical);
+    assert_eq!(
+        vert.return_steps, 1,
+        "RRR1: centered vertical white line genuinely occluded by avatar sprite should still confirm return arrival on step 1"
+    );
+}
+
+#[test]
+fn rrr2_preexisting_off_route_blocked_unconfirmed_pulses_do_not_drift_away() {
+    // Subcase A (RRR2 counterexample): Pre-approach vertical white line is already 120 px to the
+    // LEFT (`x=520`). Player attempts 2 `MoveLeft` approach pulses while blocked on low-texture
+    // flat frames (`measure_ground_shift_px == None`); white line stays at `x=520`. Return MUST
+    // NOT press `MoveRight` (which would walk FURTHER away from the left white line!).
+    // Subcase B: Pre-approach vertical white line is already 120 px to the RIGHT (`x=760`),
+    // blocked `MoveLeft` on low-texture frames leaves line unchanged at `x=760` (zero pre/post
+    // offset growth). Return MUST ALSO skip unconfirmed `MoveRight` pulses!
+    struct Rrr2World {
+        clock: Arc<MockClock>,
+        seq: u64,
+        last_frame: Option<Arc<Frame>>,
+    }
+    impl Rrr2World {
+        fn render(&mut self) -> Arc<Frame> {
+            self.seq += 1;
+            let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 125, 70]).unwrap();
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let f = Arc::new(Frame {
+                seq: self.seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                geometry_epoch: 1,
+                width: REF_WIDTH,
+                height: REF_HEIGHT,
+                bgr: img.data().to_vec(),
+            });
+            self.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+    struct Rrr2Frames {
+        world: Arc<Mutex<Rrr2World>>,
+        clock: Arc<MockClock>,
+    }
+    impl FrameSource for Rrr2Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let mut w = self.world.lock().unwrap();
+            if let Some(ref f) = w.last_frame {
+                return Some(Arc::clone(f));
+            }
+            Some(w.render())
+        }
+        fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(25));
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock.advance(
+                    after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5),
+                );
+            }
+            Ok(self.world.lock().unwrap().render())
+        }
+        fn close(&self) {}
+    }
+    struct DummyReticle;
+    impl ReticleClassifier for DummyReticle {
+        fn classify(
+            &mut self,
+            _: &BgrImage,
+            _: i32,
+            _: i32,
+        ) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }
+    }
+    struct Rrr2Backend {
+        reticle: DummyReticle,
+        static_line_x: u32,
+    }
+    impl PondAiBackend for Rrr2Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(
+                &mut wl,
+                self.static_line_x.saturating_sub(6),
+                120,
+                self.static_line_x + 6,
+                640,
+            );
+            fill_mask_rect(&mut water, 120, 140, 500, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(vec![make_fish(310.0, 240.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    for (label, static_line_x) in [
+        ("pre-existing left white line (x=520)", 520u32),
+        ("pre-existing right white line unchanged (x=760)", 760u32),
+    ] {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(Rrr2World {
+            clock: Arc::clone(&clock),
+            seq: 0,
+            last_frame: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(Rrr2Frames {
+            world,
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("rrr2_off_route");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = Rrr2Backend {
+            reticle: DummyReticle,
+            static_line_x,
+        };
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.max_approach_pulses = 2;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("RRR2 blocked off-route test must exit cleanly");
+        let rec = input.recorded();
+        let pure_left_pulses = rec
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    RecordedInput::SetHeldDiff { keys_down, .. }
+                        if keys_down.len() == 1 && keys_down.contains(&LogicalKey::MoveLeft)
+                )
+            })
+            .count();
+        let pure_right_pulses = rec
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    RecordedInput::SetHeldDiff { keys_down, .. }
+                        if keys_down.len() == 1 && keys_down.contains(&LogicalKey::MoveRight)
+                )
+            })
+            .count();
+        assert_eq!(
+            summary.approach_attempts, 1,
+            "RRR2 ({label}): expected 1 approach attempt"
+        );
+        assert_eq!(
+            pure_left_pulses, 2,
+            "RRR2 ({label}): expected 2 attempted pure-MoveLeft approach pulses"
+        );
+        assert_eq!(
+            summary.return_steps, 0,
+            "RRR2 ({label}): blocked unconfirmed pulses with unchanged off-route line must NOT emit reverse return steps"
+        );
+        assert_eq!(
+            pure_right_pulses, 0,
+            "RRR2 ({label}): must NOT emit reverse pure-MoveRight return pulses when blocked off-route"
+        );
+        if static_line_x < 640 {
+            assert_eq!(
+                recorded_key_down_count(&rec, LogicalKey::MoveRight),
+                0,
+                "RRR2 ({label}): must NEVER press MoveRight away from a left-side white line"
+            );
+        }
+        assert_walk_only_and_zero_move_abs(&rec);
+    }
 }
