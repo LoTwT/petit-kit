@@ -1,13 +1,59 @@
-//! Stage 2 shared fishing vision & ONNX AI pre/post-processing layer (`16:9` / `1280×720`).
+//! Stage 2 shared fishing AI, zero-OCR vision, calibration persistence, and core control loop
+//! (`16:9` / `1280×720`).
 //!
-//! Strictly zero OS input side effects, zero fishing control loop, zero OpenCV, and zero OCR.
+//! Strictly zero OpenCV, zero OCR, zero WASAPI audio, zero auto-eat, zero network reconnect,
+//! and zero `MoveAbs` during 3D pointer-lock fishing phases:
 //! - `ai`: Pure-Rust pre/post-processing for the 4 ONNX models (`inland_seg`, `coastal_seg`,
 //!   `fish_det`, `reticle_cls`), with decoupled pure decoders testable without `.onnx` weights.
 //! - `vision`: Embedded 14-template `FishingVision`, `DialogueDetector`, `StaminaVision`,
 //!   camera-aligned `ReelBackgroundModel`, `RoundLineLock`, and unified `FishingFrameReport`.
+//! - `calibration`: Per-axis `FlickCalibration`, `AdaptiveFlickTracker`, and atomic JSON
+//!   persistence (`CalibrationStore` / `CalibrationStoreMode`, zero writes in replay/read-only).
+//! - `guard`: `TargetFishQuality`, `FishingStopGuard`, `FishingSessionStats`, `FishingCoreOutcome`,
+//!   zero-OCR stamina safety stop, and press-only `FishingPreEmitGuard` (`PreEmitHook`).
+//! - `rod`: Zero-OCR rod detection, `reset_active_rod`, `Tab` wheel `ensure_fishing_rod_equipped`,
+//!   3D-safe `retract_cast_and_wait`, and `pitch_to_top_down`.
+//! - `cast`: Injectable `ReticleClassifier` + `OnnxReticleClassifier` and 3D `flick_cast` servo
+//!   with out-of-range `Red` / timeout cancellation.
+//! - `reel`: `wait_for_bite`, `InlandBobberEscapeMonitor`, `run_reel_loop` (Q5 45 ms / `>= 2` frame
+//!   TTL-exempt red-line fast release), and zero-OCR `dismiss_catch_dialogue`.
 
 pub mod ai;
+pub mod calibration;
+pub mod cast;
+pub mod guard;
+pub mod reel;
+pub mod rod;
 pub mod vision;
+
+pub use calibration::{
+    calibration_path_beside, AdaptiveFlickTracker, AxisCalibration, CalibrationConfidence,
+    CalibrationStore, CalibrationStoreMode, FlickCalibration, DEFAULT_CALIBRATION_FILENAME,
+    DEFAULT_PX_PER_MICKEY, FLICK_CALIBRATION_VERSION, MAX_PX_PER_MICKEY, MIN_PX_PER_MICKEY,
+};
+pub use cast::{
+    flick_cast, FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier,
+    ReticleClassifier,
+};
+pub use guard::{
+    DialogueDismissPermit, FishingCoreOutcome, FishingPreEmitGuard, FishingSessionStats,
+    FishingStopGuard, FishingStopPolicy, FishingStopTrigger, StaminaAlert, StaminaGuardPolicy,
+    StaminaSnapshot, TargetFishQuality,
+};
+pub use reel::{
+    dismiss_catch_dialogue, run_reel_loop, wait_for_bite, BiteOutcome, DialogueDismissConfig,
+    DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
+    DEFAULT_BITE_TIMEOUT_MS, DEFAULT_INITIAL_LIFT_MS, DEFAULT_RED_CLEAR_CONFIRM_FRAMES,
+    DEFAULT_RED_COOLDOWN_MS, DEFAULT_RED_TRIGGER_FRAMES, DEFAULT_REEL_TIMEOUT_MS,
+};
+pub use rod::{
+    ensure_fishing_rod_equipped, pitch_to_top_down, reset_active_rod, retract_cast_and_wait,
+    PitchConfig, RodEquipConfig, RodEquipOutcome, DEFAULT_PITCH_DY, DEFAULT_PITCH_SETTLE_MS,
+    DEFAULT_PITCH_STEPS, DEFAULT_PITCH_STEP_DELAY_MS, DEFAULT_ROD_EQUIP_MAX_ATTEMPTS,
+    WHEEL_CENTER_XY, WHEEL_ROD_DEFAULT_XY,
+};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod core_tests;
