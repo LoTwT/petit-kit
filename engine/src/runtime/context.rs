@@ -121,6 +121,22 @@ enum HeldTarget {
     MouseLeft,
 }
 
+impl HeldTarget {
+    fn is_held(self, held: &HeldInputs) -> bool {
+        match self {
+            Self::Key(key) => held.keys.contains(&key),
+            Self::MouseLeft => held.left_mouse,
+        }
+    }
+
+    fn press_action(self) -> InputAction {
+        match self {
+            Self::Key(key) => InputAction::KeyDown(key),
+            Self::MouseLeft => InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 }),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct HeldScopeEntry {
     active_count: usize,
@@ -456,56 +472,72 @@ impl TaskContext {
         self.emit(action, source_frame, MOVE_REL_CONTINUATION_TTL)
     }
 
-    /// Atomically acquire a reference-counted hold scope for `target` under a short-held
-    /// `held_scopes` mutex (never held across `body()`).
+    /// Atomically acquire a reference-counted hold scope for `target` without ever holding
+    /// `held_scopes` across `PreEmitHook` callbacks or `body()`.
     ///
-    /// - If `active_count > 0`, increments `active_count` without emitting a duplicate press.
-    /// - If `active_count == 0` and `target` is already held externally, records
-    ///   `owned_by_scopes = false` so the scope group does not release the pre-held input.
-    /// - If `active_count == 0` and `target` is not held, emits the press via `set_held_inputs`
-    ///   and records `owned_by_scopes = true` only upon success.
+    /// Two-step lock-safe protocol:
+    /// 1. Under `held_scopes`, check live `self.input.held_inputs()` (even when `active_count > 0`,
+    ///    so a manual mid-body `set_held_inputs` release is detected and re-pressed). If `target`
+    ///    is currently physically held, increment `active_count` (setting `owned_by_scopes = false`
+    ///    only when `active_count` was `0`) and return immediately without duplicate press.
+    /// 2. If `target` is NOT physically held, drop `held_scopes`, evaluate press-only
+    ///    `PreEmitHook`s lock-free (eliminating reentrant-hook deadlock), then re-acquire
+    ///    `held_scopes` and re-verify live held state: if still unheld, commit the press via
+    ///    `commit_held_press_without_hooks` (enforcing `StopSignal`, TTL/epoch/focus `validate_intent`,
+    ///    and HAL gate) and set `owned_by_scopes = true`, `active_count += 1` only upon success.
     fn acquire_held_scope<'a>(
         &'a self,
         target: HeldTarget,
         source_frame: &'a Frame,
     ) -> Result<HeldInputGuard<'a>, RuntimeError> {
-        if self.stop.is_stopped() {
-            return Err(RuntimeError::Stopped(self.stop.reason()));
-        }
-        let mut scopes = self
-            .held_scopes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = scopes.entry(target).or_default();
-        if entry.active_count > 0 {
-            entry.active_count += 1;
-            return Ok(HeldInputGuard::arm(self, source_frame, target));
-        }
-
-        let current = self.input.held_inputs();
-        let already_held = match target {
-            HeldTarget::Key(key) => current.keys.contains(&key),
-            HeldTarget::MouseLeft => current.left_mouse,
-        };
-        if already_held {
-            entry.active_count = 1;
-            entry.owned_by_scopes = false;
-            return Ok(HeldInputGuard::arm(self, source_frame, target));
-        }
-
-        let mut desired = current;
-        match target {
-            HeldTarget::Key(key) => {
-                desired.keys.insert(key);
+        let mut pre_emit_checked = false;
+        loop {
+            if self.stop.is_stopped() {
+                return Err(RuntimeError::Stopped(self.stop.reason()));
             }
-            HeldTarget::MouseLeft => {
-                desired.left_mouse = true;
+
+            {
+                let mut scopes = self
+                    .held_scopes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let current = self.input.held_inputs();
+                if target.is_held(&current) {
+                    let entry = scopes.entry(target).or_default();
+                    if entry.active_count == 0 {
+                        entry.owned_by_scopes = false;
+                    }
+                    entry.active_count += 1;
+                    return Ok(HeldInputGuard::arm(self, source_frame, target));
+                }
+
+                if pre_emit_checked {
+                    let mut desired = current;
+                    match target {
+                        HeldTarget::Key(key) => {
+                            desired.keys.insert(key);
+                        }
+                        HeldTarget::MouseLeft => {
+                            desired.left_mouse = true;
+                        }
+                    }
+                    if let Err(err) = self.commit_held_press_without_hooks(&desired, source_frame) {
+                        if scopes.get(&target).is_some_and(|e| e.active_count == 0) {
+                            scopes.remove(&target);
+                        }
+                        return Err(err);
+                    }
+                    let entry = scopes.entry(target).or_default();
+                    entry.active_count += 1;
+                    entry.owned_by_scopes = true;
+                    return Ok(HeldInputGuard::arm(self, source_frame, target));
+                }
             }
+
+            // Evaluate `PreEmitHook`s strictly outside `held_scopes` to prevent reentrant deadlock.
+            self.run_pre_emit_hooks(source_frame, &target.press_action())?;
+            pre_emit_checked = true;
         }
-        self.set_held_inputs(&desired, source_frame)?;
-        entry.active_count = 1;
-        entry.owned_by_scopes = true;
-        Ok(HeldInputGuard::arm(self, source_frame, target))
     }
 
     /// Release one reference-counted hold scope under `held_scopes`.
@@ -755,6 +787,35 @@ impl TaskContext {
             .map_err(RuntimeError::Platform)
     }
 
+    /// Validate `StopSignal`, live window state, and `DEFAULT_INTENT_TTL` and commit a press-capable
+    /// `HeldInputs` update to HAL WITHOUT invoking `PreEmitHook`s (caller MUST have already run
+    /// press-only hooks lock-free for every newly added input).
+    fn commit_held_press_without_hooks(
+        &self,
+        desired: &HeldInputs,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        let window = self
+            .input
+            .live_window_state()
+            .map_err(RuntimeError::Platform)?;
+        let now = self.clock.now();
+        let sentinel = InputIntent {
+            run_id: self.run_id,
+            source_frame: source_frame.seq,
+            geometry_epoch: source_frame.geometry_epoch,
+            expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
+            action: InputAction::ReleaseAll,
+        };
+        validate_intent(&sentinel, self.run_id, &self.stop, &window, now)?;
+        self.input
+            .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
+            .map_err(RuntimeError::Platform)
+    }
+
     /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
     ///
     /// - **3D pointer-lock safe**: left/right mouse transitions emit pure button down/up events
@@ -835,22 +896,7 @@ impl TaskContext {
             return self.release_held_inputs_ttl_exempt(desired, source_frame);
         }
 
-        let window = self
-            .input
-            .live_window_state()
-            .map_err(RuntimeError::Platform)?;
-        let now = self.clock.now();
-        let sentinel = InputIntent {
-            run_id: self.run_id,
-            source_frame: source_frame.seq,
-            geometry_epoch: source_frame.geometry_epoch,
-            expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
-            action: InputAction::ReleaseAll,
-        };
-        validate_intent(&sentinel, self.run_id, &self.stop, &window, now)?;
-        self.input
-            .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
-            .map_err(RuntimeError::Platform)
+        self.commit_held_press_without_hooks(desired, source_frame)
     }
 
     /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE

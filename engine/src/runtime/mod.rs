@@ -3851,4 +3851,213 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn raii_hold_guards_reentrant_pre_emit_hook_never_deadlocks_r5() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(25).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = Arc::new(TaskContext::new(
+            25,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+
+        // Case 1: Reentrant PreEmitHook on Allow path calls `with_key_held(MoveForward)` and
+        // `with_mouse_left_held` via `Weak<TaskContext>` while `with_key_held(ToolWheel)` is
+        // acquiring — must NEVER deadlock and must leave all inputs cleanly released.
+        let block_tool_wheel = Arc::new(AtomicBool::new(false));
+        let reentrant_runs = Arc::new(AtomicUsize::new(0));
+        let weak_ctx = Arc::downgrade(&ctx);
+        let hook_input = Arc::clone(&input);
+        let hook_block = Arc::clone(&block_tool_wheel);
+        let hook_runs = Arc::clone(&reentrant_runs);
+        let hook_frame = frame.clone();
+
+        ctx.register_pre_emit_hook(Arc::new(move |_f, action| {
+            if matches!(action, InputAction::KeyDown(LogicalKey::ToolWheel)) {
+                let c = weak_ctx.upgrade().expect("TaskContext still alive");
+                c.with_key_held(LogicalKey::MoveForward, &hook_frame, || {
+                    assert!(hook_input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+                    Ok(())
+                })
+                .expect("reentrant with_key_held(MoveForward) must not deadlock");
+                assert!(!hook_input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+
+                c.with_mouse_left_held(&hook_frame, || {
+                    assert!(hook_input.held_inputs().left_mouse);
+                    Ok(())
+                })
+                .expect("reentrant with_mouse_left_held must not deadlock");
+                assert!(!hook_input.held_inputs().left_mouse);
+
+                hook_runs.fetch_add(1, Ordering::SeqCst);
+                if hook_block.load(Ordering::SeqCst) {
+                    return EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                        detail: "blocked ToolWheel after reentrant holds".into(),
+                    });
+                }
+            }
+            EmitGuardDecision::Allow
+        }));
+
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+            assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+            assert!(!input.held_inputs().left_mouse);
+            Ok(())
+        })
+        .expect("outer with_key_held(ToolWheel) succeeds without deadlock");
+        assert_eq!(reentrant_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+
+        // Case 2: Reentrant PreEmitHook on Abort path runs reentrant hold then blocks ToolWheel.
+        block_tool_wheel.store(true, Ordering::SeqCst);
+        let blocked = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || Ok(()));
+        assert!(matches!(
+            blocked,
+            Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. }))
+        ));
+        assert_eq!(reentrant_runs.load(Ordering::SeqCst), 2);
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+    }
+
+    #[test]
+    fn raii_hold_guards_repress_after_manual_early_release_with_hooks_and_ttl_r6() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(26).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            26,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        let block_next_press = Arc::new(AtomicBool::new(false));
+        let hook_block = Arc::clone(&block_next_press);
+        ctx.register_pre_emit_hook(Arc::new(move |_f, _a| {
+            if hook_block.load(Ordering::SeqCst) {
+                EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                    detail: "repress blocked by hook".into(),
+                })
+            } else {
+                EmitGuardDecision::Allow
+            }
+        }));
+
+        // 1. Keyboard (`ToolWheel`): manual early release inside outer body -> inner re-presses,
+        //    and re-press still enforces both PreEmitHook and DEFAULT_INTENT_TTL.
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+            assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+            // 1a. Blocked by PreEmitHook when re-pressing after manual release.
+            block_next_press.store(true, Ordering::SeqCst);
+            let hook_err = ctx
+                .with_key_held(LogicalKey::ToolWheel, &frame, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                hook_err,
+                RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+            ));
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            block_next_press.store(false, Ordering::SeqCst);
+
+            // 1b. Blocked by TTL when re-pressing on an expired frame after manual release.
+            let stale_frame = make_frame(2, clock.now(), 1280, 720, 42);
+            clock.advance(Duration::from_millis(600));
+            let ttl_err = ctx
+                .with_key_held(LogicalKey::ToolWheel, &stale_frame, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                ttl_err,
+                RuntimeError::IntentRejected("intent expired")
+            ));
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+            // 1c. Fresh frame re-presses ToolWheel inside inner scope and keeps it held until outer exits.
+            let fresh_repress = make_frame(3, clock.now(), 1280, 720, 42);
+            ctx.with_key_held(LogicalKey::ToolWheel, &fresh_repress, || {
+                assert!(
+                    input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                    "inner with_key_held must re-press ToolWheel after outer manually released it"
+                );
+                Ok(())
+            })?;
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "re-pressed ToolWheel must stay held until outer scope exits"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+
+        // 2. Left mouse (`MouseLeft`): manual early release inside outer body -> inner re-presses,
+        //    enforcing PreEmitHook and TTL, and releases cleanly on final exit.
+        let frame_m = make_frame(4, clock.now(), 1280, 720, 42);
+        ctx.with_mouse_left_held(&frame_m, || {
+            assert!(input.held_inputs().left_mouse);
+            ctx.set_held_inputs(&HeldInputs::empty(), &frame_m)?;
+            assert!(!input.held_inputs().left_mouse);
+
+            // 2a. Blocked by PreEmitHook on re-press.
+            block_next_press.store(true, Ordering::SeqCst);
+            let hook_err = ctx
+                .with_mouse_left_held(&frame_m, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                hook_err,
+                RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+            ));
+            assert!(!input.held_inputs().left_mouse);
+            block_next_press.store(false, Ordering::SeqCst);
+
+            // 2b. Blocked by TTL on re-press.
+            let stale_m = make_frame(5, clock.now(), 1280, 720, 42);
+            clock.advance(Duration::from_millis(600));
+            let ttl_err = ctx
+                .with_mouse_left_held(&stale_m, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                ttl_err,
+                RuntimeError::IntentRejected("intent expired")
+            ));
+            assert!(!input.held_inputs().left_mouse);
+
+            // 2c. Fresh frame re-presses left_mouse inside inner scope.
+            let fresh_m = make_frame(6, clock.now(), 1280, 720, 42);
+            ctx.with_mouse_left_held(&fresh_m, || {
+                assert!(
+                    input.held_inputs().left_mouse,
+                    "inner with_mouse_left_held must re-press left_mouse after outer manually released it"
+                );
+                Ok(())
+            })?;
+            assert!(
+                input.held_inputs().left_mouse,
+                "re-pressed left_mouse must stay held until outer scope exits"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+    }
 }
