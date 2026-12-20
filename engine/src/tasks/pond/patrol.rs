@@ -683,7 +683,8 @@ fn check_overshot_side_arm(
         mask_px,
         water_side: 0,
         water_ahead: false,
-        is_recovery_turn: false,
+        // RR3: synthetic ~88° rear/side-arm recovery pivot; NOT a verified forward attached route.
+        is_recovery_turn: true,
     })
 }
 

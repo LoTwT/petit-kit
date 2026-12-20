@@ -53,7 +53,7 @@ use crate::vision::onnx_pool::{LoadedModel, PondModelPool};
 use crate::vision::VisionError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum Euclidean shift (1280×720 px) used to re-match a tracked target fish across steps.
 const FISH_CONFIRM_MATCH_PX: f64 = 110.0;
@@ -274,7 +274,6 @@ pub struct PondRunSummary {
 struct ApproachPulseRecord {
     keys: Vec<LogicalKey>,
     pulse_ms: u64,
-    #[allow(dead_code)]
     confirmed_motion: bool,
 }
 
@@ -310,6 +309,27 @@ fn capture_next_or_fresh(
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
     match ctx.wait_frame_after_seq(last_seq, timeout) {
+        Ok(f) => Ok(f),
+        Err(RuntimeError::Stopped(r)) => Err(RuntimeError::Stopped(r)),
+        Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
+            Err(RuntimeError::Stopped(ctx.stop_reason()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Capture a causal post-action frame strictly AFTER `min_captured_at` (action completion + settle
+/// window), preventing buffered pre-action frames from satisfying visual confirmation or motion
+/// shift measurement (RR4).
+fn capture_fresh_settled_after(
+    ctx: &TaskContext,
+    min_captured_at: Instant,
+    timeout: Duration,
+) -> Result<Arc<Frame>, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    match ctx.capture_fresh_after(min_captured_at, timeout) {
         Ok(f) => Ok(f),
         Err(RuntimeError::Stopped(r)) => Err(RuntimeError::Stopped(r)),
         Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
@@ -410,16 +430,21 @@ fn execute_turnaround(
         }
 
         ctx.move_rel(sign * step_abs, 0, cur_frame)?;
+        let move_done_at = ctx.now();
         total_dx = total_dx.saturating_add(step_abs);
-        if settle_ms > 0 {
-            ctx.sleep_interruptible(Duration::from_millis(settle_ms))?;
+        let settle = Duration::from_millis(settle_ms);
+        let min_captured_at = move_done_at + settle;
+        if !settle.is_zero() {
+            ctx.sleep_interruptible(settle)?;
         }
 
         if total_dx < min_dx {
             continue;
         }
 
-        let next = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+        // RR4: Strictly require a causal frame captured AFTER the last rotation step + settle
+        // window so an older buffered frame from an earlier rotation can never prematurely lock.
+        let next = capture_fresh_settled_after(ctx, min_captured_at, frame_timeout)?;
         *cur_frame = next;
         let view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -469,7 +494,8 @@ fn emit_chunked_yaw(
 }
 
 /// Execute one pure walk-only `WASD` pulse (`ZERO LShift`, `ZERO MoveAbs`) with guaranteed
-/// pure release on `Ok`, `Err`, or early stop.
+/// pure release on `Ok`, `Err`, or early stop. Returns the settled timestamp
+/// (`release_done_at + settle`) suitable for causal [`capture_fresh_settled_after`] calls.
 #[allow(clippy::too_many_arguments)]
 fn execute_walk_pulse(
     ctx: &TaskContext,
@@ -479,10 +505,10 @@ fn execute_walk_pulse(
     keys: &[LogicalKey],
     pulse_ms: u64,
     settle_ms: u64,
-) -> Result<(), RuntimeError> {
+) -> Result<Instant, RuntimeError> {
     let desired = walk_only_held_inputs(keys);
     if desired.is_empty() || pulse_ms == 0 {
-        return Ok(());
+        return Ok(ctx.now());
     }
     if let Err(err) = ctx.set_held_inputs(&desired, source_frame) {
         release_all_held_best_effort(ctx, source_frame);
@@ -508,10 +534,13 @@ fn execute_walk_pulse(
         release_all_held_best_effort(ctx, &release_frame);
         return Err(err);
     }
-    if settle_ms > 0 {
-        ctx.sleep_interruptible(Duration::from_millis(settle_ms))?;
+    let release_done_at = ctx.now();
+    let settle = Duration::from_millis(settle_ms);
+    let settled_at = release_done_at + settle;
+    if !settle.is_zero() {
+        ctx.sleep_interruptible(settle)?;
     }
-    Ok(())
+    Ok(settled_at)
 }
 
 fn detect_pond_fishes(
@@ -552,13 +581,33 @@ fn match_nearby_fish(
         .cloned()
 }
 
+/// Returns `true` when `plan` confirms the character is back on a real attached patrol strip.
+///
+/// Accounts for `build_player_sprite_mask` occluding `[607..679, 306..459]` directly over the
+/// avatar when standing dead-center on a vertical white line (which makes `dist_to_line_px` ~120 px
+/// ahead of `anchor_y = 424` even while `signed_lateral_px == 0`).
+fn is_plan_on_patrol_route(plan: &crate::tasks::pond::patrol::PatrolPlan, max_dist_px: f64) -> bool {
+    if !plan.has_attached_route() {
+        return false;
+    }
+    if plan.dist_to_line_px <= max_dist_px {
+        return true;
+    }
+    plan.mode == ActivePatrolMode::WhiteLine
+        && plan.signed_lateral_px.abs() <= max_dist_px
+        && plan.dist_to_line_px <= 165.0
+}
+
 /// Walk back along the reverse of recorded shore-approach pulses until returning to the white-line
 /// or water-edge patrol strip (pure walk-only `WASD`, ZERO `LShift`, ZERO `MoveAbs`).
 ///
-/// Measures visual ground displacement on every return pulse and shifts active [`SkipZoneTracker`]
-/// regions accordingly (R1), refreshes stale frames before authorizing reverse keys (R7), and only
-/// terminates early when a real attached route ribbon (`plan.has_attached_route()`) is confirmed
-/// rather than a locked-water-side recovery turn plan (R9).
+/// - Measures visual ground displacement on causal post-settle frames (`capture_fresh_settled_after`,
+///   RR4) and shifts active [`SkipZoneTracker`] regions accordingly (R1).
+/// - Uses `pulse.confirmed_motion` + current route distance before executing unconfirmed
+///   low-texture pulses so an unmoved blocked character never walks away from the patrol line (RR2).
+/// - Refreshes stale frames before authorizing reverse keys (R7).
+/// - Only terminates early when a real attached route ribbon (`plan.has_attached_route()`) is
+///   confirmed rather than synthetic side-arm or locked-water-side recovery turns (R9 + RR3).
 #[allow(clippy::too_many_arguments)]
 fn return_to_patrol_route(
     ctx: &TaskContext,
@@ -577,6 +626,8 @@ fn return_to_patrol_route(
         return Ok(());
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
+    let mut latest_plan: Option<crate::tasks::pond::patrol::PatrolPlan> = None;
+
     for pulse in trace.moved_pulses.iter().rev() {
         if ctx.is_stopped() {
             release_all_held_best_effort(ctx, cur_frame);
@@ -584,6 +635,31 @@ fn return_to_patrol_route(
         }
         pre_emit_guard.check_latched_stamina(ctx, guard)?;
         ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+
+        // RR2: For pulses whose displacement was unmeasurable (`confirmed_motion == false`), only
+        // execute reverse movement when current visual segmentation proves we actually stand off
+        // an attached patrol route. If we are already on the route or have no offset evidence,
+        // skip the unconfirmed pulse instead of drifting off the white line.
+        if !pulse.confirmed_motion {
+            let plan = match latest_plan.as_ref() {
+                Some(p) => p.clone(),
+                None => {
+                    let cur_view = FrameView::new(cur_frame)
+                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                    let cur_seg = backend
+                        .segment_inland(cur_view.frame_720())
+                        .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
+                    let p = patrol.plan_frame(&cur_seg);
+                    latest_plan = Some(p.clone());
+                    p
+                }
+            };
+            let proven_off_route = plan.has_attached_route()
+                && !is_plan_on_patrol_route(&plan, runtime_cfg.return_done_line_dist_px);
+            if !proven_off_route {
+                continue;
+            }
+        }
 
         let rev_keys = invert_walk_keys(&pulse.keys);
         if rev_keys.is_empty() {
@@ -594,7 +670,7 @@ fn return_to_patrol_route(
             .frame_720())
         .clone();
 
-        execute_walk_pulse(
+        let settled_at = execute_walk_pulse(
             ctx,
             guard,
             pre_emit_guard,
@@ -605,7 +681,8 @@ fn return_to_patrol_route(
         )?;
         *return_steps_counter = return_steps_counter.saturating_add(1);
 
-        let next = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+        // RR4: Require a causal frame captured strictly AFTER the return walk pulse + settle window.
+        let next = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
         *cur_frame = next;
         let view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -619,9 +696,9 @@ fn return_to_patrol_route(
             .segment_inland(view.frame_720())
             .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
         let plan = patrol.plan_frame(&seg);
-        if plan.has_attached_route()
-            && plan.dist_to_line_px <= runtime_cfg.return_done_line_dist_px
-        {
+        let done = is_plan_on_patrol_route(&plan, runtime_cfg.return_done_line_dist_px);
+        latest_plan = Some(plan);
+        if done {
             break;
         }
     }
@@ -954,7 +1031,7 @@ pub fn run_pond_fishing_with_backend(
                             .frame_720())
                         .clone();
 
-                        execute_walk_pulse(
+                        let settled_at = execute_walk_pulse(
                             ctx,
                             &stop_guard,
                             &pre_emit_guard,
@@ -964,12 +1041,12 @@ pub fn run_pond_fishing_with_backend(
                             runtime_cfg.move_settle_ms,
                         )?;
 
-                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        cur_frame = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
                         let next_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                         stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
-                        // R6: Check BOTH total displacement AND projection onto expected motion
+                        // R6 + RR2: Check BOTH total displacement AND projection onto expected motion
                         // direction (ground moves opposite to walk keys `(-vx, -vy)`), and
                         // distinguish unmeasurable (`None`) from confirmed motion vs stall.
                         let (vx, vy) = walk_keys_unit_vector(&step_keys);
@@ -1006,9 +1083,12 @@ pub fn run_pond_fishing_with_backend(
                                 }
                             }
                             None => {
-                                // Weak phase correlation is not proof of an air wall nor confirmed
-                                // displacement; track separately so we neither false-stall nor
-                                // inflate confirmed cumulative displacement.
+                                // RR2: Weak/unmeasurable phase correlation breaks any consecutive
+                                // confirmed-stall streak (`stall -> None -> stall` is NOT two
+                                // consecutive stalls) and is tagged `confirmed_motion = false` so
+                                // `return_to_patrol_route` reverses it only if current segmentation
+                                // proves the character actually stepped off the patrol route.
+                                airwall_streak = 0;
                                 trace.unmeasured_pulses = trace.unmeasured_pulses.saturating_add(1);
                                 trace.moved_pulses.push(ApproachPulseRecord {
                                     keys: step_keys,
@@ -1397,6 +1477,7 @@ pub fn run_pond_fishing_with_backend(
         // No ready fish detected: execute one walk-only patrol step (`WASD` + relative yaw).
         patrol_ticks = patrol_ticks.saturating_add(1);
         let cmd = patrol.decide_command(&plan);
+        let mut next_fresh_after: Option<Instant> = None;
         match cmd {
             PatrolCommand::Walk {
                 keys,
@@ -1407,7 +1488,7 @@ pub fn run_pond_fishing_with_backend(
                 if yaw_dx != 0 {
                     emit_chunked_yaw(ctx, &cur_frame, yaw_dx, 0)?;
                 }
-                execute_walk_pulse(
+                let settled_at = execute_walk_pulse(
                     ctx,
                     &stop_guard,
                     &pre_emit_guard,
@@ -1416,6 +1497,7 @@ pub fn run_pond_fishing_with_backend(
                     pulse_ms,
                     runtime_cfg.move_settle_ms,
                 )?;
+                next_fresh_after = Some(settled_at);
                 last_step_walked = true;
             }
             PatrolCommand::Pivot { yaw_dx, settle_ms }
@@ -1452,7 +1534,10 @@ pub fn run_pond_fishing_with_backend(
             }
         }
 
-        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+        cur_frame = match next_fresh_after {
+            Some(min_at) => capture_fresh_settled_after(ctx, min_at, frame_timeout)?,
+            None => capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?,
+        };
     };
 
     release_all_held_best_effort(ctx, &cur_frame);

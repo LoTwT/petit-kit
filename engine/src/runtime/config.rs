@@ -133,11 +133,14 @@ impl AssetPaths {
     }
 
     /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`),
-    /// leaving `calibration_path` as `None` if the two paths conflict.
-    pub fn with_config_path(self, config_path: &Path) -> Self {
+    /// explicitly clearing `calibration_path` to `None` if the two paths conflict.
+    pub fn with_config_path(mut self, config_path: &Path) -> Self {
         match self.clone().try_with_config_path(config_path) {
             Ok(updated) => updated,
-            Err(_) => self,
+            Err(_) => {
+                self.calibration_path = None;
+                self
+            }
         }
     }
 

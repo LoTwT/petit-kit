@@ -228,7 +228,7 @@ where
         }
         let now = ctx.now();
         if let Some(trigger) = guard.check_limits(now) {
-            let _ = retract_cast_and_wait_with_guard(
+            let retracted = retract_cast_and_wait_with_guard(
                 ctx,
                 vision,
                 Some(guard),
@@ -236,6 +236,15 @@ where
                 retract_timeout,
                 cfg.retract_retries,
             )?;
+            if !retracted {
+                let fallback = ctx
+                    .latest_frame()
+                    .unwrap_or_else(|| Arc::clone(&start_frame));
+                let _ = ctx.set_held_inputs(&HeldInputs::empty(), &fallback);
+                return Err(RuntimeError::Other(format!(
+                    "wait_for_bite reached limit ({trigger:?}) but failed to confirm idle rod retraction"
+                )));
+            }
             return Ok(BiteOutcome::LimitReached(trigger));
         }
 
