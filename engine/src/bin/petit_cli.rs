@@ -35,7 +35,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -1064,6 +1064,18 @@ fn run_replay_with_cancel(
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
+    run_replay_with_options(dir, task, config, asset_paths, cancel, per_frame_hook, true)
+}
+
+fn run_replay_with_options(
+    dir: &Path,
+    task: CliTask,
+    config: AppConfig,
+    asset_paths: AssetPaths,
+    cancel: CancelFlag,
+    per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    spawn_watcher: bool,
+) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
     }
@@ -1127,6 +1139,9 @@ fn run_replay_with_cancel(
         CliTask::Pond => "pond_replay",
     };
 
+    let engine_slot: Arc<OnceLock<Weak<Engine>>> = Arc::new(OnceLock::new());
+    let runner_engine = Arc::clone(&engine_slot);
+
     let runner: TaskRunnerFn = Arc::new(move |task_cfg, ctx, models| {
         if matches!(task_cfg, TaskConfig::Cooking(_)) && models.is_some() {
             return Err(RuntimeError::Internal(
@@ -1136,21 +1151,21 @@ fn run_replay_with_cancel(
         ctx.set_phase_label(task_label);
         tracing::info!("offline replay started (phase={task_label}, expected_frames={expected_frames})");
 
-        let wait_for_cancel_stop = |ctx: &petit_engine::runtime::TaskContext| -> RuntimeError {
-            // Wait briefly for `CancelWatcher` to call `engine.stop()` so `StopSignal` holds
-            // the authoritative `UserRequested` reason before returning `RuntimeError::Stopped`.
-            for _ in 0..40 {
-                if ctx.is_stopped() {
-                    break;
+        let trigger_authoritative_cancel = |ctx: &petit_engine::runtime::TaskContext| -> RuntimeError {
+            // R2-3: Synchronously invoke `engine.stop()` (self-stop-safe on worker thread) so the
+            // authoritative `StopSignal(UserRequested)` is guaranteed active without depending on
+            // `CancelWatcher` thread scheduling or fixed sleep polling.
+            if !ctx.is_stopped() {
+                if let Some(eng) = runner_engine.get().and_then(Weak::upgrade) {
+                    eng.stop();
                 }
-                std::thread::sleep(Duration::from_millis(5));
             }
             RuntimeError::Stopped(ctx.stop_reason())
         };
 
         let process_frame = |frame: &Frame| -> Result<(), RuntimeError> {
             if runner_cancel() || ctx.is_stopped() {
-                return Err(wait_for_cancel_stop(ctx));
+                return Err(trigger_authoritative_cancel(ctx));
             }
             let view = FrameView::new(frame)
                 .map_err(|e| RuntimeError::Internal(format!("invalid replay frame: {e}")))?;
@@ -1200,7 +1215,7 @@ fn run_replay_with_cancel(
 
         while !ctx.is_stopped() {
             if runner_cancel() {
-                return Err(wait_for_cancel_stop(ctx));
+                return Err(trigger_authoritative_cancel(ctx));
             }
             match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(50)) {
                 Ok(next) => {
@@ -1234,6 +1249,7 @@ fn run_replay_with_cancel(
         log_ring,
         runner,
     ));
+    let _ = engine_slot.set(Arc::downgrade(&engine));
     // Offline replay only decodes and visually annotates frames (never emits cooking inputs),
     // so bypass live bag-full/auto_max_batch startup guards while still exercising cooking zero-ONNX.
     let task_cfg = match task {
@@ -1245,8 +1261,18 @@ fn run_replay_with_cancel(
         CliTask::Pond => task.into_task_config(&config),
     };
 
-    let (start_res, _cancel_watcher) =
-        start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+    let (start_res, _cancel_watcher) = if spawn_watcher {
+        let (res, watcher) =
+            start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+        (res, Some(watcher))
+    } else {
+        let res = if is_cancelled() {
+            Err(EngineError::Stopped(Some(StopReason::UserRequested)))
+        } else {
+            engine.start(task_cfg)
+        };
+        (res, None)
+    };
     if let Err(err) = start_res {
         return Err(format!("engine start failed: {err}"));
     }
@@ -1709,6 +1735,49 @@ mod tests {
                 }
             ),
             "expected Stopped(UserRequested), got {:?}",
+            status.phase
+        );
+    }
+
+    #[test]
+    fn ctrl_c_cancels_replay_deterministically_without_watcher_r2_3() {
+        let tmp = make_temp_dir("replay_cancel_no_watcher");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        // Simulate infinite CancelWatcher scheduling delay by disabling the watcher entirely.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let hook_cancel = Arc::clone(&cancelled);
+        let (count, status, _, annotations) = run_replay_with_options(
+            &tmp.0,
+            CliTask::Cooking,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::clone(&cancelled)),
+            Some(Arc::new(move |processed| {
+                if processed == 2 {
+                    hook_cancel.store(true, Ordering::SeqCst);
+                }
+            })),
+            false,
+        )
+        .expect("cancelled replay without watcher must still complete cleanly");
+
+        assert_eq!(count, 2);
+        assert_eq!(annotations.len(), 2);
+        assert!(
+            matches!(
+                status.phase,
+                EnginePhase::Stopped {
+                    reason: StopReason::UserRequested,
+                    ..
+                }
+            ),
+            "expected authoritative Stopped(UserRequested) even without CancelWatcher, got {:?}",
             status.phase
         );
     }

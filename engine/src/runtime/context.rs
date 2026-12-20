@@ -9,6 +9,7 @@ use crate::platform::{
 use crate::runtime::config::AssetPaths;
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
+use crate::tasks::cooking::vision::CookingVision;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,6 +101,7 @@ pub struct TaskContext {
     clock: Arc<dyn Clock>,
     diagnostics: Arc<DiagnosticWriter>,
     asset_paths: AssetPaths,
+    preloaded_cooking_vision: Option<Arc<CookingVision>>,
     pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
     phase_updater: Option<PhaseUpdater>,
 }
@@ -123,6 +125,7 @@ impl TaskContext {
             clock,
             diagnostics,
             asset_paths: AssetPaths::default(),
+            preloaded_cooking_vision: None,
             pre_emit_hooks: Mutex::new(Vec::new()),
             phase_updater,
         }
@@ -131,6 +134,15 @@ impl TaskContext {
     pub fn with_asset_paths(mut self, asset_paths: AssetPaths) -> Self {
         self.asset_paths = asset_paths;
         self
+    }
+
+    pub fn with_preloaded_cooking_vision(mut self, vision: Option<Arc<CookingVision>>) -> Self {
+        self.preloaded_cooking_vision = vision;
+        self
+    }
+
+    pub fn preloaded_cooking_vision(&self) -> Option<Arc<CookingVision>> {
+        self.preloaded_cooking_vision.clone()
     }
 
     pub fn asset_paths(&self) -> &AssetPaths {

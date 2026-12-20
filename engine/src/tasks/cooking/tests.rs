@@ -2639,3 +2639,222 @@ fn structural_only_hq_modal_blocked_uniformly_across_all_phases_r10() {
         assert_eq!(confirms, 0);
     }
 }
+
+#[test]
+fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
+    let assets = SynthAssets::shared();
+    let cfg = CookingConfig {
+        max_rounds: 0,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+
+    // Part A: `validate_prestart` passes while valid `cook_bag_full.png` exists, then file is
+    // removed before a direct `cooking::run` call -> `run` loads once and fails closed with SafetyStop.
+    {
+        let tpl_dir = make_temp_dir("r2_1_removed");
+        assets.write_bag_full_template_to(&tpl_dir.0);
+        let asset_paths = AssetPaths {
+            templates_dir: tpl_dir.0.clone(),
+            ..AssetPaths::default()
+        };
+        let pre = validate_prestart(&cfg, &asset_paths).expect("prestart passes with template");
+        assert!(pre.has_bag_full_template());
+
+        fs::remove_file(tpl_dir.0.join("cooking").join("cook_bag_full.png")).unwrap();
+
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        input.arm(21).unwrap();
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&assets),
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_active(&[SWATCH_NORMAL]),
+            Box::new(|_, _| {}),
+            None,
+        );
+        let ctx = TaskContext::new(
+            21,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            clock,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let err = run(&cfg, &ctx, &asset_paths).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RuntimeError::SafetyStop { ref code, .. }
+                    if code == "bag_full_template_missing_unlimited_rounds"
+            ),
+            "expected SafetyStop when bag_full template removed before run, got {err:?}"
+        );
+        assert!(input.recorded().is_empty());
+    }
+
+    // Part B: valid `cook_bag_full.png` replaced with oversized (> BACKPACK_TOAST_ROI 550x135) PNG
+    // before direct `cooking::run` -> `run` sees `!has_bag_full_template()` and fails closed.
+    {
+        let tpl_dir = make_temp_dir("r2_1_oversized");
+        assets.write_bag_full_template_to(&tpl_dir.0);
+        let asset_paths = AssetPaths {
+            templates_dir: tpl_dir.0.clone(),
+            ..AssetPaths::default()
+        };
+        validate_prestart(&cfg, &asset_paths).expect("prestart passes with valid template");
+
+        let bag_path = tpl_dir.0.join("cooking").join("cook_bag_full.png");
+        let file = fs::File::create(&bag_path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 600, 160);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&vec![128u8; 600 * 160]).unwrap();
+        writer.finish().unwrap();
+
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        input.arm(22).unwrap();
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&assets),
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_active(&[SWATCH_NORMAL]),
+            Box::new(|_, _| {}),
+            None,
+        );
+        let ctx = TaskContext::new(
+            22,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            clock,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let err = run(&cfg, &ctx, &asset_paths).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RuntimeError::SafetyStop { ref code, .. }
+                    if code == "bag_full_template_missing_unlimited_rounds"
+            ),
+            "expected SafetyStop when bag_full template replaced with oversized PNG, got {err:?}"
+        );
+        assert!(input.recorded().is_empty());
+    }
+
+    // Part C: Engine::start reuses the single already-validated `Arc<CookingVision>` via TaskContext,
+    // so even if the file disappears during `preflight()`, the running task keeps its validated
+    // bag-full template and still intercepts the backpack-full toast cleanly.
+    {
+        struct DeleteInPreflightBackend {
+            clock: Arc<MockClock>,
+            frames: Arc<dyn FrameSource>,
+            input: Arc<MockInputController>,
+            bag_path: PathBuf,
+        }
+        impl EngineBackend for DeleteInPreflightBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                let _ = fs::remove_file(&self.bag_path);
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::clone(&self.frames),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+        }
+
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let tpl_dir = make_temp_dir("r2_1_engine_reuse");
+        assets.write_bag_full_template_to(&tpl_dir.0);
+        let bag_path = tpl_dir.0.join("cooking").join("cook_bag_full.png");
+        let asset_paths = AssetPaths {
+            templates_dir: tpl_dir.0.clone(),
+            ..AssetPaths::default()
+        };
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::Skip {
+                with_bag_full_toast: true,
+            },
+            Box::new(|_, _| {}),
+            None,
+        );
+        let backend = Arc::new(DeleteInPreflightBackend {
+            clock,
+            frames: Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            bag_path: bag_path.clone(),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            asset_paths,
+            backend,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            default_task_runner(),
+        );
+        engine.start(TaskConfig::Cooking(cfg)).expect("start succeeds");
+        let status = engine
+            .wait_until_stopped(Duration::from_secs(15))
+            .expect("finishes promptly");
+        assert!(!bag_path.exists(), "preflight deleted template on disk");
+        assert!(
+            matches!(
+                status.phase,
+                EnginePhase::Stopped {
+                    reason: StopReason::SafetyStop { ref code, .. },
+                    ..
+                } if code == "backpack_full"
+            ),
+            "reused validated CookingVision must still detect backpack_full toast, got {:?}",
+            status.phase
+        );
+        assert_eq!(frames.snapshot_counters().3, 0);
+    }
+}

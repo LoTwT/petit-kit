@@ -191,7 +191,13 @@ impl<'de> Deserialize<'de> for CookingConfig {
 
 /// Capture-independent cooking pre-start validation executed at the entry of `Engine::start`
 /// BEFORE residual-input release, window preflight, focus handover, capture startup, or input arming.
-pub fn validate_prestart(cfg: &CookingConfig, assets: &AssetPaths) -> Result<(), RuntimeError> {
+///
+/// Returns the validated `Arc<CookingVision>` so `Engine` and `default_task_runner` reuse the
+/// exact same loaded template set with zero TOCTOU window between validation and execution.
+pub fn validate_prestart(
+    cfg: &CookingConfig,
+    assets: &AssetPaths,
+) -> Result<Arc<CookingVision>, RuntimeError> {
     if cfg.auto_max_batch {
         return Err(RuntimeError::Other(
             "auto_max_batch is not implemented in PR-3b (scheduled for PR-4); set auto_max_batch=false"
@@ -209,7 +215,7 @@ pub fn validate_prestart(cfg: &CookingConfig, assets: &AssetPaths) -> Result<(),
         ));
     }
 
-    Ok(())
+    Ok(Arc::new(vision))
 }
 
 /// One-time confirmation permit bound strictly to a verified `frame.seq` and short deadline.
@@ -827,23 +833,41 @@ fn verify_slots_dual_frame(
     }
 }
 
-/// Execute the Stage 1b automatic cooking safety state machine.
-///
-/// Shared entry point used by both production `Engine::new` (`default_task_runner`) and offline
-/// `Engine::with_backend` / responsive mock tests.
+/// Execute the Stage 1b automatic cooking safety state machine, loading `CookingVision` once
+/// from `assets.templates_dir` and enforcing all pre-input hard checks on that exact instance.
 pub fn run(
     cfg: &CookingConfig,
     ctx: &TaskContext,
     assets: &AssetPaths,
 ) -> Result<(), RuntimeError> {
-    // 1. Defense-in-depth pre-start validation (also enforced before OS side effects in Engine::start).
-    validate_prestart(cfg, assets)?;
+    let vision = validate_prestart(cfg, assets)?;
+    run_with_vision(cfg, ctx, vision)
+}
 
-    // 2. Load embedded Chinese core templates + optional `cook_bag_full.png`.
-    let vision = Arc::new(
-        CookingVision::from_templates_dir(&assets.templates_dir)
-            .map_err(|e| RuntimeError::Internal(format!("load cooking vision templates: {e}")))?,
-    );
+/// Execute the Stage 1b automatic cooking safety state machine using an already-loaded
+/// `Arc<CookingVision>` (reused from `Engine::start` pre-start validation so check and use share
+/// the exact same instance with zero TOCTOU gap).
+///
+/// Re-enforces both `auto_max_batch` fail-fast and `!vision.has_bag_full_template() && max_rounds == 0`
+/// hard checks directly on `vision` BEFORE registering any hooks or emitting any inputs.
+pub fn run_with_vision(
+    cfg: &CookingConfig,
+    ctx: &TaskContext,
+    vision: Arc<CookingVision>,
+) -> Result<(), RuntimeError> {
+    // 1. Hard checks directly against the actual running `vision` instance BEFORE any hook/input.
+    if cfg.auto_max_batch {
+        return Err(RuntimeError::Other(
+            "auto_max_batch is not implemented in PR-3b (scheduled for PR-4); set auto_max_batch=false"
+                .into(),
+        ));
+    }
+    if !vision.has_bag_full_template() && cfg.max_rounds == 0 {
+        return Err(safety_stop(
+            "bag_full_template_missing_unlimited_rounds",
+            "未检测到 cook_bag_full.png 模板，安全策略禁止 max_rounds=0（不限轮数）自动做菜；请指定 --max-rounds 或提供 cook_bag_full.png 模板。",
+        ));
+    }
 
     let allow_hq_modal = matches!(cfg.max_quality, CookMaxQuality::Purple | CookMaxQuality::Gold);
     let limit_desc = if cfg.max_rounds > 0 {

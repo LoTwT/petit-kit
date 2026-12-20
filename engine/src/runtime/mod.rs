@@ -129,6 +129,12 @@ impl StopSignal {
     /// `stopped = true` (`Release`) so any thread observing `is_stopped() == true` (`Acquire`)
     /// is guaranteed to observe `reason().is_some()`.
     pub fn trigger(&self, reason: StopReason) {
+        let _ = self.trigger_and_report(reason);
+    }
+
+    /// Same as `trigger`, returning `true` if `reason` won the first-writer race and `false`
+    /// if an earlier stop reason was already recorded.
+    pub fn trigger_and_report(&self, reason: StopReason) -> bool {
         let mut guard = self
             .reason
             .lock()
@@ -137,6 +143,9 @@ impl StopSignal {
             *guard = Some(reason);
             self.stopped.store(true, Ordering::Release);
             self.cv.notify_all();
+            true
+        } else {
+            false
         }
     }
 
@@ -2628,6 +2637,108 @@ mod tests {
             );
             assert!(!input.is_armed());
             assert!(input.emergency_release_count() >= 1);
+        }
+    }
+
+    #[test]
+    fn engine_start_cancel_during_prestart_skips_backend_and_keeps_reason_consistent_r2_2() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+
+        // Case 1: `stop()` fires during prestart + prestart SUCCEEDS -> backend zero side effects,
+        //         both `start()` and `status_snapshot()` report `UserRequested`.
+        // Case 2: `stop()` fires during prestart + prestart FAILS (`auto_max_batch: true`) ->
+        //         backend zero side effects, `start()` returns `Stopped(Some(UserRequested))`
+        //         (NOT `Internal`) matching `status_snapshot()`.
+        for (case_label, task) in [
+            ("prestart_succeeds", dummy_cooking_task()),
+            (
+                "prestart_fails",
+                TaskConfig::Cooking(CookingConfig {
+                    max_rounds: 1,
+                    auto_max_batch: true,
+                    ..CookingConfig::default()
+                }),
+            ),
+        ] {
+            let clock = Arc::new(MockClock::new());
+            let base = clock.now();
+            let frame = make_frame(1, base, 1280, 720, 10);
+            let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+            let input = Arc::new(MockInputController::new());
+            let residual_releases = Arc::new(AtomicUsize::new(0));
+            let guards_shutdown = Arc::new(AtomicUsize::new(0));
+            let backend = Arc::new(TestBackend {
+                clock,
+                frames,
+                input: Arc::clone(&input),
+                residual_releases: Arc::clone(&residual_releases),
+                guards_shutdown_count: Arc::clone(&guards_shutdown),
+            });
+            let engine = Arc::new(Engine::with_backend(
+                AppConfig::default(),
+                AssetPaths::default(),
+                backend,
+                LogRing::new(32),
+                Arc::new(|_, _, _| Ok(())),
+            ));
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            engine.set_prestart_test_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+            })));
+
+            let eng_start = Arc::clone(&engine);
+            let start_thread = thread::spawn(move || eng_start.start(task));
+
+            // Wait until `Engine::start` has published `Preflight` and entered the prestart window.
+            recv_bounded(&entered_rx, case_label);
+            // Trigger concurrent `engine.stop()` on a background thread (since `stop()` waits for `mark_done`).
+            let eng_stop = Arc::clone(&engine);
+            let stop_thread = thread::spawn(move || eng_stop.stop());
+
+            // Wait briefly until `StopSignal` is observed via `Stopping` phase, then release prestart.
+            let wait_deadline = Instant::now() + TEST_SYNC_TIMEOUT;
+            while Instant::now() < wait_deadline {
+                if engine.status_snapshot().phase == EnginePhase::Stopping {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                engine.status_snapshot().phase,
+                EnginePhase::Stopping,
+                "{case_label}: stop() should transition Preflight -> Stopping before prestart finishes"
+            );
+            let _ = release_tx.send(());
+
+            let start_res = start_thread.join().unwrap();
+            stop_thread.join().unwrap();
+
+            assert_eq!(
+                start_res,
+                Err(EngineError::Stopped(Some(StopReason::UserRequested))),
+                "{case_label}: start() return value MUST match external UserRequested stop"
+            );
+            assert!(
+                matches!(
+                    engine.status_snapshot().phase,
+                    EnginePhase::Stopped {
+                        reason: StopReason::UserRequested,
+                        ..
+                    }
+                ),
+                "{case_label}: status_snapshot() MUST be Stopped(UserRequested), got {:?}",
+                engine.status_snapshot().phase
+            );
+            assert_eq!(
+                residual_releases.load(Ordering::SeqCst),
+                0,
+                "{case_label}: cancelled prestart MUST NOT call backend release_residual_inputs"
+            );
+            assert!(!input.is_armed());
         }
     }
 }

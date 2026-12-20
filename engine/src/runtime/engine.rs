@@ -219,7 +219,11 @@ pub fn default_task_runner() -> TaskRunnerFn {
     Arc::new(|task, ctx, models| match task {
         TaskConfig::Cooking(cfg) => {
             ensure_cooking_has_no_models(models.is_some())?;
-            crate::tasks::cooking::run(cfg, ctx, ctx.asset_paths())
+            if let Some(vision) = ctx.preloaded_cooking_vision() {
+                crate::tasks::cooking::run_with_vision(cfg, ctx, vision)
+            } else {
+                crate::tasks::cooking::run(cfg, ctx, ctx.asset_paths())
+            }
         }
         TaskConfig::PondFishing(_) => {
             let label = "pond_skeleton";
@@ -487,6 +491,8 @@ pub struct Engine {
     log_ring: Arc<LogRing>,
     runner: TaskRunnerFn,
     state: Arc<EngineSharedState>,
+    #[cfg(test)]
+    prestart_test_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn process_run_lock() -> Arc<RunLock> {
@@ -550,7 +556,17 @@ impl Engine {
             log_ring,
             runner,
             state: Arc::new(EngineSharedState::new()),
+            #[cfg(test)]
+            prestart_test_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prestart_test_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .prestart_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
     #[cfg(test)]
@@ -608,7 +624,10 @@ impl Engine {
                 RuntimeError::Stopped(None) => StopReason::UserRequested,
                 other => StopReason::TaskError(other.to_string()),
             };
-            handle.stop.trigger(fallback_reason.clone());
+            // First-writer-wins: if an external stop (e.g. UserRequested / Hotkey / FocusLost)
+            // already triggered `handle.stop`, preserve it as the authoritative reason for BOTH
+            // `EnginePhase::Stopped` AND the returned `EngineError::Stopped(Some(final_reason))`.
+            let won_race = handle.stop.trigger_and_report(fallback_reason.clone());
             let final_reason = handle.stop.reason().unwrap_or(fallback_reason);
             self.state.set_phase_if_current(
                 &handle,
@@ -617,27 +636,57 @@ impl Engine {
                     reason: final_reason.clone(),
                 },
             );
-            handle.mark_done(final_reason);
-            EngineError::from(err)
+            handle.mark_done(final_reason.clone());
+            if !won_race {
+                EngineError::Stopped(Some(final_reason))
+            } else {
+                EngineError::from(err)
+            }
         };
 
         // 0. Capture-independent task configuration pre-start validation BEFORE any OS/backend
         //    side effects (no residual input release, preflight, focus handover, capture, or arming).
-        if let TaskConfig::Cooking(ref cooking_cfg) = task {
-            if let Err(err) =
-                crate::tasks::cooking::validate_prestart(cooking_cfg, &self.asset_paths)
-            {
-                if let RuntimeError::SafetyStop {
-                    ref code,
-                    ref message,
-                } = err
-                {
-                    tracing::warn!(
-                        "prestart safety stop in run_id={run_id}: safety_stop({code}): {message}"
-                    );
-                }
-                return Err(finalize_start_abort(err));
+        //    Checks `handle.stop` both before and immediately after validation so a concurrent
+        //    `stop()` never leaks into `release_residual_inputs()` or diverges from `status_snapshot()`.
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .prestart_test_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h();
             }
+        }
+        let preloaded_cooking_vision = if let TaskConfig::Cooking(ref cooking_cfg) = task {
+            match crate::tasks::cooking::validate_prestart(cooking_cfg, &self.asset_paths) {
+                Ok(vision) => Some(vision),
+                Err(err) => {
+                    if let RuntimeError::SafetyStop {
+                        ref code,
+                        ref message,
+                    } = err
+                    {
+                        tracing::warn!(
+                            "prestart safety stop in run_id={run_id}: safety_stop({code}): {message}"
+                        );
+                    }
+                    return Err(finalize_start_abort(err));
+                }
+            }
+        } else {
+            None
+        };
+        if handle.stop.is_stopped() {
+            return Err(finalize_start_abort(RuntimeError::Stopped(
+                handle.stop.reason(),
+            )));
         }
 
         // Install process-level lock-free panic & Ctrl+C emergency release hooks (idempotent).
@@ -785,7 +834,8 @@ impl Engine {
                     diagnostics,
                     Some(phase_updater),
                 )
-                .with_asset_paths(asset_paths);
+                .with_asset_paths(asset_paths)
+                .with_preloaded_cooking_vision(preloaded_cooking_vision);
 
                 // Re-check cancellation right before invoking the user runner in case an OS
                 // safety guard fired between `spawn` and the worker's first instruction.
