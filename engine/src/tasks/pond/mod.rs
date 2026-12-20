@@ -36,7 +36,7 @@ pub use predictive::{
     compute_safe_predicted_target, CastEscapeContext, InlandPredictiveEscapeMonitor,
     LastPredictiveAimSummary, PredictiveFlickAimStrategy, PredictiveFlickConfig,
     ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX, MAX_RELEASE_DECISION_FRAME_AGE,
-    POND_QUICK_RELEASE_TOLERANCE_PX,
+    POND_QUICK_RELEASE_TOLERANCE_PX, PREDICTED_LEAD_WATER_MARGIN_PX, RELEASE_WATER_MARGIN_PX,
 };
 pub use response::{
     AxisGainCurve, PondResponseModel, DEFAULT_RESPONSE_DELAY_S, MAX_MICKEYS_PER_PX,

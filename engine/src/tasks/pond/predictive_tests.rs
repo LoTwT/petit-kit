@@ -292,12 +292,14 @@ fn draw_cast_reticle(img: &mut BgrImage, center: RefPoint) {
 }
 
 fn draw_floating_bobber(img: &mut BgrImage, center: RefPoint) {
-    for dy in -5i32..=5 {
-        for dx in -5i32..=5 {
-            if dx * dx + dy * dy <= 25 {
+    // Radius-7 red-over-white floating bobber matching `detect_inland_bobber` geometry
+    // (red cap area ~82 px in [35, 380], width 15, height 8, white underside ~67 px >= 40).
+    for dy in -7i32..=7 {
+        for dx in -7i32..=7 {
+            if dx * dx + dy * dy <= 49 {
                 let px = (center.x as i32 + dx).clamp(0, REF_WIDTH as i32 - 1) as u32;
                 let py = (center.y as i32 + dy).clamp(0, REF_HEIGHT as i32 - 1) as u32;
-                let color = if dy < 0 { [20, 20, 235] } else { [245, 245, 245] };
+                let color = if dy <= 0 { [20, 20, 235] } else { [245, 245, 245] };
                 img.set_pixel(px, py, color);
             }
         }
@@ -3337,5 +3339,600 @@ fn r10_default_response_delay_config_scales_cold_prediction_lead() {
     assert!(
         lead_350 > lead_140 + 10.0,
         "default_response_delay_s=0.35 must produce significantly larger cold lead than 0.14: lead_140={lead_140:.2}, lead_350={lead_350:.2}"
+    );
+}
+
+// ===========================================================================
+// 8. Round 2 Review Regression Tests (RR1–RR4)
+// ===========================================================================
+
+#[test]
+fn rr1_shoreline_shift_during_aim_blocks_stale_water_quick_release_and_enforces_margins() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let scene = textured_pond_scene(0, 0);
+
+    // RR1-A: Astra counterexample — pre-aim water covers x < 550, but after raising the rod
+    //        (zoom/shift) live decision-frame segmentation shows shoreline moved to x < 490.
+    //        Fish is at (480, 380); Solid reticle at (505, 380) (error 25 px <= 40 px) lies in
+    //        old water but on DRY LAND in live frame. Must NOT quick-release on dry (505, 380);
+    //        must steer into verified live water (x <= 486, honoring 4 px release margin).
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+
+        let mut pre_aim_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut pre_aim_water, 200, 220, 550, 560);
+        let pre_aim_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], pre_aim_water);
+
+        let mut live_aim_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut live_aim_water, 200, 220, 490, 560);
+
+        let world = Arc::new(Mutex::new(InteractiveAimWorld {
+            clock: Arc::clone(&clock),
+            seq: 0,
+            reticle_xy: (505.0, 380.0), // wet in pre_aim (<550), DRY in live (<490)
+            fish_xy: (480.0, 380.0),
+            fish_vx: 0.0,
+            fish_start_at: clock.now(),
+            keep_rod_active_after_cancel: false,
+            retract_always_fails: false,
+            lmb_pressed: false,
+            last_frame: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(InteractiveAimFrames {
+            world: Arc::clone(&world),
+            input: Arc::clone(&input),
+            last_processed_len: Mutex::new(0),
+        });
+        let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "rr1_shift");
+        let mut backend = WrappedBackend {
+            world,
+            water_mask: live_aim_water,
+            reticle: Box::new(|_: &BgrImage, _cx: i32, _cy: i32| {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Solid,
+                    confidence: 0.97,
+                    probs: [0.01, 0.01, 0.97, 0.01],
+                })
+            }),
+        };
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cast_cfg = FlickCastConfig {
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            ..FlickCastConfig::default()
+        };
+
+        let res = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &make_fish(480.0, 380.0, false),
+                &pre_aim_seg,
+                &cast_cfg,
+                TargetFishQuality::All,
+                &scene,
+            )
+            .expect("steered release into live water should succeed");
+        match res {
+            FlickCastOutcome::CastReleased { drop_xy, steps, .. } => {
+                assert!(
+                    steps >= 1 && drop_xy.x <= 485,
+                    "RR1: stale pre-aim mask must NOT allow quick-release on dry (505,380); got drop={drop_xy:?}, steps={steps}"
+                );
+            }
+            other => panic!("expected steered live-water CastReleased, got {other:?}"),
+        }
+        assert_strict_walk_only_zero_move_abs_zero_right_click(&input.recorded());
+    }
+
+    // RR1-B: Negative shoreline shift — live Aim segmentation shifts shoreline to x < 440 so BOTH
+    //        fish (480, 380) and Solid reticle (480, 380) now sit on dry land -> MUST cancel!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+
+        let mut pre_aim_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut pre_aim_water, 200, 220, 550, 560);
+        let pre_aim_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], pre_aim_water);
+
+        let mut live_aim_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut live_aim_water, 200, 220, 440, 560);
+
+        let world = Arc::new(Mutex::new(InteractiveAimWorld {
+            clock: Arc::clone(&clock),
+            seq: 0,
+            reticle_xy: (480.0, 380.0),
+            fish_xy: (480.0, 380.0),
+            fish_vx: 0.0,
+            fish_start_at: clock.now(),
+            keep_rod_active_after_cancel: false,
+            retract_always_fails: false,
+            lmb_pressed: false,
+            last_frame: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(InteractiveAimFrames {
+            world: Arc::clone(&world),
+            input: Arc::clone(&input),
+            last_processed_len: Mutex::new(0),
+        });
+        let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "rr1_neg");
+        let mut backend = WrappedBackend {
+            world,
+            water_mask: live_aim_water,
+            reticle: Box::new(|_: &BgrImage, _cx: i32, _cy: i32| {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Solid,
+                    confidence: 0.99,
+                    probs: [0.0, 0.01, 0.99, 0.0],
+                })
+            }),
+        };
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cast_cfg = FlickCastConfig {
+            red_cancel_streak: 2,
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            cancel_settle_ms: 50,
+            water_cancel_settle_ms: 150,
+            ..FlickCastConfig::default()
+        };
+
+        let res = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &make_fish(480.0, 380.0, false),
+                &pre_aim_seg,
+                &cast_cfg,
+                TargetFishQuality::All,
+                &scene,
+            )
+            .expect("live shoreline shift onto dry land must cancel cleanly");
+        assert!(
+            matches!(res, FlickCastOutcome::Cancelled { .. }),
+            "RR1 negative test: shifted shoreline putting target on dry land MUST cancel, got {res:?}"
+        );
+    }
+
+    // RR1-C: Unified safety margin verification:
+    //        - Led predicted target enforces full PREDICTED_LEAD_WATER_MARGIN_PX (10 px).
+    //        - Unled target inside 3 px of shoreline (< 4 px RELEASE_WATER_MARGIN_PX) without a
+    //          valid bank_offset nudge fails closed (`None`).
+    let mut thin_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut thin_water, 480, 370, 500, 390); // narrow 20x20 puddle (bank_offset = None)
+    let thin_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], thin_water);
+    assert!(
+        compute_safe_predicted_target((497.0, 380.0), (0.0, 0.0), &thin_seg, true).is_none(),
+        "unled point only 3 px from dry edge (< 4 px RELEASE_WATER_MARGIN_PX) must fail closed"
+    );
+    let mut wide_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut wide_water, 200, 220, 500, 560);
+    let wide_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], wide_water);
+    let ((led_x, _), led_vec) =
+        compute_safe_predicted_target((475.0, 380.0), (22.0, 0.0), &wide_seg, true)
+            .expect("led target near shore should clamp cleanly with 10 px margin");
+    assert!(
+        led_x <= 489.5 && led_vec.0 > 0.0,
+        "led target must retain full 10 px water margin (x <= 489), got led_x={led_x:.2}, lead={led_vec:?}"
+    );
+}
+
+#[test]
+fn rr2_missed_fish_with_camera_pan_or_reg_failure_blocks_quick_release_and_lock_sample() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let scene0 = textured_pond_scene(0, 0);
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 220, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    for (label, use_flat_reg_failure) in [
+        ("missed fish after +60 px camera pan", false),
+        ("missed fish with background registration failure", true),
+    ] {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+
+        let t0 = clock.now();
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        // Seed patrol velocity (+120 px/s right -> ~+20 px lead).
+        strategy.observe_patrol_frame(&scene0, &[make_fish(452.0, 380.0, false)], t0, false);
+        clock.advance(Duration::from_millis(200));
+        strategy.observe_patrol_frame(&scene0, &[make_fish(476.0, 380.0, false)], clock.now(), false);
+        clock.advance(Duration::from_millis(200));
+        let initial = make_fish(500.0, 380.0, false);
+        strategy.observe_patrol_frame(&scene0, &[initial.clone()], clock.now(), false);
+
+        struct MissSolidFrames {
+            clock: Arc<MockClock>,
+            seq: Mutex<u64>,
+            last: Mutex<Option<Arc<Frame>>>,
+            flat_after_first: bool,
+        }
+        impl FrameSource for MissSolidFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                self.last.lock().unwrap().clone()
+            }
+            fn wait_frame_after_seq(&self, _p: u64, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(10));
+                let mut s = self.seq.lock().unwrap();
+                *s += 1;
+                let mut img = textured_pond_scene(0, 0);
+                draw_idle_hud(&mut img);
+                let f = bgr_to_frame(&img, *s, self.clock.now());
+                *self.last.lock().unwrap() = Some(Arc::clone(&f));
+                Ok(f)
+            }
+            fn capture_fresh_after(&self, min_at: Instant, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= min_at {
+                    self.clock.advance(min_at.saturating_duration_since(self.clock.now()) + Duration::from_millis(15));
+                }
+                let mut s = self.seq.lock().unwrap();
+                *s += 1;
+                let aim_idx = (*s).saturating_sub(1);
+                let mut img = if aim_idx <= 1 {
+                    textured_pond_scene(0, 0)
+                } else if self.flat_after_first {
+                    BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 95, 110]).unwrap()
+                } else {
+                    textured_pond_scene(60, 0) // +60 px camera pan
+                };
+                if aim_idx <= 4 {
+                    draw_active_rod_hud(&mut img);
+                    // Frame 1: reticle far left (`Miss`). Frame 2+: reticle at stale predicted (520, 380) (`Solid`).
+                    let rx = if aim_idx == 1 { 360 } else { 520 };
+                    draw_cast_reticle(&mut img, RefPoint::new(rx, 380));
+                } else {
+                    draw_idle_hud(&mut img);
+                }
+                let f = bgr_to_frame(&img, *s, self.clock.now());
+                *self.last.lock().unwrap() = Some(Arc::clone(&f));
+                Ok(f)
+            }
+            fn close(&self) {}
+        }
+
+        struct MissSolidBackend {
+            water: Vec<u8>,
+            det_calls: usize,
+            reticle: Box<dyn ReticleClassifier>,
+        }
+        impl PondAiBackend for MissSolidBackend {
+            fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+                Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+            }
+            fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+                self.det_calls += 1;
+                if self.det_calls == 1 {
+                    Ok(vec![make_fish(500.0, 380.0, false)])
+                } else {
+                    // Fish MISSED on frame 2+ while reticle classifies Solid at stale (520, 380)!
+                    Ok(vec![])
+                }
+            }
+            fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+                self.reticle.as_mut()
+            }
+        }
+
+        let frames: Arc<dyn FrameSource> = Arc::new(MissSolidFrames {
+            clock: Arc::clone(&clock),
+            seq: Mutex::new(0),
+            last: Mutex::new(None),
+            flat_after_first: use_flat_reg_failure,
+        });
+        let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "rr2_miss");
+        let mut cls_calls = 0usize;
+        let mut backend = MissSolidBackend {
+            water: water.clone(),
+            det_calls: 0,
+            reticle: Box::new(move |_: &BgrImage, _cx: i32, _cy: i32| {
+                cls_calls += 1;
+                let label = if cls_calls == 1 {
+                    ReticleClass::Miss
+                } else {
+                    ReticleClass::Solid
+                };
+                Ok(ReticleClassification {
+                    label,
+                    confidence: 0.96,
+                    probs: [0.01, 0.01, 0.96, 0.02],
+                })
+            }),
+        };
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cast_cfg = FlickCastConfig {
+            missing_cancel_streak: 3,
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            cancel_settle_ms: 50,
+            water_cancel_settle_ms: 150,
+            ..FlickCastConfig::default()
+        };
+
+        let res = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &initial,
+                &seg,
+                &cast_cfg,
+                TargetFishQuality::All,
+                &scene0,
+            )
+            .expect("missed-fish Solid scenario must cancel cleanly");
+        assert!(
+            matches!(res, FlickCastOutcome::Cancelled { .. }),
+            "RR2 ({label}): missed fish on Solid frame MUST NOT quick-release, got {res:?}"
+        );
+        assert!(
+            strategy.last_cast_escape_context().is_none(),
+            "RR2 ({label}): must NOT publish stale fish position/velocity into CastEscapeContext"
+        );
+        assert_eq!(
+            strategy.response_model().lock_sample_count(),
+            0,
+            "RR2 ({label}): cancelled/unassociated frames must NOT commit lock-radius samples"
+        );
+        assert_eq!(
+            strategy.last_summary().unwrap().raw_lead_px,
+            (0.0, 0.0),
+            "RR2 ({label}): stale predictive lead must be cleared on large pan / registration failure"
+        );
+    }
+}
+
+#[test]
+fn rr3_lost_first_move_feedback_invalidates_latency_sample_across_multi_step_cast() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let scene = textured_pond_scene(0, 0);
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 220, 220, 1060, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+
+    // Astra's exact RR3 timeline:
+    //   Frame 1 (0 ms):   Miss  -> Move #1 emitted (reticle starts at 380 -> moves right)
+    //   Frame 2 (100 ms): None  -> Move #1 feedback LOST (last_sent cleared, latency invalidated)
+    //   Frame 3 (200 ms): Miss  -> Move #2 emitted
+    //   Frame 4 (300 ms): Solid -> Move #2 consumed & released (steps == 2)
+    let world = Arc::new(Mutex::new(InteractiveAimWorld {
+        clock: Arc::clone(&clock),
+        seq: 0,
+        reticle_xy: (380.0, 380.0),
+        fish_xy: (600.0, 380.0),
+        fish_vx: 0.0,
+        fish_start_at: clock.now(),
+        keep_rod_active_after_cancel: false,
+        retract_always_fails: false,
+        lmb_pressed: false,
+        last_frame: None,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(InteractiveAimFrames {
+        world: Arc::clone(&world),
+        input: Arc::clone(&input),
+        last_processed_len: Mutex::new(0),
+    });
+    let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "rr3_lat");
+
+    let mut call = 0usize;
+    let mut backend = WrappedBackend {
+        world,
+        water_mask: water,
+        reticle: Box::new(move |_: &BgrImage, _cx: i32, _cy: i32| {
+            call += 1;
+            let label = match call {
+                1 => ReticleClass::Miss,  // triggers Move #1
+                2 => ReticleClass::None,  // drops Move #1 feedback!
+                3 => ReticleClass::Miss,  // triggers Move #2
+                _ => ReticleClass::Solid, // consumes Move #2 & releases
+            };
+            Ok(ReticleClassification {
+                label,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.95, 0.02],
+            })
+        }),
+    };
+    let mut strategy = PredictiveFlickAimStrategy::default();
+    let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+    let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    let cast_cfg = FlickCastConfig {
+        max_dx_per_step: 260, // ensures reticle still needs Move #2 after Move #1
+        initial_appear_wait_ms: 40,
+        step_settle_ms: 80,
+        ..FlickCastConfig::default()
+    };
+
+    let res = strategy
+        .aim_and_cast_with_backend(
+            &ctx,
+            &bundle.fishing,
+            &bundle.stamina,
+            &mut guard,
+            &mut backend,
+            &mut tracker,
+            &make_fish(600.0, 380.0, false),
+            &seg,
+            &cast_cfg,
+            TargetFishQuality::All,
+            &scene,
+        )
+        .expect("multi-step cast after lost first feedback should still succeed");
+    match res {
+        FlickCastOutcome::CastReleased { steps, .. } => {
+            assert!(steps >= 2, "expected multi-step cast (steps >= 2), got {steps}");
+        }
+        other => panic!("expected CastReleased, got {other:?}"),
+    }
+    assert_eq!(
+        strategy.response_model().latency_sample_count(),
+        0,
+        "RR3: when Move #1 feedback is lost, Move #2's feedback MUST NOT backfill a bogus latency sample"
+    );
+}
+
+#[test]
+fn rr4_bobber_reanchor_conflict_preserves_anchor_and_defers_to_fish_evidence() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 200, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+    let started = Instant::now();
+
+    struct FishPosBackend {
+        water: Vec<u8>,
+        fish_xy: (f64, f64),
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for FishPosBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(vec![make_fish(self.fish_xy.0, self.fish_xy.1, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut backend = FishPosBackend {
+        water,
+        fish_xy: (500.0, 380.0), // fish stays right next to drop (500, 380)
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(500, 380),
+            predicted_target_xy: (500.0, 380.0),
+            last_fish_xy: (500.0, 380.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    );
+
+    // Step 1: Initial bobber localized at (475, 380) (dist to drop = 25 <= 65).
+    let mut img_init = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    draw_floating_bobber(&mut img_init, RefPoint::new(475, 380));
+    let t1 = started + Duration::from_millis(1_000);
+    let f1 = bgr_to_frame(&img_init, 1, t1);
+    let v1 = FrameView::new(&f1).unwrap();
+    assert!(!mon.check_escaped(&v1, t1, started, &mut backend));
+    let initial_anchor = mon
+        .anchored_bobber()
+        .expect("bobber at (475, 380) must be anchored");
+    assert!((f64::from(initial_anchor.x) - 475.0).abs() <= 4.0);
+
+    // Step 2: Astra counterexample — conflicting candidate at (530, 380) (dist to drop = 30 <= 65,
+    //         but dist to anchor (475, 380) = 55 > 45) for 6 frames after 2.6 s grace while fish
+    //         stays near (500, 380). Must preserve anchor AND must NOT false-retract!
+    let mut img_conflict = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    draw_floating_bobber(&mut img_conflict, RefPoint::new(530, 380));
+    {
+        let f_chk = bgr_to_frame(&img_conflict, 99, t1);
+        let v_chk = FrameView::new(&f_chk).unwrap();
+        let det = bundle
+            .fishing
+            .detect_inland_bobber(&v_chk, &seg.water_mask)
+            .expect("conflicting candidate at (530, 380) must be genuinely detected by bobber detector");
+        assert!(
+            (f64::from(det.x) - 530.0).abs() <= 4.0 && (f64::from(det.y) - 380.0).abs() <= 5.0,
+            "unexpected conflict bobber centroid: {det:?}"
+        );
+    }
+    for i in 0..6u64 {
+        let now = started + Duration::from_millis(2_800 + i * 400);
+        let f = bgr_to_frame(&img_conflict, 2 + i, now);
+        let v = FrameView::new(&f).unwrap();
+        assert!(
+            !mon.check_escaped(&v, now, started, &mut backend),
+            "RR4: re-anchor conflict while fish is still nearby must NOT retract (frame {i})"
+        );
+        assert_eq!(
+            mon.anchored_bobber(),
+            Some(initial_anchor),
+            "RR4: original bobber anchor must be preserved during re-anchor conflict"
+        );
+    }
+
+    // Step 3: Once the fish actually swims away from anchor/drop, fish evidence triggers escape!
+    backend.fish_xy = (760.0, 380.0);
+    let mut escaped = false;
+    for i in 0..5u64 {
+        let now = started + Duration::from_millis(5_400 + i * 400);
+        let f = bgr_to_frame(&img_conflict, 10 + i, now);
+        let v = FrameView::new(&f).unwrap();
+        if mon.check_escaped(&v, now, started, &mut backend) {
+            escaped = true;
+            break;
+        }
+    }
+    assert!(
+        escaped,
+        "RR4: fish swimming away during bobber re-anchor conflict must trigger fish-evidence escape"
     );
 }
