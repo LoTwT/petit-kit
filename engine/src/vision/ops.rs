@@ -30,24 +30,66 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
-// Internal validation helpers
+// Internal validation & allocation-budget helpers
 // ---------------------------------------------------------------------------
 
-fn checked_plane_len(width: u32, height: u32) -> Result<usize, VisionError> {
+/// Upper bound (256 MiB) for any single allocated image, kernel, or scratch buffer.
+/// Guaranteed `<= isize::MAX` on both 32-bit and 64-bit targets to prevent OOM/capacity panics.
+const MAX_ALLOC_BYTES: usize = 256 * 1024 * 1024;
+const MAX_KERNEL_ELEMS: usize = 16 * 1024 * 1024;
+const MAX_HOUGH_THETA_STEPS: usize = 4096;
+const MAX_HOUGH_ACCUM_CELLS: usize = 16 * 1024 * 1024;
+const MAX_HOUGH_HALF_BAND: i32 = 64;
+
+fn checked_alloc_len(count: usize, elem_size: usize, label: &str) -> Result<usize, VisionError> {
+    let bytes = count.checked_mul(elem_size).ok_or_else(|| {
+        VisionError::InvalidImage(format!("{label} allocation size overflows usize"))
+    })?;
+    if bytes > MAX_ALLOC_BYTES || bytes > (isize::MAX as usize) {
+        return Err(VisionError::InvalidImage(format!(
+            "{label} allocation ({bytes} bytes) exceeds maximum limit ({MAX_ALLOC_BYTES} bytes)"
+        )));
+    }
+    Ok(count)
+}
+
+fn checked_plane_len_for<T>(width: u32, height: u32) -> Result<usize, VisionError> {
     if width == 0 || height == 0 {
         return Err(VisionError::InvalidImage(format!(
             "image dimensions must be non-zero (got {width}x{height})"
         )));
     }
-    (width as usize)
+    let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| {
             VisionError::InvalidImage(format!("image dimensions {width}x{height} overflow usize"))
-        })
+        })?;
+    checked_alloc_len(pixels, std::mem::size_of::<T>(), "image plane")
+}
+
+fn checked_kernel_len(width: u32, height: u32) -> Result<usize, VisionError> {
+    if width == 0 || height == 0 {
+        return Err(VisionError::InvalidParameter(format!(
+            "kernel dimensions must be non-zero (got {width}x{height})"
+        )));
+    }
+    let elems = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| {
+            VisionError::InvalidParameter(format!(
+                "kernel dimensions {width}x{height} overflow usize"
+            ))
+        })?;
+    if elems > MAX_KERNEL_ELEMS || elems > (isize::MAX as usize) {
+        return Err(VisionError::InvalidParameter(format!(
+            "kernel {width}x{height} ({elems} elements) exceeds limit ({MAX_KERNEL_ELEMS})"
+        )));
+    }
+    Ok(elems)
 }
 
 fn validate_u8_plane(data: &[u8], width: u32, height: u32) -> Result<usize, VisionError> {
-    let expected = checked_plane_len(width, height)?;
+    let expected = checked_plane_len_for::<u8>(width, height)?;
     if data.len() != expected {
         return Err(VisionError::InvalidImage(format!(
             "plane buffer length {} does not match {}x{} ({expected})",
@@ -60,7 +102,7 @@ fn validate_u8_plane(data: &[u8], width: u32, height: u32) -> Result<usize, Visi
 }
 
 fn validate_f32_plane(data: &[f32], width: u32, height: u32) -> Result<usize, VisionError> {
-    let expected = checked_plane_len(width, height)?;
+    let expected = checked_plane_len_for::<f32>(width, height)?;
     if data.len() != expected {
         return Err(VisionError::InvalidImage(format!(
             "f32 plane buffer length {} does not match {}x{} ({expected})",
@@ -86,7 +128,8 @@ pub fn resize_mask_nearest(
     dst_h: u32,
 ) -> Result<Vec<u8>, VisionError> {
     validate_u8_plane(mask, src_w, src_h)?;
-    let dst_len = checked_plane_len(dst_w, dst_h)?;
+    let dst_len = checked_plane_len_for::<u8>(dst_w, dst_h)?;
+    checked_alloc_len(dst_w as usize, std::mem::size_of::<usize>(), "resize x_map")?;
     if src_w == dst_w && src_h == dst_h {
         return Ok(mask.to_vec());
     }
@@ -122,10 +165,13 @@ pub fn resize_bgr_nearest(
     dst_w: u32,
     dst_h: u32,
 ) -> Result<BgrImage, VisionError> {
-    let dst_pixels = checked_plane_len(dst_w, dst_h)?;
-    let dst_bytes = dst_pixels.checked_mul(3).ok_or_else(|| {
-        VisionError::InvalidImage(format!("BGR dimensions {dst_w}x{dst_h} overflow usize"))
-    })?;
+    let dst_pixels = checked_plane_len_for::<[u8; 3]>(dst_w, dst_h)?;
+    checked_alloc_len(
+        dst_w as usize,
+        std::mem::size_of::<usize>(),
+        "resize_bgr x_map",
+    )?;
+    let dst_bytes = dst_pixels * 3;
     if src.width() == dst_w && src.height() == dst_h {
         return Ok(src.clone());
     }
@@ -284,7 +330,7 @@ pub struct MorphKernel {
 impl MorphKernel {
     /// Build a structuring element from a `width x height` mask (`0` = inactive, non-zero = active).
     pub fn from_mask(width: u32, height: u32, raw_mask: Vec<u8>) -> Result<Self, VisionError> {
-        let expected = checked_plane_len(width, height)?;
+        let expected = checked_kernel_len(width, height)?;
         if raw_mask.len() != expected {
             return Err(VisionError::InvalidParameter(format!(
                 "kernel mask length {} does not match {}x{} ({expected})",
@@ -342,7 +388,7 @@ impl MorphKernel {
 
     /// Build a solid rectangular kernel of size `width x height`.
     pub fn rect(width: u32, height: u32) -> Result<Self, VisionError> {
-        let len = checked_plane_len(width, height)?;
+        let len = checked_kernel_len(width, height)?;
         Self::from_mask(width, height, vec![1u8; len])
     }
 
@@ -375,7 +421,7 @@ impl MorphKernel {
 /// Construct an elliptical morphological kernel strictly matching OpenCV 4.10's
 /// `cv::getStructuringElement(cv::MORPH_ELLIPSE, Size(w, h))`.
 pub fn morph_ellipse_kernel(w: u32, h: u32) -> Result<MorphKernel, VisionError> {
-    let len = checked_plane_len(w, h)?;
+    let len = checked_kernel_len(w, h)?;
     let r = (h / 2) as i64;
     let c = (w / 2) as i64;
     let inv_r2 = if r > 0 { 1.0 / ((r * r) as f64) } else { 0.0 };
@@ -385,11 +431,12 @@ pub fn morph_ellipse_kernel(w: u32, h: u32) -> Result<MorphKernel, VisionError> 
     for i in 0..(h as i64) {
         let dy = i - r;
         if dy.abs() <= r {
+            // When h == 1 (r == 0), OpenCV's inv_r2 = 0 yields dx = 0 (single center pixel at c).
             let dx = if r > 0 {
                 ((c as f64) * ((((r * r - dy * dy) as f64) * inv_r2).sqrt())).round_ties_even()
                     as i64
             } else {
-                c
+                0
             };
             let j1 = (c - dx).max(0) as usize;
             let j2 = (c + dx + 1).min(w as i64) as usize;
@@ -408,8 +455,8 @@ pub fn morph_ellipse_kernel(w: u32, h: u32) -> Result<MorphKernel, VisionError> 
 /// `0` for max).
 fn van_herk_1d_row<const IS_DILATE: bool>(
     row: &[u8],
-    dx0: i32,
-    dx1: i32,
+    dx0: isize,
+    dx1: isize,
     padded: &mut Vec<u8>,
     prefix: &mut Vec<u8>,
     suffix: &mut Vec<u8>,
@@ -422,7 +469,7 @@ fn van_herk_1d_row<const IS_DILATE: bool>(
     if k == 1 {
         let shift = dx0;
         for (x, out) in dst.iter_mut().enumerate() {
-            let sx = (x as i32) + shift;
+            let sx = (x as isize) + shift;
             *out = if sx >= 0 && (sx as usize) < n {
                 row[sx as usize]
             } else {
@@ -441,9 +488,9 @@ fn van_herk_1d_row<const IS_DILATE: bool>(
 
     // Valid source indices s in [0, n) land at p = s - dx0 in [0, pad_len).
     let s_start = dx0.max(0) as usize;
-    let s_end = ((pad_len as i32) + dx0).min(n as i32).max(0) as usize;
+    let s_end = ((pad_len as isize) + dx0).min(n as isize).max(0) as usize;
     if s_start < s_end {
-        let p_start = ((s_start as i32) - dx0) as usize;
+        let p_start = ((s_start as isize) - dx0) as usize;
         let count = s_end - s_start;
         padded[p_start..p_start + count].copy_from_slice(&row[s_start..s_end]);
     }
@@ -494,17 +541,51 @@ fn van_herk_1d_row<const IS_DILATE: bool>(
 
 /// 1D vertical Van Herk / Gil-Werman filter over row-major `width x height` buffer in `O(W * H)`
 /// with fully contiguous inner row loops for SIMD auto-vectorization.
+///
+/// `top_reach` (`anchor_y`) and `bot_reach` are pre-clamped to `height - 1` by the caller so
+/// `eff_kh = top_reach + bot_reach + 1 <= 2 * height - 1` and buffer memory is always `O(W * H)`
+/// regardless of how large the nominal kernel height is.
 fn van_herk_vertical<const IS_DILATE: bool>(
     src: &[u8],
     width: usize,
     height: usize,
-    kh: usize,
+    top_reach: usize,
+    bot_reach: usize,
 ) -> Vec<u8> {
-    if kh <= 1 {
+    let kh = top_reach + bot_reach + 1;
+    if kh <= 1 || height <= 1 {
         return src.to_vec();
     }
     let id: u8 = if IS_DILATE { 0 } else { 255 };
-    let anchor_y = kh / 2;
+
+    // When both vertical reaches cover the entire image height, every output row sees all rows.
+    let max_y = height - 1;
+    if top_reach >= max_y && bot_reach >= max_y {
+        let mut col_ext = vec![id; width];
+        for y in 0..height {
+            let row = &src[y * width..(y + 1) * width];
+            if IS_DILATE {
+                for (d, &s) in col_ext.iter_mut().zip(row.iter()) {
+                    if s > *d {
+                        *d = s;
+                    }
+                }
+            } else {
+                for (d, &s) in col_ext.iter_mut().zip(row.iter()) {
+                    if s < *d {
+                        *d = s;
+                    }
+                }
+            }
+        }
+        let mut out = vec![0u8; width * height];
+        for y in 0..height {
+            out[y * width..(y + 1) * width].copy_from_slice(&col_ext);
+        }
+        return out;
+    }
+
+    let anchor_y = top_reach;
     let pad_h = height + kh - 1;
 
     // Helper returning padded row slice (either a real src row or a constant border row).
@@ -623,33 +704,57 @@ fn morph_rect_u8<const IS_DILATE: bool>(
     }
     let w = width as usize;
     let h = height as usize;
-    let kw_u = kw as usize;
-    let kh_u = kh as usize;
-    if kw_u == 1 && kh_u == 1 {
+    if kw == 1 && kh == 1 {
         return Ok(src.to_vec());
     }
 
+    // Clamp left/right/top/bottom reaches to image span - 1: because BORDER_CONSTANT pads with
+    // the identity element (255 for erode, 0 for dilate), any reach beyond span - 1 produces
+    // identical output while avoiding huge allocations and signed arithmetic overflow.
+    let max_x = (w as u64).saturating_sub(1);
+    let left_reach = ((kw as u64) / 2).min(max_x) as usize;
+    let right_reach = ((kw as u64) - 1 - ((kw as u64) / 2)).min(max_x) as usize;
+
+    let max_y = (h as u64).saturating_sub(1);
+    let top_reach = ((kh as u64) / 2).min(max_y) as usize;
+    let bot_reach = ((kh as u64) - 1 - ((kh as u64) / 2)).min(max_y) as usize;
+
+    let id: u8 = if IS_DILATE { 0 } else { 255 };
+
     // Horizontal pass (O(W*H))
-    let horiz = if kw_u > 1 {
-        let ax = (kw / 2) as i32;
-        let dx0 = -ax;
-        let dx1 = (kw as i32) - 1 - ax;
+    let horiz = if w > 1 && (left_reach > 0 || right_reach > 0) {
         let mut tmp = vec![0u8; w * h];
-        let mut padded = Vec::with_capacity(w + kw_u);
-        let mut prefix = Vec::with_capacity(w + kw_u);
-        let mut suffix = Vec::with_capacity(w + kw_u);
-        for y in 0..h {
-            let s_row = &src[y * w..(y + 1) * w];
-            let d_row = &mut tmp[y * w..(y + 1) * w];
-            van_herk_1d_row::<IS_DILATE>(
-                s_row,
-                dx0,
-                dx1,
-                &mut padded,
-                &mut prefix,
-                &mut suffix,
-                d_row,
-            );
+        if left_reach >= (w - 1) && right_reach >= (w - 1) {
+            // Every pixel sees the entire row.
+            for y in 0..h {
+                let s_row = &src[y * w..(y + 1) * w];
+                let row_ext = if IS_DILATE {
+                    s_row.iter().copied().fold(id, u8::max)
+                } else {
+                    s_row.iter().copied().fold(id, u8::min)
+                };
+                tmp[y * w..(y + 1) * w].fill(row_ext);
+            }
+        } else {
+            let eff_kw = left_reach + right_reach + 1;
+            let dx0 = -(left_reach as isize);
+            let dx1 = right_reach as isize;
+            let mut padded = Vec::with_capacity(w + eff_kw);
+            let mut prefix = Vec::with_capacity(w + eff_kw);
+            let mut suffix = Vec::with_capacity(w + eff_kw);
+            for y in 0..h {
+                let s_row = &src[y * w..(y + 1) * w];
+                let d_row = &mut tmp[y * w..(y + 1) * w];
+                van_herk_1d_row::<IS_DILATE>(
+                    s_row,
+                    dx0,
+                    dx1,
+                    &mut padded,
+                    &mut prefix,
+                    &mut suffix,
+                    d_row,
+                );
+            }
         }
         tmp
     } else {
@@ -657,7 +762,9 @@ fn morph_rect_u8<const IS_DILATE: bool>(
     };
 
     // Vertical pass (O(W*H))
-    Ok(van_herk_vertical::<IS_DILATE>(&horiz, w, h, kh_u))
+    Ok(van_herk_vertical::<IS_DILATE>(
+        &horiz, w, h, top_reach, bot_reach,
+    ))
 }
 
 fn morph_general_u8<const IS_DILATE: bool>(
@@ -742,8 +849,8 @@ fn morph_general_u8<const IS_DILATE: bool>(
             let d_row = &mut plane[y * w..(y + 1) * w];
             van_herk_1d_row::<IS_DILATE>(
                 s_row,
-                dx0,
-                dx1,
+                dx0 as isize,
+                dx1 as isize,
                 &mut padded,
                 &mut prefix,
                 &mut suffix,
@@ -893,9 +1000,18 @@ pub fn distance_transform_l2_3x3(
     let total = validate_u8_plane(mask, width, height)?;
     let w = width as usize;
     let h = height as usize;
-    let stride = w + 2;
+    let stride = w
+        .checked_add(2)
+        .ok_or_else(|| VisionError::InvalidImage(format!("width {width} overflows stride")))?;
+    let buf_h = h
+        .checked_add(2)
+        .ok_or_else(|| VisionError::InvalidImage(format!("height {height} overflows buffer")))?;
+    let buf_len = buf_h
+        .checked_mul(stride)
+        .ok_or_else(|| VisionError::InvalidImage("distance_transform buffer overflow".to_string()))?;
+    checked_alloc_len(buf_len, std::mem::size_of::<u32>(), "distance_transform_3x3 buf")?;
     let init = u32::MAX - CHAMFER_3X3_B;
-    let mut buf = vec![init; (h + 2) * stride];
+    let mut buf = vec![init; buf_len];
 
     // Forward pass (top-left -> bottom-right)
     for y in 0..h {
@@ -952,9 +1068,18 @@ pub fn distance_transform_l2_5x5(
     let total = validate_u8_plane(mask, width, height)?;
     let w = width as usize;
     let h = height as usize;
-    let stride = w + 4;
+    let stride = w
+        .checked_add(4)
+        .ok_or_else(|| VisionError::InvalidImage(format!("width {width} overflows stride")))?;
+    let buf_h = h
+        .checked_add(4)
+        .ok_or_else(|| VisionError::InvalidImage(format!("height {height} overflows buffer")))?;
+    let buf_len = buf_h
+        .checked_mul(stride)
+        .ok_or_else(|| VisionError::InvalidImage("distance_transform buffer overflow".to_string()))?;
+    checked_alloc_len(buf_len, std::mem::size_of::<u32>(), "distance_transform_5x5 buf")?;
     let init = u32::MAX - CHAMFER_5X5_C;
-    let mut buf = vec![init; (h + 4) * stride];
+    let mut buf = vec![init; buf_len];
 
     // Forward pass (top-left -> bottom-right)
     for y in 0..h {
@@ -1063,6 +1188,31 @@ fn uf_union(parent: &mut [u32], a: u32, b: u32) -> u32 {
     }
 }
 
+fn validate_connected_components_dims(width: u32, height: u32) -> Result<usize, VisionError> {
+    if width == 0 || height == 0 {
+        return Err(VisionError::InvalidImage(format!(
+            "image dimensions must be non-zero (got {width}x{height})"
+        )));
+    }
+    let total_u64 = (width as u64) * (height as u64);
+    // Labels (with 0 reserved for background) and component areas are stored as u32, so total
+    // pixels must stay strictly within u32::MAX (and within the allocation budget).
+    if total_u64 >= (u32::MAX as u64) {
+        return Err(VisionError::InvalidImage(format!(
+            "connected_components_8 dimensions {width}x{height} ({total_u64} px) exceed u32 label/area limit"
+        )));
+    }
+    let total = usize::try_from(total_u64).map_err(|_| {
+        VisionError::InvalidImage(format!("image dimensions {width}x{height} overflow usize"))
+    })?;
+    checked_alloc_len(
+        total,
+        std::mem::size_of::<u32>(),
+        "connected_components_8 labels",
+    )?;
+    Ok(total)
+}
+
 /// Perform 8-connected component labeling on any non-zero `u8` mask, producing deterministic
 /// row-major labels `1..=N` and statistics aligned with OpenCV `connectedComponentsWithStats`.
 pub fn connected_components_8(
@@ -1070,7 +1220,15 @@ pub fn connected_components_8(
     width: u32,
     height: u32,
 ) -> Result<ConnectedComponents, VisionError> {
-    let total = validate_u8_plane(mask, width, height)?;
+    let total = validate_connected_components_dims(width, height)?;
+    if mask.len() != total {
+        return Err(VisionError::InvalidImage(format!(
+            "plane buffer length {} does not match {}x{} ({total})",
+            mask.len(),
+            width,
+            height
+        )));
+    }
     let w = width as usize;
     let h = height as usize;
 
@@ -1258,12 +1416,14 @@ impl PhaseCorrelateResult {
 /// Construct a 2D Hann window matching OpenCV 4.10's `cv::createHanningWindow((w, h), CV_32F)`:
 /// `hann[y, x] = sqrt(0.5 * (1 - cos(2*pi*y/(h-1))) * 0.5 * (1 - cos(2*pi*x/(w-1))))`.
 pub fn create_hanning_window(width: u32, height: u32) -> Result<Vec<f32>, VisionError> {
-    let total = checked_plane_len(width, height)?;
     if width < 2 || height < 2 {
         return Err(VisionError::InvalidParameter(format!(
             "Hann window dimensions must be >= 2 (got {width}x{height})"
         )));
     }
+    let total = checked_plane_len_for::<f32>(width, height)?;
+    checked_alloc_len(width as usize, std::mem::size_of::<f64>(), "hann wc")?;
+    checked_alloc_len(height as usize, std::mem::size_of::<f64>(), "hann wr")?;
     let w = width as usize;
     let h = height as usize;
     let mut wc = Vec::with_capacity(w);
@@ -1393,7 +1553,14 @@ pub fn phase_correlate_hann(
 
     let fft_w = optimal_dft_size(w);
     let fft_h = optimal_dft_size(h);
-    let fft_len = fft_w * fft_h;
+    let fft_len = fft_w
+        .checked_mul(fft_h)
+        .ok_or_else(|| VisionError::InvalidImage("FFT dimensions overflow usize".to_string()))?;
+    checked_alloc_len(
+        fft_len,
+        std::mem::size_of::<Complex<f32>>(),
+        "phase_correlate FFT buffer",
+    )?;
 
     // Pack both real windowed images into one complex buffer: z = src_w + i * dst_w
     let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); fft_len];
@@ -1636,19 +1803,29 @@ pub fn detect_line_segments(
             config.rho_step
         )));
     }
-    if config.theta_steps == 0 {
-        return Err(VisionError::InvalidParameter(
-            "theta_steps must be > 0".to_string(),
-        ));
+    let half_band_f = config.rho_step.ceil().max(1.0);
+    if !half_band_f.is_finite() || half_band_f > (MAX_HOUGH_HALF_BAND as f64) {
+        return Err(VisionError::InvalidParameter(format!(
+            "rho_step {} exceeds maximum scan half-band ({MAX_HOUGH_HALF_BAND})",
+            config.rho_step
+        )));
+    }
+    let half_band = half_band_f as i32;
+
+    if config.theta_steps == 0 || config.theta_steps > MAX_HOUGH_THETA_STEPS {
+        return Err(VisionError::InvalidParameter(format!(
+            "theta_steps must be in 1..={MAX_HOUGH_THETA_STEPS} (got {})",
+            config.theta_steps
+        )));
     }
     if config.vote_threshold == 0 {
         return Err(VisionError::InvalidParameter(
             "vote_threshold must be > 0".to_string(),
         ));
     }
-    if !config.min_line_length.is_finite() || config.min_line_length < 0.0 {
+    if !config.min_line_length.is_finite() || config.min_line_length <= 0.0 {
         return Err(VisionError::InvalidParameter(format!(
-            "min_line_length must be finite and >= 0 (got {})",
+            "min_line_length must be finite and > 0 (got {})",
             config.min_line_length
         )));
     }
@@ -1661,6 +1838,46 @@ pub fn detect_line_segments(
 
     let w = width as usize;
     let h = height as usize;
+    let theta_steps = config.theta_steps;
+
+    // Validate Hough accumulator dimensions & allocation budget BEFORE scanning or allocating.
+    let inv_rho = 1.0 / config.rho_step;
+    let max_rho = ((w as f64).hypot(h as f64)) + config.rho_step;
+    let raw_half_bins_f = (max_rho / config.rho_step).ceil();
+    if !inv_rho.is_finite()
+        || !max_rho.is_finite()
+        || !raw_half_bins_f.is_finite()
+        || raw_half_bins_f < 0.0
+        || raw_half_bins_f > (MAX_HOUGH_ACCUM_CELLS as f64)
+    {
+        return Err(VisionError::InvalidParameter(format!(
+            "rho_step {} produces out-of-range Hough rho bins for {}x{}",
+            config.rho_step, width, height
+        )));
+    }
+    let half_bins = (raw_half_bins_f as usize)
+        .checked_add(2)
+        .ok_or_else(|| VisionError::InvalidParameter("Hough half_bins overflow".to_string()))?;
+    let num_rho = half_bins
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| VisionError::InvalidParameter("Hough num_rho overflow".to_string()))?;
+    let rho_offset = isize::try_from(half_bins)
+        .map_err(|_| VisionError::InvalidParameter("Hough rho_offset overflow".to_string()))?;
+    let acc_cells = theta_steps.checked_mul(num_rho).ok_or_else(|| {
+        VisionError::InvalidParameter("Hough accumulator cell count overflow".to_string())
+    })?;
+    if acc_cells > MAX_HOUGH_ACCUM_CELLS {
+        return Err(VisionError::InvalidParameter(format!(
+            "Hough accumulator ({theta_steps} x {num_rho} = {acc_cells} cells) exceeds limit ({MAX_HOUGH_ACCUM_CELLS})"
+        )));
+    }
+    checked_alloc_len(
+        acc_cells,
+        std::mem::size_of::<u32>(),
+        "Hough accumulator",
+    )
+    .map_err(|e| VisionError::InvalidParameter(e.to_string()))?;
 
     // Collect foreground pixels in deterministic row-major order.
     let mut remaining = vec![0u8; total];
@@ -1680,7 +1897,6 @@ pub fn detect_line_segments(
     }
 
     // Build trigonometric lookup table for theta in [0, PI).
-    let theta_steps = config.theta_steps;
     let mut cos_tab = Vec::with_capacity(theta_steps);
     let mut sin_tab = Vec::with_capacity(theta_steps);
     for t in 0..theta_steps {
@@ -1689,22 +1905,21 @@ pub fn detect_line_segments(
         sin_tab.push(theta.sin());
     }
 
-    let max_rho = ((w as f64).hypot(h as f64)) + config.rho_step;
-    let half_bins = (max_rho / config.rho_step).ceil() as usize + 2;
-    let num_rho = half_bins * 2 + 1;
-    let rho_offset = half_bins as isize;
-    let inv_rho = 1.0 / config.rho_step;
-
     // Accumulate votes
-    let mut acc = vec![0u32; theta_steps * num_rho];
+    let mut acc = vec![0u32; acc_cells];
     for &(x, y) in &fg_points {
         let xf = x as f64;
         let yf = y as f64;
         for t in 0..theta_steps {
-            let rho = xf * cos_tab[t] + yf * sin_tab[t];
-            let r_idx = (rho * inv_rho).round() as isize + rho_offset;
-            if r_idx >= 0 && (r_idx as usize) < num_rho {
-                acc[t * num_rho + (r_idx as usize)] += 1;
+            let scaled = (xf * cos_tab[t] + yf * sin_tab[t]) * inv_rho;
+            if !scaled.is_finite() {
+                continue;
+            }
+            let r_idx = (scaled.round() as isize).checked_add(rho_offset);
+            if let Some(idx) = r_idx {
+                if idx >= 0 && (idx as usize) < num_rho {
+                    acc[t * num_rho + (idx as usize)] += 1;
+                }
             }
         }
     }
@@ -1725,7 +1940,6 @@ pub fn detect_line_segments(
 
     let max_xf = (w - 1) as f64;
     let max_yf = (h - 1) as f64;
-    let half_band = config.rho_step.ceil().max(1.0) as i32;
     let mut segments: Vec<LineSegment> = Vec::new();
 
     // Reusable per-line pixel buffer
@@ -1905,8 +2119,13 @@ impl BoundingBox {
     }
 
     #[inline]
-    fn is_finite(&self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
+    fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.w.is_finite()
+            && self.h.is_finite()
+            && self.w > 0.0
+            && self.h > 0.0
     }
 }
 
@@ -1947,7 +2166,8 @@ fn box_iou(a: &BoundingBox, b: &BoundingBox) -> f64 {
 
 /// Class-agnostic greedy non-maximum suppression aligned with OpenCV `cv::dnn::NMSBoxes`.
 ///
-/// - Filters finite scores with `score >= score_thr` (ignoring `NaN` / non-finite boxes or scores).
+/// - Filters finite scores with `score >= score_thr` and finite positive-area boxes
+///   (`w > 0.0 && h > 0.0`, ignoring `NaN` / non-finite / negative or zero-area boxes).
 /// - Sorts candidates deterministically by descending score, breaking ties by ascending index.
 /// - Retains a candidate if its IoU against every already-kept box is `<= iou_thr`.
 pub fn nms_boxes(
@@ -1967,7 +2187,7 @@ pub fn nms_boxes(
     let mut order: Vec<(usize, f32)> = Vec::with_capacity(n);
     for i in 0..n {
         let s = scores[i];
-        if s.is_finite() && s >= score_thr && boxes[i].is_finite() {
+        if s.is_finite() && s >= score_thr && boxes[i].is_valid() {
             order.push((i, s));
         }
     }
@@ -1999,22 +2219,18 @@ pub fn nms_boxes(
 // 9. Integral-Image Box Blur & Numerically Stable Softmax / Argmax
 // ===========================================================================
 
-/// Reflect index `idx` into `[0, len)` matching OpenCV `BORDER_REFLECT_101` (`gfedcb|abcdefgh|gfedcba`).
+/// Reflect index `idx` into `[0, len)` in `O(1)` time matching OpenCV `BORDER_REFLECT_101`
+/// (`gfedcb|abcdefgh|gfedcba`).
 #[inline]
-fn reflect_101(mut idx: isize, len: usize) -> usize {
+fn reflect_101(idx: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
-    let last = (len - 1) as isize;
-    while idx < 0 || idx > last {
-        if idx < 0 {
-            idx = -idx;
-        }
-        if idx > last {
-            idx = 2 * last - idx;
-        }
-    }
-    idx as usize
+    let last = (len - 1) as i128;
+    let period = 2 * last;
+    let m = (idx as i128).rem_euclid(period);
+    let reflected = if m <= last { m } else { period - m };
+    reflected as usize
 }
 
 /// Exact integer division with IEEE 754 round-half-to-even (matching OpenCV `cv::blur` `cvRound`).
@@ -2057,9 +2273,25 @@ pub fn box_blur_u8(
     let ax = kw_u / 2;
     let ay = kh_u / 2;
 
-    let pad_w = w + kw_u - 1;
-    let pad_h = h + kh_u - 1;
-    let ii_stride = pad_w + 1;
+    let pad_w = w
+        .checked_add(kw_u - 1)
+        .ok_or_else(|| VisionError::InvalidParameter("box_blur padded width overflow".to_string()))?;
+    let pad_h = h
+        .checked_add(kh_u - 1)
+        .ok_or_else(|| VisionError::InvalidParameter("box_blur padded height overflow".to_string()))?;
+    let ii_stride = pad_w
+        .checked_add(1)
+        .ok_or_else(|| VisionError::InvalidParameter("box_blur integral width overflow".to_string()))?;
+    let ii_rows = pad_h
+        .checked_add(1)
+        .ok_or_else(|| VisionError::InvalidParameter("box_blur integral height overflow".to_string()))?;
+    let ii_elems = ii_rows
+        .checked_mul(ii_stride)
+        .ok_or_else(|| VisionError::InvalidParameter("box_blur integral size overflow".to_string()))?;
+    checked_alloc_len(pad_w, std::mem::size_of::<usize>(), "box_blur x_map")
+        .map_err(|e| VisionError::InvalidParameter(e.to_string()))?;
+    checked_alloc_len(ii_elems, std::mem::size_of::<u64>(), "box_blur integral image")
+        .map_err(|e| VisionError::InvalidParameter(e.to_string()))?;
 
     // Precompute x reflection map for padded columns
     let mut x_map = Vec::with_capacity(pad_w);
@@ -2068,7 +2300,7 @@ pub fn box_blur_u8(
     }
 
     // Build (pad_h + 1) x (pad_w + 1) u64 integral image
-    let mut ii = vec![0u64; (pad_h + 1) * ii_stride];
+    let mut ii = vec![0u64; ii_elems];
     for py in 0..pad_h {
         let sy = reflect_101((py as isize) - (ay as isize), h);
         let src_row = &src[sy * w..(sy + 1) * w];
@@ -3111,6 +3343,207 @@ mod tests {
         assert!(softmax_chw(&logits, 0, 2, 2).is_err());
         assert!(softmax_chw(&logits, 3, 2, 3).is_err());
         assert!(softmax_chw_class(&logits, 3, 2, 2, 3).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Astra Round 1 Regression Tests (R1–R6)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn r1_r5_detect_line_segments_rejects_extreme_and_invalid_params() {
+        let mut mask = vec![0u8; 32 * 32];
+        draw_line(&mut mask, 32, 32, 2, 10, 30, 10);
+        let base = LineDetectConfig {
+            rho_step: 1.0,
+            theta_steps: 180,
+            vote_threshold: 5,
+            min_line_length: 10.0,
+            max_line_gap: 2.0,
+        };
+
+        // R1: extreme theta_steps / tiny rho_step / huge rho_step must fail fast without OOM/hang
+        let r1_cases = [
+            LineDetectConfig { theta_steps: usize::MAX, ..base },
+            LineDetectConfig { theta_steps: MAX_HOUGH_THETA_STEPS + 1, ..base },
+            LineDetectConfig { rho_step: 1e-300, ..base },
+            LineDetectConfig { rho_step: 1e20, ..base },
+            LineDetectConfig { rho_step: (MAX_HOUGH_HALF_BAND + 1) as f64, ..base },
+        ];
+        for cfg in r1_cases {
+            assert!(
+                matches!(
+                    detect_line_segments(&mask, 32, 32, cfg),
+                    Err(VisionError::InvalidParameter(_))
+                ),
+                "expected InvalidParameter for R1 config {cfg:?}"
+            );
+        }
+
+        // R5: zero (including -0.0), negative, NaN, and ±inf across all config fields
+        let r5_cases = [
+            LineDetectConfig { rho_step: 0.0, ..base },
+            LineDetectConfig { rho_step: -0.0, ..base },
+            LineDetectConfig { rho_step: -1.0, ..base },
+            LineDetectConfig { rho_step: f64::NAN, ..base },
+            LineDetectConfig { rho_step: f64::INFINITY, ..base },
+            LineDetectConfig { rho_step: f64::NEG_INFINITY, ..base },
+            LineDetectConfig { theta_steps: 0, ..base },
+            LineDetectConfig { vote_threshold: 0, ..base },
+            LineDetectConfig { min_line_length: 0.0, ..base },
+            LineDetectConfig { min_line_length: -0.0, ..base },
+            LineDetectConfig { min_line_length: -3.0, ..base },
+            LineDetectConfig { min_line_length: f64::NAN, ..base },
+            LineDetectConfig { min_line_length: f64::INFINITY, ..base },
+            LineDetectConfig { min_line_length: f64::NEG_INFINITY, ..base },
+            LineDetectConfig { max_line_gap: -1.0, ..base },
+            LineDetectConfig { max_line_gap: f64::NAN, ..base },
+            LineDetectConfig { max_line_gap: f64::INFINITY, ..base },
+            LineDetectConfig { max_line_gap: f64::NEG_INFINITY, ..base },
+        ];
+        for cfg in r5_cases {
+            assert!(
+                matches!(
+                    detect_line_segments(&mask, 32, 32, cfg),
+                    Err(VisionError::InvalidParameter(_))
+                ),
+                "expected InvalidParameter for R5 config {cfg:?}"
+            );
+        }
+
+        // max_line_gap == 0.0 is valid (strictly contiguous segments)
+        let zero_gap = LineDetectConfig { max_line_gap: 0.0, ..base };
+        assert!(!detect_line_segments(&mask, 32, 32, zero_gap).unwrap().is_empty());
+    }
+
+    #[test]
+    fn r2_oversized_allocations_van_herk_huge_kernels_and_o1_reflect_101() {
+        // Oversized kernels & output allocations fail fast without OOM/panic
+        assert!(matches!(
+            MorphKernel::rect(u32::MAX, u32::MAX),
+            Err(VisionError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            morph_ellipse_kernel(u32::MAX, u32::MAX),
+            Err(VisionError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            resize_mask_nearest(&[1], 1, 1, u32::MAX, u32::MAX),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            create_hanning_window(u32::MAX, u32::MAX),
+            Err(VisionError::InvalidImage(_))
+        ));
+
+        // Huge horizontal kernel 1 << 31 on 1x1 must not overflow signed subtraction
+        assert_eq!(morph_open_rect_u8(&[1], 1, 1, 1 << 31, 1).unwrap(), vec![1]);
+        assert_eq!(
+            morph_tophat_rect_u8(&[42], 1, 1, 1 << 31, 1).unwrap(),
+            vec![0]
+        );
+
+        // Huge vertical/horizontal kernels on tiny 4x3 image clamp to O(W*H) without giant alloc
+        let tiny = vec![10, 20, 30, 40, 50, 5, 60, 70, 80, 90, 200, 100];
+        assert_eq!(
+            morph_open_rect_u8(&tiny, 4, 3, u32::MAX, u32::MAX).unwrap(),
+            vec![5; 12]
+        );
+        let expected_tophat: Vec<u8> = tiny.iter().map(|&v| v - 5).collect();
+        assert_eq!(
+            morph_tophat_rect_u8(&tiny, 4, 3, u32::MAX, u32::MAX).unwrap(),
+            expected_tophat
+        );
+
+        // Huge vertical-only kernel on 4x3 (must only take column-wise min, not global min)
+        assert_eq!(
+            morph_open_rect_u8(&tiny, 4, 3, 1, u32::MAX).unwrap(),
+            vec![10, 5, 30, 40, 10, 5, 30, 40, 10, 5, 30, 40]
+        );
+
+        // box_blur_u8 rejects oversized integral image allocation
+        assert!(matches!(
+            box_blur_u8(&tiny, 4, 3, u32::MAX, 1),
+            Err(VisionError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            box_blur_u8(&tiny, 4, 3, 50_000, 50_000),
+            Err(VisionError::InvalidParameter(_))
+        ));
+
+        // O(1) reflect_101 at extreme offsets (len = 5 -> period = 8: 0,1,2,3,4,3,2,1)
+        assert_eq!(reflect_101(-1, 5), 1);
+        assert_eq!(reflect_101(-4, 5), 4);
+        assert_eq!(reflect_101(-5, 5), 3);
+        assert_eq!(reflect_101(5, 5), 3);
+        assert_eq!(reflect_101(8, 5), 0);
+        assert_eq!(reflect_101(-1_000_000_000, 5), 0);
+        assert_eq!(reflect_101(1_000_000_001, 5), 1);
+        assert!(reflect_101(isize::MIN, 5) < 5);
+        assert!(reflect_101(isize::MAX, 5) < 5);
+        assert_eq!(reflect_101(-999_999, 1), 0);
+    }
+
+    #[test]
+    fn r3_degenerate_ellipse_kernels_match_opencv_410_exact() {
+        // Verified directly against OpenCV 4.10 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (w, h))
+        let cases: &[(u32, u32, &[u8])] = &[
+            (5, 1, &[0, 0, 1, 0, 0]),
+            (4, 1, &[0, 0, 1, 0]),
+            (3, 1, &[0, 1, 0]),
+            (2, 1, &[0, 1]),
+            (1, 5, &[1, 1, 1, 1, 1]),
+            (1, 4, &[1, 1, 1, 1]),
+            (1, 1, &[1]),
+        ];
+        for &(w, h, expected) in cases {
+            let k = morph_ellipse_kernel(w, h).unwrap();
+            assert_eq!(
+                k.data(),
+                expected,
+                "degenerate ellipse {w}x{h} mismatch vs OpenCV 4.10"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_connected_components_dims_rejects_u32_overflow_without_allocating() {
+        assert!(matches!(
+            validate_connected_components_dims(65_536, 65_536),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            validate_connected_components_dims(u32::MAX, 2),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            validate_connected_components_dims(0, 10),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            connected_components_8(&[], 65_536, 65_536),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert_eq!(
+            validate_connected_components_dims(1280, 720).unwrap(),
+            1280 * 720
+        );
+    }
+
+    #[test]
+    fn r6_nms_boxes_filters_negative_and_zero_area_boxes() {
+        let boxes = [
+            BoundingBox::new(10.0, 10.0, -20.0, 30.0),  // 0: negative width
+            BoundingBox::new(10.0, 10.0, 20.0, -30.0),  // 1: negative height
+            BoundingBox::new(10.0, 10.0, -20.0, -30.0), // 2: both negative
+            BoundingBox::new(10.0, 10.0, 0.0, 30.0),    // 3: zero width
+            BoundingBox::new(10.0, 10.0, 20.0, 0.0),    // 4: zero height
+            BoundingBox::new(10.0, 10.0, -0.0, -0.0),   // 5: -0.0 area
+            BoundingBox::new(10.0, 10.0, 50.0, 50.0),   // 6: valid (0.80)
+            BoundingBox::new(12.0, 12.0, 50.0, 50.0),   // 7: valid, suppressed by 6 (0.75)
+            BoundingBox::new(200.0, 200.0, 30.0, 30.0), // 8: valid, kept (0.70)
+        ];
+        let scores = [0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.80, 0.75, 0.70];
+        assert_eq!(nms_boxes(&boxes, &scores, 0.5, 0.45), vec![6, 8]);
     }
 
     // -----------------------------------------------------------------------
