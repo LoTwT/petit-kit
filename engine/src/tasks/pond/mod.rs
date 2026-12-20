@@ -1,7 +1,8 @@
-//! Stage 2: Inland pond automatic fishing (`pond_fishing`) state machine.
+//! Stage 2: Inland pond automatic fishing (`pond_fishing`) configuration and pre-start validation.
 //!
 //! Single-threaded synchronous control loop with explicit phase transitions.
 
+use crate::runtime::RuntimeError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,30 +14,47 @@ pub enum PondPhase {
     Reel,
 }
 
-fn default_intra_threads() -> usize {
-    4
-}
-
-fn default_inter_threads() -> usize {
-    1
-}
-
+/// Strongly-typed configuration for inland pond automatic fishing (`petit-kit.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PondFishingConfig {
-    #[serde(default = "default_intra_threads")]
     pub intra_threads: usize,
-    #[serde(default = "default_inter_threads")]
     pub inter_threads: usize,
-    #[serde(default)]
     pub use_directml: bool,
+    /// Maximum caught fish before stopping (`0` = unlimited).
+    pub max_catches: u32,
+    /// Maximum run duration in minutes (`0` = unlimited).
+    pub max_duration_min: u32,
+    /// Stop automatically if no fish is caught within this many minutes (`default = 5`, `0` = disabled).
+    pub no_catch_timeout_min: u32,
 }
 
 impl Default for PondFishingConfig {
     fn default() -> Self {
         Self {
-            intra_threads: default_intra_threads(),
-            inter_threads: default_inter_threads(),
+            intra_threads: 4,
+            inter_threads: 1,
             use_directml: false,
+            max_catches: 0,
+            max_duration_min: 0,
+            no_catch_timeout_min: 5,
         }
     }
+}
+
+impl PondFishingConfig {
+    /// Validate run-start stop guardrails before any OS/backend side effects occur.
+    pub fn validate_prestart(&self) -> Result<(), RuntimeError> {
+        if self.max_catches == 0 && self.max_duration_min == 0 && self.no_catch_timeout_min == 0 {
+            return Err(RuntimeError::PreflightFailed(
+                "pond_fishing refuses unbounded run: at least one of max_catches, max_duration_min, or no_catch_timeout_min must be non-zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Capture-independent pond fishing pre-start configuration validation.
+pub fn validate_prestart(cfg: &PondFishingConfig) -> Result<(), RuntimeError> {
+    cfg.validate_prestart()
 }

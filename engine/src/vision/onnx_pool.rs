@@ -1,7 +1,8 @@
-//! `ort` ONNX model pool for pond fishing (`inland_seg`, `fish_det`, `reticle_cls`).
+//! `ort` ONNX model pools for pond (`inland_seg`, `fish_det`, `reticle_cls`) and coastal
+//! (`coastal_seg`, `fish_det`, `reticle_cls`) fishing tasks.
 //!
 //! Enforces Invariant 4:
-//! - Loaded & warmed up once on pond task startup (never loaded for cooking);
+//! - Loaded & warmed up once on fishing task startup (never loaded for cooking);
 //! - Explicit intra-op & inter-op thread caps so inference does not starve the game CPU;
 //! - Loads weights via `commit_from_memory` so non-ASCII Windows paths work reliably.
 
@@ -10,6 +11,7 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -44,8 +46,8 @@ pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, 
     })
 }
 
-/// Static specification of one of the 3 reusable ONNX weights.
-#[derive(Debug, Clone, Copy)]
+/// Static specification of one reusable ONNX weight file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
     pub name: &'static str,
     pub rel_path: &'static str,
@@ -58,6 +60,13 @@ pub const INLAND_SEG_SPEC: ModelSpec = ModelSpec {
     rel_path: "inland/inland_seg.onnx",
     input_h: 288,
     input_w: 480,
+};
+
+pub const COASTAL_SEG_SPEC: ModelSpec = ModelSpec {
+    name: "coastal_seg",
+    rel_path: "coastal/coastal_seg.onnx",
+    input_h: 192,
+    input_w: 320,
 };
 
 pub const FISH_DET_SPEC: ModelSpec = ModelSpec {
@@ -75,6 +84,77 @@ pub const RETICLE_CLS_SPEC: ModelSpec = ModelSpec {
 };
 
 pub const ALL_POND_MODELS: [ModelSpec; 3] = [INLAND_SEG_SPEC, FISH_DET_SPEC, RETICLE_CLS_SPEC];
+pub const ALL_COASTAL_MODELS: [ModelSpec; 3] = [COASTAL_SEG_SPEC, FISH_DET_SPEC, RETICLE_CLS_SPEC];
+
+/// Pure filesystem pre-start validation verifying that every model file in `specs` exists as a
+/// non-empty regular file under `model_dir` (fail-fast before input arming, zero ORT init).
+fn validate_model_files(model_dir: &Path, specs: &[ModelSpec]) -> Result<(), VisionError> {
+    for spec in specs {
+        let full_path = model_dir.join(spec.rel_path);
+        let meta = fs::metadata(&full_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VisionError::ModelMissing(full_path.clone())
+            } else {
+                VisionError::Io {
+                    path: full_path.clone(),
+                    source: err,
+                }
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(VisionError::ModelMissing(full_path));
+        }
+        if meta.len() == 0 {
+            return Err(VisionError::Ort {
+                model: spec.name,
+                message: format!("model file is empty: {}", full_path.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Pure filesystem pre-start check for all 3 pond fishing ONNX model files.
+pub fn validate_pond_model_files(model_dir: &Path) -> Result<(), VisionError> {
+    validate_model_files(model_dir, &ALL_POND_MODELS)
+}
+
+/// Pure filesystem pre-start check for all 3 coastal fishing ONNX model files.
+pub fn validate_coastal_model_files(model_dir: &Path) -> Result<(), VisionError> {
+    validate_model_files(model_dir, &ALL_COASTAL_MODELS)
+}
+
+/// Extracted primary `f32` output tensor from one `LoadedModel` forward pass.
+#[derive(Debug, Clone)]
+pub struct TensorOutput {
+    pub shape: Vec<i64>,
+    pub data: Vec<f32>,
+    pub elapsed: Duration,
+}
+
+/// Validate that a flat NCHW `f32` input buffer matches `1 × 3 × spec.input_h × spec.input_w`.
+pub fn validate_nchw_input_len(spec: ModelSpec, data_len: usize) -> Result<[usize; 4], VisionError> {
+    let expected = 3usize
+        .checked_mul(spec.input_h)
+        .and_then(|v| v.checked_mul(spec.input_w))
+        .ok_or_else(|| VisionError::Ort {
+            model: spec.name,
+            message: format!(
+                "input dimensions 3x{}x{} overflow usize",
+                spec.input_h, spec.input_w
+            ),
+        })?;
+    if data_len != expected {
+        return Err(VisionError::Ort {
+            model: spec.name,
+            message: format!(
+                "input tensor length {data_len} does not match expected 1x3x{}x{} ({expected})",
+                spec.input_h, spec.input_w
+            ),
+        });
+    }
+    Ok([1usize, 3, spec.input_h, spec.input_w])
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct OrtPoolConfig {
@@ -137,6 +217,12 @@ impl LoadedModel {
             path: full_path.clone(),
             source,
         })?;
+        if bytes.is_empty() {
+            return Err(VisionError::Ort {
+                model: spec.name,
+                message: format!("model file is empty: {}", full_path.display()),
+            });
+        }
 
         let t_load = Instant::now();
         let mut builder = Session::builder(env)
@@ -216,9 +302,49 @@ impl LoadedModel {
         })
     }
 
-    /// Execute one forward pass on a pre-formatted NCHW `f32` slice (`1 × 3 × H × W`).
+    /// Execute one forward pass on a pre-formatted NCHW `f32` slice (`1 × 3 × H × W`) and
+    /// extract the primary output tensor's real shape and `f32` values.
+    pub fn run_nchw_f32_output(&mut self, data: &[f32]) -> Result<TensorOutput, VisionError> {
+        let shape = validate_nchw_input_len(self.spec, data.len())?;
+        let input_ref =
+            TensorRef::from_array_view((shape, data)).map_err(|e| VisionError::Ort {
+                model: self.spec.name,
+                message: e.to_string(),
+            })?;
+        let t0 = Instant::now();
+        let outputs = self
+            .session
+            .run(ort::inputs![input_ref])
+            .map_err(|e| VisionError::Ort {
+                model: self.spec.name,
+                message: e.to_string(),
+            })?;
+        let elapsed = t0.elapsed();
+
+        let Some((_, primary_output)) = outputs.iter().next() else {
+            return Err(VisionError::Ort {
+                model: self.spec.name,
+                message: "ONNX session returned 0 outputs".into(),
+            });
+        };
+        let (out_shape, out_slice) = primary_output
+            .try_extract_tensor::<f32>()
+            .map_err(|e| VisionError::Ort {
+                model: self.spec.name,
+                message: format!("failed to extract primary f32 output tensor: {e}"),
+            })?;
+
+        Ok(TensorOutput {
+            shape: out_shape.iter().copied().collect(),
+            data: out_slice.to_vec(),
+            elapsed,
+        })
+    }
+
+    /// Execute one forward pass on a pre-formatted NCHW `f32` slice (`1 × 3 × H × W`),
+    /// returning pure session execution latency (used by `petit-probe onnx` benchmarks).
     pub fn run_nchw_f32(&mut self, data: &[f32]) -> Result<Duration, VisionError> {
-        let shape = [1usize, 3, self.spec.input_h, self.spec.input_w];
+        let shape = validate_nchw_input_len(self.spec, data.len())?;
         let input_ref =
             TensorRef::from_array_view((shape, data)).map_err(|e| VisionError::Ort {
                 model: self.spec.name,
@@ -236,7 +362,8 @@ impl LoadedModel {
     }
 }
 
-/// Pond fishing ONNX model pool owning all 3 pre-warmed sessions.
+/// Pond fishing ONNX model pool owning all 3 pre-warmed sessions
+/// (`inland_seg` 480×288, `fish_det` 640×384, `reticle_cls` 96×96).
 pub struct PondModelPool {
     pub inland_seg: LoadedModel,
     pub fish_det: LoadedModel,
@@ -263,6 +390,100 @@ impl PondModelPool {
             reticle_cls,
             config,
         })
+    }
+}
+
+/// Coastal fishing ONNX model pool owning all 3 pre-warmed sessions
+/// (`coastal_seg` 320×192, `fish_det` 640×384, `reticle_cls` 96×96).
+pub struct CoastalModelPool {
+    pub coastal_seg: LoadedModel,
+    pub fish_det: LoadedModel,
+    pub reticle_cls: LoadedModel,
+    pub config: OrtPoolConfig,
+}
+
+impl CoastalModelPool {
+    pub fn load(
+        env: &Environment,
+        model_dir: &Path,
+        config: OrtPoolConfig,
+        warmup_runs: usize,
+    ) -> Result<Self, VisionError> {
+        let coastal_seg =
+            LoadedModel::load_and_warmup(env, model_dir, COASTAL_SEG_SPEC, config, warmup_runs)?;
+        let fish_det =
+            LoadedModel::load_and_warmup(env, model_dir, FISH_DET_SPEC, config, warmup_runs)?;
+        let reticle_cls =
+            LoadedModel::load_and_warmup(env, model_dir, RETICLE_CLS_SPEC, config, warmup_runs)?;
+        Ok(Self {
+            coastal_seg,
+            fish_det,
+            reticle_cls,
+            config,
+        })
+    }
+}
+
+/// Discriminant tag for [`TaskModels`] (useful for logging and deterministic runtime checks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskModelKind {
+    None,
+    Pond,
+    Coastal,
+}
+
+impl TaskModelKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pond => "pond",
+            Self::Coastal => "coastal",
+        }
+    }
+}
+
+/// Unified task-scoped ONNX model pool passed into `TaskRunnerFn`.
+pub enum TaskModels {
+    None,
+    Pond(Box<PondModelPool>),
+    Coastal(Box<CoastalModelPool>),
+}
+
+impl TaskModels {
+    pub const fn kind(&self) -> TaskModelKind {
+        match self {
+            Self::None => TaskModelKind::None,
+            Self::Pond(_) => TaskModelKind::Pond,
+            Self::Coastal(_) => TaskModelKind::Coastal,
+        }
+    }
+
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub const fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+
+    pub const fn kind_name(&self) -> &'static str {
+        self.kind().as_str()
+    }
+}
+
+impl fmt::Debug for TaskModels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("TaskModels::None"),
+            Self::Pond(pool) => f
+                .debug_struct("TaskModels::Pond")
+                .field("config", &pool.config)
+                .finish(),
+            Self::Coastal(pool) => f
+                .debug_struct("TaskModels::Coastal")
+                .field("config", &pool.config)
+                .finish(),
+        }
     }
 }
 
@@ -335,5 +556,92 @@ mod tests {
         assert!((stats.max_ms - 100.0).abs() < 1e-6);
         assert!((stats.p50_ms - 50.0).abs() <= 1.0);
         assert!((stats.p95_ms - 95.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn coastal_seg_spec_uses_320x192_distinct_from_inland_seg() {
+        assert_eq!(COASTAL_SEG_SPEC.name, "coastal_seg");
+        assert_eq!(COASTAL_SEG_SPEC.rel_path, "coastal/coastal_seg.onnx");
+        assert_eq!(COASTAL_SEG_SPEC.input_w, 320);
+        assert_eq!(COASTAL_SEG_SPEC.input_h, 192);
+        assert_eq!(INLAND_SEG_SPEC.input_w, 480);
+        assert_eq!(INLAND_SEG_SPEC.input_h, 288);
+    }
+
+    #[test]
+    fn validate_nchw_input_len_enforces_exact_tensor_size() {
+        assert_eq!(
+            validate_nchw_input_len(COASTAL_SEG_SPEC, 3 * 192 * 320).unwrap(),
+            [1, 3, 192, 320]
+        );
+        assert_eq!(
+            validate_nchw_input_len(INLAND_SEG_SPEC, 3 * 288 * 480).unwrap(),
+            [1, 3, 288, 480]
+        );
+        assert!(matches!(
+            validate_nchw_input_len(COASTAL_SEG_SPEC, 3 * 288 * 480),
+            Err(VisionError::Ort { model: "coastal_seg", .. })
+        ));
+        assert!(matches!(
+            validate_nchw_input_len(RETICLE_CLS_SPEC, 0),
+            Err(VisionError::Ort { model: "reticle_cls", .. })
+        ));
+    }
+
+    #[test]
+    fn validate_pond_and_coastal_model_files_detect_missing_empty_and_valid() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_onnx_validate_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Missing files -> ModelMissing
+        assert!(matches!(
+            validate_pond_model_files(&root),
+            Err(VisionError::ModelMissing(_))
+        ));
+        assert!(matches!(
+            validate_coastal_model_files(&root),
+            Err(VisionError::ModelMissing(_))
+        ));
+
+        let write_file = |rel: &str, bytes: &[u8]| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        };
+
+        // Populate all pond files, leaving fish_det empty -> rejected as empty
+        write_file(INLAND_SEG_SPEC.rel_path, b"dummy-inland");
+        write_file(FISH_DET_SPEC.rel_path, b"");
+        write_file(RETICLE_CLS_SPEC.rel_path, b"dummy-reticle");
+        assert!(matches!(
+            validate_pond_model_files(&root),
+            Err(VisionError::Ort { model: "fish_det", ref message }) if message.contains("empty")
+        ));
+
+        // Non-empty pond files -> pond passes, coastal still fails missing coastal_seg.onnx
+        write_file(FISH_DET_SPEC.rel_path, b"dummy-fish");
+        assert!(validate_pond_model_files(&root).is_ok());
+        assert!(matches!(
+            validate_coastal_model_files(&root),
+            Err(VisionError::ModelMissing(ref p)) if p.ends_with("coastal_seg.onnx")
+        ));
+
+        // Empty coastal_seg.onnx -> rejected as empty; non-empty -> passes
+        write_file(COASTAL_SEG_SPEC.rel_path, b"");
+        assert!(matches!(
+            validate_coastal_model_files(&root),
+            Err(VisionError::Ort { model: "coastal_seg", ref message }) if message.contains("empty")
+        ));
+        write_file(COASTAL_SEG_SPEC.rel_path, b"dummy-coastal");
+        assert!(validate_coastal_model_files(&root).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

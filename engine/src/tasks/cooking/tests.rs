@@ -19,7 +19,7 @@ use crate::tasks::TaskConfig;
 use crate::vision::cv::{
     bgr_pixel_to_gray, load_template_bgr_bytes, load_template_rgba_bytes, BgrImage, RgbaTemplate,
 };
-use crate::vision::onnx_pool::PondModelPool;
+use crate::vision::onnx_pool::TaskModels;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -753,12 +753,15 @@ impl EngineBackend for MockCookingBackend {
         &self,
         task: &TaskConfig,
         _asset_paths: &AssetPaths,
-    ) -> Result<Option<PondModelPool>, RuntimeError> {
+    ) -> Result<TaskModels, RuntimeError> {
         self.calls.load_models.fetch_add(1, Ordering::SeqCst);
-        if matches!(task, TaskConfig::PondFishing(_)) {
+        if matches!(
+            task,
+            TaskConfig::PondFishing(_) | TaskConfig::CoastalFishing(_)
+        ) {
             self.onnx_load_attempted.store(true, Ordering::SeqCst);
         }
-        Ok(None)
+        Ok(TaskModels::None)
     }
 }
 

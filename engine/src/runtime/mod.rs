@@ -33,15 +33,16 @@ use tracing_subscriber::Layer;
 pub use config::{AppConfig, AssetPathOverrides, AssetPaths};
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
-    DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
+    DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY,
 };
 pub use diagnostics::{
     sanitize_diagnostic_filename, DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter,
     DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DIAGNOSTIC_FILE_PREFIX,
 };
 pub use engine::{
-    default_task_runner, ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase,
-    EngineStatus, PreflightResult, PreparedRun, TaskRunnerFn,
+    default_task_runner, load_task_models, validate_task_model_kind, validate_task_models_match,
+    ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
+    PreflightResult, PreparedRun, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -607,8 +608,8 @@ mod tests {
             &self,
             _task: &TaskConfig,
             _asset_paths: &AssetPaths,
-        ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
-            Ok(None)
+        ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
+            Ok(crate::vision::onnx_pool::TaskModels::None)
         }
     }
 
@@ -1041,14 +1042,14 @@ mod tests {
                 &self,
                 _task: &TaskConfig,
                 _asset_paths: &AssetPaths,
-            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
                 if let Some(tx) = self.entered_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.allow_rx.lock().unwrap().take() {
                     let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
                 }
-                Ok(None)
+                Ok(crate::vision::onnx_pool::TaskModels::None)
             }
         }
 
@@ -1166,9 +1167,9 @@ mod tests {
                 &self,
                 _task: &TaskConfig,
                 _asset_paths: &AssetPaths,
-            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
                 self.model_load_called.fetch_add(1, Ordering::SeqCst);
-                Ok(None)
+                Ok(crate::vision::onnx_pool::TaskModels::None)
             }
         }
 
@@ -2739,5 +2740,506 @@ mod tests {
             );
             assert!(!input.is_armed());
         }
+    }
+
+    #[test]
+    fn task_models_hard_matching_enforced_in_debug_and_release() {
+        use crate::tasks::coastal::CoastalFishingConfig;
+        use crate::vision::onnx_pool::{TaskModelKind, TaskModels};
+
+        let cook = TaskConfig::Cooking(CookingConfig::default());
+        let pond = TaskConfig::PondFishing(PondFishingConfig::default());
+        let coastal = TaskConfig::CoastalFishing(CoastalFishingConfig::default());
+
+        // Exact 1:1 matrix across all 9 (task, model_kind) combinations.
+        assert!(validate_task_model_kind(&cook, TaskModelKind::None).is_ok());
+        assert!(validate_task_model_kind(&cook, TaskModelKind::Pond).is_err());
+        assert!(validate_task_model_kind(&cook, TaskModelKind::Coastal).is_err());
+
+        assert!(validate_task_model_kind(&pond, TaskModelKind::Pond).is_ok());
+        assert!(validate_task_model_kind(&pond, TaskModelKind::None).is_err());
+        assert!(validate_task_model_kind(&pond, TaskModelKind::Coastal).is_err());
+
+        assert!(validate_task_model_kind(&coastal, TaskModelKind::Coastal).is_ok());
+        assert!(validate_task_model_kind(&coastal, TaskModelKind::None).is_err());
+        assert!(validate_task_model_kind(&coastal, TaskModelKind::Pond).is_err());
+
+        // Verify `default_task_runner()` itself rejects Pond/Coastal paired with `TaskModels::None`
+        // (active in both debug and release builds).
+        let clock = Arc::new(MockClock::new());
+        let frame = make_frame(1, clock.now(), 1280, 720, 10);
+        let ctx = TaskContext::new(
+            1,
+            Arc::new(ReplayFrameSource::from_frames(vec![frame])),
+            Arc::new(MockInputController::new()),
+            Arc::new(StopSignal::new()),
+            clock,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let runner = default_task_runner();
+        let mut none_models = TaskModels::None;
+        let pond_err = runner(&pond, &ctx, &mut none_models).unwrap_err();
+        assert!(matches!(
+            pond_err,
+            RuntimeError::Other(ref msg) if msg.contains("TaskModels::Pond")
+        ));
+        let coastal_err = runner(&coastal, &ctx, &mut none_models).unwrap_err();
+        assert!(matches!(
+            coastal_err,
+            RuntimeError::Other(ref msg) if msg.contains("TaskModels::Coastal")
+        ));
+    }
+
+    #[test]
+    fn fishing_configs_enforce_unknown_fields_unbounded_rejection_and_defaults() {
+        use crate::tasks::coastal::CoastalFishingConfig;
+
+        // 1. Default compatibility (empty JSON object + legacy AppConfig without `coastal`).
+        let pond_def: PondFishingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(pond_def, PondFishingConfig::default());
+        assert_eq!(pond_def.no_catch_timeout_min, 5);
+        assert!(pond_def.validate_prestart().is_ok());
+
+        let coastal_def: CoastalFishingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(coastal_def, CoastalFishingConfig::default());
+        assert_eq!(coastal_def.no_catch_timeout_min, 5);
+        assert!(coastal_def.validate_prestart().is_ok());
+
+        let legacy_app: AppConfig = serde_json::from_str(
+            r#"{"estop_vk": 121, "pond": {"intra_threads": 2}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_app.pond.intra_threads, 2);
+        assert_eq!(legacy_app.pond.no_catch_timeout_min, 5);
+        assert_eq!(legacy_app.coastal, CoastalFishingConfig::default());
+
+        // 2. Unknown fields strictly rejected.
+        assert!(serde_json::from_str::<PondFishingConfig>(r#"{"bogus": 1}"#).is_err());
+        assert!(serde_json::from_str::<CoastalFishingConfig>(r#"{"bogus": 1}"#).is_err());
+
+        // 3. All-zero stop conditions rejected, while any single non-zero guardrail passes.
+        let unbounded_pond = PondFishingConfig {
+            max_catches: 0,
+            max_duration_min: 0,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        };
+        assert!(unbounded_pond.validate_prestart().is_err());
+
+        let unbounded_coastal = CoastalFishingConfig {
+            max_catches: 0,
+            max_duration_min: 0,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        };
+        assert!(unbounded_coastal.validate_prestart().is_err());
+
+        assert!(PondFishingConfig {
+            max_catches: 10,
+            max_duration_min: 0,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        }
+        .validate_prestart()
+        .is_ok());
+        assert!(CoastalFishingConfig {
+            max_catches: 0,
+            max_duration_min: 30,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        }
+        .validate_prestart()
+        .is_ok());
+    }
+
+    #[test]
+    fn engine_start_prestart_model_and_config_fail_fast_with_zero_arm_side_effects() {
+        use crate::tasks::coastal::CoastalFishingConfig;
+        use crate::vision::onnx_pool::{
+            validate_coastal_model_files, validate_pond_model_files, TaskModels,
+        };
+
+        struct PrestartValidatingBackend {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            residual_calls: Arc<AtomicUsize>,
+            preflight_calls: Arc<AtomicUsize>,
+            capture_calls: Arc<AtomicUsize>,
+        }
+
+        impl EngineBackend for PrestartValidatingBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                self.residual_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.capture_calls.fetch_add(1, Ordering::SeqCst);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+            fn validate_models_prestart(
+                &self,
+                task: &TaskConfig,
+                assets: &AssetPaths,
+            ) -> Result<(), RuntimeError> {
+                match task {
+                    TaskConfig::Cooking(_) => Ok(()),
+                    TaskConfig::PondFishing(_) => validate_pond_model_files(&assets.models_dir)
+                        .map_err(|e| RuntimeError::ModelLoad(e.to_string())),
+                    TaskConfig::CoastalFishing(_) => {
+                        validate_coastal_model_files(&assets.models_dir)
+                            .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
+                    }
+                }
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<TaskModels, RuntimeError> {
+                Ok(TaskModels::None)
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let residual_calls = Arc::new(AtomicUsize::new(0));
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let capture_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(PrestartValidatingBackend {
+            clock: Arc::new(MockClock::new()),
+            input: Arc::clone(&input),
+            residual_calls: Arc::clone(&residual_calls),
+            preflight_calls: Arc::clone(&preflight_calls),
+            capture_calls: Arc::clone(&capture_calls),
+        });
+        let assets = AssetPaths {
+            models_dir: PathBuf::from("/nonexistent/petit/models_dir_prestart"),
+            ..AssetPaths::default()
+        };
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            assets,
+            backend,
+            LogRing::new(32),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        // 1. Missing pond model files -> ModelLoad error before ANY backend side effects or arming.
+        let err_pond = engine
+            .start(TaskConfig::PondFishing(PondFishingConfig::default()))
+            .unwrap_err();
+        assert!(matches!(err_pond, EngineError::ModelLoad(ref m) if m.contains("inland_seg.onnx")));
+
+        // 2. Missing coastal model files -> ModelLoad error before ANY backend side effects or arming.
+        let err_coastal = engine
+            .start(TaskConfig::CoastalFishing(CoastalFishingConfig::default()))
+            .unwrap_err();
+        assert!(
+            matches!(err_coastal, EngineError::ModelLoad(ref m) if m.contains("coastal_seg.onnx"))
+        );
+
+        // 3. Unbounded coastal config -> PreflightFailed before ANY backend side effects or arming.
+        let err_unbounded = engine
+            .start(TaskConfig::CoastalFishing(CoastalFishingConfig {
+                max_catches: 0,
+                max_duration_min: 0,
+                no_catch_timeout_min: 0,
+                ..Default::default()
+            }))
+            .unwrap_err();
+        assert!(matches!(err_unbounded, EngineError::PreflightFailed(_)));
+
+        assert_eq!(residual_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(preflight_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
+        assert!(!input.is_armed());
+    }
+
+    #[test]
+    fn set_held_inputs_pure_and_downgraded_releases_succeed_when_frame_expired_but_press_rejected() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(9).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            9,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // Hold W, D, and left mouse button while frame is fresh.
+        let initial = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight)
+            .with_left_mouse(true);
+        ctx.set_held_inputs(&initial, &frame).unwrap();
+        assert_eq!(input.held_inputs(), initial);
+
+        // Advance clock by 600 ms (> 500 ms, well past DEFAULT_INTENT_TTL = 250 ms).
+        clock.advance(Duration::from_millis(600));
+
+        // 1. Adding a new press on the expired frame MUST still be rejected with "intent expired".
+        let with_new_press = initial.clone().with_key(LogicalKey::Interact);
+        let err = ctx.set_held_inputs(&with_new_press, &frame).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::IntentRejected("intent expired")),
+            "new press on expired frame must fail with intent expired, got {err:?}"
+        );
+        assert_eq!(input.held_inputs(), initial);
+
+        // 2. Pure release (dropping left_mouse on the same 600 ms expired frame) MUST succeed.
+        let released_mouse = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight);
+        ctx.set_held_inputs(&released_mouse, &frame)
+            .expect("pure release must succeed even when source_frame is >500ms expired");
+        assert_eq!(input.held_inputs(), released_mouse);
+
+        // 3. Mixed release+press with hook blocking the press MUST still execute the downgraded
+        //    pure-release subset on the same 600 ms expired frame.
+        ctx.register_pre_emit_hook(Arc::new(|_f, _a| {
+            EmitGuardDecision::Abort(EmitBlockReason::Other("block new press".into()))
+        }));
+        let mixed = HeldInputs::empty()
+            .with_key(LogicalKey::MoveRight)
+            .with_key(LogicalKey::Interact);
+        let mixed_err = ctx.set_held_inputs(&mixed, &frame).unwrap_err();
+        assert!(matches!(mixed_err, RuntimeError::EmitBlocked(_)));
+        assert_eq!(
+            input.held_inputs(),
+            HeldInputs::empty().with_key(LogicalKey::MoveRight),
+            "downgraded release subset must succeed on expired frame"
+        );
+
+        // 4. Pure release STILL enforces geometry_epoch and StopSignal hard checks.
+        let mut stale_epoch_frame = frame.clone();
+        stale_epoch_frame.geometry_epoch = 99;
+        assert!(matches!(
+            ctx.set_held_inputs(&HeldInputs::empty(), &stale_epoch_frame),
+            Err(RuntimeError::IntentRejected("geometry_epoch changed"))
+        ));
+        stop.trigger(StopReason::Hotkey);
+        assert!(matches!(
+            ctx.set_held_inputs(&HeldInputs::empty(), &frame),
+            Err(RuntimeError::Stopped(Some(StopReason::Hotkey)))
+        ));
+    }
+
+    #[test]
+    fn move_rel_clamps_deltas_and_supports_multi_step_continuation_past_250ms() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame0 = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame0.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(11).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            11,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // 1. Verify ±MAX_MOVE_REL_DX (±600) and ±MAX_MOVE_REL_DY (±300) clamping.
+        ctx.move_rel(1500, 999, &frame0).unwrap();
+        ctx.move_rel(-2000, -750, &frame0).unwrap();
+
+        let recorded = input.recorded();
+        assert_eq!(
+            recorded[0],
+            RecordedInput::Action(InputAction::MoveRel3d {
+                dx: MAX_MOVE_REL_DX,
+                dy: MAX_MOVE_REL_DY,
+            })
+        );
+        assert_eq!(
+            recorded[1],
+            RecordedInput::Action(InputAction::MoveRel3d {
+                dx: -MAX_MOVE_REL_DX,
+                dy: -MAX_MOVE_REL_DY,
+            })
+        );
+
+        // 2. Multi-step pitch reset (10 steps x 40 ms = 400 ms > 250 ms DEFAULT_INTENT_TTL).
+        for _ in 0..10 {
+            clock.advance(Duration::from_millis(40));
+            ctx.move_rel(0, 200, &frame0)
+                .expect("multi-step move_rel past 250ms must succeed via continuation");
+        }
+        assert_eq!(input.recorded().len(), 12);
+
+        // 3. Stale geometry_epoch and StopSignal remain strictly enforced.
+        let mut bad_epoch = frame0.clone();
+        bad_epoch.geometry_epoch = 42;
+        assert!(matches!(
+            ctx.move_rel(10, 10, &bad_epoch),
+            Err(RuntimeError::IntentRejected("geometry_epoch changed"))
+        ));
+        stop.trigger(StopReason::UserRequested);
+        assert!(matches!(
+            ctx.move_rel(10, 10, &frame0),
+            Err(RuntimeError::Stopped(Some(StopReason::UserRequested)))
+        ));
+    }
+
+    #[test]
+    fn raii_hold_guards_release_on_ok_err_and_panic_without_move_abs() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(15).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            15,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // 1a. `with_key_held` normal Ok return (including hold > 250 ms TTL!).
+        let val = ctx
+            .with_key_held(LogicalKey::ToolWheel, &frame, || {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                clock.advance(Duration::from_millis(400));
+                Ok(42usize)
+            })
+            .expect("with_key_held Ok path must release cleanly past 250ms");
+        assert_eq!(val, 42);
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+        // Reset clock base with a fresh frame for subsequent press checks.
+        let frame2 = make_frame(2, clock.now(), 1280, 720, 42);
+
+        // 1b. `with_key_held` Err return -> still releases ToolWheel.
+        let err = ctx
+            .with_key_held(LogicalKey::ToolWheel, &frame2, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                Err(RuntimeError::Other("tool wheel not visible".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Other(ref m) if m.contains("tool wheel")));
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+        // 1c. `with_key_held` panic unwind -> RAII Drop releases ToolWheel.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame2, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                panic!("simulated tool wheel panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+        // 2a. `with_mouse_left_held` normal Ok return (past 250 ms) with ZERO `MoveAbs`.
+        let before_len = input.recorded().len();
+        let res_mouse = ctx
+            .with_mouse_left_held(&frame2, || {
+                assert!(input.held_inputs().left_mouse);
+                clock.advance(Duration::from_millis(400));
+                Ok("caught")
+            })
+            .expect("with_mouse_left_held Ok path must release cleanly past 250ms");
+        assert_eq!(res_mouse, "caught");
+        assert!(!input.held_inputs().left_mouse);
+        let mouse_events = &input.recorded()[before_len..];
+        assert!(
+            mouse_events.iter().all(|ev| !matches!(
+                ev,
+                RecordedInput::Action(
+                    InputAction::MoveAbs(_)
+                        | InputAction::MouseLeftDown(_)
+                        | InputAction::MouseRightDown(_)
+                )
+            )),
+            "with_mouse_left_held must NEVER emit MoveAbs (events={mouse_events:?})"
+        );
+
+        let frame3 = make_frame(3, clock.now(), 1280, 720, 42);
+
+        // 2b. `with_mouse_left_held` Err return -> still releases left mouse button.
+        let mouse_err = ctx
+            .with_mouse_left_held(&frame3, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().left_mouse);
+                Err(RuntimeError::Other("line snapped".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(mouse_err, RuntimeError::Other(ref m) if m.contains("line snapped")));
+        assert!(!input.held_inputs().left_mouse);
+
+        // 2c. `with_mouse_left_held` panic unwind -> RAII Drop releases left mouse button.
+        let mouse_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_mouse_left_held(&frame3, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().left_mouse);
+                panic!("simulated reel panic");
+            });
+        }));
+        assert!(mouse_panic.is_err());
+        assert!(!input.held_inputs().left_mouse);
+
+        // 3. If normal release fails (e.g. StopSignal triggered mid-hold), RAII guard immediately
+        //    triggers `emergency_release_all()`.
+        let er_before = input.emergency_release_count();
+        let _ = ctx.with_mouse_left_held(&frame3, || {
+            assert!(input.held_inputs().left_mouse);
+            stop.trigger(StopReason::FocusLost);
+            Ok(())
+        });
+        assert!(input.emergency_release_count() > er_before);
+        assert!(!input.held_inputs().left_mouse);
+        assert!(!input.is_armed());
     }
 }

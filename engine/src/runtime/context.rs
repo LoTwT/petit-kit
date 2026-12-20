@@ -1,12 +1,23 @@
 //! Task execution context bridging causal frame capture, guarded input orchestration,
 //! interruptible sleeps, and bounded asynchronous UID-masked diagnostics.
+//!
+//! ## Fishing Input Hard Constraints
+//! 1. **3D pointer-lock prohibition on `MoveAbs`**: While the game is in 3D pointer-lock mode
+//!    (aiming / casting / reeling), callers MUST NEVER use `click_left`, `drag_left`, or
+//!    `InputAction::MouseLeftDown(pt)` because those inject an absolute cursor move (`MoveAbs`).
+//!    Always use [`TaskContext::set_held_inputs`] or [`TaskContext::with_mouse_left_held`] (which
+//!    dispatches pure `MOUSEEVENTF_LEFTDOWN` / `MOUSEEVENTF_LEFTUP` without `MoveAbs`).
+//! 2. **Red-line reel fast-release exception**: Fast left-mouse releases during fishing tension
+//!    red-line protection (~45 ms / `>= 2` frames) are an explicit exception to
+//!    `MIN_KEY_PULSE_MS = 70` and are controlled via `set_held_inputs` / `with_mouse_left_held`
+//!    (whose pure-release path is exempt from single-frame `DEFAULT_INTENT_TTL` expiration).
 
 use crate::game::{ClientPoint, LogicalKey, RefPoint};
 use crate::platform::{
     Clock, Frame, FrameSource, HeldInputs, InputAction, InputController, InputIntent,
     MIN_KEY_PULSE_MS,
 };
-use crate::runtime::config::AssetPaths;
+use crate::runtime::config::{AssetPaths, DEFAULT_FREEZE_THRESHOLD_MS};
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
 use crate::tasks::cooking::vision::CookingVision;
@@ -20,6 +31,17 @@ pub const DEFAULT_ACTION_SKIP_FRAMES: usize = 3;
 
 /// Default intent validity TTL for orchestrated actions (`click_*`, `key_tap`, `drag_left`, `set_held_inputs`).
 pub const DEFAULT_INTENT_TTL: Duration = Duration::from_millis(250);
+
+/// Maximum horizontal relative mouse delta per [`TaskContext::move_rel`] call (3D camera).
+pub const MAX_MOVE_REL_DX: i32 = 600;
+
+/// Maximum vertical relative mouse delta per [`TaskContext::move_rel`] call (3D camera, aligned with MaaPetit `|dy| <= 300`).
+pub const MAX_MOVE_REL_DY: i32 = 300;
+
+/// Continuation TTL window for [`TaskContext::move_rel`] multi-step 3D camera gestures so
+/// sequences longer than `DEFAULT_INTENT_TTL` (e.g. `7 × (0, 200)` @ 30 ms pitch reset or
+/// continuous aiming servos) do not falsely expire while still bounding truly frozen streams.
+const MOVE_REL_CONTINUATION_TTL: Duration = Duration::from_millis(DEFAULT_FREEZE_THRESHOLD_MS);
 
 /// Structured reason why a pre-emit guard hook blocked a press-class input action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +110,62 @@ impl Drop for PressReleaseGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.input.emergency_release_all();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeldTarget {
+    Key(LogicalKey),
+    MouseLeft,
+}
+
+/// RAII cleanup guard for compound hold scopes (`with_key_held` / `with_mouse_left_held`).
+/// Guarantees release of the held key/button across normal return, `Err`, and panic unwind;
+/// falls back immediately to `input.emergency_release_all()` if normal release fails.
+struct HeldInputGuard<'a> {
+    ctx: &'a TaskContext,
+    source_frame: &'a Frame,
+    target: HeldTarget,
+    active: bool,
+}
+
+impl<'a> HeldInputGuard<'a> {
+    fn arm(ctx: &'a TaskContext, source_frame: &'a Frame, target: HeldTarget) -> Self {
+        Self {
+            ctx,
+            source_frame,
+            target,
+            active: true,
+        }
+    }
+
+    fn release_now(&mut self) -> Result<(), RuntimeError> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let mut desired = self.ctx.input.held_inputs();
+        match self.target {
+            HeldTarget::Key(key) => {
+                desired.keys.remove(&key);
+            }
+            HeldTarget::MouseLeft => {
+                desired.left_mouse = false;
+            }
+        }
+        if let Err(err) = self.ctx.set_held_inputs(&desired, self.source_frame) {
+            self.ctx.input.emergency_release_all();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HeldInputGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.release_now();
         }
     }
 }
@@ -356,6 +434,88 @@ impl TaskContext {
         self.emit(InputAction::MoveAbs(cp), source_frame, DEFAULT_INTENT_TTL)
     }
 
+    /// Emit a relative 3D camera mouse move (`InputAction::MoveRel3d { dx, dy }`), clamping
+    /// `(dx, dy)` to `[-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX]` × `[-MAX_MOVE_REL_DY, MAX_MOVE_REL_DY]`.
+    ///
+    /// Uses continuation semantics (preferring the latest frame sharing `source_frame.geometry_epoch`
+    /// with a bounded continuation TTL) so multi-step pitch resets (e.g. `7 × (0, 200)` @ 30 ms)
+    /// and continuous aiming servos are not falsely rejected by the 250 ms single-frame TTL while
+    /// preserving `StopSignal`, `run_id`, focus, armed state, and `geometry_epoch` hard checks.
+    pub fn move_rel(
+        &self,
+        dx: i32,
+        dy: i32,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        let action = InputAction::MoveRel3d {
+            dx: dx.clamp(-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX),
+            dy: dy.clamp(-MAX_MOVE_REL_DY, MAX_MOVE_REL_DY),
+        };
+        if let Some(latest) = self.frames.latest_frame() {
+            if latest.geometry_epoch == source_frame.geometry_epoch {
+                return self.emit(action, &latest, MOVE_REL_CONTINUATION_TTL);
+            }
+        }
+        self.emit(action, source_frame, MOVE_REL_CONTINUATION_TTL)
+    }
+
+    /// Hold `key` via differential `set_held_inputs` for the duration of `body` and guarantee
+    /// release via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind (intended for e.g.
+    /// holding `LogicalKey::ToolWheel` (`Tab`) while moving cursor and visually verifying slot).
+    ///
+    /// If normal release fails, immediately triggers `input.emergency_release_all()`.
+    pub fn with_key_held<F, R>(
+        &self,
+        key: LogicalKey,
+        source_frame: &Frame,
+        body: F,
+    ) -> Result<R, RuntimeError>
+    where
+        F: FnOnce() -> Result<R, RuntimeError>,
+    {
+        let mut desired = self.input.held_inputs();
+        desired.keys.insert(key);
+        self.set_held_inputs(&desired, source_frame)?;
+        let mut guard = HeldInputGuard::arm(self, source_frame, HeldTarget::Key(key));
+        let body_res = body();
+        let release_res = guard.release_now();
+        match body_res {
+            Ok(val) => {
+                release_res?;
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Hold the left mouse button via differential `set_held_inputs` (NEVER injecting `MoveAbs`,
+    /// safe in 3D pointer-lock aiming/reeling) for the duration of `body` and guarantee release
+    /// via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind.
+    ///
+    /// If normal release fails, immediately triggers `input.emergency_release_all()`.
+    pub fn with_mouse_left_held<F, R>(
+        &self,
+        source_frame: &Frame,
+        body: F,
+    ) -> Result<R, RuntimeError>
+    where
+        F: FnOnce() -> Result<R, RuntimeError>,
+    {
+        let mut desired = self.input.held_inputs();
+        desired.left_mouse = true;
+        self.set_held_inputs(&desired, source_frame)?;
+        let mut guard = HeldInputGuard::arm(self, source_frame, HeldTarget::MouseLeft);
+        let body_res = body();
+        let release_res = guard.release_now();
+        match body_res {
+            Ok(val) => {
+                release_res?;
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Orchestrated left click (`MouseLeftDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseLeftUp`).
     /// Any failure after `MouseLeftDown` (including final `MouseLeftUp` rejection) triggers `emergency_release_all()`.
     pub fn click_left(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
@@ -454,10 +614,19 @@ impl TaskContext {
 
     /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
     ///
-    /// Press-only `PreEmitHook`s are evaluated strictly for newly added keys/buttons (never for
-    /// already-held or released inputs). On a mixed release+press call where a newly added press
-    /// is blocked by a hook, any requested releases are still safely applied before returning
-    /// `Err(RuntimeError::EmitBlocked(_))` so released keys/buttons never stick.
+    /// - **3D pointer-lock safe**: left/right mouse transitions emit pure button down/up events
+    ///   without injecting `MoveAbs`.
+    /// - **Press-only `PreEmitHook`s**: evaluated strictly for newly added keys/buttons (never for
+    ///   already-held or released inputs). On a mixed release+press call where a newly added press
+    ///   is blocked by a hook, any requested releases are still safely applied before returning
+    ///   `Err(RuntimeError::EmitBlocked(_))` so released keys/buttons never stick.
+    /// - **Pure-release TTL exemption**: when the diff contains NO newly added keys or mouse
+    ///   buttons (including the downgraded release-only subset of a hook-blocked mixed call),
+    ///   release is NEVER rejected by `source_frame.captured_at + DEFAULT_INTENT_TTL`, preventing
+    ///   stuck keys or broken fishing lines during fast red-line releases (~45 ms) or long holds.
+    ///   `StopSignal`, `run_id`, `armed`, focus/minimized, and `geometry_epoch` remain strictly
+    ///   enforced on both press and release paths, and newly added presses still enforce
+    ///   `DEFAULT_INTENT_TTL`.
     pub fn set_held_inputs(
         &self,
         desired: &HeldInputs,
@@ -476,6 +645,7 @@ impl TaskContext {
             .collect();
         let left_to_add = desired.left_mouse && !current.left_mouse;
         let right_to_add = desired.right_mouse && !current.right_mouse;
+        let has_any_press = !keys_to_add.is_empty() || left_to_add || right_to_add;
 
         let mut press_block: Option<RuntimeError> = None;
         for key in keys_to_add {
@@ -501,29 +671,36 @@ impl TaskContext {
             }
         }
 
-        let validate_and_apply = |target: &HeldInputs| -> Result<(), RuntimeError> {
-            let window = self
-                .input
-                .live_window_state()
-                .map_err(RuntimeError::Platform)?;
-            let sentinel = InputIntent {
-                run_id: self.run_id,
-                source_frame: source_frame.seq,
-                geometry_epoch: source_frame.geometry_epoch,
-                expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
-                action: InputAction::ReleaseAll,
+        let validate_and_apply =
+            |target: &HeldInputs, release_only_ttl_exempt: bool| -> Result<(), RuntimeError> {
+                let window = self
+                    .input
+                    .live_window_state()
+                    .map_err(RuntimeError::Platform)?;
+                let now = self.clock.now();
+                let (effective_seq, expires_at) = if release_only_ttl_exempt {
+                    let seq = self
+                        .frames
+                        .latest_frame()
+                        .filter(|f| f.geometry_epoch == source_frame.geometry_epoch)
+                        .map(|f| f.seq)
+                        .unwrap_or(source_frame.seq);
+                    (seq, now)
+                } else {
+                    (source_frame.seq, source_frame.captured_at + DEFAULT_INTENT_TTL)
+                };
+                let sentinel = InputIntent {
+                    run_id: self.run_id,
+                    source_frame: effective_seq,
+                    geometry_epoch: source_frame.geometry_epoch,
+                    expires_at,
+                    action: InputAction::ReleaseAll,
+                };
+                validate_intent(&sentinel, self.run_id, &self.stop, &window, now)?;
+                self.input
+                    .set_held_inputs(self.run_id, source_frame.geometry_epoch, target)
+                    .map_err(RuntimeError::Platform)
             };
-            validate_intent(
-                &sentinel,
-                self.run_id,
-                &self.stop,
-                &window,
-                self.clock.now(),
-            )?;
-            self.input
-                .set_held_inputs(self.run_id, source_frame.geometry_epoch, target)
-                .map_err(RuntimeError::Platform)
-        };
 
         if let Some(block_err) = press_block {
             let release_only = HeldInputs {
@@ -536,12 +713,12 @@ impl TaskContext {
                 right_mouse: current.right_mouse && desired.right_mouse,
             };
             if release_only != current {
-                validate_and_apply(&release_only)?;
+                validate_and_apply(&release_only, true)?;
             }
             return Err(block_err);
         }
 
-        validate_and_apply(desired)
+        validate_and_apply(desired, !has_any_press)
     }
 
     /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE

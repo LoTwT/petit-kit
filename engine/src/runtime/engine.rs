@@ -21,7 +21,10 @@ use crate::runtime::{
     DEFAULT_LOG_RING_CAPACITY,
 };
 use crate::tasks::TaskConfig;
-use crate::vision::onnx_pool::{create_ort_environment, OrtPoolConfig, PondModelPool};
+use crate::vision::onnx_pool::{
+    create_ort_environment, CoastalModelPool, OrtPoolConfig, PondModelPool, TaskModelKind,
+    TaskModels,
+};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -172,35 +175,69 @@ pub trait EngineBackend: Send + Sync {
         stop: Arc<StopSignal>,
     ) -> Result<PreparedRun, RuntimeError>;
 
-    /// Load & warm up ONNX models for `PondFishing` (returns `Ok(None)` for `Cooking` or mock backends).
+    /// Pure pre-start model-file validation executed BEFORE residual-input release, preflight,
+    /// focus handover, capture startup, or input arming. Production backends verify required
+    /// `.onnx` files exist and are non-empty; offline/mock backends default to `Ok(())`.
+    fn validate_models_prestart(
+        &self,
+        _task: &TaskConfig,
+        _assets: &AssetPaths,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    /// Load & warm up ONNX models for the given task (`TaskModels::None` for `Cooking` or mock
+    /// backends; `TaskModels::Pond` for `PondFishing`; `TaskModels::Coastal` for `CoastalFishing`).
     fn load_models_for_task(
         &self,
         task: &TaskConfig,
         asset_paths: &AssetPaths,
-    ) -> Result<Option<PondModelPool>, RuntimeError> {
-        match task {
-            TaskConfig::Cooking(_) => Ok(None),
-            TaskConfig::PondFishing(pond_cfg) => {
-                let env = create_ort_environment(asset_paths.ort_dylib.as_deref())
-                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
-                let ort_cfg = OrtPoolConfig {
-                    intra_threads: pond_cfg.intra_threads,
-                    inter_threads: pond_cfg.inter_threads,
-                    use_directml: pond_cfg.use_directml,
-                };
-                let pool = PondModelPool::load(&env, &asset_paths.models_dir, ort_cfg, 2)
-                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
-                Ok(Some(pool))
-            }
+    ) -> Result<TaskModels, RuntimeError> {
+        load_task_models(task, asset_paths)
+    }
+}
+
+/// Shared production loader constructing task-scoped [`TaskModels`] via `AssetPaths`.
+///
+/// - `TaskConfig::Cooking(_)` loads ZERO ONNX runtime or weights (`TaskModels::None`).
+/// - `TaskConfig::PondFishing(_)` loads and warms up [`PondModelPool`].
+/// - `TaskConfig::CoastalFishing(_)` loads and warms up [`CoastalModelPool`].
+pub fn load_task_models(
+    task: &TaskConfig,
+    asset_paths: &AssetPaths,
+) -> Result<TaskModels, RuntimeError> {
+    match task {
+        TaskConfig::Cooking(_) => Ok(TaskModels::None),
+        TaskConfig::PondFishing(pond_cfg) => {
+            let env = create_ort_environment(asset_paths.ort_dylib.as_deref())
+                .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+            let ort_cfg = OrtPoolConfig {
+                intra_threads: pond_cfg.intra_threads,
+                inter_threads: pond_cfg.inter_threads,
+                use_directml: pond_cfg.use_directml,
+            };
+            let pool = PondModelPool::load(&env, &asset_paths.models_dir, ort_cfg, 2)
+                .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+            Ok(TaskModels::Pond(Box::new(pool)))
+        }
+        TaskConfig::CoastalFishing(coastal_cfg) => {
+            let env = create_ort_environment(asset_paths.ort_dylib.as_deref())
+                .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+            let ort_cfg = OrtPoolConfig {
+                intra_threads: coastal_cfg.intra_threads,
+                inter_threads: coastal_cfg.inter_threads,
+                use_directml: coastal_cfg.use_directml,
+            };
+            let pool = CoastalModelPool::load(&env, &asset_paths.models_dir, ort_cfg, 2)
+                .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+            Ok(TaskModels::Coastal(Box::new(pool)))
         }
     }
 }
 
 /// Task execution callback executed on the Engine's single supervised worker thread.
 pub type TaskRunnerFn = Arc<
-    dyn Fn(&TaskConfig, &TaskContext, Option<&mut PondModelPool>) -> Result<(), RuntimeError>
-        + Send
-        + Sync,
+    dyn Fn(&TaskConfig, &TaskContext, &mut TaskModels) -> Result<(), RuntimeError> + Send + Sync,
 >;
 
 /// Release-active runtime hard check enforcing that cooking never runs with loaded ONNX models.
@@ -213,55 +250,100 @@ pub fn ensure_cooking_has_no_models(has_models: bool) -> Result<(), RuntimeError
     Ok(())
 }
 
+/// Release-active runtime hard check enforcing exact 1:1 pairing between [`TaskConfig`] and
+/// [`TaskModelKind`]:
+/// - `TaskConfig::Cooking(_)` requires `TaskModelKind::None`
+/// - `TaskConfig::PondFishing(_)` requires `TaskModelKind::Pond`
+/// - `TaskConfig::CoastalFishing(_)` requires `TaskModelKind::Coastal`
+pub fn validate_task_model_kind(
+    task: &TaskConfig,
+    kind: TaskModelKind,
+) -> Result<(), RuntimeError> {
+    match (task, kind) {
+        (TaskConfig::Cooking(_), TaskModelKind::None) => Ok(()),
+        (TaskConfig::Cooking(_), other) => Err(RuntimeError::Other(format!(
+            "cooking task forbids loaded ONNX models (got {})",
+            other.as_str()
+        ))),
+        (TaskConfig::PondFishing(_), TaskModelKind::Pond) => Ok(()),
+        (TaskConfig::PondFishing(_), other) => Err(RuntimeError::Other(format!(
+            "pond_fishing task requires TaskModels::Pond (got {})",
+            other.as_str()
+        ))),
+        (TaskConfig::CoastalFishing(_), TaskModelKind::Coastal) => Ok(()),
+        (TaskConfig::CoastalFishing(_), other) => Err(RuntimeError::Other(format!(
+            "coastal_fishing task requires TaskModels::Coastal (got {})",
+            other.as_str()
+        ))),
+    }
+}
+
+/// Release-active runtime hard check enforcing exact 1:1 pairing between [`TaskConfig`] and
+/// [`TaskModels`].
+pub fn validate_task_models_match(
+    task: &TaskConfig,
+    models: &TaskModels,
+) -> Result<(), RuntimeError> {
+    validate_task_model_kind(task, models.kind())
+}
+
+fn run_fishing_skeleton(label: &'static str, ctx: &TaskContext) -> Result<(), RuntimeError> {
+    ctx.set_phase_label(label);
+    tracing::info!(
+        "task skeleton ready (task={label}, models_loaded=true); observing frames without emitting inputs until stopped"
+    );
+
+    let mut last_seq = ctx.latest_frame().map(|f| f.seq).unwrap_or(0);
+    let mut observed_frames: u64 = 0;
+
+    while !ctx.is_stopped() {
+        match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(500)) {
+            Ok(frame) => {
+                last_seq = frame.seq;
+                observed_frames += 1;
+                if observed_frames == 1 || observed_frames % 30 == 0 {
+                    tracing::info!(
+                        "task={label} frame seq={} ({}x{}, epoch={}, observed={observed_frames})",
+                        frame.seq,
+                        frame.width,
+                        frame.height,
+                        frame.geometry_epoch
+                    );
+                }
+            }
+            Err(RuntimeError::Stopped(reason)) => {
+                return Err(RuntimeError::Stopped(reason));
+            }
+            Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
+                // Normal polling slice timeout; FreezeWatchdog owns true freeze detection.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Default production/shared task runner dispatching `TaskConfig` variants to their vertical-slice
 /// state machines using the `AssetPaths` resolved by `Engine`.
 pub fn default_task_runner() -> TaskRunnerFn {
-    Arc::new(|task, ctx, models| match task {
-        TaskConfig::Cooking(cfg) => {
-            ensure_cooking_has_no_models(models.is_some())?;
-            if let Some(vision) = ctx.preloaded_cooking_vision() {
-                crate::tasks::cooking::run_with_vision(cfg, ctx, vision)
-            } else {
-                crate::tasks::cooking::run(cfg, ctx, ctx.asset_paths())
-            }
-        }
-        TaskConfig::PondFishing(_) => {
-            let label = "pond_skeleton";
-            ctx.set_phase_label(label);
-            tracing::info!(
-                "task skeleton ready (task={label}, models_loaded={}); observing frames without emitting inputs until stopped",
-                models.is_some()
-            );
-
-            let mut last_seq = ctx.latest_frame().map(|f| f.seq).unwrap_or(0);
-            let mut observed_frames: u64 = 0;
-
-            while !ctx.is_stopped() {
-                match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(500)) {
-                    Ok(frame) => {
-                        last_seq = frame.seq;
-                        observed_frames += 1;
-                        if observed_frames == 1 || observed_frames % 30 == 0 {
-                            tracing::info!(
-                                "task={label} frame seq={} ({}x{}, epoch={}, observed={observed_frames})",
-                                frame.seq,
-                                frame.width,
-                                frame.height,
-                                frame.geometry_epoch
-                            );
-                        }
-                    }
-                    Err(RuntimeError::Stopped(reason)) => {
-                        return Err(RuntimeError::Stopped(reason));
-                    }
-                    Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
-                        // Normal polling slice timeout; FreezeWatchdog owns true freeze detection.
-                        continue;
-                    }
-                    Err(err) => return Err(err),
+    Arc::new(|task, ctx, models| {
+        validate_task_models_match(task, models)?;
+        match (task, models) {
+            (TaskConfig::Cooking(cfg), TaskModels::None) => {
+                if let Some(vision) = ctx.preloaded_cooking_vision() {
+                    crate::tasks::cooking::run_with_vision(cfg, ctx, vision)
+                } else {
+                    crate::tasks::cooking::run(cfg, ctx, ctx.asset_paths())
                 }
             }
-            Ok(())
+            (TaskConfig::PondFishing(_), TaskModels::Pond(_)) => {
+                run_fishing_skeleton("pond_skeleton", ctx)
+            }
+            (TaskConfig::CoastalFishing(_), TaskModels::Coastal(_)) => {
+                run_fishing_skeleton("coastal_skeleton", ctx)
+            }
+            _ => unreachable!("validate_task_models_match enforces exact task-model pairing"),
         }
     })
 }
@@ -664,25 +746,40 @@ impl Engine {
                 h();
             }
         }
-        let preloaded_cooking_vision = if let TaskConfig::Cooking(ref cooking_cfg) = task {
-            match crate::tasks::cooking::validate_prestart(cooking_cfg, &self.asset_paths) {
-                Ok(vision) => Some(vision),
-                Err(err) => {
-                    if let RuntimeError::SafetyStop {
-                        ref code,
-                        ref message,
-                    } = err
-                    {
-                        tracing::warn!(
-                            "prestart safety stop in run_id={run_id}: safety_stop({code}): {message}"
-                        );
+        let preloaded_cooking_vision = match &task {
+            TaskConfig::Cooking(cooking_cfg) => {
+                match crate::tasks::cooking::validate_prestart(cooking_cfg, &self.asset_paths) {
+                    Ok(vision) => Some(vision),
+                    Err(err) => {
+                        if let RuntimeError::SafetyStop {
+                            ref code,
+                            ref message,
+                        } = err
+                        {
+                            tracing::warn!(
+                                "prestart safety stop in run_id={run_id}: safety_stop({code}): {message}"
+                            );
+                        }
+                        return Err(finalize_start_abort(err));
                     }
-                    return Err(finalize_start_abort(err));
                 }
             }
-        } else {
-            None
+            TaskConfig::PondFishing(pond_cfg) => {
+                if let Err(err) = crate::tasks::pond::validate_prestart(pond_cfg) {
+                    return Err(finalize_start_abort(err));
+                }
+                None
+            }
+            TaskConfig::CoastalFishing(coastal_cfg) => {
+                if let Err(err) = crate::tasks::coastal::validate_prestart(coastal_cfg) {
+                    return Err(finalize_start_abort(err));
+                }
+                None
+            }
         };
+        if let Err(err) = self.backend.validate_models_prestart(&task, &self.asset_paths) {
+            return Err(finalize_start_abort(err));
+        }
         if handle.stop.is_stopped() {
             return Err(finalize_start_abort(RuntimeError::Stopped(
                 handle.stop.reason(),
@@ -758,7 +855,7 @@ impl Engine {
             )));
         }
 
-        // 4. Task-scoped model load (Cooking = zero load; PondFishing = intra=4, inter=1 warmup).
+        // 4. Task-scoped model load (Cooking = zero load; Pond/Coastal = intra=4, inter=1 warmup).
         let mut model_pool = match self.backend.load_models_for_task(&task, &self.asset_paths) {
             Ok(pool) => pool,
             Err(e) => {
@@ -841,7 +938,7 @@ impl Engine {
                 // safety guard fired between `spawn` and the worker's first instruction.
                 if !worker_handle.stop.is_stopped() {
                     let outcome = catch_unwind(AssertUnwindSafe(|| {
-                        runner(&task, &ctx, model_pool.as_mut())
+                        runner(&task, &ctx, &mut model_pool)
                     }));
 
                     match outcome {
@@ -1060,6 +1157,7 @@ fn task_name_for(task: &TaskConfig) -> &'static str {
     match task {
         TaskConfig::Cooking(_) => "cooking",
         TaskConfig::PondFishing(_) => "pond_fishing",
+        TaskConfig::CoastalFishing(_) => "coastal_fishing",
     }
 }
 
@@ -1151,6 +1249,24 @@ impl EngineBackend for WinEngineBackend {
     fn release_residual_inputs(&self) -> Result<(), PlatformError> {
         crate::platform::InputOwnership::global()
             .claim_and_release(crate::platform::win_input::send_raw_whitelist_release)
+    }
+
+    fn validate_models_prestart(
+        &self,
+        task: &TaskConfig,
+        assets: &AssetPaths,
+    ) -> Result<(), RuntimeError> {
+        match task {
+            TaskConfig::Cooking(_) => Ok(()),
+            TaskConfig::PondFishing(_) => {
+                crate::vision::onnx_pool::validate_pond_model_files(&assets.models_dir)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
+            }
+            TaskConfig::CoastalFishing(_) => {
+                crate::vision::onnx_pool::validate_coastal_model_files(&assets.models_dir)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
+            }
+        }
     }
 
     fn preflight(&self) -> Result<PreflightResult, RuntimeError> {

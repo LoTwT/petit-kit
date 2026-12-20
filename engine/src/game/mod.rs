@@ -151,11 +151,12 @@ pub enum LogicalKey {
     Interact,     // F
     Cancel,       // Esc
     Sprint,       // Shift
+    ToolWheel,    // Tab
 }
 
 impl LogicalKey {
     /// Complete whitelist of all logical keys that the engine may ever press or emergency-release.
-    pub const ALL: [LogicalKey; 7] = [
+    pub const ALL: [LogicalKey; 8] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
@@ -163,6 +164,7 @@ impl LogicalKey {
         Self::Interact,
         Self::Cancel,
         Self::Sprint,
+        Self::ToolWheel,
     ];
 
     /// Default Windows Virtual-Key code (`VK_*`).
@@ -175,6 +177,7 @@ impl LogicalKey {
             Self::Interact => 0x46,     // 'F'
             Self::Cancel => 0x1B,       // VK_ESCAPE
             Self::Sprint => 0xA0,       // VK_LSHIFT
+            Self::ToolWheel => 0x09,    // VK_TAB
         }
     }
 }
@@ -250,5 +253,11 @@ mod tests {
         assert!(is_petit_planet_window("UnrealWindow", "PetitPlanet"));
         assert!(!is_petit_planet_window("CabinetWClass", "星布谷地"));
         assert!(!is_petit_planet_window("UnityWndClass", "OtherGame"));
+    }
+
+    #[test]
+    fn tool_wheel_maps_to_vk_tab_and_is_in_whitelist() {
+        assert_eq!(LogicalKey::ToolWheel.default_vk(), 0x09);
+        assert!(LogicalKey::ALL.contains(&LogicalKey::ToolWheel));
     }
 }
