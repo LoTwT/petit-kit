@@ -1127,6 +1127,12 @@ fn sort_fish_detections(results: &mut [FishDetection]) {
 
 /// Pure YOLOv8n fish shadow decoder supporting both `[1, 6, N]` and `[1, N, 6]` output layouts.
 ///
+/// Pure YOLOv8n fish shadow decoder supporting `[1, 6, N]`, `[6, N]`, `[1, N, 6]`, and `[N, 6]`
+/// layouts (4 box coordinates + 2 class scores `fish`/`gold`).
+///
+/// For square `[1, 6, 6]` / `[6, 6]` tensors, defaults to row-major `[N, 6]` (`6` predictions of
+/// `6` features). Returns `VisionError::Ort` for unsupported layouts or mismatched data lengths.
+///
 /// Performs class-agnostic NMS (`min(conf_fish, conf_gold)`, `iou_nms`), inverse letterbox
 /// restoration to `720p`, `min_y`/`max_y` bounds, optional HUD / player-exclude ellipse
 /// (`rx=78, ry=54`) / wooden-pier / water-proximity (`distance_transform_l2_3x3`) filtering,
@@ -1136,13 +1142,25 @@ pub fn decode_fish_det_output(
     lb: LetterboxInfo,
     opts: &FishDetOptions<'_>,
 ) -> Result<Vec<FishDetection>, VisionError> {
+    const FISH_DET_FEATURES: usize = 6;
+
     if !lb.scale.is_finite() || lb.scale <= 0.0 || lb.src_w == 0 || lb.src_h == 0 {
         return Err(VisionError::InvalidParameter(format!(
             "invalid LetterboxInfo: {lb:?}"
         )));
     }
     let (d0, d1) = match output.shape.as_slice() {
-        [1, a, b] | [a, b] if *a > 0 && *b > 0 => (*a as usize, *b as usize),
+        [1, a, b] | [a, b] if *a > 0 && *b > 0 => {
+            let a_u = usize::try_from(*a).map_err(|_| VisionError::Ort {
+                model: "fish_det",
+                message: format!("dimension {a} in shape {:?} overflows usize", output.shape),
+            })?;
+            let b_u = usize::try_from(*b).map_err(|_| VisionError::Ort {
+                model: "fish_det",
+                message: format!("dimension {b} in shape {:?} overflows usize", output.shape),
+            })?;
+            (a_u, b_u)
+        }
         other => {
             return Err(VisionError::Ort {
                 model: "fish_det",
@@ -1151,11 +1169,37 @@ pub fn decode_fish_det_output(
         }
     };
 
-    let transposed = d0 < d1;
-    let (num_preds, num_cols) = if transposed { (d1, d0) } else { (d0, d1) };
-    if num_cols < 5 {
-        return Ok(Vec::new());
+    let expected_elems = d0.checked_mul(d1).ok_or_else(|| VisionError::Ort {
+        model: "fish_det",
+        message: format!("fish_det shape {:?} element count overflows usize", output.shape),
+    })?;
+    if output.data.len() != expected_elems {
+        return Err(VisionError::Ort {
+            model: "fish_det",
+            message: format!(
+                "fish_det output data length {} does not match shape {:?} ({expected_elems} elements)",
+                output.data.len(),
+                output.shape
+            ),
+        });
     }
+
+    let (transposed, num_preds, num_cols) = match (d0 == FISH_DET_FEATURES, d1 == FISH_DET_FEATURES) {
+        (true, false) => (true, d1, FISH_DET_FEATURES),
+        (false, true) => (false, d0, FISH_DET_FEATURES),
+        // Square [1, 6, 6] / [6, 6]: documented default convention is row-major [N, 6].
+        (true, true) => (false, d0, FISH_DET_FEATURES),
+        (false, false) => {
+            return Err(VisionError::Ort {
+                model: "fish_det",
+                message: format!(
+                    "unsupported fish_det output layout {:?}: expected one dimension to equal {FISH_DET_FEATURES} (4 box coords + 2 classes)",
+                    output.shape
+                ),
+            });
+        }
+    };
+
     let get = |row: usize, col: usize| -> f32 {
         if transposed {
             output.data[col * num_preds + row]
@@ -1499,7 +1543,14 @@ pub struct ReticleClassification {
     pub probs: [f32; 4],
 }
 
+/// Minimum source image width/height required by [`preprocess_reticle_cls`] (aligned with `coastal_ai.py`).
+pub const RETICLE_CLS_MIN_IMAGE_DIM: u32 = 32;
+
 /// Crop a `crop_w × crop_h` patch centered on `(cx, cy)` with OpenCV `BORDER_REPLICATE` padding.
+///
+/// Uses `i64` boundary arithmetic to prevent `i32` overflow on extreme coordinates and rejects
+/// crops that have zero intersection with `bgr` (`VisionError::InvalidRoi`), matching
+/// `coastal_ai.py::ReticleClassifierAI.classify`.
 pub fn crop_bgr_replicate(
     bgr: &BgrImage,
     cx: i32,
@@ -1512,19 +1563,42 @@ pub fn crop_bgr_replicate(
             "reticle crop must be non-zero (got {crop_w}x{crop_h})"
         )));
     }
-    let src_w = bgr.width() as i32;
-    let src_h = bgr.height() as i32;
-    let x0 = cx - (crop_w as i32) / 2;
-    let y0 = cy - (crop_h as i32) / 2;
+    let src_w = i64::from(bgr.width());
+    let src_h = i64::from(bgr.height());
+    let cw = i64::from(crop_w);
+    let ch = i64::from(crop_h);
+    let x0 = i64::from(cx) - cw / 2;
+    let y0 = i64::from(cy) - ch / 2;
+    let x1 = x0 + cw;
+    let y1 = y0 + ch;
+
+    let ix0 = x0.max(0);
+    let iy0 = y0.max(0);
+    let ix1 = x1.min(src_w);
+    let iy1 = y1.min(src_h);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return Err(VisionError::InvalidRoi(format!(
+            "reticle crop ({x0}..{x1}, {y0}..{y1}) centered at ({cx}, {cy}) does not intersect {}x{} image",
+            bgr.width(),
+            bgr.height()
+        )));
+    }
+
     let src = bgr.data();
     let src_stride = (bgr.width() as usize) * 3;
-    let mut out = vec![0u8; (crop_w as usize) * (crop_h as usize) * 3];
+    let out_len = (crop_w as usize)
+        .checked_mul(crop_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            VisionError::InvalidRoi(format!("reticle crop {crop_w}x{crop_h} overflows usize"))
+        })?;
+    let mut out = vec![0u8; out_len];
 
-    for dy in 0..(crop_h as i32) {
+    for dy in 0..ch {
         let sy = (y0 + dy).clamp(0, src_h - 1) as usize;
         let src_row = &src[sy * src_stride..(sy + 1) * src_stride];
         let dst_row = &mut out[(dy as usize) * (crop_w as usize) * 3..];
-        for dx in 0..(crop_w as i32) {
+        for dx in 0..cw {
             let sx = (x0 + dx).clamp(0, src_w - 1) as usize;
             let s_off = sx * 3;
             let d_off = (dx as usize) * 3;
@@ -1536,7 +1610,7 @@ pub fn crop_bgr_replicate(
     BgrImage::new(crop_w, crop_h, out)
 }
 
-/// Preprocess a `1280×720` BGR frame for `reticle_cls`:
+/// Preprocess a BGR frame (`>= 32×32`) for `reticle_cls`:
 /// `192×144` replicate-padded crop centered at `(cx, cy)` → `INTER_AREA` resize to `96×96`
 /// → NCHW RGB `f32` normalized `/255.0`.
 pub fn preprocess_reticle_cls(
@@ -1544,6 +1618,14 @@ pub fn preprocess_reticle_cls(
     cx: i32,
     cy: i32,
 ) -> Result<Vec<f32>, VisionError> {
+    if bgr_720.width() < RETICLE_CLS_MIN_IMAGE_DIM || bgr_720.height() < RETICLE_CLS_MIN_IMAGE_DIM {
+        return Err(VisionError::InvalidImage(format!(
+            "reticle_cls requires image >= {min}x{min} (got {}x{})",
+            bgr_720.width(),
+            bgr_720.height(),
+            min = RETICLE_CLS_MIN_IMAGE_DIM
+        )));
+    }
     let crop = crop_bgr_replicate(bgr_720, cx, cy, RETICLE_CROP_W, RETICLE_CROP_H)?;
     let dst_w = RETICLE_CLS_SPEC.input_w as u32;
     let dst_h = RETICLE_CLS_SPEC.input_h as u32;

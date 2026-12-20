@@ -10,7 +10,7 @@
 //! `mask_uid_in_720_crop` before computing any HSV/threshold mask or template match so live
 //! unmasked captures and UID-masked replay recordings produce bit-for-bit identical scores.
 
-use crate::game::{RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
+use crate::game::{uid_mask_rect, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH, UID_MASK_REF_RECT};
 use crate::tasks::fishing::ai::{
     build_cast_hud_mask, build_player_sprite_mask, PierObstacle, ReticleClassification,
     WaterLighting, PLAYER_TILE_CENTER_XY,
@@ -138,10 +138,225 @@ const RIPPLE_MIN_RATIO: f64 = 0.11;
 // Internal Helpers
 // ===========================================================================
 
-/// Crop `roi` from a `1280×720` frame and unconditionally zero out any pixels overlapping
-/// `UID_MASK_REF_RECT` (`1120, 692, 160×28`).
-fn crop_uid_masked_720(bgr_720: &BgrImage, roi: RefRect) -> Result<BgrImage, VisionError> {
-    let mut crop = crop_roi(bgr_720, roi)?;
+/// Crop `roi` from `view`'s `1280×720` representation while applying the exact same
+/// raw-resolution UID mask (`mask_uid_bgr24`) as the recording path before resampling,
+/// followed by canonical 720p `mask_uid_in_720_crop`.
+///
+/// For native `1280×720` frames this only masks the ROI crop directly (zero extra work).
+/// For non-720p frames (including non-integer scales such as `1536×864` or `1366×768` where
+/// row 691's area-resampling footprint overlaps the raw UID top edge), only the tiny strip of
+/// pixels in `roi` outside `UID_MASK_REF_RECT` whose resampling footprint intersects
+/// `uid_mask_rect(raw_w, raw_h)` is recomputed with raw UID pixels zeroed using the exact
+/// `resize_bgr_area` / `resize_bgr` kernel, guaranteeing bit-for-bit identical crops between
+/// live unmasked captures and UID-masked recordings with sub-microsecond overhead.
+fn crop_uid_masked_720(view: &FrameView<'_>, roi: RefRect) -> Result<BgrImage, VisionError> {
+    let mut crop = crop_roi(view.frame_720(), roi)?;
+    if !view.is_native_720() {
+        let raw = view.raw_frame();
+        let uid = uid_mask_rect(raw.width, raw.height);
+        if uid.w > 0 && uid.h > 0 {
+            let sw = raw.width as usize;
+            let sh = raw.height as usize;
+            let dw = REF_WIDTH as usize;
+            let dh = REF_HEIGHT as usize;
+            let src = &raw.bgr;
+            let src_stride = sw * 3;
+            let uid_x0 = uid.x as usize;
+            let uid_y0 = uid.y as usize;
+            let uid_x1 = uid.x.saturating_add(uid.w).min(raw.width) as usize;
+            let uid_y1 = uid.y.saturating_add(uid.h).min(raw.height) as usize;
+
+            let raw_px = |sx: usize, sy: usize| -> [u8; 3] {
+                if sx >= uid_x0 && sx < uid_x1 && sy >= uid_y0 && sy < uid_y1 {
+                    [0, 0, 0]
+                } else {
+                    let off = sy * src_stride + sx * 3;
+                    [src[off], src[off + 1], src[off + 2]]
+                }
+            };
+
+            let cw = crop.width() as usize;
+            let ch = crop.height() as usize;
+            let roi_x0 = roi.x as usize;
+            let roi_y0 = roi.y as usize;
+            let ref_uid_x0 = UID_MASK_REF_RECT.x as usize;
+            let ref_uid_y0 = UID_MASK_REF_RECT.y as usize;
+            let ref_uid_x1 = (UID_MASK_REF_RECT.x + UID_MASK_REF_RECT.w) as usize;
+            let ref_uid_y1 = (UID_MASK_REF_RECT.y + UID_MASK_REF_RECT.h) as usize;
+
+            let is_upscale = dw >= sw || dh >= sh;
+            let is_exact_3_to_2 =
+                !is_upscale && sw * 2 == dw * 3 && sh * 2 == dh * 3 && sw % 3 == 0 && sh % 3 == 0;
+
+            if is_upscale {
+                let scale_x = (raw.width as f64) / (REF_WIDTH as f64);
+                let scale_y = (raw.height as f64) / (REF_HEIGHT as f64);
+                let max_sx = (raw.width - 1) as f64;
+                let max_sy = (raw.height - 1) as f64;
+
+                for ly in 0..ch {
+                    let dy = roi_y0 + ly;
+                    let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+                    let y0 = sy_f.floor() as usize;
+                    let y1 = (y0 + 1).min(sh - 1);
+                    if y1 < uid_y0 || y0 >= uid_y1 {
+                        continue;
+                    }
+                    let fy = (sy_f - y0 as f64) as f32;
+                    let inv_fy = 1.0 - fy;
+                    for lx in 0..cw {
+                        let dx = roi_x0 + lx;
+                        if dx >= ref_uid_x0 && dx < ref_uid_x1 && dy >= ref_uid_y0 && dy < ref_uid_y1 {
+                            continue;
+                        }
+                        let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                        let x0 = sx_f.floor() as usize;
+                        let x1 = (x0 + 1).min(sw - 1);
+                        if x1 < uid_x0 || x0 >= uid_x1 {
+                            continue;
+                        }
+                        let fx = (sx_f - x0 as f64) as f32;
+                        let inv_fx = 1.0 - fx;
+                        let p00 = raw_px(x0, y0);
+                        let p01 = raw_px(x1, y0);
+                        let p10 = raw_px(x0, y1);
+                        let p11 = raw_px(x1, y1);
+                        let w00 = inv_fx * inv_fy;
+                        let w01 = fx * inv_fy;
+                        let w10 = inv_fx * fy;
+                        let w11 = fx * fy;
+                        let mut out_px = [0u8; 3];
+                        for c in 0..3 {
+                            let v = w00 * f32::from(p00[c])
+                                + w01 * f32::from(p01[c])
+                                + w10 * f32::from(p10[c])
+                                + w11 * f32::from(p11[c]);
+                            out_px[c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                        crop.set_pixel(lx as u32, ly as u32, out_px);
+                    }
+                }
+            } else if is_exact_3_to_2 {
+                for ly in 0..ch {
+                    let dy = roi_y0 + ly;
+                    let by = dy / 2;
+                    let sy = by * 3;
+                    if sy + 3 <= uid_y0 || sy >= uid_y1 {
+                        continue;
+                    }
+                    let sub_y = dy % 2;
+                    for lx in 0..cw {
+                        let dx = roi_x0 + lx;
+                        if dx >= ref_uid_x0 && dx < ref_uid_x1 && dy >= ref_uid_y0 && dy < ref_uid_y1 {
+                            continue;
+                        }
+                        let bx = dx / 2;
+                        let sx = bx * 3;
+                        if sx + 3 <= uid_x0 || sx >= uid_x1 {
+                            continue;
+                        }
+                        let sub_x = dx % 2;
+                        let p00 = raw_px(sx, sy);
+                        let p01 = raw_px(sx + 1, sy);
+                        let p02 = raw_px(sx + 2, sy);
+                        let p10 = raw_px(sx, sy + 1);
+                        let p11 = raw_px(sx + 1, sy + 1);
+                        let p12 = raw_px(sx + 2, sy + 1);
+                        let p20 = raw_px(sx, sy + 2);
+                        let p21 = raw_px(sx + 1, sy + 2);
+                        let p22 = raw_px(sx + 2, sy + 2);
+                        let mut out_px = [0u8; 3];
+                        for c in 0..3 {
+                            let num = match (sub_x, sub_y) {
+                                (0, 0) => {
+                                    4 * u32::from(p00[c])
+                                        + 2 * u32::from(p01[c])
+                                        + 2 * u32::from(p10[c])
+                                        + u32::from(p11[c])
+                                }
+                                (1, 0) => {
+                                    2 * u32::from(p01[c])
+                                        + 4 * u32::from(p02[c])
+                                        + u32::from(p11[c])
+                                        + 2 * u32::from(p12[c])
+                                }
+                                (0, 1) => {
+                                    2 * u32::from(p10[c])
+                                        + u32::from(p11[c])
+                                        + 4 * u32::from(p20[c])
+                                        + 2 * u32::from(p21[c])
+                                }
+                                _ => {
+                                    u32::from(p11[c])
+                                        + 2 * u32::from(p12[c])
+                                        + 2 * u32::from(p21[c])
+                                        + 4 * u32::from(p22[c])
+                                }
+                            };
+                            out_px[c] = ((num + 4) / 9) as u8;
+                        }
+                        crop.set_pixel(lx as u32, ly as u32, out_px);
+                    }
+                }
+            } else {
+                let build_span = |d: usize, src_n: usize, dst_n: usize| -> (usize, Vec<f32>) {
+                    let scale = (src_n as f64) / (dst_n as f64);
+                    let inv_scale = 1.0 / scale;
+                    let f0 = (d as f64) * scale;
+                    let f1 = ((d + 1) as f64) * scale;
+                    let i0 = (f0.floor() as usize).min(src_n - 1);
+                    let i1 = (f1.ceil() as usize).min(src_n);
+                    let mut weights = Vec::with_capacity(i1.saturating_sub(i0).max(1));
+                    for s in i0..i1 {
+                        let lo = (s as f64).max(f0);
+                        let hi = ((s + 1) as f64).min(f1);
+                        weights.push(((hi - lo).max(0.0) * inv_scale) as f32);
+                    }
+                    (i0, weights)
+                };
+
+                for ly in 0..ch {
+                    let dy = roi_y0 + ly;
+                    let (sy0, y_weights) = build_span(dy, sh, dh);
+                    let sy1 = sy0 + y_weights.len();
+                    if sy1 <= uid_y0 || sy0 >= uid_y1 {
+                        continue;
+                    }
+                    for lx in 0..cw {
+                        let dx = roi_x0 + lx;
+                        if dx >= ref_uid_x0 && dx < ref_uid_x1 && dy >= ref_uid_y0 && dy < ref_uid_y1 {
+                            continue;
+                        }
+                        let (sx0, x_weights) = build_span(dx, sw, dw);
+                        let sx1 = sx0 + x_weights.len();
+                        if sx1 <= uid_x0 || sx0 >= uid_x1 {
+                            continue;
+                        }
+                        let mut acc = [0.0f32; 3];
+                        for (j, &yw) in y_weights.iter().enumerate() {
+                            let sy = sy0 + j;
+                            let mut row_acc = [0.0f32; 3];
+                            for (k, &xw) in x_weights.iter().enumerate() {
+                                let px = raw_px(sx0 + k, sy);
+                                row_acc[0] += f32::from(px[0]) * xw;
+                                row_acc[1] += f32::from(px[1]) * xw;
+                                row_acc[2] += f32::from(px[2]) * xw;
+                            }
+                            acc[0] += row_acc[0] * yw;
+                            acc[1] += row_acc[1] * yw;
+                            acc[2] += row_acc[2] * yw;
+                        }
+                        let out_px = [
+                            (acc[0] + 0.5).clamp(0.0, 255.0) as u8,
+                            (acc[1] + 0.5).clamp(0.0, 255.0) as u8,
+                            (acc[2] + 0.5).clamp(0.0, 255.0) as u8,
+                        ];
+                        crop.set_pixel(lx as u32, ly as u32, out_px);
+                    }
+                }
+            }
+        }
+    }
     mask_uid_in_720_crop(&mut crop, roi);
     Ok(crop)
 }
@@ -1047,7 +1262,7 @@ impl FishingVision {
         roi: RefRect,
         min_brightness: u8,
     ) -> f64 {
-        let Ok(crop) = crop_uid_masked_720(view.frame_720(), roi) else {
+        let Ok(crop) = crop_uid_masked_720(view, roi) else {
             return 0.0;
         };
         let cw = crop.width();
@@ -1150,7 +1365,7 @@ impl FishingVision {
 
     /// Detect the golden sprint glow behind the bottom-right sprint icon (UID-masked for consistency).
     pub fn is_sprinting(&self, view: &FrameView<'_>) -> bool {
-        let Ok(crop) = crop_uid_masked_720(view.frame_720(), SPRINT_GLOW_ROI) else {
+        let Ok(crop) = crop_uid_masked_720(view, SPRINT_GLOW_ROI) else {
             return false;
         };
         let total = (crop.width() as usize) * (crop.height() as usize);
@@ -1640,38 +1855,42 @@ impl FishingVision {
         let hud = build_cast_hud_mask(REF_WIDTH, REF_HEIGHT);
 
         if let Some(hpt) = hint {
-            let x0 = hpt.x.saturating_sub(180);
-            let y0 = hpt.y.saturating_sub(140);
-            let x1 = hpt.x.saturating_add(180).min(REF_WIDTH);
-            let y1 = hpt.y.saturating_add(140).min(REF_HEIGHT);
-            if x1 - x0 >= 80 && y1 - y0 >= 80 {
-                let sub_roi = RefRect::new(x0, y0, x1 - x0, y1 - y0);
-                if let Ok(sub_bgr) = crop_roi(f720, sub_roi) {
-                    if let Ok(mut sub_hp) = Self::whiteness_highpass(&sub_bgr) {
-                        let sw = sub_hp.width() as usize;
-                        let sh = sub_hp.height() as usize;
-                        let data = sub_hp.data_mut();
-                        for dy in 0..sh {
-                            for dx in 0..sw {
-                                if hud[((y0 as usize) + dy) * (REF_WIDTH as usize) + (x0 as usize) + dx] > 0 {
-                                    data[dy * sw + dx] = 0;
+            if hpt.x < REF_WIDTH && hpt.y < REF_HEIGHT {
+                let x0 = hpt.x.saturating_sub(180);
+                let y0 = hpt.y.saturating_sub(140);
+                let x1 = hpt.x.saturating_add(180).min(REF_WIDTH);
+                let y1 = hpt.y.saturating_add(140).min(REF_HEIGHT);
+                let sub_w = x1.saturating_sub(x0);
+                let sub_h = y1.saturating_sub(y0);
+                if sub_w >= 80 && sub_h >= 80 {
+                    let sub_roi = RefRect::new(x0, y0, sub_w, sub_h);
+                    if let Ok(sub_bgr) = crop_roi(f720, sub_roi) {
+                        if let Ok(mut sub_hp) = Self::whiteness_highpass(&sub_bgr) {
+                            let sw = sub_hp.width() as usize;
+                            let sh = sub_hp.height() as usize;
+                            let data = sub_hp.data_mut();
+                            for dy in 0..sh {
+                                for dx in 0..sw {
+                                    if hud[((y0 as usize) + dy) * (REF_WIDTH as usize) + (x0 as usize) + dx] > 0 {
+                                        data[dy * sw + dx] = 0;
+                                    }
                                 }
                             }
-                        }
-                        if let Some((score, scale, lx, ly, _)) = self.match_bobber_in_hp(
-                            &sub_hp,
-                            RefRect::new(0, 0, sub_hp.width(), sub_hp.height()),
-                            None,
-                        ) {
-                            if score >= BOBBER_RETICLE_MATCH_THRESHOLD {
-                                if let Some(hit) = Self::classify_bobber_ring(
-                                    f720,
-                                    score,
-                                    scale,
-                                    x0 + lx,
-                                    y0 + ly,
-                                ) {
-                                    return Some(hit);
+                            if let Some((score, scale, lx, ly, _)) = self.match_bobber_in_hp(
+                                &sub_hp,
+                                RefRect::new(0, 0, sub_hp.width(), sub_hp.height()),
+                                None,
+                            ) {
+                                if score >= BOBBER_RETICLE_MATCH_THRESHOLD {
+                                    if let Some(hit) = Self::classify_bobber_ring(
+                                        f720,
+                                        score,
+                                        scale,
+                                        x0 + lx,
+                                        y0 + ly,
+                                    ) {
+                                        return Some(hit);
+                                    }
                                 }
                             }
                         }
@@ -2258,26 +2477,26 @@ impl FishingVision {
     ) -> bool {
         let w = REF_WIDTH as usize;
         let h = REF_HEIGHT as usize;
-        if water_mask.len() != w * h {
+        if water_mask.len() != w * h || bobber_xy.x >= REF_WIDTH || bobber_xy.y >= REF_HEIGHT {
             return false;
         }
         let f720 = view.frame_720();
-        let cx = bobber_xy.x as i32;
-        let cy = bobber_xy.y as i32;
+        let cx = i64::from(bobber_xy.x);
+        let cy = i64::from(bobber_xy.y);
         let rin = RIPPLE_INNER_RADIUS_PX;
         let rout = RIPPLE_OUTER_RADIUS_PX;
         let rin2 = rin * rin;
         let rout2 = rout * rout;
 
-        let x0 = ((cx as f64 - rout).floor() as i32).max(0) as usize;
-        let x1 = ((cx as f64 + rout).ceil() as i32 + 1).min(w as i32) as usize;
-        let y0 = ((cy as f64 - rout).floor() as i32).max(0) as usize;
-        let y1 = ((cy as f64 + rout).ceil() as i32 + 1).min(h as i32) as usize;
-        if x1 <= x0 || y1 <= y0 {
+        let x0 = ((cx as f64 - rout).floor() as i64).clamp(0, REF_WIDTH as i64) as usize;
+        let x1 = ((cx as f64 + rout).ceil() as i64 + 1).clamp(0, REF_WIDTH as i64) as usize;
+        let y0 = ((cy as f64 - rout).floor() as i64).clamp(0, REF_HEIGHT as i64) as usize;
+        let y1 = ((cy as f64 + rout).ceil() as i64 + 1).clamp(0, REF_HEIGHT as i64) as usize;
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        if rw == 0 || rh == 0 {
             return false;
         }
-        let rw = x1 - x0;
-        let rh = y1 - y0;
         let data = f720.data();
 
         let mut total_annulus = 0usize;
@@ -2288,7 +2507,7 @@ impl FishingVision {
 
         for dy in 0..rh {
             let gy = y0 + dy;
-            let fdy = (gy as i32 - cy) as f64;
+            let fdy = (gy as i64 - cy) as f64;
             for dx in 0..rw {
                 let gx = x0 + dx;
                 let idx_full = gy * w + gx;
@@ -2298,7 +2517,7 @@ impl FishingVision {
                 v_roi[idx_roi] = vv;
                 let in_water = water_mask[idx_full] > 0;
                 if in_water {
-                    let fdx = (gx as i32 - cx) as f64;
+                    let fdx = (gx as i64 - cx) as f64;
                     let dist2 = fdx * fdx + fdy * fdy;
                     if dist2 >= rin2 && dist2 <= rout2 {
                         total_annulus += 1;

@@ -1027,3 +1027,364 @@ fn stamina_vision_detects_zero_hunger_no_stamina_toast_center_pill_and_empty_slo
     let esf = make_frame_720(&empty_slot_img);
     assert!(stamina.is_food_slot_empty(&FrameView::new(&esf).unwrap()));
 }
+
+// ===========================================================================
+// 5. Round 1 Regression Tests (R1–R4)
+// ===========================================================================
+
+#[test]
+fn r1_non_integer_and_hd_scaling_uid_mask_consistency_live_vs_recorded() {
+    use crate::game::{mask_uid_bgr24, uid_mask_rect};
+    use crate::vision::cv::resize_bgr;
+
+    let vision = FishingVision::new().unwrap();
+    let rod_tpl = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/rod_action_icon.png"
+    ))
+    .unwrap();
+
+    // Build a 720p base scene for each scenario, scale it to raw target dimensions, then inject
+    // high-contrast UID pixels strictly inside raw `uid_mask_rect(raw_w, raw_h)` (including raw
+    // row `uid.y`, which bleeds into 720p row 691 under non-integer area downsampling at 1536x864
+    // and 1366x768). Compare live unmasked raw frame vs recorded `mask_uid_bgr24`-masked raw frame.
+    let make_raw_pair = |raw_w: u32, raw_h: u32, with_idle_rod: bool, with_active_rod: bool, with_sprint: bool| -> (Frame, Frame) {
+        let mut base720 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [35, 55, 75]).unwrap();
+        if with_idle_rod {
+            for y in 0..rod_tpl.height() {
+                for x in 0..rod_tpl.width() {
+                    if rod_tpl.pixel(x, y).unwrap_or(0) > 128 {
+                        base720.set_pixel(1130 + x, 620 + y, [245, 245, 245]);
+                    }
+                }
+            }
+        }
+        if with_active_rod {
+            for y in 0..rod_tpl.height() {
+                for x in 0..rod_tpl.width() {
+                    if rod_tpl.pixel(x, y).unwrap_or(0) > 128 {
+                        base720.set_pixel(1200 + x, 602 + y, [245, 245, 245]);
+                    }
+                }
+            }
+        }
+        if with_sprint {
+            fill_rect_bgr(&mut base720, RefRect::new(1210, 660, 28, 28), [40, 200, 240]);
+        }
+
+        let mut raw_img = resize_bgr(base720.data(), REF_WIDTH, REF_HEIGHT, raw_w, raw_h).unwrap();
+        let raw_uid = uid_mask_rect(raw_w, raw_h);
+        for y in raw_uid.y..(raw_uid.y + raw_uid.h).min(raw_h) {
+            for x in raw_uid.x..(raw_uid.x + raw_uid.w).min(raw_w) {
+                let color = if (x + y) % 2 == 0 {
+                    [255, 255, 255]
+                } else {
+                    [25, 220, 255]
+                };
+                raw_img.set_pixel(x, y, color);
+            }
+        }
+
+        let live_bgr = raw_img.into_data();
+        let mut rec_bgr = live_bgr.clone();
+        mask_uid_bgr24(&mut rec_bgr, raw_w, raw_h);
+
+        let now = Instant::now();
+        let live_frame = Frame {
+            seq: 1,
+            captured_at: now,
+            captured_at_reliable: true,
+            system_relative_time_100ns: Some(1_000_000),
+            geometry_epoch: 1,
+            width: raw_w,
+            height: raw_h,
+            bgr: live_bgr,
+        };
+        let rec_frame = Frame {
+            seq: 2,
+            captured_at: now,
+            captured_at_reliable: true,
+            system_relative_time_100ns: Some(1_000_000),
+            geometry_epoch: 1,
+            width: raw_w,
+            height: raw_h,
+            bgr: rec_bgr,
+        };
+        (live_frame, rec_frame)
+    };
+
+    // Confirm our 1536x864 fixture genuinely triggers the row-691 raw-UID bleed in unmasked 720p!
+    {
+        let (live_1536, rec_1536) = make_raw_pair(1536, 864, true, false, false);
+        let v_live = FrameView::new(&live_1536).unwrap();
+        let v_rec = FrameView::new(&rec_1536).unwrap();
+        assert_ne!(
+            v_live.frame_720().pixel(1150, 691),
+            v_rec.frame_720().pixel(1150, 691),
+            "1536x864 row 691 must reflect raw UID bleed before crop_uid_masked_720 correction"
+        );
+    }
+
+    for (raw_w, raw_h) in [(1536u32, 864u32), (1366, 768), (1920, 1080), (960, 540)] {
+        for (with_idle, with_active, with_sprint) in [
+            (true, false, false),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let (live_f, rec_f) = make_raw_pair(raw_w, raw_h, with_idle, with_active, with_sprint);
+            let v_live = FrameView::new(&live_f).unwrap();
+            let v_rec = FrameView::new(&rec_f).unwrap();
+
+            for min_v in [195u8, 170u8] {
+                let s_idle_live = vision.rod_action_score(&v_live, ROD_ACTION_ROI, min_v);
+                let s_idle_rec = vision.rod_action_score(&v_rec, ROD_ACTION_ROI, min_v);
+                assert_eq!(
+                    s_idle_live.to_bits(),
+                    s_idle_rec.to_bits(),
+                    "ROD_ACTION_ROI mismatch at {raw_w}x{raw_h} (min_v={min_v}, idle={with_idle}, active={with_active}, sprint={with_sprint}): live={s_idle_live} rec={s_idle_rec}"
+                );
+
+                let s_act_live = vision.rod_action_score(&v_live, ROD_ACTION_ACTIVE_ROI, min_v);
+                let s_act_rec = vision.rod_action_score(&v_rec, ROD_ACTION_ACTIVE_ROI, min_v);
+                assert_eq!(
+                    s_act_live.to_bits(),
+                    s_act_rec.to_bits(),
+                    "ROD_ACTION_ACTIVE_ROI mismatch at {raw_w}x{raw_h} (min_v={min_v}, idle={with_idle}, active={with_active}, sprint={with_sprint}): live={s_act_live} rec={s_act_rec}"
+                );
+            }
+
+            assert_eq!(
+                vision.is_fishing_rod_equipped(&v_live),
+                vision.is_fishing_rod_equipped(&v_rec),
+                "is_fishing_rod_equipped mismatch at {raw_w}x{raw_h}"
+            );
+            assert_eq!(
+                vision.is_fishing_rod_active(&v_live),
+                vision.is_fishing_rod_active(&v_rec),
+                "is_fishing_rod_active mismatch at {raw_w}x{raw_h}"
+            );
+            assert_eq!(
+                vision.is_sprinting(&v_live),
+                vision.is_sprinting(&v_rec),
+                "is_sprinting mismatch at {raw_w}x{raw_h}"
+            );
+            assert_eq!(vision.is_fishing_rod_equipped(&v_live), with_idle);
+            assert_eq!(vision.is_fishing_rod_active(&v_live), with_active);
+            assert_eq!(vision.is_sprinting(&v_live), with_sprint);
+        }
+    }
+}
+
+#[test]
+fn r2_fish_det_small_n_layouts_and_truncated_or_unsupported_tensors() {
+    use crate::vision::VisionError;
+
+    let bgr = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [30, 80, 120]).unwrap();
+    let (_, lb) = letterbox_bgr(&bgr, 640, 384, FISH_LETTERBOX_PAD_VAL).unwrap();
+    let opts = FishDetOptions::default();
+
+    // Base predictions (well-spaced in 720p, all above threshold):
+    let pool: [[f32; 6]; 5] = [
+        [300.0, 172.0, 30.0, 20.0, 0.85, 0.05], // (600, 320) fish
+        [200.0, 172.0, 28.0, 18.0, 0.05, 0.80], // (400, 320) gold
+        [400.0, 172.0, 26.0, 18.0, 0.75, 0.05], // (800, 320) fish
+        [150.0, 212.0, 24.0, 18.0, 0.05, 0.70], // (300, 400) gold
+        [450.0, 212.0, 24.0, 18.0, 0.65, 0.05], // (900, 400) fish
+    ];
+
+    for n in [1usize, 2, 5] {
+        let slice = &pool[..n];
+        // Layout [1, N, 6]
+        let flat_n6: Vec<f32> = slice.iter().flat_map(|r| r.iter().copied()).collect();
+        let out_n6 =
+            TensorOutput::from_raw("fish_det", vec![1, n as i64, 6], flat_n6, Duration::ZERO)
+                .unwrap();
+
+        // Layout [1, 6, N]
+        let mut flat_6n = vec![0.0_f32; 6 * n];
+        for (r_idx, r) in slice.iter().enumerate() {
+            for c in 0..6 {
+                flat_6n[c * n + r_idx] = r[c];
+            }
+        }
+        let out_6n =
+            TensorOutput::from_raw("fish_det", vec![1, 6, n as i64], flat_6n, Duration::ZERO)
+                .unwrap();
+
+        let dets_n6 = decode_fish_det_output(&out_n6, lb, &opts).unwrap();
+        let dets_6n = decode_fish_det_output(&out_6n, lb, &opts).unwrap();
+        assert_eq!(
+            dets_n6.len(),
+            n,
+            "expected {n} detections for [1, {n}, 6], got {dets_n6:?}"
+        );
+        assert_eq!(
+            dets_n6, dets_6n,
+            "[1, {n}, 6] and [1, 6, {n}] must decode identically"
+        );
+    }
+
+    // Unsupported layouts where neither dimension is 6 must return VisionError::Ort.
+    for bad_shape in [vec![1, 5, 4], vec![1, 3, 3], vec![1, 2, 5], vec![1, 7, 8]] {
+        let len = (bad_shape[1] * bad_shape[2]) as usize;
+        let out = TensorOutput {
+            shape: bad_shape.clone(),
+            data: vec![0.5; len],
+            elapsed: Duration::ZERO,
+        };
+        assert!(
+            matches!(
+                decode_fish_det_output(&out, lb, &opts),
+                Err(VisionError::Ort { model: "fish_det", .. })
+            ),
+            "expected VisionError::Ort for unsupported shape {bad_shape:?}"
+        );
+    }
+
+    // Truncated / mismatched public TensorOutput data must return VisionError::Ort without panicking.
+    for (shape, data_len) in [
+        (vec![1, 6, 2], 11usize),
+        (vec![1, 2, 6], 0usize),
+        (vec![1, 6, 5], 31usize),
+    ] {
+        let out = TensorOutput {
+            shape: shape.clone(),
+            data: vec![0.5; data_len],
+            elapsed: Duration::ZERO,
+        };
+        assert!(
+            matches!(
+                decode_fish_det_output(&out, lb, &opts),
+                Err(VisionError::Ort { model: "fish_det", .. })
+            ),
+            "expected VisionError::Ort for mismatched data len {data_len} with shape {shape:?}"
+        );
+    }
+}
+
+#[test]
+fn r3_reticle_cls_small_image_partial_edges_disjoint_and_extreme_coords() {
+    use crate::vision::VisionError;
+
+    // 1. Small images (< 32 on either dimension) must be rejected by preprocess_reticle_cls.
+    for (w, h) in [(31u32, 64u32), (64, 31), (31, 31), (16, 16)] {
+        let tiny = BgrImage::filled(w, h, [100, 110, 120]).unwrap();
+        assert!(
+            matches!(
+                preprocess_reticle_cls(&tiny, 16, 16),
+                Err(VisionError::InvalidImage(_))
+            ),
+            "expected InvalidImage for {w}x{h} input"
+        );
+    }
+    let min_ok = BgrImage::filled(32, 32, [100, 110, 120]).unwrap();
+    assert_eq!(preprocess_reticle_cls(&min_ok, 16, 16).unwrap().len(), 3 * 96 * 96);
+
+    // 2. Four-side partial out-of-bounds crops replicate edge pixels accurately.
+    let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [20, 30, 40]).unwrap();
+    img.set_pixel(0, 360, [10, 20, 210]); // left edge
+    img.set_pixel(REF_WIDTH - 1, 360, [20, 210, 10]); // right edge
+    img.set_pixel(640, 0, [210, 10, 20]); // top edge
+    img.set_pixel(640, REF_HEIGHT - 1, [200, 200, 10]); // bottom edge
+
+    let left_crop = crop_bgr_replicate(&img, -95, 360, 192, 144).unwrap(); // x0=-191, x1=1 -> intersects x=0
+    assert_eq!(left_crop.pixel(0, 72), Some([10, 20, 210]));
+    let right_crop = crop_bgr_replicate(&img, REF_WIDTH as i32 + 95, 360, 192, 144).unwrap(); // x0=1279 -> intersects x=1279
+    assert_eq!(right_crop.pixel(191, 72), Some([20, 210, 10]));
+    let top_crop = crop_bgr_replicate(&img, 640, -71, 192, 144).unwrap(); // y0=-143, y1=1 -> intersects y=0
+    assert_eq!(top_crop.pixel(96, 0), Some([210, 10, 20]));
+    let bottom_crop = crop_bgr_replicate(&img, 640, REF_HEIGHT as i32 + 71, 192, 144).unwrap(); // y0=719 -> intersects y=719
+    assert_eq!(bottom_crop.pixel(96, 143), Some([200, 200, 10]));
+
+    // 3. Completely disjoint centers on all 4 sides + extreme i32::MIN / i32::MAX must return InvalidRoi without overflowing.
+    for (cx, cy) in [
+        (-96, 360),
+        (REF_WIDTH as i32 + 96, 360),
+        (640, -72),
+        (640, REF_HEIGHT as i32 + 72),
+        (i32::MIN, 360),
+        (i32::MAX, 360),
+        (640, i32::MIN),
+        (640, i32::MAX),
+        (i32::MIN, i32::MAX),
+    ] {
+        assert!(
+            matches!(
+                crop_bgr_replicate(&img, cx, cy, 192, 144),
+                Err(VisionError::InvalidRoi(_))
+            ),
+            "expected InvalidRoi for disjoint center ({cx}, {cy})"
+        );
+        assert!(
+            matches!(
+                preprocess_reticle_cls(&img, cx, cy),
+                Err(VisionError::InvalidRoi(_))
+            ),
+            "expected InvalidRoi from preprocess_reticle_cls for ({cx}, {cy})"
+        );
+    }
+}
+
+#[test]
+fn r4_reticle_hint_and_bobber_ripple_oob_coords_never_panic() {
+    let vision = FishingVision::new().unwrap();
+
+    // 1. detect_cast_reticle_template_with_hint with OOB / u32::MAX hints must NOT panic
+    //    and must fall back cleanly to full-frame search.
+    let bobber_hit_tpl = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/cast_bobber_hit.png"
+    ))
+    .unwrap();
+    let mut sc = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 95, 45]).unwrap();
+    let cx = 560i32;
+    let cy = 340i32;
+    let ox = (cx - (bobber_hit_tpl.width() as i32) / 2) as u32;
+    let oy = (cy - (bobber_hit_tpl.height() as i32) / 2) as u32;
+    for y in 0..bobber_hit_tpl.height() {
+        for x in 0..bobber_hit_tpl.width() {
+            let g = bobber_hit_tpl.pixel(x, y).unwrap_or(0);
+            if g > 10 {
+                let b = (110u16 + u16::from(g) * 145 / 255).min(255) as u8;
+                let gr = (95u16 + u16::from(g) * 160 / 255).min(255) as u8;
+                let r = (45u16 + u16::from(g) * 210 / 255).min(255) as u8;
+                sc.set_pixel(ox + x, oy + y, [b, gr, r]);
+            }
+        }
+    }
+    for deg in 0..360 {
+        let th = (deg as f64).to_radians();
+        for dr in [-1.0_f64, 0.0, 1.0] {
+            let px = (cx as f64 + (56.0 + dr) * th.cos()).round() as u32;
+            let py = ((cy + 8) as f64 + (36.0 + dr * 0.64) * th.sin()).round() as u32;
+            sc.set_pixel(px, py, [245, 245, 245]);
+        }
+    }
+    let sf = make_frame_720(&sc);
+    let sv = FrameView::new(&sf).unwrap();
+
+    for bad_hint in [
+        RefPoint::new(1500, 360),
+        RefPoint::new(640, 900),
+        RefPoint::new(REF_WIDTH, REF_HEIGHT),
+        RefPoint::new(u32::MAX, u32::MAX),
+    ] {
+        let hit = vision
+            .detect_cast_reticle_template_with_hint(&sv, Some(bad_hint))
+            .expect("OOB hint must fall back to full-frame search and still find reticle");
+        assert_eq!(hit.kind, ReticleTemplateKind::Hit);
+    }
+
+    // 2. detect_inland_bobber_ripple with OOB / u32::MAX-wrapping coordinates must return false cleanly.
+    let water_mask = vec![255u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    for bad_pt in [
+        RefPoint::new(u32::MAX - 100, 360),
+        RefPoint::new(360, u32::MAX - 10),
+        RefPoint::new(u32::MAX, u32::MAX),
+        RefPoint::new(REF_WIDTH, 360),
+        RefPoint::new(360, REF_HEIGHT),
+    ] {
+        assert!(
+            !vision.detect_inland_bobber_ripple(&sv, &water_mask, bad_pt),
+            "OOB bobber coordinate {bad_pt:?} must return false without panicking"
+        );
+    }
+}
