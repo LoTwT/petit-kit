@@ -1013,10 +1013,9 @@ pub fn match_template_ncc(
     let th_u = th as usize;
     let rw_u = rw as usize;
     let rh_u = rh as usize;
-    let n_px = (tw_u * th_u) as f64;
-    let inv_n = 1.0 / n_px;
+    let n_u64 = (tw_u * th_u) as u64;
 
-    // 1. Precompute per-channel integer template sums & variance.
+    // 1. Precompute per-channel integer template sums & exact scaled variance (`n*ΣT² - (ΣT)²`).
     let mut t_sum = [0u64; 3];
     let mut t_sq = [0u64; 3];
     for px in template.data.chunks_exact(3) {
@@ -1026,13 +1025,11 @@ pub fn match_template_ncc(
             t_sq[c] += v * v;
         }
     }
-    let t_sum_f = [t_sum[0] as f64, t_sum[1] as f64, t_sum[2] as f64];
-    let mut t_var_sum = 0.0f64;
+    let mut t_nvar_sum = 0u128;
     for c in 0..3 {
-        t_var_sum += ((t_sq[c] as f64) - (t_sum_f[c] * t_sum_f[c]) * inv_n).max(0.0);
+        t_nvar_sum += exact_scaled_var_u128(n_u64, t_sum[c], t_sq[c]);
     }
-
-    if t_var_sum <= 1e-9 {
+    if t_nvar_sum == 0 {
         return Ok(TemplateMatch {
             x: rx,
             y: ry,
@@ -1041,6 +1038,7 @@ pub fn match_template_ncc(
             score: 0.0,
         });
     }
+    let t_nvar_f = t_nvar_sum as f64;
 
     // 2. Build exact integer summed-area tables over the clamped ROI for O(1) patch sum & variance.
     let sat_w = rw_u + 1;
@@ -1076,7 +1074,7 @@ pub fn match_template_ncc(
             - table[y1 * sat_w + x0]
     };
 
-    // 3. Evaluate ZNCC across all valid offsets inside the ROI using integer dot products.
+    // 3. Evaluate ZNCC across all valid offsets inside the ROI using exact integer variance & dot products.
     let max_ox = rw_u - tw_u;
     let max_oy = rh_u - th_u;
     let mut best_ox = 0usize;
@@ -1085,16 +1083,16 @@ pub fn match_template_ncc(
 
     for oy in 0..=max_oy {
         for ox in 0..=max_ox {
-            let mut p_sum_f = [0.0f64; 3];
-            let mut p_var_sum = 0.0f64;
+            let mut p_sum = [0u64; 3];
+            let mut p_nvar_sum = 0u128;
             for c in 0..3 {
-                let s = rect_sum(&sat_sum[c], ox, oy, tw_u, th_u) as f64;
-                let s2 = rect_sum(&sat_sq[c], ox, oy, tw_u, th_u) as f64;
-                p_sum_f[c] = s;
-                p_var_sum += (s2 - (s * s) * inv_n).max(0.0);
+                let s = rect_sum(&sat_sum[c], ox, oy, tw_u, th_u);
+                let s2 = rect_sum(&sat_sq[c], ox, oy, tw_u, th_u);
+                p_sum[c] = s;
+                p_nvar_sum += exact_scaled_var_u128(n_u64, s, s2);
             }
 
-            let score = if p_var_sum <= 1e-9 {
+            let score = if p_nvar_sum == 0 {
                 0.0
             } else {
                 let mut sum_ti = 0u64;
@@ -1103,22 +1101,17 @@ pub fn match_template_ncc(
                     let t_off = ty * t_stride;
                     let h_slice = &haystack.data[h_off..h_off + t_stride];
                     let t_slice = &template.data[t_off..t_off + t_stride];
-                    let mut row_acc = 0u64;
-                    for k in 0..t_stride {
-                        row_acc += u64::from(t_slice[k]) * u64::from(h_slice[k]);
-                    }
-                    sum_ti += row_acc;
+                    sum_ti += dot_u8_slice_u64(t_slice, h_slice);
                 }
-                let cross_mean = (t_sum_f[0] * p_sum_f[0]
-                    + t_sum_f[1] * p_sum_f[1]
-                    + t_sum_f[2] * p_sum_f[2])
-                    * inv_n;
-                let num = (sum_ti as f64) - cross_mean;
-                let denom = (t_var_sum * p_var_sum).sqrt();
-                if denom <= 1e-12 {
+                let cross_sum = i128::from(t_sum[0]) * i128::from(p_sum[0])
+                    + i128::from(t_sum[1]) * i128::from(p_sum[1])
+                    + i128::from(t_sum[2]) * i128::from(p_sum[2]);
+                let num_scaled = i128::from(n_u64) * i128::from(sum_ti) - cross_sum;
+                let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
+                if denom <= 0.0 || !denom.is_finite() {
                     0.0
                 } else {
-                    (num / denom).clamp(-1.0, 1.0)
+                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
                 }
             };
 
@@ -1143,6 +1136,17 @@ pub fn match_template_ncc(
     })
 }
 
+/// Exact non-negative scaled variance `n * Σx² - (Σx)²` in `u128`.
+///
+/// By Cauchy-Schwarz this equals `0` if and only if all `n` integer samples are identical,
+/// eliminating floating-point cancellation residuals (e.g. `167×6` all-255 templates).
+#[inline]
+fn exact_scaled_var_u128(n: u64, sum: u64, sum_sq: u64) -> u128 {
+    let lhs = u128::from(n) * u128::from(sum_sq);
+    let rhs = u128::from(sum) * u128::from(sum);
+    lhs.saturating_sub(rhs)
+}
+
 /// SIMD-friendly exact integer dot product of two equal-length `u8` slices (`len <= 65_535`).
 /// Uses an 8-lane `[u32; 8]` accumulator so LLVM auto-vectorizes cleanly to NEON/AVX2 without
 /// loop-carried dependencies or bounds checks.
@@ -1161,6 +1165,25 @@ fn dot_u8_slice(a: &[u8], b: &[u8]) -> u32 {
     let mut total = acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
     for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         total += u32::from(x) * u32::from(y);
+    }
+    total
+}
+
+/// Overflow-safe exact integer dot product of two equal-length `u8` slices of arbitrary length.
+/// Dispatches directly to `dot_u8_slice` for normal rows (`<= 65_535` bytes) and chunks wider
+/// spans to guarantee zero `u32` wraparound.
+#[inline]
+fn dot_u8_slice_u64(a: &[u8], b: &[u8]) -> u64 {
+    const MAX_U32_CHUNK: usize = 65_535;
+    if a.len() <= MAX_U32_CHUNK {
+        return u64::from(dot_u8_slice(a, b));
+    }
+    let mut total = 0u64;
+    let mut offset = 0usize;
+    while offset < a.len() {
+        let end = (offset + MAX_U32_CHUNK).min(a.len());
+        total += u64::from(dot_u8_slice(&a[offset..end], &b[offset..end]));
+        offset = end;
     }
     total
 }
@@ -1197,8 +1220,7 @@ pub fn match_template_gray_ncc(
     let th_u = th as usize;
     let rw_u = rw as usize;
     let rh_u = rh as usize;
-    let n_px = (tw_u * th_u) as f64;
-    let inv_n = 1.0 / n_px;
+    let n_u64 = (tw_u * th_u) as u64;
 
     let mut t_sum = 0u64;
     let mut t_sq = 0u64;
@@ -1207,9 +1229,8 @@ pub fn match_template_gray_ncc(
         t_sum += u;
         t_sq += u * u;
     }
-    let t_sum_f = t_sum as f64;
-    let t_var = ((t_sq as f64) - (t_sum_f * t_sum_f) * inv_n).max(0.0);
-    if t_var <= 1e-9 {
+    let t_nvar = exact_scaled_var_u128(n_u64, t_sum, t_sq);
+    if t_nvar == 0 {
         return Ok(TemplateMatch {
             x: rx,
             y: ry,
@@ -1218,6 +1239,7 @@ pub fn match_template_gray_ncc(
             score: 0.0,
         });
     }
+    let t_nvar_f = t_nvar as f64;
 
     // Build summed-area tables over the clamped ROI for O(1) ΣI and ΣI².
     let sat_w = rw_u + 1;
@@ -1248,7 +1270,6 @@ pub fn match_template_gray_ncc(
     let mut best_ox = 0usize;
     let mut best_oy = 0usize;
     let mut best_score = f64::NEG_INFINITY;
-    let use_u32_row = tw_u <= 65_535;
 
     for oy in 0..=max_oy {
         let y0 = oy * sat_w;
@@ -1256,39 +1277,27 @@ pub fn match_template_gray_ncc(
         for ox in 0..=max_ox {
             let x0 = ox;
             let x1 = ox + tw_u;
-            let p_sum =
-                (sat_sum[y1 + x1] + sat_sum[y0 + x0] - sat_sum[y0 + x1] - sat_sum[y1 + x0]) as f64;
-            let p_sq =
-                (sat_sq[y1 + x1] + sat_sq[y0 + x0] - sat_sq[y0 + x1] - sat_sq[y1 + x0]) as f64;
-            let p_var = (p_sq - (p_sum * p_sum) * inv_n).max(0.0);
+            let p_sum = sat_sum[y1 + x1] + sat_sum[y0 + x0] - sat_sum[y0 + x1] - sat_sum[y1 + x0];
+            let p_sq = sat_sq[y1 + x1] + sat_sq[y0 + x0] - sat_sq[y0 + x1] - sat_sq[y1 + x0];
+            let p_nvar = exact_scaled_var_u128(n_u64, p_sum, p_sq);
 
-            let score = if p_var <= 1e-9 {
+            let score = if p_nvar == 0 {
                 0.0
             } else {
                 let mut sum_ti = 0u64;
-                if use_u32_row {
-                    for ty in 0..th_u {
-                        let h_slice =
-                            &haystack.data[(ry_u + oy + ty) * h_stride + (rx_u + ox)..][..tw_u];
-                        let t_slice = &template.data[ty * tw_u..][..tw_u];
-                        sum_ti += u64::from(dot_u8_slice(t_slice, h_slice));
-                    }
-                } else {
-                    for ty in 0..th_u {
-                        let h_slice =
-                            &haystack.data[(ry_u + oy + ty) * h_stride + (rx_u + ox)..][..tw_u];
-                        let t_slice = &template.data[ty * tw_u..][..tw_u];
-                        for (&tv, &hv) in t_slice.iter().zip(h_slice.iter()) {
-                            sum_ti += u64::from(tv) * u64::from(hv);
-                        }
-                    }
+                for ty in 0..th_u {
+                    let h_slice =
+                        &haystack.data[(ry_u + oy + ty) * h_stride + (rx_u + ox)..][..tw_u];
+                    let t_slice = &template.data[ty * tw_u..][..tw_u];
+                    sum_ti += dot_u8_slice_u64(t_slice, h_slice);
                 }
-                let num = (sum_ti as f64) - (t_sum_f * p_sum) * inv_n;
-                let denom = (t_var * p_var).sqrt();
-                if denom <= 1e-12 {
+                let num_scaled =
+                    i128::from(n_u64) * i128::from(sum_ti) - i128::from(t_sum) * i128::from(p_sum);
+                let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                if denom <= 0.0 || !denom.is_finite() {
                     0.0
                 } else {
-                    (num / denom).clamp(-1.0, 1.0)
+                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
                 }
             };
 
@@ -1359,30 +1368,30 @@ pub fn match_template_bgr_masked_ncc(
     let rx_u = rx as usize;
     let ry_u = ry as usize;
 
-    // De-interleave the ROI into 3 contiguous planar channel buffers + 1D row prefix sums
-    // for O(1) per-run `ΣI` and `ΣI²`.
+    // De-interleave the ROI into 3 contiguous planar channel buffers + 1D `u64` row prefix sums
+    // for overflow-free O(1) per-run `ΣI` and `ΣI²` at arbitrary ROI widths.
     let row_pf_w = rw_u + 1;
     let mut roi_b = Vec::with_capacity(rw_u * rh_u);
     let mut roi_g = Vec::with_capacity(rw_u * rh_u);
     let mut roi_r = Vec::with_capacity(rw_u * rh_u);
-    let mut pf_sum_b = vec![0u32; rh_u * row_pf_w];
-    let mut pf_sum_g = vec![0u32; rh_u * row_pf_w];
-    let mut pf_sum_r = vec![0u32; rh_u * row_pf_w];
-    let mut pf_sq_b = vec![0u32; rh_u * row_pf_w];
-    let mut pf_sq_g = vec![0u32; rh_u * row_pf_w];
-    let mut pf_sq_r = vec![0u32; rh_u * row_pf_w];
+    let mut pf_sum_b = vec![0u64; rh_u * row_pf_w];
+    let mut pf_sum_g = vec![0u64; rh_u * row_pf_w];
+    let mut pf_sum_r = vec![0u64; rh_u * row_pf_w];
+    let mut pf_sq_b = vec![0u64; rh_u * row_pf_w];
+    let mut pf_sq_g = vec![0u64; rh_u * row_pf_w];
+    let mut pf_sq_r = vec![0u64; rh_u * row_pf_w];
 
     for y in 0..rh_u {
         let row = &haystack.data[(ry_u + y) * h_stride + rx_u * 3..][..rw_u * 3];
         let pf_base = y * row_pf_w;
-        let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
-        let (mut sqb, mut sqg, mut sqr) = (0u32, 0u32, 0u32);
+        let (mut sb, mut sg, mut sr) = (0u64, 0u64, 0u64);
+        let (mut sqb, mut sqg, mut sqr) = (0u64, 0u64, 0u64);
         for (x, px) in row.chunks_exact(3).enumerate() {
             let (b, g, r) = (px[0], px[1], px[2]);
             roi_b.push(b);
             roi_g.push(g);
             roi_r.push(r);
-            let (ub, ug, ur) = (u32::from(b), u32::from(g), u32::from(r));
+            let (ub, ug, ur) = (u64::from(b), u64::from(g), u64::from(r));
             sb += ub;
             sg += ug;
             sr += ur;
@@ -1450,7 +1459,7 @@ pub fn match_template_bgr_masked_ncc(
         }
     }
 
-    let active_count = flat_tb.len();
+    let active_count = flat_tb.len() as u64;
     if active_count == 0 {
         return Ok(TemplateMatch {
             x: rx,
@@ -1461,13 +1470,11 @@ pub fn match_template_bgr_masked_ncc(
         });
     }
 
-    let inv_n = 1.0 / (active_count as f64);
-    let t_sum_f = [t_sum[0] as f64, t_sum[1] as f64, t_sum[2] as f64];
-    let mut t_var_sum = 0.0f64;
+    let mut t_nvar_sum = 0u128;
     for c in 0..3 {
-        t_var_sum += ((t_sq[c] as f64) - (t_sum_f[c] * t_sum_f[c]) * inv_n).max(0.0);
+        t_nvar_sum += exact_scaled_var_u128(active_count, t_sum[c], t_sq[c]);
     }
-    if t_var_sum <= 1e-9 {
+    if t_nvar_sum == 0 {
         return Ok(TemplateMatch {
             x: rx,
             y: ry,
@@ -1476,6 +1483,7 @@ pub fn match_template_bgr_masked_ncc(
             score: 0.0,
         });
     }
+    let t_nvar_f = t_nvar_sum as f64;
 
     let max_ox = rw_u - tw_u;
     let max_oy = rh_u - th_u;
@@ -1495,37 +1503,37 @@ pub fn match_template_bgr_masked_ncc(
                 let x1 = x0 + run.len;
                 let pf_row = row_y * row_pf_w;
 
-                p_sum[0] += u64::from(pf_sum_b[pf_row + x1] - pf_sum_b[pf_row + x0]);
-                p_sum[1] += u64::from(pf_sum_g[pf_row + x1] - pf_sum_g[pf_row + x0]);
-                p_sum[2] += u64::from(pf_sum_r[pf_row + x1] - pf_sum_r[pf_row + x0]);
-                p_sq[0] += u64::from(pf_sq_b[pf_row + x1] - pf_sq_b[pf_row + x0]);
-                p_sq[1] += u64::from(pf_sq_g[pf_row + x1] - pf_sq_g[pf_row + x0]);
-                p_sq[2] += u64::from(pf_sq_r[pf_row + x1] - pf_sq_r[pf_row + x0]);
+                p_sum[0] += pf_sum_b[pf_row + x1] - pf_sum_b[pf_row + x0];
+                p_sum[1] += pf_sum_g[pf_row + x1] - pf_sum_g[pf_row + x0];
+                p_sum[2] += pf_sum_r[pf_row + x1] - pf_sum_r[pf_row + x0];
+                p_sq[0] += pf_sq_b[pf_row + x1] - pf_sq_b[pf_row + x0];
+                p_sq[1] += pf_sq_g[pf_row + x1] - pf_sq_g[pf_row + x0];
+                p_sq[2] += pf_sq_r[pf_row + x1] - pf_sq_r[pf_row + x0];
 
                 let start = row_y * rw_u + x0;
                 let end = start + run.len;
                 let t_end = run.t_off + run.len;
-                sum_ti[0] += u64::from(dot_u8_slice(&roi_b[start..end], &flat_tb[run.t_off..t_end]));
-                sum_ti[1] += u64::from(dot_u8_slice(&roi_g[start..end], &flat_tg[run.t_off..t_end]));
-                sum_ti[2] += u64::from(dot_u8_slice(&roi_r[start..end], &flat_tr[run.t_off..t_end]));
+                sum_ti[0] += dot_u8_slice_u64(&roi_b[start..end], &flat_tb[run.t_off..t_end]);
+                sum_ti[1] += dot_u8_slice_u64(&roi_g[start..end], &flat_tg[run.t_off..t_end]);
+                sum_ti[2] += dot_u8_slice_u64(&roi_r[start..end], &flat_tr[run.t_off..t_end]);
             }
 
-            let mut p_var_sum = 0.0f64;
-            let mut num = 0.0f64;
+            let mut p_nvar_sum = 0u128;
+            let mut num_scaled = 0i128;
             for c in 0..3 {
-                let ps = p_sum[c] as f64;
-                p_var_sum += ((p_sq[c] as f64) - (ps * ps) * inv_n).max(0.0);
-                num += (sum_ti[c] as f64) - (t_sum_f[c] * ps) * inv_n;
+                p_nvar_sum += exact_scaled_var_u128(active_count, p_sum[c], p_sq[c]);
+                num_scaled += i128::from(active_count) * i128::from(sum_ti[c])
+                    - i128::from(t_sum[c]) * i128::from(p_sum[c]);
             }
 
-            let score = if p_var_sum <= 1e-9 {
+            let score = if p_nvar_sum == 0 {
                 0.0
             } else {
-                let denom = (t_var_sum * p_var_sum).sqrt();
-                if denom <= 1e-12 {
+                let denom = (t_nvar_f * (p_nvar_sum as f64)).sqrt();
+                if denom <= 0.0 || !denom.is_finite() {
                     0.0
                 } else {
-                    (num / denom).clamp(-1.0, 1.0)
+                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
                 }
             };
 
@@ -1738,7 +1746,8 @@ pub fn match_template_gray_masked_ncc(
         }
     }
 
-    if active.is_empty() {
+    let active_count = active.len() as u64;
+    if active_count == 0 {
         return Ok(TemplateMatch {
             x: rx,
             y: ry,
@@ -1748,10 +1757,8 @@ pub fn match_template_gray_masked_ncc(
         });
     }
 
-    let inv_n = 1.0 / (active.len() as f64);
-    let t_sum_f = t_sum as f64;
-    let t_var = ((t_sq as f64) - (t_sum_f * t_sum_f) * inv_n).max(0.0);
-    if t_var <= 1e-9 {
+    let t_nvar = exact_scaled_var_u128(active_count, t_sum, t_sq);
+    if t_nvar == 0 {
         return Ok(TemplateMatch {
             x: rx,
             y: ry,
@@ -1760,6 +1767,7 @@ pub fn match_template_gray_masked_ncc(
             score: 0.0,
         });
     }
+    let t_nvar_f = t_nvar as f64;
 
     let max_ox = rw_u - tw_u;
     let max_oy = rh_u - th_u;
@@ -1782,17 +1790,17 @@ pub fn match_template_gray_masked_ncc(
                 sum_ti += u64::from(tv) * iv;
             }
 
-            let ps = p_sum as f64;
-            let p_var = ((p_sq as f64) - (ps * ps) * inv_n).max(0.0);
-            let score = if p_var <= 1e-9 {
+            let p_nvar = exact_scaled_var_u128(active_count, p_sum, p_sq);
+            let score = if p_nvar == 0 {
                 0.0
             } else {
-                let num = (sum_ti as f64) - (t_sum_f * ps) * inv_n;
-                let denom = (t_var * p_var).sqrt();
-                if denom <= 1e-12 {
+                let num_scaled = i128::from(active_count) * i128::from(sum_ti)
+                    - i128::from(t_sum) * i128::from(p_sum);
+                let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                if denom <= 0.0 || !denom.is_finite() {
                     0.0
                 } else {
-                    (num / denom).clamp(-1.0, 1.0)
+                    ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
                 }
             };
 
@@ -2387,5 +2395,128 @@ mod tests {
         assert_eq!(decoded.bgr.pixel(0, 0), Some([30, 20, 10]));
         assert_eq!(decoded.bgr.pixel(1, 0), Some([100, 150, 200]));
         assert_eq!(decoded.gray.pixel(1, 0), Some(bgr_pixel_to_gray(100, 150, 200)));
+    }
+
+    #[test]
+    fn bgr_masked_ncc_wide_single_row_and_wide_template_no_overflow() {
+        // R4 regression: single-row ROI wider than 66,052 all-white pixels would overflow `u32`
+        // prefix sums of squares (`66_052 * 255^2 > u32::MAX`) and exceed `dot_u8_slice`'s 65,535
+        // byte limit.
+        let hay_w = 68_000u32;
+        let tmpl_w = 66_500u32;
+        let embed_x = 777u32;
+
+        let mut hay = BgrImage::filled(hay_w, 1, [255, 255, 255]).unwrap();
+        let mut tmpl = BgrImage::filled(tmpl_w, 1, [255, 255, 255]).unwrap();
+        for x in 0..tmpl_w {
+            if x % 3 == 0 {
+                let px = [80, 140, 210];
+                tmpl.set_pixel(x, 0, px);
+                hay.set_pixel(embed_x + x, 0, px);
+            } else {
+                hay.set_pixel(embed_x + x, 0, [255, 255, 255]);
+            }
+        }
+        // Keep a single contiguous active run of length 66,500 (> 65,535).
+        let mask = vec![1u8; tmpl_w as usize];
+        let m = match_template_bgr_masked_ncc(&hay, RefRect::new(0, 0, hay_w, 1), &tmpl, &mask)
+            .expect("wide single-row masked match must not overflow");
+        assert_eq!((m.x, m.y), (embed_x, 0));
+        assert!(m.score > 0.999, "expected ~1.0 score, got {}", m.score);
+    }
+
+    #[test]
+    fn constant_167x6_all_white_template_and_patch_return_exact_zero() {
+        // R5 regression: 167*6 = 1,002 all-255 pixels produce floating-point variance residual
+        // ~7.45e-9 under `sum_sq - sum^2 * inv_n`; exact integer check must return strictly 0.0.
+        let (tw, th) = (167u32, 6u32);
+        let const_gray = GrayImage::filled(tw, th, 255).unwrap();
+        let const_bgr = BgrImage::filled(tw, th, [255, 255, 255]).unwrap();
+        let hay_const_gray = GrayImage::filled(200, 12, 255).unwrap();
+        let hay_const_bgr = BgrImage::filled(200, 12, [255, 255, 255]).unwrap();
+
+        let mut non_const_gray = const_gray.clone();
+        non_const_gray.set_pixel(0, 0, 100);
+        let mut non_const_bgr = const_bgr.clone();
+        non_const_bgr.set_pixel(0, 0, [100, 100, 100]);
+
+        let full_mask = vec![1u8; (tw * th) as usize];
+        let roi = RefRect::new(0, 0, 200, 12);
+
+        // Constant template against constant haystack -> 0.0 across all 4 NCC matchers.
+        assert_eq!(
+            match_template_gray_ncc(&hay_const_gray, roi, &const_gray)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_ncc(&hay_const_bgr, roi, &const_bgr)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_gray_masked_ncc(&hay_const_gray, roi, &const_gray, &full_mask)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_bgr_masked_ncc(&hay_const_bgr, roi, &const_bgr, &full_mask)
+                .unwrap()
+                .score,
+            0.0
+        );
+
+        // Non-constant template against constant all-255 haystack -> 0.0 across all 4 NCC matchers.
+        assert_eq!(
+            match_template_gray_ncc(&hay_const_gray, roi, &non_const_gray)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_ncc(&hay_const_bgr, roi, &non_const_bgr)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_gray_masked_ncc(&hay_const_gray, roi, &non_const_gray, &full_mask)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_bgr_masked_ncc(&hay_const_bgr, roi, &non_const_bgr, &full_mask)
+                .unwrap()
+                .score,
+            0.0
+        );
+
+        // Partial mask selecting exactly 1,002 all-255 pixels inside a larger 200x8 template.
+        let mut padded_gray = GrayImage::filled(200, 8, 12).unwrap();
+        let mut padded_bgr = BgrImage::filled(200, 8, [12, 34, 56]).unwrap();
+        let mut partial_mask = vec![0u8; 200 * 8];
+        for y in 0..th {
+            for x in 0..tw {
+                padded_gray.set_pixel(x, y, 255);
+                padded_bgr.set_pixel(x, y, [255, 255, 255]);
+                partial_mask[(y * 200 + x) as usize] = 1;
+            }
+        }
+        assert_eq!(
+            match_template_gray_masked_ncc(&hay_const_gray, roi, &padded_gray, &partial_mask)
+                .unwrap()
+                .score,
+            0.0
+        );
+        assert_eq!(
+            match_template_bgr_masked_ncc(&hay_const_bgr, roi, &padded_bgr, &partial_mask)
+                .unwrap()
+                .score,
+            0.0
+        );
     }
 }
