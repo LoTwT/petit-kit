@@ -200,53 +200,62 @@ pub type TaskRunnerFn = Arc<
         + Sync,
 >;
 
-fn default_task_runner() -> TaskRunnerFn {
-    Arc::new(|task, ctx, models| {
-        let label = match task {
-            TaskConfig::Cooking(_) => {
-                debug_assert!(
-                    models.is_none(),
-                    "cooking task must never load ONNX models"
-                );
-                "cooking_skeleton"
-            }
-            TaskConfig::PondFishing(_) => "pond_skeleton",
-        };
-        ctx.set_phase_label(label);
-        tracing::info!(
-            "task skeleton ready (task={label}, models_loaded={}); observing frames without emitting inputs until stopped",
-            models.is_some()
-        );
+/// Release-active runtime hard check enforcing that cooking never runs with loaded ONNX models.
+pub fn ensure_cooking_has_no_models(has_models: bool) -> Result<(), RuntimeError> {
+    if has_models {
+        return Err(RuntimeError::Other(
+            "cooking task forbids loaded ONNX models".into(),
+        ));
+    }
+    Ok(())
+}
 
-        let mut last_seq = ctx.latest_frame().map(|f| f.seq).unwrap_or(0);
-        let mut observed_frames: u64 = 0;
-
-        while !ctx.is_stopped() {
-            match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(500)) {
-                Ok(frame) => {
-                    last_seq = frame.seq;
-                    observed_frames += 1;
-                    if observed_frames == 1 || observed_frames % 30 == 0 {
-                        tracing::info!(
-                            "task={label} frame seq={} ({}x{}, epoch={}, observed={observed_frames})",
-                            frame.seq,
-                            frame.width,
-                            frame.height,
-                            frame.geometry_epoch
-                        );
-                    }
-                }
-                Err(RuntimeError::Stopped(reason)) => {
-                    return Err(RuntimeError::Stopped(reason));
-                }
-                Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
-                    // Normal polling slice timeout; FreezeWatchdog owns true freeze detection.
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
+/// Default production/shared task runner dispatching `TaskConfig` variants to their vertical-slice
+/// state machines using the `AssetPaths` resolved by `Engine`.
+pub fn default_task_runner() -> TaskRunnerFn {
+    Arc::new(|task, ctx, models| match task {
+        TaskConfig::Cooking(cfg) => {
+            ensure_cooking_has_no_models(models.is_some())?;
+            crate::tasks::cooking::run(cfg, ctx, ctx.asset_paths())
         }
-        Ok(())
+        TaskConfig::PondFishing(_) => {
+            let label = "pond_skeleton";
+            ctx.set_phase_label(label);
+            tracing::info!(
+                "task skeleton ready (task={label}, models_loaded={}); observing frames without emitting inputs until stopped",
+                models.is_some()
+            );
+
+            let mut last_seq = ctx.latest_frame().map(|f| f.seq).unwrap_or(0);
+            let mut observed_frames: u64 = 0;
+
+            while !ctx.is_stopped() {
+                match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(500)) {
+                    Ok(frame) => {
+                        last_seq = frame.seq;
+                        observed_frames += 1;
+                        if observed_frames == 1 || observed_frames % 30 == 0 {
+                            tracing::info!(
+                                "task={label} frame seq={} ({}x{}, epoch={}, observed={observed_frames})",
+                                frame.seq,
+                                frame.width,
+                                frame.height,
+                                frame.geometry_epoch
+                            );
+                        }
+                    }
+                    Err(RuntimeError::Stopped(reason)) => {
+                        return Err(RuntimeError::Stopped(reason));
+                    }
+                    Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
+                        // Normal polling slice timeout; FreezeWatchdog owns true freeze detection.
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }
     })
 }
 
@@ -588,6 +597,10 @@ impl Engine {
 
         let finalize_start_abort = |err: RuntimeError| -> EngineError {
             let fallback_reason = match &err {
+                RuntimeError::SafetyStop { code, message } => StopReason::SafetyStop {
+                    code: code.clone(),
+                    message: message.clone(),
+                },
                 RuntimeError::Stopped(Some(r)) => r.clone(),
                 RuntimeError::Stopped(None) => StopReason::UserRequested,
                 other => StopReason::TaskError(other.to_string()),
@@ -720,6 +733,7 @@ impl Engine {
             self.config.diagnostic_max_files,
         ));
         let clock = self.backend.clock();
+        let asset_paths = self.asset_paths.clone();
         let runner = Arc::clone(&self.runner);
         let state = Arc::clone(&self.state);
         let worker_handle = Arc::clone(&handle);
@@ -748,7 +762,8 @@ impl Engine {
                     clock,
                     diagnostics,
                     Some(phase_updater),
-                );
+                )
+                .with_asset_paths(asset_paths);
 
                 // Re-check cancellation right before invoking the user runner in case an OS
                 // safety guard fired between `spawn` and the worker's first instruction.
@@ -761,8 +776,21 @@ impl Engine {
                         Ok(Ok(())) => {
                             worker_handle.stop.trigger(StopReason::Completed);
                         }
-                        Ok(Err(RuntimeError::Stopped(_))) => {
-                            worker_handle.stop.trigger(StopReason::UserRequested);
+                        Ok(Err(RuntimeError::SafetyStop { code, message })) => {
+                            input.emergency_release_all();
+                            tracing::warn!(
+                                "task safety stop in run_id={run_id}: safety_stop({code}): {message}"
+                            );
+                            worker_handle
+                                .stop
+                                .trigger(StopReason::SafetyStop { code, message });
+                        }
+                        Ok(Err(RuntimeError::Stopped(reason))) => {
+                            // Preserve any original external StopReason (e.g. Hotkey, FocusLost,
+                            // Frozen, UserRequested). `StopSignal::trigger` is first-writer-wins.
+                            worker_handle
+                                .stop
+                                .trigger(reason.unwrap_or(StopReason::UserRequested));
                         }
                         Ok(Err(err)) => {
                             input.emergency_release_all();

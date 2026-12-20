@@ -32,15 +32,16 @@ use tracing_subscriber::Layer;
 
 pub use config::{AppConfig, AssetPathOverrides, AssetPaths};
 pub use context::{
-    EmitGuardDecision, PreEmitHook, TaskContext, DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
+    is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
+    DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
 };
 pub use diagnostics::{
     sanitize_diagnostic_filename, DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter,
     DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DIAGNOSTIC_FILE_PREFIX,
 };
 pub use engine::{
-    ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
-    PreflightResult, PreparedRun, TaskRunnerFn,
+    default_task_runner, ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase,
+    EngineStatus, PreflightResult, PreparedRun, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -53,7 +54,9 @@ pub enum RuntimeError {
     #[error("intent rejected: {0}")]
     IntentRejected(&'static str),
     #[error("emit blocked by guard hook: {0}")]
-    EmitBlocked(String),
+    EmitBlocked(EmitBlockReason),
+    #[error("safety stop ({code}): {message}")]
+    SafetyStop { code: String, message: String },
     #[error("task stopped ({0:?})")]
     Stopped(Option<StopReason>),
     #[error("preflight failed: {0}")]
@@ -68,6 +71,8 @@ pub enum RuntimeError {
     DiagnosticIo(String),
     #[error("internal runtime error: {0}")]
     Internal(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 /// Strongly-typed stop reason shared across safety guards, capture threads, tasks, and UI/CLI.
@@ -82,6 +87,7 @@ pub enum StopReason {
     DeviceLost,
     UserRequested,
     Completed,
+    SafetyStop { code: String, message: String },
     TaskError(String),
     Panic(String),
 }
@@ -97,6 +103,7 @@ impl fmt::Display for StopReason {
             Self::DeviceLost => write!(f, "device_lost"),
             Self::UserRequested => write!(f, "user_requested"),
             Self::Completed => write!(f, "completed"),
+            Self::SafetyStop { code, message } => write!(f, "safety_stop({code}): {message}"),
             Self::TaskError(msg) => write!(f, "task_error: {msg}"),
             Self::Panic(msg) => write!(f, "panic: {msg}"),
         }
@@ -752,7 +759,9 @@ mod tests {
 
         // Register a pre-emit guard hook simulating Stage 1 high-quality popup interception.
         ctx.register_pre_emit_hook(Arc::new(|_frame, _action| {
-            EmitGuardDecision::Abort("high-quality ingredient confirmation popup detected".into())
+            EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                detail: "high-quality ingredient confirmation popup detected".into(),
+            })
         }));
 
         let count_before = input.recorded().len();
@@ -761,16 +770,40 @@ mod tests {
             &frame,
             DEFAULT_INTENT_TTL,
         );
-        assert!(matches!(blocked, Err(RuntimeError::EmitBlocked(_))));
+        assert!(matches!(
+            blocked,
+            Err(RuntimeError::EmitBlocked(
+                EmitBlockReason::HighQualityModal { .. }
+            ))
+        ));
         assert_eq!(
             input.recorded().len(),
             count_before,
             "blocked emit must never reach InputController"
         );
+
+        // Non-press actions (releases, cursor moves, empty set_held_inputs) MUST bypass hooks.
+        ctx.move_ref(RefPoint::new(590, 660), &frame)
+            .expect("move_ref must bypass press-only pre-emit hooks");
+        ctx.emit(InputAction::KeyUp(LogicalKey::Interact), &frame, DEFAULT_INTENT_TTL)
+            .expect("KeyUp must bypass press-only pre-emit hooks");
+        ctx.emit(InputAction::MouseLeftUp, &frame, DEFAULT_INTENT_TTL)
+            .expect("MouseLeftUp must bypass press-only pre-emit hooks");
+        ctx.emit(InputAction::MouseRightUp, &frame, DEFAULT_INTENT_TTL)
+            .expect("MouseRightUp must bypass press-only pre-emit hooks");
+        ctx.emit(
+            InputAction::MoveRel3d { dx: 10, dy: -5 },
+            &frame,
+            DEFAULT_INTENT_TTL,
+        )
+        .expect("MoveRel3d must bypass press-only pre-emit hooks");
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame)
+            .expect("releasing all held inputs must bypass press-only pre-emit hooks");
+        assert!(input.held_inputs().is_empty());
     }
 
     #[test]
-    fn orchestrated_gesture_emergency_releases_when_final_up_is_blocked() {
+    fn orchestrated_gesture_emergency_releases_when_final_up_fails_in_hal() {
         let clock = Arc::new(MockClock::new());
         let base = clock.now();
         let frame = make_frame(1, base, 1280, 720, 42);
@@ -789,17 +822,13 @@ mod tests {
             None,
         );
 
-        // Allow press (`MouseLeftDown` / `KeyDown`) and block ONLY the final release (`MouseLeftUp` / `KeyUp`).
-        ctx.register_pre_emit_hook(Arc::new(|_frame, action| {
-            if matches!(action, InputAction::MouseLeftUp | InputAction::KeyUp(_)) {
-                EmitGuardDecision::Abort("popup appeared before release".into())
-            } else {
-                EmitGuardDecision::Allow
-            }
-        }));
+        // Simulate HAL failing ONLY on the final release (`MouseLeftUp` / `KeyUp`).
+        input.set_fail_action_predicate(Some(Arc::new(|action| {
+            matches!(action, InputAction::MouseLeftUp | InputAction::KeyUp(_))
+        })));
 
         let err = ctx.click_left(RefPoint::new(640, 360), &frame).unwrap_err();
-        assert!(matches!(err, RuntimeError::EmitBlocked(_)));
+        assert!(matches!(err, RuntimeError::Platform(_)));
         assert!(
             input.held_inputs().is_empty(),
             "PressReleaseGuard must clear left mouse button when MouseLeftUp fails"
@@ -807,10 +836,10 @@ mod tests {
         assert!(!input.is_armed());
         assert!(input.emergency_release_count() >= 1);
 
-        // Re-arm and verify key_tap also emergency-releases when only KeyUp is blocked.
+        // Re-arm and verify key_tap also emergency-releases when only KeyUp fails in HAL.
         input.arm(4).unwrap();
         let err2 = ctx.key_tap(LogicalKey::Interact, 70, &frame).unwrap_err();
-        assert!(matches!(err2, RuntimeError::EmitBlocked(_)));
+        assert!(matches!(err2, RuntimeError::Platform(_)));
         assert!(input.held_inputs().is_empty());
         assert!(!input.is_armed());
     }
@@ -2273,5 +2302,103 @@ mod tests {
         assert_eq!(defaults.templates_dir, PathBuf::from("/base/assets/templates"));
         assert_eq!(defaults.models_dir, PathBuf::from("/base/assets/models"));
         assert_eq!(defaults.ort_dylib, None);
+    }
+
+    #[test]
+    fn engine_safety_stop_releases_inputs_and_preserves_structured_reason() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 10);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+        let input = Arc::new(MockInputController::new());
+        let backend = Arc::new(TestBackend {
+            clock,
+            frames,
+            input: Arc::clone(&input),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let ring = LogRing::new(32);
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            ring,
+            Arc::new(|_, _, _| {
+                Err(RuntimeError::SafetyStop {
+                    code: "hq_warning_modal".into(),
+                    message: "high quality modal blocked".into(),
+                })
+            }),
+        );
+
+        let run_id = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        let status = engine
+            .wait_until_stopped(TEST_SYNC_TIMEOUT)
+            .expect("safety stop should complete");
+        let expected_reason = StopReason::SafetyStop {
+            code: "hq_warning_modal".into(),
+            message: "high quality modal blocked".into(),
+        };
+        assert_eq!(
+            expected_reason.to_string(),
+            "safety_stop(hq_warning_modal): high quality modal blocked"
+        );
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id,
+                reason: expected_reason.clone(),
+            }
+        );
+        assert!(!input.is_armed());
+        assert!(input.emergency_release_count() >= 1);
+
+        // Serde round-trip check for StopReason::SafetyStop.
+        let json = serde_json::to_string(&expected_reason).unwrap();
+        let parsed: StopReason = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, expected_reason);
+    }
+
+    #[test]
+    fn engine_stopped_error_preserves_external_stop_reason() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 10);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+        let input = Arc::new(MockInputController::new());
+        let backend = Arc::new(TestBackend {
+            clock,
+            frames,
+            input: Arc::clone(&input),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let ring = LogRing::new(32);
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            ring,
+            Arc::new(|_, _, _| Err(RuntimeError::Stopped(Some(StopReason::FocusLost)))),
+        );
+
+        let run_id = engine
+            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .unwrap();
+        let status = engine
+            .wait_until_stopped(TEST_SYNC_TIMEOUT)
+            .expect("stopped task should complete");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id,
+                reason: StopReason::FocusLost,
+            }
+        );
     }
 }

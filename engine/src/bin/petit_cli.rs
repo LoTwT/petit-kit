@@ -197,6 +197,70 @@ impl CliTask {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliCookMaxQuality {
+    White,
+    Blue,
+    Purple,
+    Gold,
+}
+
+impl From<CliCookMaxQuality> for CookMaxQuality {
+    fn from(value: CliCookMaxQuality) -> Self {
+        match value {
+            CliCookMaxQuality::White => Self::White,
+            CliCookMaxQuality::Blue => Self::Blue,
+            CliCookMaxQuality::Purple => Self::Purple,
+            CliCookMaxQuality::Gold => Self::Gold,
+        }
+    }
+}
+
+fn resolve_run_task_config(
+    task: CliTask,
+    config: &AppConfig,
+    max_rounds: Option<u32>,
+    max_quality: Option<CliCookMaxQuality>,
+) -> Result<TaskConfig, String> {
+    match task {
+        CliTask::Cooking => {
+            let mut cooking = config.cooking.clone();
+            if let Some(r) = max_rounds {
+                cooking.max_rounds = r;
+            }
+            if let Some(q) = max_quality {
+                cooking.max_quality = q.into();
+            }
+            Ok(TaskConfig::Cooking(cooking))
+        }
+        CliTask::Pond => {
+            if max_rounds.is_some() || max_quality.is_some() {
+                return Err(
+                    "--max-rounds and --max-quality are only valid for the 'cooking' task, not 'pond'"
+                        .to_string(),
+                );
+            }
+            Ok(TaskConfig::PondFishing(config.pond.clone()))
+        }
+    }
+}
+
+fn run_exit_code_for_stop_reason(reason: &StopReason) -> ExitCode {
+    match reason {
+        StopReason::Completed
+        | StopReason::SafetyStop { .. }
+        | StopReason::UserRequested
+        | StopReason::Hotkey
+        | StopReason::FocusLost => ExitCode::SUCCESS,
+        StopReason::TaskError(_)
+        | StopReason::Panic(_)
+        | StopReason::Frozen
+        | StopReason::DeviceLost
+        | StopReason::WindowClosed
+        | StopReason::GeometryChanged => ExitCode::FAILURE,
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a live Engine task (`cooking` or `pond`) with periodic status/log snapshots and Ctrl+C graceful stop.
@@ -212,6 +276,14 @@ enum Commands {
         /// Optional automatic stop timeout in seconds (default: run until Ctrl+C or safety stop).
         #[arg(long)]
         max_duration: Option<u64>,
+
+        /// Override cooking max rounds (`0` = unlimited; only valid for `cooking`).
+        #[arg(long)]
+        max_rounds: Option<u32>,
+
+        /// Override cooking max ingredient quality (`white|blue|purple|gold`; only valid for `cooking`).
+        #[arg(long, value_enum)]
+        max_quality: Option<CliCookMaxQuality>,
     },
 
     /// Record a Windows WGC 8-bit SDR PNG sequence with mandatory UID masking and `manifest.json`.
@@ -691,13 +763,22 @@ fn cmd_run(
     task: CliTask,
     poll_ms: u64,
     max_duration: Option<u64>,
+    max_rounds: Option<u32>,
+    max_quality: Option<CliCookMaxQuality>,
     config: AppConfig,
     asset_paths: AssetPaths,
 ) -> ExitCode {
+    let task_cfg = match resolve_run_task_config(task, &config, max_rounds, max_quality) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("invalid run arguments: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let engine = Arc::new(Engine::new(config.clone(), asset_paths));
     init_tracing(engine.log_ring());
 
-    let task_cfg = task.into_task_config(&config);
     let mut last_log_seq = 0u64;
 
     tracing::info!(
@@ -776,10 +857,7 @@ fn cmd_run(
     match &final_status.phase {
         EnginePhase::Stopped { run_id, reason } => {
             println!("final_stop_reason (run_id={run_id}): {reason}");
-            match reason {
-                StopReason::TaskError(_) | StopReason::Panic(_) => ExitCode::FAILURE,
-                _ => ExitCode::SUCCESS,
-            }
+            run_exit_code_for_stop_reason(reason)
         }
         other => {
             println!("final_phase: {other:?}");
@@ -1243,7 +1321,17 @@ fn main() -> ExitCode {
             task,
             poll_ms,
             max_duration,
-        } => cmd_run(task, poll_ms, max_duration, config, asset_paths),
+            max_rounds,
+            max_quality,
+        } => cmd_run(
+            task,
+            poll_ms,
+            max_duration,
+            max_rounds,
+            max_quality,
+            config,
+            asset_paths,
+        ),
         Commands::Record {
             fps,
             duration,
@@ -1670,5 +1758,127 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
+    }
+
+    #[test]
+    fn run_cli_cooking_overrides_and_rejects_pond_cooking_flags() {
+        let cfg = AppConfig::default();
+
+        // `petit-cli run cooking --max-rounds 3 --max-quality purple`
+        let parsed = Cli::try_parse_from([
+            "petit-cli",
+            "run",
+            "cooking",
+            "--max-rounds",
+            "3",
+            "--max-quality",
+            "purple",
+        ])
+        .expect("parse cooking run flags");
+        match parsed.command {
+            Commands::Run {
+                task,
+                max_rounds,
+                max_quality,
+                ..
+            } => {
+                let tc = resolve_run_task_config(task, &cfg, max_rounds, max_quality)
+                    .expect("cooking overrides should succeed");
+                match tc {
+                    TaskConfig::Cooking(c) => {
+                        assert_eq!(c.max_rounds, 3);
+                        assert_eq!(c.max_quality, CookMaxQuality::Purple);
+                        assert!(!c.auto_max_batch);
+                    }
+                    _ => panic!("expected TaskConfig::Cooking"),
+                }
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run pond --max-rounds 1` MUST fail validation.
+        let parsed_pond_rounds =
+            Cli::try_parse_from(["petit-cli", "run", "pond", "--max-rounds", "1"])
+                .expect("clap parses pond with option before task validation");
+        match parsed_pond_rounds.command {
+            Commands::Run {
+                task,
+                max_rounds,
+                max_quality,
+                ..
+            } => {
+                let err = resolve_run_task_config(task, &cfg, max_rounds, max_quality)
+                    .expect_err("pond + --max-rounds must be rejected");
+                assert!(err.contains("cooking"), "unexpected error: {err}");
+                let code = cmd_run(
+                    task,
+                    500,
+                    None,
+                    max_rounds,
+                    max_quality,
+                    cfg.clone(),
+                    AssetPaths::default(),
+                );
+                assert_eq!(code, ExitCode::FAILURE);
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run pond --max-quality gold` MUST also fail validation.
+        let err_q = resolve_run_task_config(CliTask::Pond, &cfg, None, Some(CliCookMaxQuality::Gold))
+            .expect_err("pond + --max-quality must be rejected");
+        assert!(err_q.contains("cooking"), "unexpected error: {err_q}");
+    }
+
+    #[test]
+    fn run_exit_code_matches_stop_reason_contract() {
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Completed),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::SafetyStop {
+                code: "hq_warning_modal".into(),
+                message: "cancelled".into(),
+            }),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::UserRequested),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Hotkey),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::FocusLost),
+            ExitCode::SUCCESS
+        );
+
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::TaskError("boom".into())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Panic("panic".into())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Frozen),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::DeviceLost),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::WindowClosed),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::GeometryChanged),
+            ExitCode::FAILURE
+        );
     }
 }

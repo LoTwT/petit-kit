@@ -332,3 +332,27 @@ fn petit_cli_replay_cooking_emits_jsonl_annotations_and_loads_zero_onnx() {
     assert_eq!(jsonl_lines[1]["slots"]["allowed"].as_bool(), Some(false));
     assert_eq!(jsonl_lines[1]["slots"]["blocked_reason"].as_str(), Some("no_slots"));
 }
+
+#[test]
+fn petit_cli_run_pond_rejects_cooking_only_flags() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+    for extra_args in [
+        ["run", "pond", "--max-rounds", "1"],
+        ["run", "pond", "--max-quality", "purple"],
+    ] {
+        let output = Command::new(bin)
+            .args(extra_args)
+            .output()
+            .expect("spawn petit-cli run pond");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit for {:?}",
+            extra_args
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cooking"),
+            "expected error mentioning cooking-only flags, got:\n{stderr}"
+        );
+    }
+}

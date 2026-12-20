@@ -6,8 +6,10 @@ use crate::platform::{
     Clock, Frame, FrameSource, HeldInputs, InputAction, InputController, InputIntent,
     MIN_KEY_PULSE_MS,
 };
+use crate::runtime::config::AssetPaths;
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,11 +20,39 @@ pub const DEFAULT_ACTION_SKIP_FRAMES: usize = 3;
 /// Default intent validity TTL for orchestrated actions (`click_*`, `key_tap`, `drag_left`, `set_held_inputs`).
 pub const DEFAULT_INTENT_TTL: Duration = Duration::from_millis(250);
 
-/// Decision returned by a pre-emit guard hook before any input is sent to HAL.
+/// Structured reason why a pre-emit guard hook blocked a press-class input action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitBlockReason {
+    HighQualityModal { detail: String },
+    Other(String),
+}
+
+impl fmt::Display for EmitBlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HighQualityModal { detail } => write!(f, "high_quality_modal: {detail}"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+/// Decision returned by a pre-emit guard hook before any press-class input is sent to HAL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitGuardDecision {
     Allow,
-    Abort(String),
+    Abort(EmitBlockReason),
+}
+
+/// Returns `true` strictly for press/initiation actions gated by `PreEmitHook`.
+/// Releases (`*Up`, `ReleaseAll`) and cursor movements (`MoveAbs`, `MoveRel3d`) ALWAYS bypass
+/// pre-emit hooks so a late popup can never cause stuck keys or block drag/cursor-park recovery.
+pub fn is_press_action(action: &InputAction) -> bool {
+    matches!(
+        action,
+        InputAction::MouseLeftDown(_)
+            | InputAction::MouseRightDown(_)
+            | InputAction::KeyDown(_)
+    )
 }
 
 /// Hook evaluated against the newest available frame immediately prior to emitting an input action
@@ -69,6 +99,7 @@ pub struct TaskContext {
     stop: Arc<StopSignal>,
     clock: Arc<dyn Clock>,
     diagnostics: Arc<DiagnosticWriter>,
+    asset_paths: AssetPaths,
     pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
     phase_updater: Option<PhaseUpdater>,
 }
@@ -91,9 +122,23 @@ impl TaskContext {
             stop,
             clock,
             diagnostics,
+            asset_paths: AssetPaths::default(),
             pre_emit_hooks: Mutex::new(Vec::new()),
             phase_updater,
         }
+    }
+
+    pub fn with_asset_paths(mut self, asset_paths: AssetPaths) -> Self {
+        self.asset_paths = asset_paths;
+        self
+    }
+
+    pub fn asset_paths(&self) -> &AssetPaths {
+        &self.asset_paths
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     pub fn run_id(&self) -> u64 {
@@ -177,7 +222,7 @@ impl TaskContext {
         skip_frames: usize,
         timeout: Duration,
     ) -> Result<Arc<Frame>, RuntimeError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = self.clock.now() + timeout;
         let mut cur_seq = self.frames.latest_frame().map(|f| f.seq).unwrap_or(0);
         let mut last_frame: Option<Arc<Frame>> = None;
 
@@ -185,7 +230,7 @@ impl TaskContext {
             if self.stop.is_stopped() {
                 return Err(RuntimeError::Stopped(self.stop.reason()));
             }
-            let remain = deadline.saturating_duration_since(Instant::now());
+            let remain = deadline.saturating_duration_since(self.clock.now());
             let next = match self.frames.wait_frame_after_seq(cur_seq, remain) {
                 Ok(f) => f,
                 Err(_) if self.stop.is_stopped() => {
@@ -217,6 +262,12 @@ impl TaskContext {
         source_frame: &Frame,
         action: &InputAction,
     ) -> Result<(), RuntimeError> {
+        // Pre-emit hooks ONLY gate press/initiation actions (`MouseLeftDown`, `MouseRightDown`,
+        // `KeyDown`). Releases (`*Up`, `ReleaseAll`) and cursor movements (`MoveAbs`, `MoveRel3d`)
+        // bypass hooks unconditionally to prevent stuck keys or stalled drags.
+        if !is_press_action(action) {
+            return Ok(());
+        }
         let hooks: Vec<PreEmitHook> = self
             .pre_emit_hooks
             .lock()
@@ -283,6 +334,14 @@ impl TaskContext {
             }
         }
         self.emit(action, source_frame, DEFAULT_INTENT_TTL + elapsed_budget)
+    }
+
+    /// Move the cursor to `pt` (in 1280×720 reference coordinates) without clicking.
+    /// Used e.g. to park the cursor away from a button after clicking so hover highlights do not
+    /// interfere with yellow-ratio or `dimmed` classification. Bypasses press-only `PreEmitHook`.
+    pub fn move_ref(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
+        let cp = pt.to_client(source_frame.width, source_frame.height);
+        self.emit(InputAction::MoveAbs(cp), source_frame, DEFAULT_INTENT_TTL)
     }
 
     /// Orchestrated left click (`MouseLeftDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseLeftUp`).
@@ -391,9 +450,7 @@ impl TaskContext {
             return Err(RuntimeError::Stopped(self.stop.reason()));
         }
 
-        if desired.is_empty() {
-            self.run_pre_emit_hooks(source_frame, &InputAction::ReleaseAll)?;
-        } else {
+        if !desired.is_empty() {
             for &key in &desired.keys {
                 self.run_pre_emit_hooks(source_frame, &InputAction::KeyDown(key))?;
             }

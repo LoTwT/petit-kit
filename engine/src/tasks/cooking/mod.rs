@@ -1,27 +1,1297 @@
 //! Stage 1: Automatic cooking (`cooking`) safety-critical vision & UI state machine.
 //!
 //! Design invariants:
-//! - Dual-frame ingredient quality verification (fail-closed)
-//! - High-quality confirmation popup priority interception
-//! - Zero ONNX model loading (lightweight startup)
+//! - Dual-frame independent causal ingredient quality verification (`>= 140 ms`, fail-closed)
+//! - Press-only `PreEmitHook` + one-time `frame.seq`-bound confirm permit for HQ modal protection
+//! - Two-layer backpack-full safety fallback when optional `cook_bag_full.png` is absent
+//! - Zero ONNX model loading (enforced at runtime in both debug and release builds)
+//! - No automatic batch-quantity maximization in PR-3b (`auto_max_batch: true` fails fast)
 
 pub mod vision;
+#[cfg(test)]
+mod tests;
 
+use crate::game::{ClientPoint, LogicalKey, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
+use crate::platform::{Clock, Frame, InputAction, PlatformError, MIN_KEY_PULSE_MS};
+use crate::runtime::{
+    is_press_action, AssetPaths, DiagBox, EmitBlockReason, EmitGuardDecision, RuntimeError,
+    TaskContext, DEFAULT_INTENT_TTL,
+};
+use crate::vision::cv::FrameView;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use vision::{
+    CookButtonKind, CookMaxQuality, CookStartButton, CookingSkipController, CookingSkipOptions,
+    CookingVision, HighQualityWarningHit, SkipAction, SkipDecisionKind, SkipPhase,
+    SlotBlockReason, SlotRarity, SlotSafetyReport, SAFE_CONTINUE_CLICK, SLOT_PATCH_RADIUS,
+};
 
+/// Post-return settle wait after returning from reward/cutscene back to the cooking menu.
+pub const POST_RETURN_SETTLE: Duration = Duration::from_millis(350);
+/// Minimum causal timestamp separation between the two pre-fire ingredient-slot verification frames.
+pub const DOUBLE_CHECK_INTERVAL: Duration = Duration::from_millis(140);
+/// Maximum retries for transient `unknown_slot` / `no_slots` during UI redraw.
+pub const SLOT_MAX_RETRIES: u32 = 2;
+/// Row-alignment tolerance (in 720p reference pixels; adjacent rows are ~93 px apart).
+pub const SLOT_ROW_TOLERANCE: u32 = 12;
+/// Standard polling interval after clicking `开始烹饪`.
+pub const POST_CLICK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Rapid polling interval during Stage 2 cutscene acceleration or reward fade-in.
+pub const STAGE2_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Maximum wait for leaving the cooking main screen after clicking `开始烹饪`.
+pub const POST_CLICK_MODAL_WAIT: Duration = Duration::from_millis(4500);
+/// Delay before issuing a single re-verified retry click if still on the cooking menu.
+pub const POST_CLICK_RETRY_AFTER: Duration = Duration::from_millis(1800);
+/// Consecutive `insufficient` frames required to conclude ingredients are exhausted.
+pub const POST_CLICK_INSUFFICIENT_CONFIRM_FRAMES: u32 = 2;
+/// Consecutive desaturated disabled frames required to conclude ingredients are exhausted.
+pub const POST_CLICK_DISABLED_CONFIRM_FRAMES: u32 = 3;
+/// Minimum continuous disabled duration before concluding desaturated button means exhaustion.
+pub const POST_CLICK_DISABLED_CONFIRM_DURATION: Duration = Duration::from_millis(800);
+/// Cooldown between automatic HQ modal confirm clicks (`Purple` / `Gold` tiers only).
+pub const HQ_CONFIRM_RETRY: Duration = Duration::from_millis(500);
+/// Maximum automatic HQ modal confirm clicks per round before cancelling and safety-stopping.
+pub const HQ_CONFIRM_MAX_ATTEMPTS: u32 = 2;
+/// Single-round total timeout waiting for cutscene/reward/menu return.
+pub const ROUND_CLEAR_TIMEOUT: Duration = Duration::from_secs(22);
+/// Hard cap extension added to dynamic deadline extensions during startup and round playback.
+pub const HARD_TIMEOUT_EXTRA: Duration = Duration::from_secs(12);
+/// Initial wait budget for finding the cooking UI (or clearing residual cutscene).
+pub const START_UI_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Skip controller cooldowns (seconds, aligned with MaaPetit).
+pub const SKIP_COOLDOWN_SEC: f64 = 0.18;
+pub const STAGE2_COOLDOWN_SEC: f64 = 0.06;
+pub const REWARD_COOLDOWN_SEC: f64 = 0.40;
+/// Backpack-full toast polling cadence and watch window after clicking `开始烹饪`.
+pub const BACKPACK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub const BACKPACK_WATCH_WINDOW: Duration = Duration::from_secs(2);
+/// Consecutive rounds without observing Stage 3 reward before safety-stopping when
+/// `cook_bag_full.png` is unavailable.
+pub const CONSECUTIVE_NO_REWARD_LIMIT: u32 = 2;
+
+const FRAME_WAIT_SLICE: Duration = Duration::from_millis(250);
+const SLOT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+const POST_CLICK_SETTLE: Duration = Duration::from_millis(110);
+const HQ_DISMISS_SETTLE: Duration = Duration::from_millis(350);
+const HQ_CONFIRM_POST_SETTLE: Duration = Duration::from_millis(180);
+
+// Half-extents (in 1280×720 reference pixels) around HQ modal Cancel/Confirm centers.
+// Cancel (~531, 588) and Confirm (~753, 588) are ~222 px apart, so ±55 px never overlaps.
+const HQ_BUTTON_TOL_HALF_W_REF: u32 = 55;
+const HQ_BUTTON_TOL_HALF_H_REF: u32 = 28;
+
+/// Strongly-typed configuration for the Stage 1 automatic cooking task (`petit-kit.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CookingConfig {
-    /// Target number of cooking batches (`None` = run until ingredients exhausted or timeout).
-    pub max_batches: Option<u32>,
-    /// Abort immediately if high-quality ingredient warning appears (fail-closed default: true).
-    pub block_high_quality_ingredients: bool,
+    /// Maximum cooking rounds (`0` = unlimited; requires `cook_bag_full.png`, otherwise rejected at startup).
+    pub max_rounds: u32,
+    /// Maximum ingredient quality tier allowed (`white` | `blue` | `purple` | `gold`; default `blue`).
+    pub max_quality: CookMaxQuality,
+    /// Automatically maximize batch quantity via slider/`+` (scheduled for PR-4; PR-3b fails fast if `true`).
+    pub auto_max_batch: bool,
 }
 
 impl Default for CookingConfig {
     fn default() -> Self {
         Self {
-            max_batches: None,
-            block_high_quality_ingredients: true,
+            max_rounds: 0,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: false,
         }
     }
+}
+
+/// One-time confirmation permit bound strictly to a verified `frame.seq` and short deadline.
+#[derive(Debug, Clone, Copy)]
+struct HqConfirmPermit {
+    frame_seq: u64,
+    expires_at: Instant,
+}
+
+struct HqGuardState {
+    cached: Option<(u64, Option<HighQualityWarningHit>)>,
+    permit: Option<HqConfirmPermit>,
+    round_confirm_count: u32,
+}
+
+/// Race-mitigation press-only `PreEmitHook` guarding against late-arriving HQ confirmation modals.
+///
+/// Note on safety layering:
+/// This hook is a **race-mitigation layer** (live capture + game rendering still carry ~31 ms WGC
+/// capture cadence + ~90 ms render pipeline latency). The **primary defense** remains waiting for
+/// a fresh post-action frame and running Priority 1 HQ modal handling in the state machine loop.
+struct HqPreEmitGuard {
+    vision: Arc<CookingVision>,
+    clock: Arc<dyn Clock>,
+    allow_hq_modal: bool,
+    state: Mutex<HqGuardState>,
+}
+
+impl HqPreEmitGuard {
+    fn new(vision: Arc<CookingVision>, clock: Arc<dyn Clock>, allow_hq_modal: bool) -> Arc<Self> {
+        Arc::new(Self {
+            vision,
+            clock,
+            allow_hq_modal,
+            state: Mutex::new(HqGuardState {
+                cached: None,
+                permit: None,
+                round_confirm_count: 0,
+            }),
+        })
+    }
+
+    fn reset_round_confirms(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.permit = None;
+        guard.round_confirm_count = 0;
+    }
+
+    fn grant_confirm_permit(&self, frame_seq: u64, expires_at: Instant) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.permit = Some(HqConfirmPermit {
+            frame_seq,
+            expires_at,
+        });
+    }
+
+    fn revoke_confirm_permit(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.permit = None;
+    }
+
+    fn evaluate(&self, frame: &Frame, action: &InputAction) -> EmitGuardDecision {
+        // Defense-in-depth: releases and cursor moves never get blocked.
+        if !is_press_action(action) {
+            return EmitGuardDecision::Allow;
+        }
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let hq_hit = if let Some((cached_seq, ref cached_hit)) = guard.cached {
+            if cached_seq == frame.seq {
+                cached_hit.clone()
+            } else {
+                let detected = FrameView::new(frame)
+                    .ok()
+                    .and_then(|view| self.vision.detect_high_quality_warning(&view, true));
+                guard.cached = Some((frame.seq, detected.clone()));
+                detected
+            }
+        } else {
+            let detected = FrameView::new(frame)
+                .ok()
+                .and_then(|view| self.vision.detect_high_quality_warning(&view, true));
+            guard.cached = Some((frame.seq, detected.clone()));
+            detected
+        };
+
+        let Some(hq) = hq_hit else {
+            return EmitGuardDecision::Allow;
+        };
+
+        if let InputAction::MouseLeftDown(cp) = action {
+            if point_in_ref_tolerance(
+                *cp,
+                hq.cancel_point,
+                frame.width,
+                frame.height,
+                HQ_BUTTON_TOL_HALF_W_REF,
+                HQ_BUTTON_TOL_HALF_H_REF,
+            ) {
+                return EmitGuardDecision::Allow;
+            }
+
+            if point_in_ref_tolerance(
+                *cp,
+                hq.confirm_point,
+                frame.width,
+                frame.height,
+                HQ_BUTTON_TOL_HALF_W_REF,
+                HQ_BUTTON_TOL_HALF_H_REF,
+            ) {
+                let now = self.clock.now();
+                let permit_ok = self.allow_hq_modal
+                    && hq.template_confirmed()
+                    && guard.round_confirm_count < HQ_CONFIRM_MAX_ATTEMPTS
+                    && guard
+                        .permit
+                        .is_some_and(|p| p.frame_seq == frame.seq && now <= p.expires_at);
+                if permit_ok {
+                    guard.permit = None;
+                    guard.round_confirm_count += 1;
+                    return EmitGuardDecision::Allow;
+                }
+            }
+        }
+
+        EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+            detail: format!(
+                "blocked {action:?} on frame seq={} while HQ warning modal visible (template_confirmed={}, title={:.3}, cancel={:.3})",
+                frame.seq,
+                hq.template_confirmed(),
+                hq.title_score,
+                hq.cancel_score
+            ),
+        })
+    }
+}
+
+fn point_in_ref_tolerance(
+    pt: ClientPoint,
+    target: RefPoint,
+    frame_w: u32,
+    frame_h: u32,
+    half_w_ref: u32,
+    half_h_ref: u32,
+) -> bool {
+    let center = target.to_client(frame_w, frame_h);
+    let tol_x = (((u64::from(half_w_ref) * u64::from(frame_w)) + u64::from(REF_WIDTH / 2))
+        / u64::from(REF_WIDTH))
+    .max(1) as i32;
+    let tol_y = (((u64::from(half_h_ref) * u64::from(frame_h)) + u64::from(REF_HEIGHT / 2))
+        / u64::from(REF_HEIGHT))
+    .max(1) as i32;
+    (pt.x - center.x).abs() <= tol_x && (pt.y - center.y).abs() <= tol_y
+}
+
+fn quality_short_label(q: CookMaxQuality) -> &'static str {
+    match q {
+        CookMaxQuality::White => "仅白色（普通）",
+        CookMaxQuality::Blue => "蓝色及以下",
+        CookMaxQuality::Purple => "紫色及以下",
+        CookMaxQuality::Gold => "金色及以下",
+    }
+}
+
+fn quality_detail_label(q: CookMaxQuality) -> &'static str {
+    match q {
+        CookMaxQuality::White => "仅普通（白色）",
+        CookMaxQuality::Blue => "普通/蓝色",
+        CookMaxQuality::Purple => "普通/蓝/紫色",
+        CookMaxQuality::Gold => "普通/蓝/紫/金色",
+    }
+}
+
+fn slot_block_message(reason: SlotBlockReason, max_quality: CookMaxQuality, rounds: u32) -> String {
+    let scope_short = quality_short_label(max_quality);
+    let scope_detail = quality_detail_label(max_quality);
+    let base = match reason {
+        SlotBlockReason::BlueSlot => format!(
+            "检测到蓝色（优质）食材已进入右侧槽位，超出所选品质范围（{scope_short}），已自动停机。"
+        ),
+        SlotBlockReason::PurpleSlot => format!(
+            "检测到紫色（特优）食材已进入右侧槽位，超出所选品质范围（{scope_short}），已自动停机。"
+        ),
+        SlotBlockReason::GoldSlot => format!(
+            "检测到金色（顶级）食材已进入右侧槽位，超出所选品质范围（{scope_short}），已自动停机。"
+        ),
+        SlotBlockReason::NoSlots => "未检测到右侧食材槽位，已自动停机。".to_string(),
+        SlotBlockReason::UnknownSlot => format!(
+            "右侧食材槽位底色未能确认为允许的品质（{scope_detail}，可能材料不足或槽位遮挡），已自动停机。"
+        ),
+    };
+    format!("{base}（已完成 {rounds} 轮）")
+}
+
+fn safety_stop(code: &'static str, message: impl Into<String>) -> RuntimeError {
+    RuntimeError::SafetyStop {
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
+/// Queue an asynchronous UID-masked diagnostic screenshot for a blocked slot inspection.
+/// All 1280×720 slot and cook-button rectangles are scaled to the raw frame resolution before drawing.
+fn save_slot_block_diagnostic(
+    ctx: &TaskContext,
+    frame: &Arc<Frame>,
+    report: &SlotSafetyReport,
+    button: Option<&CookStartButton>,
+    reason: SlotBlockReason,
+) {
+    let mut boxes = Vec::with_capacity(report.slots.len() + usize::from(button.is_some()));
+    let r = SLOT_PATCH_RADIUS as u32;
+    let diam = r * 2;
+    for slot in &report.slots {
+        let x0 = slot.center.x.saturating_sub(r);
+        let y0 = slot.center.y.saturating_sub(r);
+        let w = diam.min(REF_WIDTH.saturating_sub(x0));
+        let h = diam.min(REF_HEIGHT.saturating_sub(y0));
+        let bgr = match slot.rarity {
+            SlotRarity::Normal => [220, 220, 220],
+            SlotRarity::Blue => [235, 175, 70],
+            SlotRarity::Purple => [215, 90, 215],
+            SlotRarity::Gold => [40, 200, 255],
+            SlotRarity::Unknown => [40, 40, 245],
+        };
+        boxes.push(DiagBox::from_ref(
+            RefRect::new(x0, y0, w, h),
+            frame.width,
+            frame.height,
+            bgr,
+            2,
+        ));
+    }
+    if let Some(btn) = button {
+        boxes.push(DiagBox::from_ref(
+            btn.box_rect,
+            frame.width,
+            frame.height,
+            [0, 220, 255],
+            2,
+        ));
+    }
+
+    let filename = format!("cooking_slot_{}_seq{}.png", reason.as_str(), frame.seq);
+    let queued = ctx.save_diagnostic(filename.clone(), Arc::clone(frame), boxes, None);
+    if !queued {
+        tracing::warn!("diagnostic queue full; skipped saving {filename}");
+    }
+}
+
+fn capture_next_frame(
+    ctx: &TaskContext,
+    last_seq: &mut u64,
+    deadline: Option<Instant>,
+) -> Result<Option<Arc<Frame>>, RuntimeError> {
+    loop {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let slice = match deadline {
+            Some(dl) => {
+                let now = ctx.now();
+                if now >= dl {
+                    return Ok(None);
+                }
+                dl.saturating_duration_since(now).min(FRAME_WAIT_SLICE)
+            }
+            None => FRAME_WAIT_SLICE,
+        };
+        match ctx.wait_frame_after_seq(*last_seq, slice) {
+            Ok(frame) => {
+                *last_seq = frame.seq;
+                return Ok(Some(frame));
+            }
+            Err(RuntimeError::Stopped(reason)) => return Err(RuntimeError::Stopped(reason)),
+            Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
+                if ctx.is_stopped() {
+                    return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                }
+                if deadline.is_some_and(|dl| ctx.now() >= dl) {
+                    return Ok(None);
+                }
+                ctx.sleep_interruptible(Duration::from_millis(16))?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn capture_fresh_after_until(
+    ctx: &TaskContext,
+    last_seq: &mut u64,
+    after: Instant,
+    deadline: Instant,
+) -> Result<Arc<Frame>, RuntimeError> {
+    loop {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let now = ctx.now();
+        if now >= deadline {
+            return Err(RuntimeError::Platform(PlatformError::FrozenFrame(
+                deadline.saturating_duration_since(after),
+            )));
+        }
+        let slice = deadline.saturating_duration_since(now).min(FRAME_WAIT_SLICE);
+        match ctx.capture_fresh_after(after, slice) {
+            Ok(frame) => {
+                *last_seq = (*last_seq).max(frame.seq);
+                return Ok(frame);
+            }
+            Err(RuntimeError::Stopped(reason)) => return Err(RuntimeError::Stopped(reason)),
+            Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
+                if ctx.is_stopped() {
+                    return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                }
+                if ctx.now() >= deadline {
+                    return Err(RuntimeError::Platform(PlatformError::FrozenFrame(
+                        deadline.saturating_duration_since(after),
+                    )));
+                }
+                ctx.sleep_interruptible(Duration::from_millis(16))?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn dismiss_hq_warning(
+    ctx: &TaskContext,
+    vision: &CookingVision,
+    last_seq: &mut u64,
+    cancel_point: RefPoint,
+    source_frame: &Frame,
+) -> Result<(), RuntimeError> {
+    ctx.click_left(cancel_point, source_frame)?;
+    ctx.sleep_interruptible(HQ_DISMISS_SETTLE)?;
+    let check_deadline = ctx.now() + Duration::from_secs(1);
+    if let Some(check_frame) = capture_next_frame(ctx, last_seq, Some(check_deadline))? {
+        if let Ok(view) = FrameView::new(&check_frame) {
+            if let Some(still_open) = vision.detect_high_quality_warning(&view, true) {
+                ctx.click_left(still_open.cancel_point, &check_frame)?;
+                ctx.sleep_interruptible(HQ_DISMISS_SETTLE)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+enum SettledMenu {
+    Button {
+        frame: Arc<Frame>,
+        button: CookStartButton,
+    },
+    HqWarning {
+        frame: Arc<Frame>,
+        hit: HighQualityWarningHit,
+    },
+    Closed,
+}
+
+/// Tolerate single-frame redraw flicker and transient `dimmed` frames when reading the cooking menu.
+fn read_settled_menu(
+    ctx: &TaskContext,
+    vision: &CookingVision,
+    last_seq: &mut u64,
+) -> Result<SettledMenu, RuntimeError> {
+    let read_once = |last_seq: &mut u64| -> Result<SettledMenu, RuntimeError> {
+        let dl = ctx.now() + SLOT_CAPTURE_TIMEOUT;
+        let Some(frame) = capture_next_frame(ctx, last_seq, Some(dl))? else {
+            return Ok(SettledMenu::Closed);
+        };
+        let view = FrameView::new(&frame)
+            .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+        if let Some(hit) = vision.detect_high_quality_warning(&view, false) {
+            return Ok(SettledMenu::HqWarning { frame, hit });
+        }
+        if let Some(button) = vision.detect_cook_button(&view) {
+            if button.dimmed() {
+                // If a dimmed button is accompanied by a structural HQ modal, surface the modal immediately.
+                if let Some(hit) = vision.detect_high_quality_warning(&view, true) {
+                    return Ok(SettledMenu::HqWarning { frame, hit });
+                }
+            }
+            return Ok(SettledMenu::Button { frame, button });
+        }
+        Ok(SettledMenu::Closed)
+    };
+
+    let mut menu = read_once(last_seq)?;
+    if matches!(menu, SettledMenu::Closed) {
+        ctx.sleep_interruptible(DOUBLE_CHECK_INTERVAL)?;
+        menu = read_once(last_seq)?;
+    }
+    if matches!(menu, SettledMenu::Button { ref button, .. } if button.dimmed()) {
+        ctx.sleep_interruptible(DOUBLE_CHECK_INTERVAL)?;
+        menu = read_once(last_seq)?;
+    }
+    Ok(menu)
+}
+
+enum DualCheckOutcome {
+    Ready {
+        frame: Arc<Frame>,
+        button: CookStartButton,
+    },
+    IngredientsExhausted,
+}
+
+/// Pre-fire (and pre-retry) dual-frame independent causal slot verification (`>= 140 ms` apart).
+///
+/// Guarantees:
+/// - Tracks `expected_rows` across retries (`±12 px` tolerance) so a disappearing unknown slot
+///   cannot turn a retry into a false pass.
+/// - Obtains the second frame strictly via `ctx.capture_fresh_after(frame1.captured_at + 140 ms)`
+///   and re-verifies HQ modal + cook button on that second frame.
+/// - Returns the second frame so the caller uses it as `source_frame` when clicking `开始烹饪`.
+/// - Saves an asynchronous UID-masked diagnostic screenshot with raw-resolution `DiagBox`es on
+///   any slot rejection before returning `RuntimeError::SafetyStop`.
+fn verify_slots_dual_frame(
+    ctx: &TaskContext,
+    vision: &CookingVision,
+    cfg: &CookingConfig,
+    last_seq: &mut u64,
+    initial_frame: Arc<Frame>,
+    initial_btn: CookStartButton,
+    rounds: u32,
+) -> Result<DualCheckOutcome, RuntimeError> {
+    let mut expected_rows: Vec<u32> = Vec::new();
+    let mut retries: u32 = 0;
+    let mut clear_frames: u32 = 0;
+    let mut cur_frame = initial_frame;
+    let mut cur_btn = initial_btn;
+
+    loop {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+
+        let view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+        let report = vision.inspect_slots(&view, cfg.max_quality);
+        let rows: Vec<u32> = report.slots.iter().map(|s| s.center.y).collect();
+        for &y in &rows {
+            if !expected_rows
+                .iter()
+                .any(|&prev| y.abs_diff(prev) <= SLOT_ROW_TOLERANCE)
+            {
+                expected_rows.push(y);
+            }
+        }
+
+        let mut reason = report.blocked_reason;
+        if report.allowed && rows.len() != expected_rows.len() {
+            reason = Some(SlotBlockReason::UnknownSlot);
+        }
+
+        if let Some(block_reason) = reason {
+            let retryable = matches!(
+                block_reason,
+                SlotBlockReason::UnknownSlot | SlotBlockReason::NoSlots
+            ) && retries < SLOT_MAX_RETRIES;
+            if !retryable {
+                save_slot_block_diagnostic(ctx, &cur_frame, &report, Some(&cur_btn), block_reason);
+                return Err(safety_stop(
+                    block_reason.as_str(),
+                    slot_block_message(block_reason, cfg.max_quality, rounds),
+                ));
+            }
+            clear_frames = 0;
+            retries += 1;
+            tracing::debug!(
+                "slot verification retry {retries}/{SLOT_MAX_RETRIES} (reason={}, expected_rows={expected_rows:?})",
+                block_reason.as_str()
+            );
+        } else {
+            clear_frames += 1;
+            if clear_frames == 2 {
+                // `cook_start_btn_hq.png` (pale yellow + orange text) appears in-game when purple
+                // or gold ingredients are present (verified against MaaPetit `ee869f81` and
+                // `recipe_explore.py:377`, never for blue). Because `detect_cook_button` chooses
+                // `Start` vs `StartHq` via affine-invariant grayscale ZNCC argmax, we do NOT
+                // hard-block solely on `StartHq` (avoiding false blocks on normal/blue recipes
+                // under hover/gamma shifts); Layer 1 dual-frame slot checks + Layer 2/PreEmitHook
+                // HQ modal cancellation remain authoritative and never consume purple/gold items.
+                if cur_btn.kind == CookButtonKind::StartHq
+                    && matches!(cfg.max_quality, CookMaxQuality::White | CookMaxQuality::Blue)
+                {
+                    tracing::warn!(
+                        "cook button matched start_hq while slots passed {:?} verification; relying on HQ modal guard if mixed stack triggers prompt",
+                        cfg.max_quality
+                    );
+                }
+                return Ok(DualCheckOutcome::Ready {
+                    frame: cur_frame,
+                    button: cur_btn,
+                });
+            }
+        }
+
+        // Capture a genuinely fresh subsequent frame strictly after `cur_frame.captured_at + 140 ms`.
+        let target_after = cur_frame.captured_at + DOUBLE_CHECK_INTERVAL;
+        ctx.sleep_interruptible(DOUBLE_CHECK_INTERVAL)?;
+        let deadline = ctx.now() + SLOT_CAPTURE_TIMEOUT;
+        cur_frame = capture_fresh_after_until(ctx, last_seq, target_after, deadline)?;
+
+        let next_view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+        if let Some(hq) = vision.detect_high_quality_warning(&next_view, false) {
+            dismiss_hq_warning(ctx, vision, last_seq, hq.cancel_point, &cur_frame)?;
+            return Err(safety_stop(
+                "hq_warning_modal",
+                format!("开火前确认帧检测到高品质食材确认弹窗，已点击「取消」并安全停机（已完成 {rounds} 轮）。"),
+            ));
+        }
+
+        match vision.detect_cook_button(&next_view) {
+            None => {
+                return Err(safety_stop(
+                    "cooking_ui_closed",
+                    format!("确认帧检测到烹饪界面已关闭或离开（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                ));
+            }
+            Some(btn) if !btn.enabled => {
+                if btn.dimmed() {
+                    if let Some(hq) = vision.detect_high_quality_warning(&next_view, true) {
+                        dismiss_hq_warning(ctx, vision, last_seq, hq.cancel_point, &cur_frame)?;
+                        return Err(safety_stop(
+                            "hq_warning_modal",
+                            format!("确认帧检测到高品质弹窗遮罩，已点击「取消」并安全停机（已完成 {rounds} 轮）。"),
+                        ));
+                    }
+                    return Err(safety_stop(
+                        "cook_button_dimmed",
+                        format!("确认帧检测到「开始烹饪」按钮处于变暗过渡态（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                    ));
+                }
+                tracing::info!(
+                    "cooking button became disabled ({:?}) during pre-fire confirmation after {rounds} rounds; ingredients exhausted",
+                    btn.kind
+                );
+                return Ok(DualCheckOutcome::IngredientsExhausted);
+            }
+            Some(btn) => {
+                cur_btn = btn;
+            }
+        }
+    }
+}
+
+/// Execute the Stage 1b automatic cooking safety state machine.
+///
+/// Shared entry point used by both production `Engine::new` (`default_task_runner`) and offline
+/// `Engine::with_backend` / responsive mock tests.
+pub fn run(
+    cfg: &CookingConfig,
+    ctx: &TaskContext,
+    assets: &AssetPaths,
+) -> Result<(), RuntimeError> {
+    // 1. Fail-fast if PR-4 batch-maximization option is requested in PR-3b.
+    if cfg.auto_max_batch {
+        return Err(RuntimeError::Other(
+            "auto_max_batch is not implemented in PR-3b (scheduled for PR-4); set auto_max_batch=false"
+                .into(),
+        ));
+    }
+
+    // 2. Load embedded Chinese core templates + optional `cook_bag_full.png`.
+    let vision = Arc::new(
+        CookingVision::from_templates_dir(&assets.templates_dir)
+            .map_err(|e| RuntimeError::Internal(format!("load cooking vision templates: {e}")))?,
+    );
+
+    let allow_hq_modal = matches!(cfg.max_quality, CookMaxQuality::Purple | CookMaxQuality::Gold);
+    let limit_desc = if cfg.max_rounds > 0 {
+        format!("上限 {} 轮", cfg.max_rounds)
+    } else {
+        "不限轮数".to_string()
+    };
+    tracing::info!(
+        "自动做菜已启动（数量模式：保持当前数量（不自动拉满）；{limit_desc}；品质档位：{}；bag_full_template_loaded={}）。",
+        quality_short_label(cfg.max_quality),
+        vision.has_bag_full_template()
+    );
+
+    // 3. Decision #1C: Two-layer backpack-full safety fallback when `cook_bag_full.png` is missing.
+    if !vision.has_bag_full_template() {
+        tracing::warn!(
+            "未检测到 cook_bag_full.png 模板，存在背包满时继续播放过场动画的风险；已启用无奖励兜底保护（连续 {} 轮未见 Stage 3 奖励即停机），且禁止不限轮数运行。",
+            CONSECUTIVE_NO_REWARD_LIMIT
+        );
+        if cfg.max_rounds == 0 {
+            return Err(safety_stop(
+                "bag_full_template_missing_unlimited_rounds",
+                "未检测到 cook_bag_full.png 模板，安全策略禁止 max_rounds=0（不限轮数）自动做菜；请指定 --max-rounds 或提供 cook_bag_full.png 模板。",
+            ));
+        }
+    }
+
+    // 4. Register press-only HQ modal race-mitigation hook with one-time confirm permit protocol.
+    let hq_guard = HqPreEmitGuard::new(
+        Arc::clone(&vision),
+        Arc::clone(ctx.clock()),
+        allow_hq_modal,
+    );
+    {
+        let guard_hook = Arc::clone(&hq_guard);
+        ctx.register_pre_emit_hook(Arc::new(move |frame, action| {
+            guard_hook.evaluate(frame, action)
+        }));
+    }
+
+    let run_started = ctx.now();
+    let mut last_seq: u64 = 0;
+
+    // 5. Startup wait & leftover cutscene cleanup (3.0 s base, +12.0 s hard cap).
+    ctx.set_phase_label("cooking_preflight");
+    let mut start_deadline = ctx.now() + START_UI_WAIT_TIMEOUT;
+    let hard_start_deadline = start_deadline + HARD_TIMEOUT_EXTRA;
+    let mut preflight_ctrl = CookingSkipController::new();
+    preflight_ctrl.require_menu_gate = false;
+    preflight_ctrl.skip_cooldown = SKIP_COOLDOWN_SEC;
+    preflight_ctrl.stage2_cooldown = STAGE2_COOLDOWN_SEC;
+    preflight_ctrl.reward_cooldown = REWARD_COOLDOWN_SEC;
+    let mut next_esc_at = ctx.now();
+
+    loop {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let Some(frame) = capture_next_frame(ctx, &mut last_seq, Some(start_deadline))? else {
+            return Err(safety_stop(
+                "cooking_ui_not_found",
+                "未检测到烹饪界面与「开始烹饪」按钮，请先在灶台打开烹饪界面并选好菜谱后再启动。",
+            ));
+        };
+        let view = FrameView::new(&frame)
+            .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+
+        if let Some(hq) = vision.detect_high_quality_warning(&view, false) {
+            tracing::warn!("启动阶段检测到高品质食材确认弹窗，正在点击「取消」并安全停机。");
+            dismiss_hq_warning(ctx, &vision, &mut last_seq, hq.cancel_point, &frame)?;
+            return Err(safety_stop(
+                "hq_warning_modal",
+                "启动时已弹出高品质食材确认提醒，已点击「取消」并安全停机。",
+            ));
+        }
+
+        if vision.detect_cook_button(&view).is_some() {
+            break;
+        }
+
+        let now = ctx.now();
+        let now_sec = now.saturating_duration_since(run_started).as_secs_f64();
+        let decision = preflight_ctrl.step_with_options(
+            &vision,
+            &view,
+            now_sec,
+            CookingSkipOptions {
+                tab_visible: false,
+                foreground: true,
+                dialogue_active: false,
+                allow_standalone_reward: true,
+                check_menu_guards: false,
+            },
+        );
+        let mut step_sleep = POST_CLICK_POLL_INTERVAL;
+        let mut deadline_now = now;
+
+        if decision.action == SkipAction::Esc {
+            if now >= next_esc_at {
+                let act_res = if decision.kind == SkipDecisionKind::Skip {
+                    ctx.key_tap(LogicalKey::Cancel, MIN_KEY_PULSE_MS, &frame)
+                } else {
+                    ctx.click_left(SAFE_CONTINUE_CLICK, &frame)
+                };
+                match act_res {
+                    Ok(()) => {
+                        let now_done = ctx.now();
+                        let now_done_sec =
+                            now_done.saturating_duration_since(run_started).as_secs_f64();
+                        preflight_ctrl.on_acted(&decision, now_done_sec);
+                        next_esc_at = now_done + Duration::from_secs_f64(decision.cooldown);
+                        if decision.kind != SkipDecisionKind::Stage2 {
+                            start_deadline = hard_start_deadline
+                                .min(start_deadline.max(now_done + Duration::from_secs(4)));
+                        }
+                        deadline_now = now_done;
+                    }
+                    Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal {
+                        detail,
+                    })) => {
+                        tracing::warn!(
+                            "preflight input intercepted by HQ modal hook: {detail}; checking latest frame"
+                        );
+                        if let Some(latest) = ctx.latest_frame() {
+                            if let Ok(lv) = FrameView::new(&latest) {
+                                if let Some(hq) = vision.detect_high_quality_warning(&lv, true) {
+                                    dismiss_hq_warning(
+                                        ctx,
+                                        &vision,
+                                        &mut last_seq,
+                                        hq.cancel_point,
+                                        &latest,
+                                    )?;
+                                    return Err(safety_stop(
+                                        "hq_warning_modal",
+                                        "启动清场阶段触发高品质食材确认弹窗，已点击「取消」并安全停机。",
+                                    ));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            step_sleep = if preflight_ctrl.phase() == SkipPhase::Stage2 {
+                POST_CLICK_POLL_INTERVAL.min(STAGE2_POLL_INTERVAL)
+            } else {
+                POST_CLICK_POLL_INTERVAL
+            };
+        } else if matches!(
+            decision.kind,
+            SkipDecisionKind::RewardFade | SkipDecisionKind::RewardClosing
+        ) {
+            step_sleep = if decision.kind == SkipDecisionKind::RewardFade {
+                POST_CLICK_POLL_INTERVAL.min(STAGE2_POLL_INTERVAL)
+            } else {
+                POST_CLICK_POLL_INTERVAL
+            };
+        }
+
+        if deadline_now >= start_deadline {
+            return Err(safety_stop(
+                "cooking_ui_not_found",
+                "未检测到烹饪界面与「开始烹饪」按钮，请先在灶台打开烹饪界面并选好菜谱后再启动。",
+            ));
+        }
+        ctx.sleep_interruptible(step_sleep)?;
+    }
+
+    // 6. Main per-round loop.
+    let mut rounds: u32 = 0;
+    let mut consecutive_no_reward_rounds: u32 = 0;
+
+    while !ctx.is_stopped() {
+        if cfg.max_rounds > 0 && rounds >= cfg.max_rounds {
+            tracing::info!("已完成设定的 {rounds} 轮自动做菜，任务正常结束。");
+            return Ok(());
+        }
+
+        hq_guard.reset_round_confirms();
+        ctx.set_phase_label("cooking_menu");
+
+        let (frame1, btn1) = match read_settled_menu(ctx, &vision, &mut last_seq)? {
+            SettledMenu::HqWarning { frame, hit } => {
+                dismiss_hq_warning(ctx, &vision, &mut last_seq, hit.cancel_point, &frame)?;
+                return Err(safety_stop(
+                    "hq_warning_modal",
+                    format!("检测到高品质食材确认弹窗，已点击「取消」并安全停机（已完成 {rounds} 轮）。"),
+                ));
+            }
+            SettledMenu::Closed => {
+                return Err(safety_stop(
+                    "cooking_ui_closed",
+                    format!("烹饪界面已关闭或离开（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                ));
+            }
+            SettledMenu::Button { frame, button } => {
+                if !button.enabled {
+                    if button.dimmed() {
+                        return Err(safety_stop(
+                            "cook_button_dimmed",
+                            format!("「开始烹饪」按钮持续处于变暗过渡态（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                        ));
+                    }
+                    tracing::info!(
+                        "「开始烹饪」按钮当前不可用（{:?}，材料已耗尽，共完成 {rounds} 轮），自动做菜正常结束。",
+                        button.kind
+                    );
+                    return Ok(());
+                }
+                (frame, button)
+            }
+        };
+
+        // Pre-fire dual-frame causal slot verification (140 ms separation).
+        let (frame2, btn2) =
+            match verify_slots_dual_frame(ctx, &vision, cfg, &mut last_seq, frame1, btn1, rounds)? {
+                DualCheckOutcome::Ready { frame, button } => (frame, button),
+                DualCheckOutcome::IngredientsExhausted => return Ok(()),
+            };
+
+        // Click `开始烹饪` using `frame2` as `source_frame`, then park cursor away from button.
+        ctx.set_phase_label("cooking_fire");
+        let mut use_latest_once = false;
+        match ctx.click_left(btn2.click_point, &frame2) {
+            Ok(()) => {
+                let move_frame = ctx.latest_frame().unwrap_or_else(|| Arc::clone(&frame2));
+                ctx.move_ref(SAFE_CONTINUE_CLICK, &move_frame)?;
+                ctx.sleep_interruptible(POST_CLICK_SETTLE)?;
+            }
+            Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { detail })) => {
+                tracing::info!(
+                    "pre-emit hook intercepted start click due to HQ modal ({detail}); delegating to Priority 1 handler"
+                );
+                use_latest_once = true;
+            }
+            Err(err) => return Err(err),
+        }
+
+        // Layer 2: Post-click state machine (strict priority order).
+        let mut click_started = ctx.now();
+        let round_budget = ROUND_CLEAR_TIMEOUT.max(POST_CLICK_MODAL_WAIT);
+        let mut round_deadline = click_started + round_budget;
+        let mut hard_round_deadline = round_deadline + HARD_TIMEOUT_EXTRA;
+        let mut click_retries: u32 = 0;
+        let mut hq_confirm_attempts: u32 = 0;
+        let mut next_hq_confirm_at = click_started;
+        let mut disabled_streak: u32 = 0;
+        let mut disabled_since: Option<Instant> = None;
+        let mut left_main_screen = false;
+        let mut saw_reward_this_round = false;
+        let mut next_backpack_check = click_started;
+
+        let mut skip_ctrl = CookingSkipController::new();
+        skip_ctrl.require_menu_gate = false;
+        skip_ctrl.skip_cooldown = SKIP_COOLDOWN_SEC;
+        skip_ctrl.stage2_cooldown = STAGE2_COOLDOWN_SEC;
+        skip_ctrl.reward_cooldown = REWARD_COOLDOWN_SEC;
+        let mut next_esc_at = click_started;
+
+        loop {
+            if ctx.is_stopped() {
+                return Err(RuntimeError::Stopped(ctx.stop_reason()));
+            }
+
+            let frame = if use_latest_once {
+                use_latest_once = false;
+                if let Some(latest) = ctx.latest_frame() {
+                    last_seq = last_seq.max(latest.seq);
+                    latest
+                } else {
+                    match capture_next_frame(ctx, &mut last_seq, Some(round_deadline))? {
+                        Some(f) => f,
+                        None => {
+                            return Err(safety_stop(
+                                "round_timeout",
+                                format!("等待本轮烹饪结算超时（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                match capture_next_frame(ctx, &mut last_seq, Some(round_deadline))? {
+                    Some(f) => f,
+                    None => {
+                        return Err(safety_stop(
+                            "round_timeout",
+                            format!("等待本轮烹饪结算超时（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                        ));
+                    }
+                }
+            };
+
+            let now = ctx.now();
+            let view = FrameView::new(&frame)
+                .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+
+            // Priority 1: High-quality confirmation modal (allow_structural_fallback = true).
+            if let Some(hq) = vision.detect_high_quality_warning(&view, true) {
+                disabled_streak = 0;
+                disabled_since = None;
+
+                if !allow_hq_modal {
+                    tracing::warn!(
+                        "触发高品质食材确认弹窗拦截（已完成 {rounds} 轮），正在点击「取消」并安全停机。"
+                    );
+                    dismiss_hq_warning(ctx, &vision, &mut last_seq, hq.cancel_point, &frame)?;
+                    return Err(safety_stop(
+                        "hq_warning_modal",
+                        format!("触发高品质食材确认弹窗拦截（已完成 {rounds} 轮），已点击「取消」并安全停机。"),
+                    ));
+                }
+
+                // Purple / Gold tiers: NEVER blind-confirm structural-only fallback!
+                if !hq.template_confirmed() {
+                    tracing::warn!(
+                        "高品质弹窗仅命中结构兜底（title={:.3}, cancel={:.3}），严禁盲点确认，点击「取消」并停机。",
+                        hq.title_score,
+                        hq.cancel_score
+                    );
+                    dismiss_hq_warning(ctx, &vision, &mut last_seq, hq.cancel_point, &frame)?;
+                    return Err(safety_stop(
+                        "hq_structural_only_block",
+                        format!(
+                            "检测到疑似高品质弹窗但仅命中结构兜底（title={:.3}, cancel={:.3}），严禁盲点确认，已点击「取消」并安全停机（已完成 {rounds} 轮）。",
+                            hq.title_score, hq.cancel_score
+                        ),
+                    ));
+                }
+
+                if now < next_hq_confirm_at {
+                    ctx.sleep_interruptible(POST_CLICK_POLL_INTERVAL)?;
+                    continue;
+                }
+
+                if hq_confirm_attempts < HQ_CONFIRM_MAX_ATTEMPTS {
+                    let permit_expires = ctx.now() + DEFAULT_INTENT_TTL + Duration::from_millis(50);
+                    hq_guard.grant_confirm_permit(frame.seq, permit_expires);
+                    let confirm_res = ctx.click_left(hq.confirm_point, &frame);
+                    hq_guard.revoke_confirm_permit();
+                    match confirm_res {
+                        Ok(()) => {
+                            hq_confirm_attempts += 1;
+                            tracing::info!(
+                                "检测到双模板确认的高品质食材弹窗，当前品质档位 {:?} 允许使用，已点击确认（{hq_confirm_attempts}/{HQ_CONFIRM_MAX_ATTEMPTS}）。",
+                                cfg.max_quality
+                            );
+                            ctx.sleep_interruptible(HQ_CONFIRM_POST_SETTLE)?;
+                            let now_done = ctx.now();
+                            click_started = now_done;
+                            next_backpack_check = now_done;
+                            round_deadline = round_deadline.max(now_done + round_budget);
+                            hard_round_deadline =
+                                hard_round_deadline.max(round_deadline + HARD_TIMEOUT_EXTRA);
+                            next_hq_confirm_at = now_done + HQ_CONFIRM_RETRY;
+                            continue;
+                        }
+                        Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal {
+                            ..
+                        })) => {
+                            // Newer frame arrived before click reached HAL; re-evaluate latest frame.
+                            use_latest_once = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                tracing::warn!(
+                    "点击高品质弹窗确认 {HQ_CONFIRM_MAX_ATTEMPTS} 次后仍未进入烹饪（已完成 {rounds} 轮），点击「取消」并停机。"
+                );
+                dismiss_hq_warning(ctx, &vision, &mut last_seq, hq.cancel_point, &frame)?;
+                return Err(safety_stop(
+                    "hq_confirm_no_response",
+                    format!("点击高品质弹窗「开始烹饪」{HQ_CONFIRM_MAX_ATTEMPTS} 次后仍未进入烹饪（已完成 {rounds} 轮），已点击「取消」并安全停机。"),
+                ));
+            }
+
+            let btn = vision.detect_cook_button(&view);
+
+            // Priority 2: Backpack-full toast in BACKPACK_TOAST_ROI — strictly BEFORE sending `[Esc]`.
+            let returned = btn.is_some() && left_main_screen;
+            let check_due = now >= next_backpack_check
+                && now.saturating_duration_since(click_started) <= BACKPACK_WATCH_WINDOW;
+            if returned || check_due {
+                next_backpack_check = now + BACKPACK_POLL_INTERVAL;
+                if let Some(bag_hit) = vision.detect_backpack_full(&view) {
+                    tracing::warn!(
+                        "检测到背包已满提示（score={:.3}, std={:.1}，已完成 {rounds} 轮，本轮未计入），立即安全停机。",
+                        bag_hit.score,
+                        bag_hit.contrast_std
+                    );
+                    return Err(safety_stop(
+                        "backpack_full",
+                        format!("检测到背包已满，请先清理背包（已完成 {rounds} 轮，本轮未计入），自动做菜已安全停机。"),
+                    ));
+                }
+            }
+
+            // Returned to cooking menu after leaving main screen -> round complete.
+            if returned {
+                rounds += 1;
+                if saw_reward_this_round {
+                    consecutive_no_reward_rounds = 0;
+                } else {
+                    consecutive_no_reward_rounds += 1;
+                    if !vision.has_bag_full_template()
+                        && consecutive_no_reward_rounds >= CONSECUTIVE_NO_REWARD_LIMIT
+                    {
+                        return Err(safety_stop(
+                            "consecutive_no_reward",
+                            format!(
+                                "未加载 cook_bag_full.png 且连续 {consecutive_no_reward_rounds} 轮未观察到 Stage 3 奖励界面（疑似背包已满，已完成 {rounds} 轮），自动做菜已安全停机。"
+                            ),
+                        ));
+                    }
+                }
+                tracing::info!(
+                    "已完成第 {rounds} 轮烹饪（saw_reward={saw_reward_this_round}）。"
+                );
+                ctx.sleep_interruptible(POST_RETURN_SETTLE)?;
+                break;
+            }
+
+            let mut step_sleep = POST_CLICK_POLL_INTERVAL;
+            let mut deadline_now = now;
+
+            if btn.is_none() {
+                // Cutscene & reward progression.
+                disabled_streak = 0;
+                disabled_since = None;
+                left_main_screen = true;
+                ctx.set_phase_label("cooking_cutscene");
+
+                let now_sec = now.saturating_duration_since(run_started).as_secs_f64();
+                let decision = skip_ctrl.step_with_options(
+                    &vision,
+                    &view,
+                    now_sec,
+                    CookingSkipOptions {
+                        tab_visible: false,
+                        foreground: true,
+                        dialogue_active: false,
+                        allow_standalone_reward: true,
+                        check_menu_guards: false,
+                    },
+                );
+                if matches!(
+                    decision.kind,
+                    SkipDecisionKind::Reward
+                        | SkipDecisionKind::RewardFade
+                        | SkipDecisionKind::RewardClosing
+                ) {
+                    saw_reward_this_round = true;
+                }
+
+                if decision.action == SkipAction::Esc {
+                    if now >= next_esc_at {
+                        let act_res = if decision.kind == SkipDecisionKind::Skip {
+                            ctx.key_tap(LogicalKey::Cancel, MIN_KEY_PULSE_MS, &frame)
+                        } else {
+                            ctx.click_left(SAFE_CONTINUE_CLICK, &frame)
+                        };
+                        match act_res {
+                            Ok(()) => {
+                                let now_done = ctx.now();
+                                let now_done_sec = now_done
+                                    .saturating_duration_since(run_started)
+                                    .as_secs_f64();
+                                skip_ctrl.on_acted(&decision, now_done_sec);
+                                next_esc_at =
+                                    now_done + Duration::from_secs_f64(decision.cooldown);
+                                if decision.kind != SkipDecisionKind::Stage2 {
+                                    round_deadline = hard_round_deadline.min(
+                                        round_deadline.max(now_done + Duration::from_secs(10)),
+                                    );
+                                }
+                                deadline_now = now_done;
+                            }
+                            Err(RuntimeError::EmitBlocked(
+                                EmitBlockReason::HighQualityModal { .. },
+                            )) => {
+                                use_latest_once = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    step_sleep = if skip_ctrl.phase() == SkipPhase::Stage2 {
+                        POST_CLICK_POLL_INTERVAL.min(STAGE2_POLL_INTERVAL)
+                    } else {
+                        POST_CLICK_POLL_INTERVAL
+                    };
+                } else if matches!(
+                    decision.kind,
+                    SkipDecisionKind::RewardFade | SkipDecisionKind::RewardClosing
+                ) {
+                    step_sleep = if decision.kind == SkipDecisionKind::RewardFade {
+                        POST_CLICK_POLL_INTERVAL.min(STAGE2_POLL_INTERVAL)
+                    } else {
+                        POST_CLICK_POLL_INTERVAL
+                    };
+                }
+            } else if let Some(cur_btn) = btn {
+                // Still on the main screen without leaving (`!left_main_screen`).
+                if !cur_btn.enabled {
+                    if cur_btn.dimmed() {
+                        // Dimmed yellow button during modal scrim or transition fade:
+                        // never misclassify as ingredients exhausted.
+                        disabled_streak = 0;
+                        disabled_since = None;
+                    } else {
+                        disabled_streak += 1;
+                        let since = *disabled_since.get_or_insert(now);
+                        let need_frames = if cur_btn.kind == CookButtonKind::Insufficient {
+                            POST_CLICK_INSUFFICIENT_CONFIRM_FRAMES
+                        } else {
+                            POST_CLICK_DISABLED_CONFIRM_FRAMES
+                        };
+                        let need_dur = if cur_btn.kind == CookButtonKind::Insufficient {
+                            Duration::ZERO
+                        } else {
+                            POST_CLICK_DISABLED_CONFIRM_DURATION
+                        };
+                        if disabled_streak >= need_frames
+                            && now.saturating_duration_since(since) >= need_dur
+                        {
+                            tracing::info!(
+                                "「开始烹饪」按钮变为不可用（{:?}，已完成 {rounds} 轮），材料已耗尽，自动做菜正常结束。",
+                                cur_btn.kind
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    disabled_streak = 0;
+                    disabled_since = None;
+                    if now.saturating_duration_since(click_started) >= POST_CLICK_RETRY_AFTER {
+                        if click_retries < 1 {
+                            // Sunna #2: retry MUST run the exact same dual-frame 140 ms slot check!
+                            match verify_slots_dual_frame(
+                                ctx,
+                                &vision,
+                                cfg,
+                                &mut last_seq,
+                                frame,
+                                cur_btn,
+                                rounds,
+                            )? {
+                                DualCheckOutcome::Ready {
+                                    frame: retry_frame,
+                                    button: retry_btn,
+                                } => {
+                                    click_retries += 1;
+                                    match ctx.click_left(retry_btn.click_point, &retry_frame) {
+                                        Ok(()) => {
+                                            let move_frame = ctx
+                                                .latest_frame()
+                                                .unwrap_or_else(|| Arc::clone(&retry_frame));
+                                            ctx.move_ref(SAFE_CONTINUE_CLICK, &move_frame)?;
+                                            ctx.sleep_interruptible(POST_CLICK_SETTLE)?;
+                                            let now_done = ctx.now();
+                                            click_started = now_done;
+                                            next_backpack_check = now_done;
+                                            continue;
+                                        }
+                                        Err(RuntimeError::EmitBlocked(
+                                            EmitBlockReason::HighQualityModal { .. },
+                                        )) => {
+                                            use_latest_once = true;
+                                            continue;
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                                DualCheckOutcome::IngredientsExhausted => return Ok(()),
+                            }
+                        }
+
+                        return Err(safety_stop(
+                            "cook_start_no_response",
+                            format!("点击「开始烹饪」后未进入烹饪（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                        ));
+                    }
+                }
+            }
+
+            if deadline_now >= round_deadline {
+                return Err(safety_stop(
+                    "round_timeout",
+                    format!("等待本轮烹饪结算超时（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                ));
+            }
+            if !left_main_screen
+                && now.saturating_duration_since(click_started) >= POST_CLICK_MODAL_WAIT
+            {
+                return Err(safety_stop(
+                    "cook_start_no_response",
+                    format!("等待进入烹饪超时（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                ));
+            }
+
+            ctx.sleep_interruptible(step_sleep)?;
+        }
+    }
+
+    Err(RuntimeError::Stopped(ctx.stop_reason()))
 }
