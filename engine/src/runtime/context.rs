@@ -441,6 +441,11 @@ impl TaskContext {
     }
 
     /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
+    ///
+    /// Press-only `PreEmitHook`s are evaluated strictly for newly added keys/buttons (never for
+    /// already-held or released inputs). On a mixed release+press call where a newly added press
+    /// is blocked by a hook, any requested releases are still safely applied before returning
+    /// `Err(RuntimeError::EmitBlocked(_))` so released keys/buttons never stick.
     pub fn set_held_inputs(
         &self,
         desired: &HeldInputs,
@@ -450,45 +455,81 @@ impl TaskContext {
             return Err(RuntimeError::Stopped(self.stop.reason()));
         }
 
-        if !desired.is_empty() {
-            for &key in &desired.keys {
-                self.run_pre_emit_hooks(source_frame, &InputAction::KeyDown(key))?;
+        let current = self.input.held_inputs();
+        let keys_to_add: Vec<LogicalKey> = desired
+            .keys
+            .iter()
+            .copied()
+            .filter(|k| !current.keys.contains(k))
+            .collect();
+        let left_to_add = desired.left_mouse && !current.left_mouse;
+        let right_to_add = desired.right_mouse && !current.right_mouse;
+
+        let mut press_block: Option<RuntimeError> = None;
+        for key in keys_to_add {
+            if let Err(err) = self.run_pre_emit_hooks(source_frame, &InputAction::KeyDown(key)) {
+                press_block = Some(err);
+                break;
             }
-            if desired.left_mouse {
-                self.run_pre_emit_hooks(
-                    source_frame,
-                    &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 }),
-                )?;
+        }
+        if press_block.is_none() && left_to_add {
+            if let Err(err) = self.run_pre_emit_hooks(
+                source_frame,
+                &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 }),
+            ) {
+                press_block = Some(err);
             }
-            if desired.right_mouse {
-                self.run_pre_emit_hooks(
-                    source_frame,
-                    &InputAction::MouseRightDown(ClientPoint { x: 0, y: 0 }),
-                )?;
+        }
+        if press_block.is_none() && right_to_add {
+            if let Err(err) = self.run_pre_emit_hooks(
+                source_frame,
+                &InputAction::MouseRightDown(ClientPoint { x: 0, y: 0 }),
+            ) {
+                press_block = Some(err);
             }
         }
 
-        let window = self
-            .input
-            .live_window_state()
-            .map_err(RuntimeError::Platform)?;
-        let sentinel = InputIntent {
-            run_id: self.run_id,
-            source_frame: source_frame.seq,
-            geometry_epoch: source_frame.geometry_epoch,
-            expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
-            action: InputAction::ReleaseAll,
+        let validate_and_apply = |target: &HeldInputs| -> Result<(), RuntimeError> {
+            let window = self
+                .input
+                .live_window_state()
+                .map_err(RuntimeError::Platform)?;
+            let sentinel = InputIntent {
+                run_id: self.run_id,
+                source_frame: source_frame.seq,
+                geometry_epoch: source_frame.geometry_epoch,
+                expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
+                action: InputAction::ReleaseAll,
+            };
+            validate_intent(
+                &sentinel,
+                self.run_id,
+                &self.stop,
+                &window,
+                self.clock.now(),
+            )?;
+            self.input
+                .set_held_inputs(self.run_id, source_frame.geometry_epoch, target)
+                .map_err(RuntimeError::Platform)
         };
-        validate_intent(
-            &sentinel,
-            self.run_id,
-            &self.stop,
-            &window,
-            self.clock.now(),
-        )?;
-        self.input
-            .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
-            .map_err(RuntimeError::Platform)
+
+        if let Some(block_err) = press_block {
+            let release_only = HeldInputs {
+                keys: current
+                    .keys
+                    .intersection(&desired.keys)
+                    .copied()
+                    .collect(),
+                left_mouse: current.left_mouse && desired.left_mouse,
+                right_mouse: current.right_mouse && desired.right_mouse,
+            };
+            if release_only != current {
+                validate_and_apply(&release_only)?;
+            }
+            return Err(block_err);
+        }
+
+        validate_and_apply(desired)
     }
 
     /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE

@@ -82,6 +82,9 @@ impl From<RuntimeError> for EngineError {
             RuntimeError::TaskAlreadyRunning => Self::TaskAlreadyRunning,
             RuntimeError::PreflightFailed(msg) => Self::PreflightFailed(msg),
             RuntimeError::ModelLoad(msg) => Self::ModelLoad(msg),
+            RuntimeError::SafetyStop { code, message } => {
+                Self::Stopped(Some(StopReason::SafetyStop { code, message }))
+            }
             RuntimeError::Stopped(reason) => Self::Stopped(reason),
             RuntimeError::Platform(p) => Self::from(p),
             RuntimeError::Internal(msg) => Self::Internal(msg),
@@ -618,6 +621,25 @@ impl Engine {
             EngineError::from(err)
         };
 
+        // 0. Capture-independent task configuration pre-start validation BEFORE any OS/backend
+        //    side effects (no residual input release, preflight, focus handover, capture, or arming).
+        if let TaskConfig::Cooking(ref cooking_cfg) = task {
+            if let Err(err) =
+                crate::tasks::cooking::validate_prestart(cooking_cfg, &self.asset_paths)
+            {
+                if let RuntimeError::SafetyStop {
+                    ref code,
+                    ref message,
+                } = err
+                {
+                    tracing::warn!(
+                        "prestart safety stop in run_id={run_id}: safety_stop({code}): {message}"
+                    );
+                }
+                return Err(finalize_start_abort(err));
+            }
+        }
+
         // Install process-level lock-free panic & Ctrl+C emergency release hooks (idempotent).
         install_panic_emergency_hook();
         install_console_ctrl_emergency_handler();
@@ -785,12 +807,21 @@ impl Engine {
                                 .stop
                                 .trigger(StopReason::SafetyStop { code, message });
                         }
-                        Ok(Err(RuntimeError::Stopped(reason))) => {
-                            // Preserve any original external StopReason (e.g. Hotkey, FocusLost,
-                            // Frozen, UserRequested). `StopSignal::trigger` is first-writer-wins.
-                            worker_handle
-                                .stop
-                                .trigger(reason.unwrap_or(StopReason::UserRequested));
+                        Ok(Err(RuntimeError::Stopped(_))) => {
+                            // Only an already-active `StopSignal` is authoritative for external
+                            // stop reasons (Hotkey / FocusLost / Frozen / UserRequested / etc.).
+                            // A task returning `RuntimeError::Stopped` when `StopSignal` was NEVER
+                            // triggered cannot forge an external stop reason; treat it as TaskError
+                            // and perform emergency input release.
+                            if !worker_handle.stop.is_stopped() {
+                                input.emergency_release_all();
+                                tracing::error!(
+                                    "task returned RuntimeError::Stopped without active StopSignal in run_id={run_id}"
+                                );
+                                worker_handle.stop.trigger(StopReason::TaskError(
+                                    "task returned Stopped without active StopSignal".into(),
+                                ));
+                            }
                         }
                         Ok(Err(err)) => {
                             input.emergency_release_all();

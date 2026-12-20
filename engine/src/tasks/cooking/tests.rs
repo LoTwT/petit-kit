@@ -7,8 +7,8 @@ use crate::platform::{
 use crate::runtime::engine::ensure_cooking_has_no_models;
 use crate::runtime::{
     default_task_runner, AppConfig, AssetPaths, DiagnosticWriter, Engine, EngineBackend,
-    EnginePhase, LogRing, PreflightResult, PreparedRun, RuntimeError, StopReason, StopSignal,
-    TaskContext, DEFAULT_LOG_RING_CAPACITY,
+    EngineError, EnginePhase, LogRing, PreflightResult, PreparedRun, RuntimeError, StopReason,
+    StopSignal, TaskContext, DEFAULT_LOG_RING_CAPACITY,
 };
 use crate::tasks::cooking::vision::{
     CookMaxQuality, BACKPACK_TOAST_ROI, COOK_START_BTN_ROI, HQ_CANCEL_FALLBACK,
@@ -23,7 +23,7 @@ use crate::vision::onnx_pool::PondModelPool;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -569,12 +569,32 @@ impl FrameSource for ResponsiveFrameSource {
     }
 }
 
+#[derive(Debug, Default)]
+struct BackendCallCounts {
+    residual_release: AtomicUsize,
+    preflight: AtomicUsize,
+    ensure_foreground: AtomicUsize,
+    start_capture_and_safety: AtomicUsize,
+    load_models: AtomicUsize,
+}
+
+impl BackendCallCounts {
+    fn total_side_effects(&self) -> usize {
+        self.residual_release.load(Ordering::SeqCst)
+            + self.preflight.load(Ordering::SeqCst)
+            + self.ensure_foreground.load(Ordering::SeqCst)
+            + self.start_capture_and_safety.load(Ordering::SeqCst)
+            + self.load_models.load(Ordering::SeqCst)
+    }
+}
+
 struct MockCookingBackend {
     clock: Arc<MockClock>,
     frames: Arc<dyn FrameSource>,
     input: Arc<MockInputController>,
     client_size: [u32; 2],
     onnx_load_attempted: Arc<AtomicBool>,
+    calls: Arc<BackendCallCounts>,
 }
 
 impl EngineBackend for MockCookingBackend {
@@ -583,11 +603,13 @@ impl EngineBackend for MockCookingBackend {
     }
 
     fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+        self.calls.residual_release.fetch_add(1, Ordering::SeqCst);
         self.input.emergency_release_all();
         Ok(())
     }
 
     fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+        self.calls.preflight.fetch_add(1, Ordering::SeqCst);
         Ok(PreflightResult {
             hwnd: 1,
             client_size: self.client_size,
@@ -605,6 +627,7 @@ impl EngineBackend for MockCookingBackend {
         _stop: &StopSignal,
         _timeout: Duration,
     ) -> Result<(), RuntimeError> {
+        self.calls.ensure_foreground.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -615,6 +638,9 @@ impl EngineBackend for MockCookingBackend {
         _config: &AppConfig,
         _stop: Arc<StopSignal>,
     ) -> Result<PreparedRun, RuntimeError> {
+        self.calls
+            .start_capture_and_safety
+            .fetch_add(1, Ordering::SeqCst);
         self.input.arm(run_id).map_err(RuntimeError::Platform)?;
         Ok(PreparedRun {
             frames: Arc::clone(&self.frames),
@@ -628,11 +654,56 @@ impl EngineBackend for MockCookingBackend {
         task: &TaskConfig,
         _asset_paths: &AssetPaths,
     ) -> Result<Option<PondModelPool>, RuntimeError> {
+        self.calls.load_models.fetch_add(1, Ordering::SeqCst);
         if matches!(task, TaskConfig::PondFishing(_)) {
             self.onnx_load_attempted.store(true, Ordering::SeqCst);
         }
         Ok(None)
     }
+}
+
+fn run_cooking_engine_full(
+    cfg: CookingConfig,
+    app_cfg: AppConfig,
+    assets: AssetPaths,
+    clock: Arc<MockClock>,
+    frames: Arc<dyn FrameSource>,
+    input: Arc<MockInputController>,
+    client_size: [u32; 2],
+) -> (Result<u64, EngineError>, StopReason, bool, Arc<BackendCallCounts>) {
+    // Serialize against other tests in the same binary that intentionally trigger process-global
+    // panic emergency hooks (which would otherwise disarm active MockInputControllers).
+    let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+    let onnx_attempted = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(BackendCallCounts::default());
+    let backend = Arc::new(MockCookingBackend {
+        clock,
+        frames,
+        input,
+        client_size,
+        onnx_load_attempted: Arc::clone(&onnx_attempted),
+        calls: Arc::clone(&calls),
+    });
+    let ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
+    let engine = Engine::with_backend(app_cfg, assets, backend, ring, default_task_runner());
+    let start_res = engine.start(TaskConfig::Cooking(cfg));
+    let status = if start_res.is_ok() {
+        engine
+            .wait_until_stopped(Duration::from_secs(30))
+            .expect("cooking task should finish promptly")
+    } else {
+        engine.status_snapshot()
+    };
+    let reason = match status.phase {
+        EnginePhase::Stopped { reason, .. } => reason,
+        other => panic!("expected Stopped phase, got {other:?}"),
+    };
+    (
+        start_res,
+        reason,
+        onnx_attempted.load(Ordering::SeqCst),
+        calls,
+    )
 }
 
 fn run_cooking_engine(
@@ -644,29 +715,10 @@ fn run_cooking_engine(
     input: Arc<MockInputController>,
     client_size: [u32; 2],
 ) -> (StopReason, bool) {
-    // Serialize against other tests in the same binary that intentionally trigger process-global
-    // panic emergency hooks (which would otherwise disarm active MockInputControllers).
-    let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
-    let onnx_attempted = Arc::new(AtomicBool::new(false));
-    let backend = Arc::new(MockCookingBackend {
-        clock,
-        frames,
-        input,
-        client_size,
-        onnx_load_attempted: Arc::clone(&onnx_attempted),
-    });
-    let ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
-    let engine = Engine::with_backend(app_cfg, assets, backend, ring, default_task_runner());
-    engine
-        .start(TaskConfig::Cooking(cfg))
-        .expect("engine start should succeed");
-    let status = engine
-        .wait_until_stopped(Duration::from_secs(30))
-        .expect("cooking task should finish promptly");
-    match status.phase {
-        EnginePhase::Stopped { reason, .. } => (reason, onnx_attempted.load(Ordering::SeqCst)),
-        other => panic!("expected Stopped phase, got {other:?}"),
-    }
+    let (start_res, reason, onnx_attempted, _calls) =
+        run_cooking_engine_full(cfg, app_cfg, assets, clock, frames, input, client_size);
+    start_res.expect("engine start should succeed");
+    (reason, onnx_attempted)
 }
 
 fn make_input(w: u32, h: u32) -> Arc<MockInputController> {
@@ -1334,7 +1386,8 @@ fn pre_emit_hook_blocks_presses_allows_cancel_and_never_blocks_releases_or_moves
 
 #[test]
 fn bag_full_decision_1c_all_three_branches() {
-    // Branch A: No cook_bag_full.png + max_rounds == 0 -> refuses BEFORE any input.
+    // Branch A (R11): No cook_bag_full.png + max_rounds == 0 -> fails fast at Engine::start
+    // BEFORE any backend side effects (no residual release, preflight, focus handover, capture, or arming).
     {
         let assets = SynthAssets::shared();
         let clock = Arc::new(MockClock::new());
@@ -1359,7 +1412,7 @@ fn bag_full_decision_1c_all_three_branches() {
             max_quality: CookMaxQuality::Blue,
             auto_max_batch: false,
         };
-        let (reason, _) = run_cooking_engine(
+        let (start_res, reason, _, calls) = run_cooking_engine_full(
             cfg,
             AppConfig::default(),
             asset_paths,
@@ -1369,17 +1422,22 @@ fn bag_full_decision_1c_all_three_branches() {
             [1280, 720],
         );
         assert!(matches!(
+            start_res,
+            Err(EngineError::Stopped(Some(StopReason::SafetyStop { ref code, .. })))
+                if code == "bag_full_template_missing_unlimited_rounds"
+        ));
+        assert!(matches!(
             reason,
             StopReason::SafetyStop { ref code, .. }
                 if code == "bag_full_template_missing_unlimited_rounds"
         ));
-        assert!(
-            input
-                .recorded()
-                .iter()
-                .all(|r| !matches!(r, RecordedInput::Action(_))),
-            "must emit ZERO actions before rejecting unlimited rounds without bag_full template"
+        assert_eq!(
+            calls.total_side_effects(),
+            0,
+            "missing bag_full + max_rounds=0 must fail BEFORE any backend/OS side effects (calls={calls:?})"
         );
+        assert!(!input.is_armed());
+        assert!(input.recorded().is_empty());
     }
 
     // Branch B: No cook_bag_full.png + max_rounds = 5 + 2 consecutive rounds with no Stage 3 reward
@@ -1830,22 +1888,44 @@ fn cook_start_no_response_retry_dual_check_and_timeouts() {
 
 #[test]
 fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
-    // 1. CookingConfig serde compatibility with missing fields & legacy keys.
+    // 1. CookingConfig serde defaults for missing fields + fail-closed rejection of deprecated fields (R4).
     let empty: CookingConfig = serde_json::from_str("{}").expect("empty JSON uses defaults");
     assert_eq!(empty, CookingConfig::default());
     assert_eq!(empty.max_rounds, 0);
     assert_eq!(empty.max_quality, CookMaxQuality::Blue);
     assert!(!empty.auto_max_batch);
 
-    let legacy: CookingConfig = serde_json::from_str(
-        r#"{"max_batches": 5, "block_high_quality_ingredients": true, "max_quality": "purple"}"#,
-    )
-    .expect("legacy JSON loads cleanly");
-    assert_eq!(legacy.max_rounds, 0);
-    assert_eq!(legacy.max_quality, CookMaxQuality::Purple);
-    assert!(!legacy.auto_max_batch);
+    let partial: CookingConfig =
+        serde_json::from_str(r#"{"max_rounds": 4, "max_quality": "purple"}"#)
+            .expect("partial new-schema JSON loads cleanly");
+    assert_eq!(partial.max_rounds, 4);
+    assert_eq!(partial.max_quality, CookMaxQuality::Purple);
+    assert!(!partial.auto_max_batch);
 
-    // 2. auto_max_batch: true fails fast BEFORE emitting any input.
+    for (raw, expected_field) in [
+        (r#"{"max_batches": 5}"#, "max_batches"),
+        (r#"{"max_batches": null}"#, "max_batches"),
+        (r#"{"max_batches": 5, "max_rounds": 5}"#, "max_batches"),
+        (
+            r#"{"block_high_quality_ingredients": true}"#,
+            "block_high_quality_ingredients",
+        ),
+        (
+            r#"{"block_high_quality_ingredients": null, "max_quality": "blue"}"#,
+            "block_high_quality_ingredients",
+        ),
+        (r#"{"max_round": 5}"#, "unknown field"),
+    ] {
+        let err = serde_json::from_str::<CookingConfig>(raw)
+            .expect_err(&format!("must reject legacy/unknown JSON: {raw}"))
+            .to_string();
+        assert!(
+            err.contains(expected_field),
+            "expected '{expected_field}' in error for {raw}, got: {err}"
+        );
+    }
+
+    // 2. auto_max_batch: true fails fast at Engine::start BEFORE ANY backend/OS side effects (R11).
     let assets = SynthAssets::shared();
     let clock = Arc::new(MockClock::new());
     let input = make_input(1280, 720);
@@ -1864,7 +1944,7 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         max_quality: CookMaxQuality::Blue,
         auto_max_batch: true,
     };
-    let (reason, _) = run_cooking_engine(
+    let (start_res, reason, _, calls) = run_cooking_engine_full(
         cfg,
         AppConfig::default(),
         AssetPaths::default(),
@@ -1873,6 +1953,7 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         Arc::clone(&input),
         [1280, 720],
     );
+    assert!(matches!(start_res, Err(EngineError::Internal(_))));
     match reason {
         StopReason::TaskError(msg) => {
             assert!(
@@ -1882,13 +1963,13 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         }
         other => panic!("expected TaskError for auto_max_batch=true, got {other:?}"),
     }
-    assert!(
-        input
-            .recorded()
-            .iter()
-            .all(|r| !matches!(r, RecordedInput::Action(_))),
-        "auto_max_batch=true must fail fast before emitting any input"
+    assert_eq!(
+        calls.total_side_effects(),
+        0,
+        "auto_max_batch=true must fail BEFORE any backend/OS side effects (calls={calls:?})"
     );
+    assert!(!input.is_armed());
+    assert!(input.recorded().is_empty());
 
     // 3. Release-active zero-ONNX runtime hard check.
     assert!(ensure_cooking_has_no_models(false).is_ok());
@@ -1897,4 +1978,664 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         onnx_err,
         RuntimeError::Other(ref msg) if msg.contains("forbids loaded ONNX models")
     ));
+}
+
+#[test]
+fn hq_confirm_permit_blocks_when_next_frame_loses_hq_hit_r1() {
+    let assets = SynthAssets::shared();
+    let vision = Arc::new(CookingVision::new().unwrap());
+    let clock = Arc::new(MockClock::new());
+    let base = clock.now();
+
+    let hq_frame = Frame {
+        seq: 10,
+        captured_at: base,
+        captured_at_reliable: true,
+        system_relative_time_100ns: None,
+        geometry_epoch: 1,
+        width: 1280,
+        height: 720,
+        bgr: Scene::HqModal {
+            template_confirmed: true,
+        }
+        .render_at_resolution(&assets, 1280, 720),
+    };
+    // Next frame `seq = 11` has NO HQ modal (e.g. menu / transition / occlusion).
+    let no_hq_frame = Frame {
+        seq: 11,
+        captured_at: base + Duration::from_millis(31),
+        captured_at_reliable: true,
+        system_relative_time_100ns: None,
+        geometry_epoch: 1,
+        width: 1280,
+        height: 720,
+        bgr: Scene::menu_active(&[SWATCH_NORMAL]).render_at_resolution(&assets, 1280, 720),
+    };
+
+    // Guard receives `no_hq_frame` as `latest_frame` right when `click_left(confirm)` fires!
+    let frames = Arc::new(crate::platform::ReplayFrameSource::from_frames(vec![
+        no_hq_frame.clone(),
+    ]));
+    let input = make_input(1280, 720);
+    input.arm(12).unwrap();
+    let ctx = TaskContext::new(
+        12,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+
+    let guard = HqPreEmitGuard::new(vision, Arc::clone(&clock) as Arc<dyn Clock>, true);
+    let hook_guard = Arc::clone(&guard);
+    ctx.register_pre_emit_hook(Arc::new(move |f, a| hook_guard.evaluate(f, a)));
+
+    // Grant permit for `seq = 10` (the verified dual-template HQ frame).
+    guard.grant_confirm_permit(hq_frame.seq, clock.now() + Duration::from_millis(250));
+    let res = ctx.click_left(HQ_CONFIRM_FALLBACK, &hq_frame);
+    guard.revoke_confirm_permit();
+
+    assert!(
+        matches!(
+            res,
+            Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. }))
+        ),
+        "confirm click MUST be blocked when newest frame switches to a non-HQ frame, got {res:?}"
+    );
+    assert!(
+        input.recorded().is_empty(),
+        "blocked confirm click must NEVER reach InputController"
+    );
+    // Verify `round_confirm_count` was NOT incremented on blocked confirm.
+    assert_eq!(guard.state.lock().unwrap().round_confirm_count, 0);
+}
+
+#[test]
+fn bag_full_toast_checked_before_esc_within_throttle_window_and_startup_r3() {
+    let tpl_dir = make_temp_dir("r3_bag_before_esc");
+    let assets = SynthAssets::shared();
+    assets.write_bag_full_template_to(&tpl_dir.0);
+    let asset_paths = AssetPaths {
+        templates_dir: tpl_dir.0.clone(),
+        ..AssetPaths::default()
+    };
+
+    // (a) Post-click: frame 1 after click (t=0) is clean Stage2 (consumes throttled check -> next due at t+250ms).
+    //     Frame 2 (t=100ms, `check_due == false`!) shows BOTH Skip prompt AND backpack-full toast.
+    //     Mandatory pre-`[Esc]` check MUST catch `backpack_full` with 0 Esc presses!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&assets),
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_active(&[SWATCH_NORMAL]),
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_in_start_btn(*cp, sim.width, sim.height) {
+                        sim.custom_counter = 1;
+                        sim.scene = Scene::Stage2; // first post-click frame: no toast, no skip
+                    }
+                }
+            }),
+            Some(Box::new(|sim, _| {
+                if sim.custom_counter == 1 {
+                    sim.custom_counter = 2;
+                } else if sim.custom_counter == 2 {
+                    sim.custom_counter = 3;
+                    // Arrives 100ms later while 250ms throttle has NOT elapsed yet!
+                    sim.scene = Scene::Skip {
+                        with_bag_full_toast: true,
+                    };
+                }
+            })),
+        );
+        let cfg = CookingConfig {
+            max_rounds: 0,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: false,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            asset_paths.clone(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "backpack_full"),
+            "expected SafetyStop(backpack_full) before [Esc] inside throttle window, got {reason:?}"
+        );
+        assert_eq!(
+            frames.snapshot_counters().3,
+            0,
+            "must NOT send [Esc] before checking backpack_full on the Skip frame"
+        );
+    }
+
+    // (b) Startup cleanup path: begins on Skip frame WITH backpack-full toast -> must stop before `[Esc]`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::Skip {
+                with_bag_full_toast: true,
+            },
+            Box::new(|_, _| {}),
+            None,
+        );
+        let cfg = CookingConfig {
+            max_rounds: 0,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: false,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            asset_paths,
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "backpack_full"),
+            "startup cleanup must catch backpack_full before sending [Esc], got {reason:?}"
+        );
+        assert_eq!(frames.snapshot_counters().3, 0);
+    }
+}
+
+#[test]
+fn retry_reuses_initial_expected_rows_and_blocks_missing_slot_r5() {
+    let tmp = make_temp_dir("r5_retry_expected_rows");
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        // Initial pre-fire confirms 2 slots (y=322 Normal, y=415 Blue).
+        Scene::menu_active(&[SWATCH_NORMAL, SWATCH_BLUE]),
+        Box::new(|sim, act| {
+            if let InputAction::MouseLeftDown(cp) = act {
+                if is_click_in_start_btn(*cp, sim.width, sim.height) {
+                    // Click gets no response, AND slot #2 disappears on ALL subsequent frames!
+                    sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                }
+            }
+        }),
+        None,
+    );
+    let mut app_cfg = AppConfig::default();
+    app_cfg.diagnostics_dir = tmp.0.clone();
+    let cfg = CookingConfig {
+        max_rounds: 2,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        app_cfg,
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert!(
+        matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "unknown_slot"),
+        "1.8s retry losing slot #2 confirmed on initial fire MUST fail closed as unknown_slot, got {reason:?}"
+    );
+    assert_eq!(
+        frames.snapshot_counters().0,
+        1,
+        "must NOT send 2nd click when 1.8s retry dropped a previously confirmed slot"
+    );
+}
+
+#[test]
+fn continuous_frame_change_during_hq_confirm_still_hits_timeout_r7() {
+    struct AlwaysAdvancingHqSource {
+        inner: Arc<ResponsiveFrameSource>,
+        in_modal: AtomicBool,
+    }
+    impl FrameSource for AlwaysAdvancingHqSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            if self.in_modal.load(Ordering::SeqCst) {
+                // Every time PreEmitHook inspects latest_frame during HQ confirm, emit a brand-new
+                // seq so `permit.frame_seq != frame.seq` triggers continuously!
+                let mut g = self.inner.inner.lock().unwrap();
+                g.extra_frame_advance = Duration::from_millis(200);
+                return Some(self.inner.emit_frame(&mut g, false, None));
+            }
+            self.inner.latest_frame()
+        }
+        fn wait_frame_after_seq(
+            &self,
+            prev_seq: u64,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            let f = self.inner.wait_frame_after_seq(prev_seq, timeout)?;
+            if matches!(
+                self.inner.inner.lock().unwrap().scene,
+                Scene::HqModal { .. }
+            ) {
+                self.in_modal.store(true, Ordering::SeqCst);
+            }
+            Ok(f)
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            self.inner.capture_fresh_after(after, timeout)
+        }
+    }
+
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+    let base = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_active(&[SWATCH_PURPLE]),
+        Box::new(|sim, act| {
+            if let InputAction::MouseLeftDown(cp) = act {
+                if is_click_in_start_btn(*cp, sim.width, sim.height) {
+                    sim.scene = Scene::HqModal {
+                        template_confirmed: true,
+                    };
+                }
+            }
+        }),
+        None,
+    );
+    let src = Arc::new(AlwaysAdvancingHqSource {
+        inner: Arc::clone(&base),
+        in_modal: AtomicBool::new(false),
+    });
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Purple,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        src as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert!(
+        matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "cook_start_no_response" || code == "round_timeout"),
+        "continuous frame-change HQ confirm race MUST still terminate on timeout, got {reason:?}"
+    );
+    assert_eq!(base.snapshot_counters().2, 0, "no mismatched confirm click may reach HAL");
+}
+
+#[test]
+fn single_frame_button_flicker_does_not_count_round_r8() {
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_active(&[SWATCH_NORMAL]),
+        Box::new(|sim, act| {
+            if let InputAction::MouseLeftDown(cp) = act {
+                if is_click_in_start_btn(*cp, sim.width, sim.height) && sim.start_clicks == 1 {
+                    // After 1st start click: 1 single UI redraw flicker frame (no button, no skip/reward),
+                    // then immediately back to active Menu (still ignoring clicks).
+                    sim.custom_counter = 1;
+                    sim.scene = Scene::Stage2;
+                }
+            }
+        }),
+        Some(Box::new(|sim, _| {
+            if sim.custom_counter == 1 {
+                sim.custom_counter = 2;
+            } else if sim.custom_counter == 2 {
+                sim.custom_counter = 3;
+                sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+            }
+        })),
+    );
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert!(
+        matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "cook_start_no_response"),
+        "1-frame button flicker must NOT falsely complete max_rounds=1, got {reason:?}"
+    );
+}
+
+#[test]
+fn alternating_disabled_gray_and_insufficient_never_false_exhausts_r9() {
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_active(&[SWATCH_NORMAL]),
+        Box::new(|sim, act| match act {
+            InputAction::MouseLeftDown(cp) if is_click_in_start_btn(*cp, sim.width, sim.height) => {
+                // Start 4-frame alternating DisabledGray / Insufficient sequence before real Skip!
+                sim.custom_counter = 1;
+                sim.scene = Scene::Menu {
+                    button: MenuButtonState::DisabledGray,
+                    slots: vec![(322, SWATCH_NORMAL)],
+                };
+            }
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+            }
+            InputAction::MouseLeftDown(cp)
+                if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                match sim.scene {
+                    Scene::Stage2 => sim.scene = Scene::Reward,
+                    Scene::Reward => sim.scene = Scene::menu_active(&[SWATCH_NORMAL]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }),
+        Some(Box::new(|sim, _| {
+            if sim.custom_counter > 0 && sim.custom_counter < 6 {
+                sim.custom_counter += 1;
+                sim.scene = match sim.custom_counter {
+                    2 => Scene::Menu {
+                        button: MenuButtonState::DisabledGray,
+                        slots: vec![(322, SWATCH_NORMAL)],
+                    },
+                    3 => Scene::Menu {
+                        button: MenuButtonState::Insufficient,
+                        slots: vec![(322, SWATCH_NORMAL)],
+                    },
+                    4 => Scene::Menu {
+                        button: MenuButtonState::DisabledGray,
+                        slots: vec![(322, SWATCH_NORMAL)],
+                    },
+                    5 => Scene::Menu {
+                        button: MenuButtonState::Insufficient,
+                        slots: vec![(322, SWATCH_NORMAL)],
+                    },
+                    _ => Scene::Skip {
+                        with_bag_full_toast: false,
+                    },
+                };
+            }
+        })),
+    );
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert_eq!(
+        reason,
+        StopReason::Completed,
+        "alternating DisabledGray/Insufficient must not abort early before cutscene"
+    );
+    assert_eq!(
+        frames.snapshot_counters().3,
+        1,
+        "must have actually entered cutscene and sent [Esc] (not aborted early as exhausted)"
+    );
+}
+
+#[test]
+fn structural_only_hq_modal_blocked_uniformly_across_all_phases_r10() {
+    let assets = SynthAssets::shared();
+
+    // 1. Startup preflight: structural-only HQ modal (no cook button visible) -> cancels & returns hq_structural_only_block!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&assets),
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::HqModal {
+                template_confirmed: false,
+            },
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, sim.width, sim.height, 60) {
+                        sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                    }
+                }
+            }),
+            None,
+        );
+        let cfg = CookingConfig {
+            max_rounds: 1,
+            max_quality: CookMaxQuality::Purple,
+            auto_max_batch: false,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "hq_structural_only_block"),
+            "startup structural-only HQ modal must cancel & stop with hq_structural_only_block, got {reason:?}"
+        );
+        let (starts, cancels, confirms, _, _, _, _) = frames.snapshot_counters();
+        assert_eq!(starts, 0);
+        assert_eq!(cancels, 1);
+        assert_eq!(confirms, 0);
+    }
+
+    // 2. Settled menu phase: frame 1 is menu (passes startup wait), frame 2 (menu read) is structural-only HQ modal!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&assets),
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_active(&[SWATCH_NORMAL]),
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, sim.width, sim.height, 60) {
+                        sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                    }
+                }
+            }),
+            Some(Box::new(|sim, _| {
+                sim.custom_counter += 1;
+                if sim.custom_counter == 2 {
+                    sim.scene = Scene::HqModal {
+                        template_confirmed: false,
+                    };
+                }
+            })),
+        );
+        let cfg = CookingConfig {
+            max_rounds: 1,
+            max_quality: CookMaxQuality::Gold,
+            auto_max_batch: false,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "hq_structural_only_block"),
+            "menu-phase structural-only HQ modal must stop with hq_structural_only_block, got {reason:?}"
+        );
+        let (starts, cancels, confirms, _, _, _, _) = frames.snapshot_counters();
+        assert_eq!(starts, 0);
+        assert_eq!(cancels, 1);
+        assert_eq!(confirms, 0);
+    }
+
+    // 3. Dual-frame pre-fire verification: frame 2 (capture_fresh_after) switches to structural-only HQ modal!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&assets),
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_active(&[SWATCH_NORMAL]),
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, sim.width, sim.height, 60) {
+                        sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                    }
+                }
+            }),
+            Some(Box::new(|sim, is_fresh_after| {
+                if is_fresh_after {
+                    sim.scene = Scene::HqModal {
+                        template_confirmed: false,
+                    };
+                }
+            })),
+        );
+        let cfg = CookingConfig {
+            max_rounds: 1,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: false,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "hq_structural_only_block"),
+            "dual-frame structural-only HQ modal must stop with hq_structural_only_block, got {reason:?}"
+        );
+        let (starts, cancels, confirms, _, _, _, _) = frames.snapshot_counters();
+        assert_eq!(starts, 0);
+        assert_eq!(cancels, 1);
+        assert_eq!(confirms, 0);
+    }
+
+    // 4. Post-click Priority 1 under Blue tier: structural-only HQ modal -> hq_structural_only_block.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_active(&[SWATCH_NORMAL]),
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_in_start_btn(*cp, sim.width, sim.height) {
+                        sim.scene = Scene::HqModal {
+                            template_confirmed: false,
+                        };
+                    } else if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, sim.width, sim.height, 60)
+                    {
+                        sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                    }
+                }
+            }),
+            None,
+        );
+        let cfg = CookingConfig {
+            max_rounds: 1,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: false,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            input,
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "hq_structural_only_block"),
+            "post-click structural-only HQ modal under Blue must stop with hq_structural_only_block, got {reason:?}"
+        );
+        let (starts, cancels, confirms, _, _, _, _) = frames.snapshot_counters();
+        assert_eq!(starts, 1);
+        assert_eq!(cancels, 1);
+        assert_eq!(confirms, 0);
+    }
 }
