@@ -69,6 +69,9 @@ pub const SLOT_RIM_MIN_RATIO: f64 = 0.62;
 pub const SLOT_RIM_MIN_CONTRAST: f64 = 24.0;
 pub const SLOT_WEAK_MIN_RIDGE_HITS: u32 = 9;
 pub const SLOT_WEAK_MIN_CONTIGUOUS_RUN: u32 = 7;
+/// Minimum 2D `(dx, dy)` span required across a contiguous weak-rim run so straight horizontal
+/// or narrow vertical UI bars cannot masquerade as a curved circular slot arc.
+pub const SLOT_WEAK_MIN_ARC_SPAN: i32 = 8;
 pub const SLOT_WASHED_MIN_BRIGHT_HITS: u32 = 21;
 pub const SLOT_WASHED_MIN_CONTIGUOUS_RUN: u32 = 16;
 
@@ -699,7 +702,11 @@ impl CookingVision {
 
                         let mut ridge_hits = 0u32;
                         let mut ridge_run = 0u32;
-                        let mut max_ridge_run = 0u32;
+                        let mut run_min_dx = i32::MAX;
+                        let mut run_max_dx = i32::MIN;
+                        let mut run_min_dy = i32::MAX;
+                        let mut run_max_dy = i32::MIN;
+                        let mut has_curved_ridge_run = false;
                         let mut ridge_luma_sum = 0u64;
                         let mut ridge_luma_sq = 0u64;
 
@@ -713,14 +720,25 @@ impl CookingVision {
                             if is_ridge {
                                 ridge_hits += 1;
                                 ridge_run += 1;
-                                if ridge_run > max_ridge_run {
-                                    max_ridge_run = ridge_run;
+                                run_min_dx = run_min_dx.min(p.rim.0);
+                                run_max_dx = run_max_dx.max(p.rim.0);
+                                run_min_dy = run_min_dy.min(p.rim.1);
+                                run_max_dy = run_max_dy.max(p.rim.1);
+                                if ridge_run >= SLOT_WEAK_MIN_CONTIGUOUS_RUN
+                                    && run_max_dx - run_min_dx >= SLOT_WEAK_MIN_ARC_SPAN
+                                    && run_max_dy - run_min_dy >= SLOT_WEAK_MIN_ARC_SPAN
+                                {
+                                    has_curved_ridge_run = true;
                                 }
                                 let lu = u64::from(rim_luma);
                                 ridge_luma_sum += lu;
                                 ridge_luma_sq += lu * lu;
                             } else {
                                 ridge_run = 0;
+                                run_min_dx = i32::MAX;
+                                run_max_dx = i32::MIN;
+                                run_min_dy = i32::MAX;
+                                run_max_dy = i32::MIN;
                             }
 
                             if is_bright_step {
@@ -735,7 +753,7 @@ impl CookingVision {
                         }
 
                         let ridge_coherent = if ridge_hits >= SLOT_WEAK_MIN_RIDGE_HITS
-                            && max_ridge_run >= SLOT_WEAK_MIN_CONTIGUOUS_RUN
+                            && has_curved_ridge_run
                         {
                             let n = f64::from(ridge_hits);
                             let mean = (ridge_luma_sum as f64) / n;
@@ -1335,17 +1353,27 @@ impl CookingSkipController {
         now_sec: f64,
         opts: CookingSkipOptions,
     ) -> CookingStepDecision {
+        // Enforce active-sequence expiration uniformly BEFORE any early-return branch (including
+        // `dialogue_active` and Stage 1 skip detection). If an active sequence (`Stage2` or
+        // `RewardClosing`) has timed out without returning to the cooking menu, strictly reset
+        // ALL residual authorization (including any menu arm window carried over from that
+        // expired sequence).
+        let expired_active_sequence = self.phase != SkipPhase::Idle
+            && self.armed_until.is_none_or(|until| now_sec > until);
+        if expired_active_sequence {
+            self.reset();
+        }
+
         if opts.dialogue_active {
-            if self.phase != SkipPhase::Idle
-                && self.armed_until.is_none_or(|until| now_sec > until)
-            {
-                self.disarm_sequence();
-            }
-            return CookingStepDecision::none(self.current_phase_kind());
+            return CookingStepDecision::none(if expired_active_sequence {
+                SkipDecisionKind::Done
+            } else {
+                self.current_phase_kind()
+            });
         }
 
         if opts.tab_visible {
-            let was_active = self.phase != SkipPhase::Idle;
+            let was_active = self.phase != SkipPhase::Idle || expired_active_sequence;
             self.reset();
             return CookingStepDecision::none(if was_active {
                 SkipDecisionKind::Done
@@ -1359,16 +1387,6 @@ impl CookingSkipController {
             .is_some_and(|until| now_sec > until)
         {
             self.cook_menu_armed_until = None;
-        }
-
-        // Enforce active-sequence expiration BEFORE Stage 1 skip detection.
-        // If an active sequence (Stage2 or RewardClosing) has timed out without returning to the
-        // cooking menu, strictly reset ALL residual authorization (including any menu arm window
-        // carried over from that expired sequence) and return `Done` immediately.
-        let expired_active_sequence = self.phase != SkipPhase::Idle
-            && self.armed_until.is_none_or(|until| now_sec > until);
-        if expired_active_sequence {
-            self.reset();
         }
 
         if opts.check_menu_guards {
@@ -1650,8 +1668,19 @@ fn eval_radial_probe(
     let dr_i = i32::from(rr) - i32::from(bgr[i_off + 2]);
     let inner_dist_sq = db_i * db_i + dg_i * dg_i + dr_i * dr_i;
 
-    // Brightness-invariant local circular peak: rim is brighter than outer AND distinct from inner.
-    let is_ridge = r_luma >= o_luma + 10 && (r_luma >= i_luma + 8 || inner_dist_sq >= 14 * 14);
+    let db_o = i32::from(rb) - i32::from(bgr[o_off]);
+    let dg_o = i32::from(rg) - i32::from(bgr[o_off + 1]);
+    let dr_o = i32::from(rr) - i32::from(bgr[o_off + 2]);
+    let outer_dist_sq = db_o * db_o + dg_o * dg_o + dr_o * dr_o;
+
+    // Brightness-invariant local circular rim structure:
+    // 1. Standard / dimmed-on-dark ridge: rim is brighter than outer AND distinct from inner.
+    // 2. Darkened slot on brighter background: rim is brighter than its darkened interior AND
+    //    clearly distinct in luminance or BGR color distance from the exterior background.
+    let inner_distinct = r_luma >= i_luma + 8 || inner_dist_sq >= 14 * 14;
+    let outer_distinct = r_luma.abs_diff(o_luma) >= 8 || outer_dist_sq >= 14 * 14;
+    let is_ridge = (r_luma >= o_luma + 10 && inner_distinct)
+        || (r_luma >= i_luma + 10 && outer_distinct);
     // Washed-out bright circular rim stepping sharply up from darker exterior.
     let is_bright_step = rb > 200 && rg > 220 && rr > 225 && r_luma >= o_luma + 25;
 
@@ -2915,13 +2944,36 @@ mod tests {
         }
 
         // 2. Negative A: Normal slot + dimmed Gold slot (50% darkened) & deeply dimmed terminal
-        //    Gold slot (Astra #3: bg [50,55,60], rim [75,80,82], gold [20,55,69]) MUST fail closed
-        //    across ALL 4 CookMaxQuality tiers (Astra #2)!
-        for (rim, interior, label) in [
-            ([112u8, 120, 122], [30u8, 83, 103], "50% dimmed gold"),
-            ([75u8, 80, 82], [20u8, 55, 69], "deeply dimmed terminal gold"),
+        //    Gold slot on BOTH dark background (`[50, 55, 60]`) AND brighter background
+        //    (`[80, 90, 100]`, Astra Round 3 #1 where bg is brighter than the `[75, 80, 82]` rim)
+        //    MUST fail closed across ALL 4 CookMaxQuality tiers (Astra Round 2 #2)!
+        for (bg, rim, interior, label) in [
+            (
+                [50u8, 55, 60],
+                [112u8, 120, 122],
+                [30u8, 83, 103],
+                "50% dimmed gold on dark bg",
+            ),
+            (
+                [50u8, 55, 60],
+                [75u8, 80, 82],
+                [20u8, 55, 69],
+                "deeply dimmed terminal gold on dark bg",
+            ),
+            (
+                [80u8, 90, 100],
+                [75u8, 80, 82],
+                [20u8, 55, 69],
+                "deeply dimmed terminal gold on brighter bg",
+            ),
+            (
+                [80u8, 90, 100],
+                [75u8, 80, 82],
+                [55u8, 44, 53],
+                "deeply dimmed terminal purple on brighter bg",
+            ),
         ] {
-            let mut img_dim = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [50, 55, 60]).unwrap();
+            let mut img_dim = BgrImage::filled(REF_WIDTH, REF_HEIGHT, bg).unwrap();
             draw_slot(&mut img_dim, 1206, 322, normal);
             draw_dimmed_slot(&mut img_dim, 1206, 415, rim, interior);
             let f_dg = make_frame_from_bgr(&img_dim);
@@ -2945,15 +2997,25 @@ mod tests {
             }
         }
 
-        // 3. Negative B: Normal slot + partially occluded Purple or Gold slot MUST fail closed
-        //    under ALL 4 tiers (including Purple and Gold tiers where confirmed slots would pass!).
+        // 3. Negative B: Normal slot + partially occluded Purple or Gold slot (both upper-half
+        //    occlusion and lower-half occlusion) MUST fail closed under ALL 4 tiers.
         let purple = [165u8, 133, 159];
-        for (swatch, label) in [(purple, "occluded purple"), (gold, "occluded gold")] {
+        for (swatch, occ_rect, label) in [
+            (purple, (1165, 378, 1245, 422), "upper-occluded purple"),
+            (gold, (1165, 378, 1245, 422), "upper-occluded gold"),
+            (gold, (1165, 410, 1245, 455), "lower-occluded gold"),
+        ] {
             let mut img_occ = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
             draw_slot(&mut img_occ, 1206, 322, normal);
             draw_slot(&mut img_occ, 1206, 415, swatch);
-            // Occlude the upper half + center-left of the second slot with a dark tooltip bar.
-            paint_rect(&mut img_occ, 1165, 378, 1245, 422, [45, 50, 55]);
+            paint_rect(
+                &mut img_occ,
+                occ_rect.0,
+                occ_rect.1,
+                occ_rect.2,
+                occ_rect.3,
+                [45, 50, 55],
+            );
             let f_occ = make_frame_from_bgr(&img_occ);
             let v_occ = FrameView::new(&f_occ).unwrap();
             for tier in [
@@ -3060,6 +3122,44 @@ mod tests {
             rep_sr
         );
         assert_eq!(rep_sr.slots.len(), 1);
+
+        // 8. Astra Round 3 #2 regression: narrow vertical bright bar (`x=1173..=1177, y=440..=559`,
+        //    `[225, 240, 245]`, plus neighboring widths 4..10px) on `[80, 90, 100]` background
+        //    MUST NOT create a phantom weak slot because straight vertical bars lack 2D arc
+        //    curvature (even at their top/bottom corners).
+        for (x0, x1, label) in [
+            (1173u32, 1177u32, "4px vertical bar x=1173..=1176"),
+            (1173u32, 1178u32, "5px vertical bar x=1173..=1177"),
+            (1172u32, 1178u32, "6px vertical bar x=1172..=1177"),
+            (1173u32, 1180u32, "7px vertical bar x=1173..=1179"),
+            (1173u32, 1181u32, "8px vertical bar x=1173..=1180"),
+            (1173u32, 1183u32, "10px vertical bar x=1173..=1182"),
+        ] {
+            let mut vbar_only = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 100]).unwrap();
+            paint_rect(&mut vbar_only, x0, 440, x1, 560, [225, 240, 245]);
+            let f_vb = make_frame_from_bgr(&vbar_only);
+            let v_vb = FrameView::new(&f_vb).unwrap();
+            let rep_vb = vision.inspect_slots(&v_vb, CookMaxQuality::Blue);
+            assert_eq!(
+                rep_vb.blocked_reason,
+                Some(SlotBlockReason::NoSlots),
+                "{label} alone must not create weak slot, got {:?}",
+                rep_vb
+            );
+
+            let mut single_with_vbar = vbar_only;
+            draw_slot(&mut single_with_vbar, 1206, 322, normal);
+            let f_svb = make_frame_from_bgr(&single_with_vbar);
+            let v_svb = FrameView::new(&f_svb).unwrap();
+            let rep_svb = vision.inspect_slots(&v_svb, CookMaxQuality::Blue);
+            assert!(
+                rep_svb.allowed,
+                "clean 1-slot + {label} must stay allowed, got {:?}",
+                rep_svb
+            );
+            assert_eq!(rep_svb.slots.len(), 1);
+            assert!(rep_svb.slots[0].confirmed);
+        }
     }
 
     #[test]
@@ -3145,5 +3245,45 @@ mod tests {
         let d_rew_after = ctrl_rew.step(&vision, &v_skip, 15.5);
         assert_eq!(d_rew_after.action, SkipAction::None);
         assert_eq!(d_rew_after.kind, SkipDecisionKind::Idle);
+
+        // R3c (Astra Round 3 #3): Dialogue spans across RewardClosing expiration (`armed_until=14.0`,
+        //     `cook_menu_armed_until=18.0`).
+        //     - At t=12.0 with `dialogue_active=true`, sequence is still active (not expired).
+        //     - At t=15.0 with `dialogue_active=true`, expiration MUST run `reset()` (clearing
+        //       `cook_menu_armed_until` too) and return `Done`.
+        //     - At t=15.5 when dialogue ends and `[Esc] 跳过` appears, controller MUST stay `Idle`
+        //       and MUST NOT emit `Skip/Esc` via stale menu arming!
+        let mut ctrl_dlg = CookingSkipController::new();
+        assert_eq!(
+            ctrl_dlg.step(&vision, &v_menu, 9.0).kind,
+            SkipDecisionKind::CookMenu
+        );
+        let d_ds1 = ctrl_dlg.step(&vision, &v_skip, 9.5);
+        assert_eq!(d_ds1.kind, SkipDecisionKind::Skip);
+        ctrl_dlg.on_acted(&d_ds1, 9.5);
+        let d_dr = ctrl_dlg.step(&vision, &v_rew, 10.0);
+        assert_eq!(d_dr.kind, SkipDecisionKind::Reward);
+        ctrl_dlg.on_acted(&d_dr, 10.0);
+        assert_eq!(ctrl_dlg.phase(), SkipPhase::RewardClosing);
+
+        let dlg_opts = CookingSkipOptions {
+            dialogue_active: true,
+            ..Default::default()
+        };
+        let d_dlg_live = ctrl_dlg.step_with_options(&vision, &v_skip, 12.0, dlg_opts);
+        assert_eq!(d_dlg_live.action, SkipAction::None);
+        assert_eq!(d_dlg_live.kind, SkipDecisionKind::RewardClosing);
+        assert_eq!(ctrl_dlg.phase(), SkipPhase::RewardClosing);
+        assert!(ctrl_dlg.is_menu_armed(12.0));
+
+        let d_dlg_exp = ctrl_dlg.step_with_options(&vision, &v_skip, 15.0, dlg_opts);
+        assert_eq!(d_dlg_exp.action, SkipAction::None);
+        assert_eq!(d_dlg_exp.kind, SkipDecisionKind::Done);
+        assert_eq!(ctrl_dlg.phase(), SkipPhase::Idle);
+        assert!(!ctrl_dlg.is_menu_armed(15.0));
+
+        let d_dlg_after = ctrl_dlg.step(&vision, &v_skip, 15.5);
+        assert_eq!(d_dlg_after.action, SkipAction::None);
+        assert_eq!(d_dlg_after.kind, SkipDecisionKind::Idle);
     }
 }
