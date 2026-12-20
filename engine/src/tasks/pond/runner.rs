@@ -1078,8 +1078,10 @@ pub fn run_pond_fishing_with_backend(
 
         // Scan for castable fish shadows (with `bank_aware` land-barrier, optional PR-7b
         // dual-bank perspective reach, and Skip Zone filtering).
+        // R4: Feed `cur_frame.captured_at` (capture timestamp base) so inference latency jitter
+        // never distorts velocity estimates.
         let raw_fishes = detect_pond_fishes(backend, cur_720, &seg)?;
-        aim_strategy.observe_patrol_frame(cur_720, &raw_fishes, now, false);
+        aim_strategy.observe_patrol_frame(cur_720, &raw_fishes, cur_frame.captured_at, false);
         let candidates = filter_castable_pond_fishes_for_aim(
             &raw_fishes,
             cfg.target_quality,
@@ -1290,10 +1292,11 @@ pub fn run_pond_fishing_with_backend(
                             })?;
                         let updated_raw =
                             detect_pond_fishes(backend, next_view.frame_720(), &active_seg)?;
+                        // R4: Unified capture timestamp base across Patrol, Approach, and Aim.
                         aim_strategy.observe_patrol_frame(
                             next_view.frame_720(),
                             &updated_raw,
-                            ctx.now(),
+                            cur_frame.captured_at,
                             false,
                         );
                         let updated_castable = filter_castable_pond_fishes_for_aim(
@@ -1708,6 +1711,9 @@ pub fn run_pond_fishing_with_backend(
             } => {
                 prev_patrol_720 = Some((**cur_720).clone());
                 if yaw_dx != 0 {
+                    // R6: Camera yaw rotation breaks pure-translation assumptions; clear transient
+                    // patrol tracks while preserving the session response model.
+                    aim_strategy.reset_patrol_tracking();
                     emit_chunked_yaw(ctx, &cur_frame, yaw_dx, 0)?;
                 }
                 let settled_at = execute_walk_pulse(
@@ -1726,6 +1732,9 @@ pub fn run_pond_fishing_with_backend(
             | PatrolCommand::SearchSweep { yaw_dx, settle_ms } => {
                 release_all_held_best_effort(ctx, &cur_frame);
                 prev_patrol_720 = None;
+                // R6: Clear transient patrol tracks across non-translational camera turns while
+                // retaining the session response model.
+                aim_strategy.reset_patrol_tracking();
                 emit_chunked_yaw(ctx, &cur_frame, yaw_dx, settle_ms)?;
             }
             PatrolCommand::Turnaround {
@@ -1736,6 +1745,9 @@ pub fn run_pond_fishing_with_backend(
                 settle_ms,
             } => {
                 prev_patrol_720 = None;
+                // R6: Clear transient patrol tracks across 180° turnaround sweeps while retaining
+                // the session response model.
+                aim_strategy.reset_patrol_tracking();
                 if let Some(trigger) = execute_turnaround(
                     ctx,
                     &stamina_arc,

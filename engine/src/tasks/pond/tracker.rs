@@ -453,10 +453,22 @@ pub struct PondMotionPredictor {
     pub pre_hold_velocity: Option<(f64, f64)>,
     pub last_fish_xy: Option<(f64, f64)>,
     pub last_observed_at: Option<Instant>,
+    pub default_delay_s: f64,
 }
 
 impl Default for PondMotionPredictor {
     fn default() -> Self {
+        Self::with_default_delay(DEFAULT_RESPONSE_DELAY_S)
+    }
+}
+
+impl PondMotionPredictor {
+    pub fn with_default_delay(default_delay_s: f64) -> Self {
+        let delay = if default_delay_s.is_finite() && default_delay_s > 0.0 {
+            default_delay_s
+        } else {
+            DEFAULT_RESPONSE_DELAY_S
+        };
         Self {
             velocity: None,
             ahead_px: (0.0, 0.0),
@@ -468,23 +480,35 @@ impl Default for PondMotionPredictor {
             pre_hold_velocity: None,
             last_fish_xy: None,
             last_observed_at: None,
+            default_delay_s: delay,
         }
     }
-}
 
-impl PondMotionPredictor {
+    /// Clear all transient motion estimates while preserving `default_delay_s`.
+    pub fn clear(&mut self) {
+        self.velocity = None;
+        self.ahead_px = (0.0, 0.0);
+        self.swimming_s = 0.0;
+        self.resting_s = 0.0;
+        self.sample_count = 0;
+        self.confidence = 0.0;
+        self.horizon_s = 0.0;
+        self.pre_hold_velocity = None;
+    }
+
     pub fn forecast_time_s(
         &mut self,
-        dt: f64,
+        _dt: f64,
         speed: f64,
         response: &PondResponseModel,
-        opening: bool,
+        _opening: bool,
     ) -> f64 {
-        let base = if opening {
-            response.response_delay_s(dt.max(DEFAULT_RESPONSE_DELAY_S))
+        let fallback = if self.default_delay_s.is_finite() && self.default_delay_s > 0.0 {
+            self.default_delay_s
         } else {
-            response.response_delay_s(dt)
+            DEFAULT_RESPONSE_DELAY_S
         };
+        let base = response.response_delay_s(fallback);
         let margin = if speed > 1e-6 {
             response.lock_margin_px()
         } else {
@@ -569,7 +593,12 @@ impl PondMotionPredictor {
         let dx = current.0 - origin.0;
         let dy = current.1 - origin.1;
         let dist = dx.hypot(dy);
-        let limit = POND_MAX_OBSERVE_INTERVAL_S.max(2.0 * response.response_delay_s(DEFAULT_RESPONSE_DELAY_S));
+        let fallback_delay = if self.default_delay_s.is_finite() && self.default_delay_s > 0.0 {
+            self.default_delay_s
+        } else {
+            DEFAULT_RESPONSE_DELAY_S
+        };
+        let limit = POND_MAX_OBSERVE_INTERVAL_S.max(2.0 * response.response_delay_s(fallback_delay));
         if !(POND_MIN_OBSERVE_INTERVAL_S..=limit).contains(&dt) || dist > max_speed_px_s * dt {
             self.swimming_s = 0.0;
             self.resting_s = 0.0;
@@ -693,6 +722,7 @@ pub struct PondPatrolTracker {
     min_speed_px_s: f64,
     max_speed_px_s: f64,
     max_interval_s: f64,
+    default_response_delay_s: f64,
     scene: Option<HalfGrayScene>,
     observed_at: Option<Instant>,
     tracks: Vec<TrackedPondFish>,
@@ -708,15 +738,26 @@ impl Default for PondPatrolTracker {
 
 impl PondPatrolTracker {
     pub fn new(min_speed_px_s: f64) -> Self {
+        Self::with_default_delay(min_speed_px_s, DEFAULT_RESPONSE_DELAY_S)
+    }
+
+    pub fn with_default_delay(min_speed_px_s: f64, default_response_delay_s: f64) -> Self {
         let min_s = if min_speed_px_s.is_finite() && min_speed_px_s > 0.0 {
             min_speed_px_s
         } else {
             POND_MIN_SWIM_SPEED_PX_S
         };
+        let default_delay = if default_response_delay_s.is_finite() && default_response_delay_s > 0.0
+        {
+            default_response_delay_s
+        } else {
+            DEFAULT_RESPONSE_DELAY_S
+        };
         Self {
             min_speed_px_s: min_s,
             max_speed_px_s: POND_MAX_SWIM_SPEED_PX_S,
             max_interval_s: POND_MAX_OBSERVE_INTERVAL_S,
+            default_response_delay_s: default_delay,
             scene: None,
             observed_at: None,
             tracks: Vec::new(),
@@ -971,7 +1012,7 @@ impl PondPatrolTracker {
         let dt = elapsed.as_secs_f64();
         let max_dt = self
             .max_interval_s
-            .max(self.response.response_delay_s(DEFAULT_RESPONSE_DELAY_S));
+            .max(self.response.response_delay_s(self.default_response_delay_s));
         if dt > max_dt {
             return PatrolHandoff::none("patrol_observation_expired");
         }
@@ -1052,8 +1093,11 @@ impl PondPatrolTracker {
         let dt = elapsed.as_secs_f64();
         let max_dt = self
             .max_interval_s
-            .max(self.response.response_delay_s(DEFAULT_RESPONSE_DELAY_S));
-        if !(POND_MIN_OBSERVE_INTERVAL_S..=max_dt).contains(&dt) {
+            .max(self.response.response_delay_s(self.default_response_delay_s));
+        if dt < POND_MIN_OBSERVE_INTERVAL_S {
+            return PatrolHandoff::none("patrol_interval_too_short");
+        }
+        if dt > max_dt {
             return PatrolHandoff::none("patrol_observation_expired");
         }
         if live.is_gold != initial.is_gold {

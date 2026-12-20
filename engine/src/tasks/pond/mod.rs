@@ -35,6 +35,7 @@ pub use patrol::{
 pub use predictive::{
     compute_safe_predicted_target, CastEscapeContext, InlandPredictiveEscapeMonitor,
     LastPredictiveAimSummary, PredictiveFlickAimStrategy, PredictiveFlickConfig,
+    ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX, MAX_RELEASE_DECISION_FRAME_AGE,
     POND_QUICK_RELEASE_TOLERANCE_PX,
 };
 pub use response::{

@@ -242,7 +242,7 @@ pub fn within_pond_cast_reach_with_scale(cx: f64, cy: f64, view_scale: (f64, f64
     {
         return false;
     }
-    if !(0.0..=f64::from(REF_WIDTH)).contains(&cx) || !(0.0..=f64::from(REF_HEIGHT)).contains(&cy) {
+    if !(0.0..f64::from(REF_WIDTH)).contains(&cx) || !(0.0..f64::from(REF_HEIGHT)).contains(&cy) {
         return false;
     }
     let ux = 640.0 + (cx - 640.0) / sx;
