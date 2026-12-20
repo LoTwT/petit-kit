@@ -2646,16 +2646,15 @@ mod tests {
 
         // Case 1: `stop()` fires during prestart + prestart SUCCEEDS -> backend zero side effects,
         //         both `start()` and `status_snapshot()` report `UserRequested`.
-        // Case 2: `stop()` fires during prestart + prestart FAILS (`auto_max_batch: true`) ->
-        //         backend zero side effects, `start()` returns `Stopped(Some(UserRequested))`
-        //         (NOT `Internal`) matching `status_snapshot()`.
+        // Case 2: `stop()` fires during prestart + prestart FAILS (`max_rounds: 0` without
+        //         `cook_bag_full.png`) -> backend zero side effects, `start()` returns
+        //         `Stopped(Some(UserRequested))` matching `status_snapshot()`.
         for (case_label, task) in [
             ("prestart_succeeds", dummy_cooking_task()),
             (
                 "prestart_fails",
                 TaskConfig::Cooking(CookingConfig {
-                    max_rounds: 1,
-                    auto_max_batch: true,
+                    max_rounds: 0,
                     ..CookingConfig::default()
                 }),
             ),

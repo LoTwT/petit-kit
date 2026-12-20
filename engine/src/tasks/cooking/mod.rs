@@ -2,10 +2,12 @@
 //!
 //! Design invariants:
 //! - Dual-frame independent causal ingredient quality verification (`>= 140 ms`, fail-closed)
+//! - Optional per-round batch maximization (`auto_max_batch`, default `true`) via orange slider
+//!   knob drag + cursor-parked `+` fallback clicks, always followed by a fresh dual-frame
+//!   `>= 140 ms` quality re-verification before clicking `开始烹饪`
 //! - Press-only `PreEmitHook` + one-time `frame.seq`-bound confirm permit for HQ modal protection
 //! - Two-layer backpack-full safety fallback when optional `cook_bag_full.png` is absent
 //! - Zero ONNX model loading (enforced at runtime in both debug and release builds)
-//! - No automatic batch-quantity maximization in PR-3b (`auto_max_batch: true` fails fast)
 
 pub mod vision;
 #[cfg(test)]
@@ -75,6 +77,21 @@ pub const BACKPACK_WATCH_WINDOW: Duration = Duration::from_secs(2);
 /// `cook_bag_full.png` is unavailable.
 pub const CONSECUTIVE_NO_REWARD_LIMIT: u32 = 2;
 
+/// Maximum quantity-adjustment actions (slider drag + fallback `+` clicks) per cooking round.
+pub const QUANTITY_MAX_ACTIONS: u32 = 6;
+/// Pre-park settle delay before parking the cursor left of `+` (`30 ms` of the `120 ms` step).
+pub const QUANTITY_PRE_PARK_DELAY: Duration = Duration::from_millis(30);
+/// Post-park settle delay before capturing the post-action frame (`90 ms` of the `120 ms` step).
+pub const QUANTITY_REMAINING_DELAY: Duration = Duration::from_millis(90);
+/// Horizontal cursor-park offset left of `+` (`park_x = plus_cx - 84`) so hover/cursor never obscures `+`.
+pub const QUANTITY_PLUS_CURSOR_PARK_DX: u32 = 84;
+/// Slider knob drag duration (ms) for fast-path batch maximization.
+pub const QUANTITY_SLIDER_DRAG_DURATION_MS: u64 = 180;
+/// Terminal hold duration (ms) at `drag_end` before releasing left mouse button.
+pub const QUANTITY_SLIDER_DRAG_END_HOLD_MS: u64 = 80;
+/// Minimum horizontal distance (720p ref px) required to attempt fast-path slider drag.
+pub const QUANTITY_SLIDER_MIN_DRAG_PX: u32 = 12;
+
 const FRAME_WAIT_SLICE: Duration = Duration::from_millis(250);
 const SLOT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const POST_CLICK_SETTLE: Duration = Duration::from_millis(110);
@@ -99,7 +116,7 @@ pub struct CookingConfig {
     pub max_rounds: u32,
     /// Maximum ingredient quality tier allowed (`white` | `blue` | `purple` | `gold`; default `blue`).
     pub max_quality: CookMaxQuality,
-    /// Automatically maximize batch quantity via slider/`+` (scheduled for PR-4; PR-3b fails fast if `true`).
+    /// Automatically maximize batch quantity per round via slider drag / `+` clicks (default `true`).
     pub auto_max_batch: bool,
 }
 
@@ -108,7 +125,7 @@ impl Default for CookingConfig {
         Self {
             max_rounds: 0,
             max_quality: CookMaxQuality::Blue,
-            auto_max_batch: false,
+            auto_max_batch: true,
         }
     }
 }
@@ -198,13 +215,6 @@ pub fn validate_prestart(
     cfg: &CookingConfig,
     assets: &AssetPaths,
 ) -> Result<Arc<CookingVision>, RuntimeError> {
-    if cfg.auto_max_batch {
-        return Err(RuntimeError::Other(
-            "auto_max_batch is not implemented in PR-3b (scheduled for PR-4); set auto_max_batch=false"
-                .into(),
-        ));
-    }
-
     let vision = CookingVision::from_templates_dir(&assets.templates_dir)
         .map_err(|e| RuntimeError::Internal(format!("load cooking vision templates: {e}")))?;
 
@@ -694,11 +704,294 @@ enum DualCheckOutcome {
     IngredientsExhausted,
 }
 
-/// Pre-fire (and pre-retry) dual-frame independent causal slot verification (`>= 140 ms` apart).
+enum MaximizeOutcome {
+    Ready {
+        frame: Arc<Frame>,
+        button: CookStartButton,
+        actions_done: u32,
+    },
+    IngredientsExhausted,
+}
+
+fn handle_qty_hq_emit_blocked(
+    ctx: &TaskContext,
+    vision: &CookingVision,
+    last_seq: &mut u64,
+    cur_frame: &Arc<Frame>,
+    detail: &str,
+    rounds: u32,
+) -> RuntimeError {
+    tracing::warn!(
+        "batch quantity action intercepted by HQ modal pre-emit hook ({detail}); checking latest frame"
+    );
+    let latest = ctx.latest_frame().unwrap_or_else(|| Arc::clone(cur_frame));
+    *last_seq = (*last_seq).max(latest.seq);
+    if let Ok(view) = FrameView::new(&latest) {
+        if let Some(hq) = vision.detect_high_quality_warning(&view, true) {
+            return cancel_hq_and_safety_stop(
+                ctx,
+                vision,
+                last_seq,
+                &hq,
+                &latest,
+                "调整数量阶段",
+                rounds,
+            );
+        }
+    }
+    if let Ok(view) = FrameView::new(cur_frame) {
+        if let Some(hq) = vision.detect_high_quality_warning(&view, true) {
+            return cancel_hq_and_safety_stop(
+                ctx,
+                vision,
+                last_seq,
+                &hq,
+                cur_frame,
+                "调整数量阶段",
+                rounds,
+            );
+        }
+    }
+    safety_stop(
+        "hq_warning_modal",
+        format!(
+            "调整数量阶段触发高品质弹窗前置拦截（{detail}），已安全停机（已完成 {rounds} 轮）。"
+        ),
+    )
+}
+
+/// Park the cursor safely left of `+` (`plus_cx - 84`) so hover/cursor sprite never obscures `+`.
+/// Prefers the latest frame matching `geometry_epoch`, extending TTL strictly by the preceding
+/// gesture's known elapsed budget so a `260 ms` slider drag never falsely trips `DEFAULT_INTENT_TTL`.
+fn park_cursor_left_of_plus(
+    ctx: &TaskContext,
+    plus_pt: RefPoint,
+    source_frame: &Arc<Frame>,
+    elapsed_budget: Duration,
+) -> Result<(), RuntimeError> {
+    let park_pt = RefPoint::new(
+        plus_pt.x.saturating_sub(QUANTITY_PLUS_CURSOR_PARK_DX),
+        plus_pt.y,
+    );
+    let move_frame = match ctx.latest_frame() {
+        Some(latest) if latest.geometry_epoch == source_frame.geometry_epoch => latest,
+        _ => Arc::clone(source_frame),
+    };
+    if ctx.now() <= move_frame.captured_at + DEFAULT_INTENT_TTL {
+        ctx.move_ref(park_pt, &move_frame)
+    } else {
+        let cp = park_pt.to_client(move_frame.width, move_frame.height);
+        ctx.emit(
+            InputAction::MoveAbs(cp),
+            &move_frame,
+            DEFAULT_INTENT_TTL + elapsed_budget,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_park_and_recheck_qty(
+    ctx: &TaskContext,
+    vision: &CookingVision,
+    last_seq: &mut u64,
+    plus_pt: RefPoint,
+    source_frame: &Arc<Frame>,
+    gesture_elapsed_budget: Duration,
+    rounds: u32,
+) -> Result<Option<(Arc<Frame>, CookStartButton, Option<vision::QuantityPlusButton>)>, RuntimeError>
+{
+    ctx.sleep_interruptible(QUANTITY_PRE_PARK_DELAY)?;
+    park_cursor_left_of_plus(
+        ctx,
+        plus_pt,
+        source_frame,
+        gesture_elapsed_budget + QUANTITY_PRE_PARK_DELAY,
+    )?;
+    let park_done = ctx.now();
+    ctx.sleep_interruptible(QUANTITY_REMAINING_DELAY)?;
+
+    let deadline = ctx.now() + SLOT_CAPTURE_TIMEOUT;
+    let next_frame = capture_fresh_after_until(ctx, last_seq, park_done, deadline)?;
+    let next_view = FrameView::new(&next_frame)
+        .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+
+    if let Some(hq) = vision.detect_high_quality_warning(&next_view, true) {
+        return Err(cancel_hq_and_safety_stop(
+            ctx,
+            vision,
+            last_seq,
+            &hq,
+            &next_frame,
+            "调整数量阶段",
+            rounds,
+        ));
+    }
+
+    match vision.detect_cook_button(&next_view) {
+        None => Err(safety_stop(
+            "cooking_ui_closed",
+            format!("调整数量后检测到烹饪界面已关闭或离开（已完成 {rounds} 轮），自动做菜已安全停机。"),
+        )),
+        Some(btn) if !btn.enabled => {
+            if btn.dimmed() {
+                return Err(safety_stop(
+                    "cook_button_dimmed",
+                    format!("调整数量后检测到「开始烹饪」按钮处于变暗过渡态（已完成 {rounds} 轮），自动做菜已安全停机。"),
+                ));
+            }
+            tracing::info!(
+                "cooking button became disabled ({:?}) after quantity adjustment after {rounds} rounds; ingredients exhausted",
+                btn.kind
+            );
+            Ok(None)
+        }
+        Some(btn) => {
+            let next_plus = vision.detect_quantity_plus_button(&next_view, Some(&btn));
+            Ok(Some((next_frame, btn, next_plus)))
+        }
+    }
+}
+
+/// Raise cooking batch quantity to MAX via one fast-path slider drag, falling back to
+/// cursor-parked `+` clicks (bounded by `QUANTITY_MAX_ACTIONS = 6`).
+fn maximize_batch_quantity(
+    ctx: &TaskContext,
+    vision: &CookingVision,
+    last_seq: &mut u64,
+    initial_frame: Arc<Frame>,
+    initial_btn: CookStartButton,
+    rounds: u32,
+) -> Result<MaximizeOutcome, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    let mut cur_frame = initial_frame;
+    let mut cur_btn = initial_btn;
+    if !cur_btn.enabled {
+        return Ok(MaximizeOutcome::Ready {
+            frame: cur_frame,
+            button: cur_btn,
+            actions_done: 0,
+        });
+    }
+
+    let initial_view = FrameView::new(&cur_frame)
+        .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
+    let mut plus_btn = vision.detect_quantity_plus_button(&initial_view, Some(&cur_btn));
+    if plus_btn.is_none() {
+        return Ok(MaximizeOutcome::Ready {
+            frame: cur_frame,
+            button: cur_btn,
+            actions_done: 0,
+        });
+    }
+
+    let mut actions_done: u32 = 0;
+
+    // Fast path: drag the orange circular slider knob straight to `drag_end` (`plus_cx - 32`).
+    if let Some(ref plus) = plus_btn {
+        if let Some(knob) =
+            vision.detect_quantity_slider_knob(&initial_view, Some(&cur_btn), Some(plus))
+        {
+            if knob.drag_end.x.saturating_sub(knob.center.x) >= QUANTITY_SLIDER_MIN_DRAG_PX {
+                match ctx.drag_left(
+                    knob.center,
+                    knob.drag_end,
+                    QUANTITY_SLIDER_DRAG_DURATION_MS,
+                    QUANTITY_SLIDER_DRAG_END_HOLD_MS,
+                    &cur_frame,
+                ) {
+                    Ok(()) => {
+                        actions_done += 1;
+                        let drag_budget = Duration::from_millis(
+                            QUANTITY_SLIDER_DRAG_DURATION_MS + QUANTITY_SLIDER_DRAG_END_HOLD_MS,
+                        );
+                        match settle_park_and_recheck_qty(
+                            ctx,
+                            vision,
+                            last_seq,
+                            plus.click_point,
+                            &cur_frame,
+                            drag_budget,
+                            rounds,
+                        )? {
+                            None => return Ok(MaximizeOutcome::IngredientsExhausted),
+                            Some((nf, nb, np)) => {
+                                cur_frame = nf;
+                                cur_btn = nb;
+                                plus_btn = np;
+                            }
+                        }
+                    }
+                    Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal {
+                        detail,
+                    })) => {
+                        return Err(handle_qty_hq_emit_blocked(
+                            ctx, vision, last_seq, &cur_frame, &detail, rounds,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    // Fallback / verification loop: click `+` if slider was invisible or drag stopped short of MAX.
+    while actions_done < QUANTITY_MAX_ACTIONS {
+        let Some(plus) = plus_btn else {
+            break;
+        };
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        if !cur_btn.enabled {
+            break;
+        }
+        match ctx.click_left(plus.click_point, &cur_frame) {
+            Ok(()) => {
+                actions_done += 1;
+                let click_budget = Duration::from_millis(MIN_KEY_PULSE_MS);
+                match settle_park_and_recheck_qty(
+                    ctx,
+                    vision,
+                    last_seq,
+                    plus.click_point,
+                    &cur_frame,
+                    click_budget,
+                    rounds,
+                )? {
+                    None => return Ok(MaximizeOutcome::IngredientsExhausted),
+                    Some((nf, nb, np)) => {
+                        cur_frame = nf;
+                        cur_btn = nb;
+                        plus_btn = np;
+                    }
+                }
+            }
+            Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { detail })) => {
+                return Err(handle_qty_hq_emit_blocked(
+                    ctx, vision, last_seq, &cur_frame, &detail, rounds,
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(MaximizeOutcome::Ready {
+        frame: cur_frame,
+        button: cur_btn,
+        actions_done,
+    })
+}
+
+/// Pre-fire (and pre-retry) dual-frame independent causal slot verification (`>= 140 ms` apart),
+/// optionally maximizing batch quantity after the initial slot check passes and then restarting a
+/// full dual-frame `>= 140 ms` quality re-verification whenever quantity was raised.
 ///
 /// Guarantees:
-/// - Persists `expected_rows` across both internal retries AND the 1.8 s no-response retry within
-///   the same round (`±12 px` tolerance) so a disappearing slot can never turn a retry into a pass.
+/// - Persists `expected_rows` across initial verification, batch maximization, internal retries,
+///   AND the 1.8 s no-response retry within the same round (`±12 px` tolerance) so a disappearing
+///   slot can never turn a retry into a pass.
 /// - Obtains the second frame strictly via `ctx.capture_fresh_after(frame1.captured_at + 140 ms)`
 ///   and re-verifies HQ modal (including structural fallback) + cook button on that second frame.
 /// - Returns the second frame so the caller uses it as `source_frame` when clicking `开始烹饪`.
@@ -714,9 +1007,11 @@ fn verify_slots_dual_frame(
     initial_frame: Arc<Frame>,
     initial_btn: CookStartButton,
     rounds: u32,
+    allow_batch_adjust: bool,
 ) -> Result<DualCheckOutcome, RuntimeError> {
     let mut retries: u32 = 0;
     let mut clear_frames: u32 = 0;
+    let mut adjust_batch = allow_batch_adjust;
     let mut cur_frame = initial_frame;
     let mut cur_btn = initial_btn;
 
@@ -762,6 +1057,31 @@ fn verify_slots_dual_frame(
                 block_reason.as_str()
             );
         } else {
+            if adjust_batch {
+                adjust_batch = false;
+                match maximize_batch_quantity(ctx, vision, last_seq, cur_frame, cur_btn, rounds)? {
+                    MaximizeOutcome::IngredientsExhausted => {
+                        return Ok(DualCheckOutcome::IngredientsExhausted);
+                    }
+                    MaximizeOutcome::Ready {
+                        frame,
+                        button,
+                        actions_done,
+                    } => {
+                        cur_frame = frame;
+                        cur_btn = button;
+                        if actions_done > 0 {
+                            tracing::debug!(
+                                "本轮已自动拉满烹饪数量（执行 {actions_done} 次调量操作），重启双帧 140 ms 品质校验。"
+                            );
+                            clear_frames = 0;
+                            retries = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             clear_frames += 1;
             if clear_frames == 2 {
                 // `cook_start_btn_hq.png` (pale yellow + orange text) appears in-game when purple
@@ -844,24 +1164,18 @@ pub fn run(
     run_with_vision(cfg, ctx, vision)
 }
 
-/// Execute the Stage 1b automatic cooking safety state machine using an already-loaded
+/// Execute the Stage 1 automatic cooking safety state machine using an already-loaded
 /// `Arc<CookingVision>` (reused from `Engine::start` pre-start validation so check and use share
 /// the exact same instance with zero TOCTOU gap).
 ///
-/// Re-enforces both `auto_max_batch` fail-fast and `!vision.has_bag_full_template() && max_rounds == 0`
-/// hard checks directly on `vision` BEFORE registering any hooks or emitting any inputs.
+/// Re-enforces `!vision.has_bag_full_template() && max_rounds == 0` directly on `vision` BEFORE
+/// registering any hooks or emitting any inputs.
 pub fn run_with_vision(
     cfg: &CookingConfig,
     ctx: &TaskContext,
     vision: Arc<CookingVision>,
 ) -> Result<(), RuntimeError> {
-    // 1. Hard checks directly against the actual running `vision` instance BEFORE any hook/input.
-    if cfg.auto_max_batch {
-        return Err(RuntimeError::Other(
-            "auto_max_batch is not implemented in PR-3b (scheduled for PR-4); set auto_max_batch=false"
-                .into(),
-        ));
-    }
+    // 1. Hard check directly against the actual running `vision` instance BEFORE any hook/input.
     if !vision.has_bag_full_template() && cfg.max_rounds == 0 {
         return Err(safety_stop(
             "bag_full_template_missing_unlimited_rounds",
@@ -870,13 +1184,18 @@ pub fn run_with_vision(
     }
 
     let allow_hq_modal = matches!(cfg.max_quality, CookMaxQuality::Purple | CookMaxQuality::Gold);
+    let batch_mode_desc = if cfg.auto_max_batch {
+        "每轮自动拉满数量"
+    } else {
+        "保持当前数量"
+    };
     let limit_desc = if cfg.max_rounds > 0 {
         format!("上限 {} 轮", cfg.max_rounds)
     } else {
         "不限轮数".to_string()
     };
     tracing::info!(
-        "自动做菜已启动（数量模式：保持当前数量（不自动拉满）；{limit_desc}；品质档位：{}；bag_full_template_loaded={}）。",
+        "自动做菜已启动（数量模式：{batch_mode_desc}；{limit_desc}；品质档位：{}；bag_full_template_loaded={}）。",
         quality_short_label(cfg.max_quality),
         vision.has_bag_full_template()
     );
@@ -1105,7 +1424,8 @@ pub fn run_with_vision(
             }
         };
 
-        // Pre-fire dual-frame causal slot verification (140 ms separation).
+        // Pre-fire dual-frame causal slot verification (140 ms separation; maximizes batch after
+        // initial check when `cfg.auto_max_batch` is enabled and restarts dual-frame check).
         let (frame2, btn2) = match verify_slots_dual_frame(
             ctx,
             &vision,
@@ -1115,6 +1435,7 @@ pub fn run_with_vision(
             frame1,
             btn1,
             rounds,
+            cfg.auto_max_batch,
         )? {
             DualCheckOutcome::Ready { frame, button } => (frame, button),
             DualCheckOutcome::IngredientsExhausted => return Ok(()),
@@ -1494,7 +1815,8 @@ pub fn run_with_vision(
                     if now.saturating_duration_since(click_started) >= POST_CLICK_RETRY_AFTER {
                         if click_retries < 1 {
                             // Sunna #2 & R5: retry MUST run the exact same dual-frame 140 ms slot
-                            // check reusing `round_expected_rows` from the initial fire!
+                            // check reusing `round_expected_rows` from the initial fire, without
+                            // repeating batch maximization.
                             match verify_slots_dual_frame(
                                 ctx,
                                 &vision,
@@ -1504,6 +1826,7 @@ pub fn run_with_vision(
                                 frame,
                                 cur_btn,
                                 rounds,
+                                false,
                             )? {
                                 DualCheckOutcome::Ready {
                                     frame: retry_frame,
