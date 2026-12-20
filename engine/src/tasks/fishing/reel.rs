@@ -369,6 +369,9 @@ pub enum DialogueDismissOutcome {
 /// - Strictly bounded by `cfg.max_steps`, `cfg.max_wait_polls`, and `cfg.timeout_ms`.
 /// - Propagates confirmation capture failures and returns `TimedOut` (never false `Dismissed`)
 ///   when the confirmation window expires before clear verification completes.
+/// - Consumes any hook-caught stamina alert from `pre_emit_guard` into unified
+///   `RuntimeError::SafetyStop` (with triggering-frame UID-masked diagnostic) rather than leaking
+///   raw `RuntimeError::EmitBlocked`.
 /// - Emits ZERO `MoveAbs` actions.
 pub fn dismiss_catch_dialogue(
     ctx: &TaskContext,
@@ -378,16 +381,44 @@ pub fn dismiss_catch_dialogue(
     initial_frame: Option<Arc<Frame>>,
     cfg: &DialogueDismissConfig,
 ) -> Result<DialogueDismissOutcome, RuntimeError> {
+    dismiss_catch_dialogue_with_guard(ctx, vision, dialogue, None, pre_emit_guard, initial_frame, cfg)
+}
+
+/// Guarded variant of [`dismiss_catch_dialogue`] sharing the full [`FishingStopGuard`] +
+/// [`FishingPreEmitGuard`] stamina safety context (used by `run_reel_loop` and standalone
+/// `BiteOutcome::EarlyDialogue` handlers).
+#[allow(clippy::too_many_arguments)]
+pub fn dismiss_catch_dialogue_with_guard(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    dialogue: &DialogueDetector,
+    guard: Option<&FishingStopGuard>,
+    pre_emit_guard: Option<&FishingPreEmitGuard>,
+    initial_frame: Option<Arc<Frame>>,
+    cfg: &DialogueDismissConfig,
+) -> Result<DialogueDismissOutcome, RuntimeError> {
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
 
+    let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let deadline = ctx.now() + Duration::from_millis(cfg.timeout_ms.max(1));
     let mut frame = match initial_frame {
         Some(f) => f,
         None => current_or_fresh_frame(ctx, frame_timeout)?,
     };
+    if let Some(pre) = effective_pre {
+        if pre.has_latched_stamina_alert() {
+            return Err(resolve_stamina_emit_block(
+                ctx,
+                guard,
+                Some(pre),
+                &frame,
+                RuntimeError::Other("latched stamina alert".into()),
+            ));
+        }
+    }
     let mut steps = 0usize;
     let mut wait_polls = 0usize;
 
@@ -470,7 +501,7 @@ pub fn dismiss_catch_dialogue(
                     return Ok(DialogueDismissOutcome::StepLimitReached { steps });
                 }
                 // Single-press permit bound strictly to `(frame.seq, hit.kind)`.
-                let permit = pre_emit_guard
+                let permit = effective_pre
                     .and_then(|g| g.allow_dialogue_advance_for_frame(frame.seq, hit.kind));
                 let tap_res = ctx.key_tap(LogicalKey::Interact, MIN_KEY_PULSE_MS, &frame);
                 drop(permit);
@@ -501,11 +532,19 @@ pub fn dismiss_catch_dialogue(
                         };
                     }
                     Err(RuntimeError::EmitBlocked(reason)) => {
-                        // Never swallow a stamina alert captured by the PreEmitHook.
+                        // Never swallow or leak a stamina alert captured by the PreEmitHook:
+                        // resolve immediately into unified SafetyStop + triggering-frame diagnostic.
                         if stamina_code_from_emit_block(&reason).is_some()
-                            || pre_emit_guard.is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
+                            || effective_pre
+                                .is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
                         {
-                            return Err(RuntimeError::EmitBlocked(reason));
+                            return Err(resolve_stamina_emit_block(
+                                ctx,
+                                guard,
+                                effective_pre,
+                                &frame,
+                                RuntimeError::EmitBlocked(reason),
+                            ));
                         }
                         // Live frame transitioned (e.g. Teardrop -> Waiting or dialogue vanished)
                         // before key press; re-inspect the fresher live frame without advancing.
@@ -630,26 +669,15 @@ fn settle_reel_dialogue(
     cfg: &DialogueDismissConfig,
 ) -> Result<ReelOutcome, RuntimeError> {
     let effective_pre = pre_emit_guard.or_else(|| guard.pre_emit_guard());
-    let dismiss_res = dismiss_catch_dialogue(
+    let dismiss_outcome = dismiss_catch_dialogue_with_guard(
         ctx,
         vision,
         dialogue,
+        Some(guard),
         effective_pre,
-        Some(Arc::clone(&dialogue_frame)),
+        Some(dialogue_frame),
         cfg,
-    );
-    let dismiss_outcome = match dismiss_res {
-        Ok(out) => out,
-        Err(err) => {
-            return Err(resolve_stamina_emit_block(
-                ctx,
-                Some(guard),
-                effective_pre,
-                &dialogue_frame,
-                err,
-            ));
-        }
-    };
+    )?;
     if let Some(pre) = effective_pre {
         pre.check_latched_stamina(ctx, guard)?;
     }

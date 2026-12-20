@@ -42,10 +42,11 @@ pub use guard::{
     StaminaSnapshot, TargetFishQuality, FISHING_STAMINA_EMIT_BLOCK_PREFIX,
 };
 pub use reel::{
-    dismiss_catch_dialogue, run_reel_loop, wait_for_bite, BiteOutcome, DialogueDismissConfig,
-    DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
-    DEFAULT_BITE_TIMEOUT_MS, DEFAULT_INITIAL_LIFT_MS, DEFAULT_RED_CLEAR_CONFIRM_FRAMES,
-    DEFAULT_RED_COOLDOWN_MS, DEFAULT_RED_TRIGGER_FRAMES, DEFAULT_REEL_TIMEOUT_MS,
+    dismiss_catch_dialogue, dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite,
+    BiteOutcome, DialogueDismissConfig, DialogueDismissOutcome, InlandBobberEscapeMonitor,
+    ReelConfig, ReelOutcome, WaitBiteConfig, DEFAULT_BITE_TIMEOUT_MS, DEFAULT_INITIAL_LIFT_MS,
+    DEFAULT_RED_CLEAR_CONFIRM_FRAMES, DEFAULT_RED_COOLDOWN_MS, DEFAULT_RED_TRIGGER_FRAMES,
+    DEFAULT_REEL_TIMEOUT_MS,
 };
 pub use rod::{
     ensure_fishing_rod_equipped, ensure_fishing_rod_equipped_with_guard, pitch_to_top_down,

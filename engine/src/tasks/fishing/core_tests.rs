@@ -4098,3 +4098,430 @@ fn r2_round2_settle_lower_bound_rejects_frames_captured_before_action_done_plus_
         );
     }
 }
+
+// ===========================================================================
+// Astra Round 3 Regression Tests (R4 standalone dialogue, R11 strict-timeout 31 FPS)
+// ===========================================================================
+
+/// R4 (Round 3): Calling public `dismiss_catch_dialogue` directly (e.g. standalone
+/// `BiteOutcome::EarlyDialogue` handling with a registered `FishingPreEmitGuard` and no
+/// `FishingStopGuard`) MUST convert a transient hook-caught stamina alert into unified
+/// `RuntimeError::SafetyStop` (never leaking raw `EmitBlocked`), persist exactly ONE UID-masked
+/// diagnostic PNG of the original triggering frame, release all inputs, and consume/clear the
+/// latch so subsequent calls on clean frames do not re-trigger.
+#[test]
+fn r4_round3_standalone_dismiss_catch_dialogue_consumes_transient_stamina_alert() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    struct TransientDialogueHookSource {
+        clock: Arc<MockClock>,
+        calls: AtomicU64,
+    }
+    impl FrameSource for TransientDialogueHookSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut img = base_water_scene();
+            if n == 1 {
+                // First hook check: transient `no_stamina_icon` toast frame carrying sentinel BGR
+                // `[13, 24, 244]` at `(10, 10)` and non-zero bottom-right UID pixels.
+                img.set_pixel(10, 10, [13, 24, 244]);
+                fill_rect(&mut img, RefRect::new(1120, 692, 160, 28), [205, 215, 225]);
+                draw_no_stamina_toast(&mut img);
+            } else {
+                // Subsequent frames have already cleared the transient toast and show clean idle HUD.
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            }
+            Some(Arc::new(frame_from_bgr(n + 1, self.clock.now(), &img)))
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Ok(self.latest_frame().unwrap())
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock.advance(Duration::from_millis(16));
+            }
+            Ok(self.latest_frame().unwrap())
+        }
+    }
+
+    let diag_dir = make_temp_dir("r4_r3_standalone_dialogue");
+    let clock = Arc::new(MockClock::new());
+    let input = TimedMockInput::new(Arc::clone(&clock));
+    let source = Arc::new(TransientDialogueHookSource {
+        clock: Arc::clone(&clock),
+        calls: AtomicU64::new(0),
+    });
+    let diag_writer = Arc::new(DiagnosticWriter::with_defaults(diag_dir.0.clone()));
+    let ctx = TaskContext::new(
+        1,
+        source,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::clone(&diag_writer),
+        None,
+    );
+
+    let pre_emit = FishingPreEmitGuard::new(
+        Arc::clone(&dialogue),
+        Arc::clone(&stamina),
+        StaminaGuardPolicy::default(),
+    );
+    pre_emit.register_on(&ctx);
+
+    let mut initial_img = base_water_scene();
+    draw_dialogue(&mut initial_img, SynthDialogue::Teardrop);
+    let initial_frame = Arc::new(frame_from_bgr(1, clock.now(), &initial_img));
+
+    let err = dismiss_catch_dialogue(
+        &ctx,
+        &vision,
+        &dialogue,
+        Some(&pre_emit),
+        Some(initial_frame),
+        &DialogueDismissConfig::default(),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+        "standalone dismiss_catch_dialogue must convert hook stamina block to SafetyStop, got {err:?}"
+    );
+    assert!(
+        !pre_emit.has_latched_stamina_alert(),
+        "latched StaminaAlertEvent must be consumed and cleared"
+    );
+    assert!(input.held_inputs().is_empty());
+    input.assert_zero_move_abs();
+
+    // Subsequent call on clean idle frames must NOT re-trigger the already-consumed alert.
+    let clean_out = dismiss_catch_dialogue(
+        &ctx,
+        &vision,
+        &dialogue,
+        Some(&pre_emit),
+        None,
+        &DialogueDismissConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(clean_out, DialogueDismissOutcome::Dismissed { steps: 0 });
+
+    drop(ctx);
+    drop(diag_writer);
+
+    let pngs: Vec<PathBuf> = fs::read_dir(&diag_dir.0)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+        .collect();
+    assert_eq!(
+        pngs.len(),
+        1,
+        "expected exactly 1 triggering-frame diagnostic PNG"
+    );
+    let (w, h, bgr) = decode_png_to_bgr24(&pngs[0]).unwrap();
+    let (_, residual) = verify_uid_mask_zeroed(&bgr, w, h);
+    assert_eq!(residual, 0, "diagnostic PNG UID region must be 100% zeroed");
+    let off = ((10 * w + 10) * 3) as usize;
+    assert_eq!(
+        &bgr[off..off + 3],
+        &[13, 24, 244],
+        "diagnostic PNG MUST preserve the exact triggering toast frame, NOT a later cleared frame"
+    );
+}
+
+/// R11 (Round 3): Strict-timeout ~31 FPS frame source proving that `retract_cast_and_wait`'s
+/// secondary `Tab` fade-in settle verification separates its settle window from its capture
+/// timeout budget:
+/// - Normal ~31.25 FPS (32 ms period) idle HUD without `Tab` across the full 300 ms secondary
+///   settle window returns `Ok(true)` with ZERO false `FrozenFrame`;
+/// - Genuine capture stalls (`FrozenFrame`), `DeviceLost`, `StopSignal`, and rods flipping back
+///   to active during secondary settle still propagate / reject strictly.
+#[test]
+fn r11_round3_retract_secondary_settle_strict_timeout_31fps_and_error_propagation() {
+    let vision = FishingVision::new().unwrap();
+
+    #[derive(Clone, Copy)]
+    enum PacedBehavior {
+        IdleNoTab,
+        StallAfterIdle,
+        DeviceLostAfterIdle,
+        StopAfterIdle,
+        ReactivateAfterIdle,
+    }
+
+    struct StrictPacedFrameSource {
+        clock: Arc<MockClock>,
+        stop: Arc<StopSignal>,
+        origin: Instant,
+        period: Duration,
+        behavior: PacedBehavior,
+        seq: AtomicU64,
+        latest: Mutex<Option<Arc<Frame>>>,
+        fresh_captures: AtomicU64,
+    }
+
+    impl StrictPacedFrameSource {
+        fn new(
+            clock: Arc<MockClock>,
+            stop: Arc<StopSignal>,
+            period_ms: u64,
+            behavior: PacedBehavior,
+        ) -> Arc<Self> {
+            let origin = clock.now();
+            Arc::new(Self {
+                clock,
+                stop,
+                origin,
+                period: Duration::from_millis(period_ms),
+                behavior,
+                seq: AtomicU64::new(0),
+                latest: Mutex::new(None),
+                fresh_captures: AtomicU64::new(0),
+            })
+        }
+
+        fn next_grid_after(&self, after: Instant) -> Instant {
+            let period_ns = self.period.as_nanos();
+            let elapsed_ns = after.saturating_duration_since(self.origin).as_nanos();
+            let next_step = (elapsed_ns / period_ns) + 1;
+            let total_ns = next_step * period_ns;
+            self.origin + Duration::from_nanos(total_ns as u64)
+        }
+
+        fn produce_frame(&self, capture_index: u64, captured_at: Instant) -> Result<Arc<Frame>, PlatformError> {
+            let mut img = base_water_scene();
+            if capture_index == 1 {
+                // First post-retract frame: idle rod without Tab -> enters secondary settle loop.
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            } else {
+                match self.behavior {
+                    PacedBehavior::IdleNoTab => {
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    }
+                    PacedBehavior::StallAfterIdle => {
+                        unreachable!("stall handled before produce_frame");
+                    }
+                    PacedBehavior::DeviceLostAfterIdle => {
+                        return Err(PlatformError::DeviceLost(
+                            "simulated device loss during secondary settle".into(),
+                        ));
+                    }
+                    PacedBehavior::StopAfterIdle => {
+                        self.stop.trigger(StopReason::Hotkey);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    }
+                    PacedBehavior::ReactivateAfterIdle => {
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    }
+                }
+            }
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let f = Arc::new(frame_from_bgr(seq, captured_at, &img));
+            *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+    }
+
+    impl FrameSource for StrictPacedFrameSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            if let Some(f) = self.latest.lock().unwrap().clone() {
+                return Some(f);
+            }
+            // Initial frame before retract: active rod in water.
+            let mut img = base_water_scene();
+            draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let f = Arc::new(frame_from_bgr(seq, self.clock.now(), &img));
+            *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+            Some(f)
+        }
+
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            self.capture_fresh_after(self.clock.now(), timeout)
+        }
+
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            let now = self.clock.now();
+            let deadline = now + timeout;
+            let idx = self.fresh_captures.fetch_add(1, Ordering::SeqCst) + 1;
+
+            if matches!(self.behavior, PacedBehavior::StallAfterIdle) && idx >= 2 {
+                self.clock.advance(timeout);
+                return Err(PlatformError::FrozenFrame(timeout));
+            }
+
+            // Strictly enforce frame arrival grid (32 ms = 31.25 FPS) against `timeout`!
+            let next_tick = self.next_grid_after(after);
+            if next_tick > deadline {
+                self.clock.advance(timeout);
+                return Err(PlatformError::FrozenFrame(timeout));
+            }
+            if next_tick > now {
+                self.clock.advance(next_tick.saturating_duration_since(now));
+            }
+            self.produce_frame(idx, next_tick)
+        }
+    }
+
+    // Case A: Normal ~31.25 FPS (32 ms period) idle rod without Tab across full 300 ms secondary
+    // settle window -> MUST succeed (`Ok(true)`) with zero false `FrozenFrame`!
+    {
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = StrictPacedFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            32,
+            PacedBehavior::IdleNoTab,
+        );
+        let ctx = TaskContext::new(
+            1,
+            Arc::clone(&source) as Arc<dyn FrameSource>,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let ok = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(2400), 1).unwrap();
+        assert!(
+            ok,
+            "normal ~31 FPS idle rod across full 300 ms secondary settle must return Ok(true)"
+        );
+        assert!(
+            source.fresh_captures.load(Ordering::SeqCst) >= 4,
+            "expected multiple settled frames during secondary verification, got {}",
+            source.fresh_captures.load(Ordering::SeqCst)
+        );
+        input.assert_zero_move_abs();
+    }
+
+    // Case B: Genuine capture freeze during secondary settle MUST still propagate `FrozenFrame`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = StrictPacedFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            32,
+            PacedBehavior::StallAfterIdle,
+        );
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let err = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(2400), 1).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Platform(PlatformError::FrozenFrame(_))),
+            "genuine capture freeze during secondary settle must propagate FrozenFrame, got {err:?}"
+        );
+    }
+
+    // Case C: Real `DeviceLost` during secondary settle MUST propagate.
+    {
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = StrictPacedFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            32,
+            PacedBehavior::DeviceLostAfterIdle,
+        );
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let err = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(2400), 1).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Platform(PlatformError::DeviceLost(_))),
+            "DeviceLost during secondary settle must propagate, got {err:?}"
+        );
+    }
+
+    // Case D: `StopSignal` triggered during secondary settle MUST propagate `Stopped`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = StrictPacedFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            32,
+            PacedBehavior::StopAfterIdle,
+        );
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let err = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(2400), 1).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Stopped(Some(StopReason::Hotkey))),
+            "StopSignal during secondary settle must propagate Stopped, got {err:?}"
+        );
+    }
+
+    // Case E: Rod flipping back to active during secondary settle MUST NOT return `Ok(true)`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let source = StrictPacedFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            32,
+            PacedBehavior::ReactivateAfterIdle,
+        );
+        let ctx = TaskContext::new(
+            1,
+            source,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let ok = retract_cast_and_wait(&ctx, &vision, Duration::from_millis(450), 1).unwrap();
+        assert!(
+            !ok,
+            "rod flipping back to active during secondary settle must NOT return Ok(true)"
+        );
+    }
+}

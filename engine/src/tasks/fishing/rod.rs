@@ -166,6 +166,11 @@ pub(crate) fn tap_mouse_left_3d(
 
 /// Retract an active cast line using a pure 3D left-mouse pulse (ZERO `MoveAbs`) and wait
 /// for the idle HUD to return on settled causal frames.
+///
+/// **Hook-free convenience wrapper**: if a [`FishingPreEmitGuard`] is registered on `ctx`,
+/// callers MUST use [`retract_cast_and_wait_with_guard`] so transient stamina alerts consume the
+/// shared [`crate::tasks::fishing::guard::StaminaAlertEvent`] latch with its exact triggering
+/// frame instead of falling back to `latest_frame()`.
 pub fn retract_cast_and_wait(
     ctx: &TaskContext,
     vision: &FishingVision,
@@ -181,8 +186,9 @@ pub fn retract_cast_and_wait(
 ///
 /// Always checks the latest HUD BEFORE every attempt (including attempt 0) so an already-idle rod
 /// never receives a stray left-mouse pulse that would re-enter aiming/casting. During secondary
-/// `Tab` fade-in settle verification, propagates stop/capture/`FrameView` errors and refuses to
-/// report success if the latest frame shows an active rod or non-idle HUD.
+/// `Tab` fade-in settle verification, separates the settle window from the frame-capture budget
+/// (`frame_timeout`) so normal ~30 FPS frame intervals never false-trigger `FrozenFrame`, while
+/// still propagating real stop/capture/`FrameView` errors and rejecting re-activated rods.
 pub fn retract_cast_and_wait_with_guard(
     ctx: &TaskContext,
     vision: &FishingVision,
@@ -191,6 +197,7 @@ pub fn retract_cast_and_wait_with_guard(
     timeout: Duration,
     retries: usize,
 ) -> Result<bool, RuntimeError> {
+    let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
     let attempts = retries.max(1);
     let frame_timeout = Duration::from_millis(600).min(timeout.max(Duration::from_millis(100)));
 
@@ -199,6 +206,17 @@ pub fn retract_cast_and_wait_with_guard(
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
         let pre = current_or_fresh_frame(ctx, frame_timeout)?;
+        if let Some(pre_hook) = effective_pre {
+            if pre_hook.has_latched_stamina_alert() {
+                return Err(resolve_stamina_emit_block(
+                    ctx,
+                    guard,
+                    Some(pre_hook),
+                    &pre,
+                    RuntimeError::Other("latched stamina alert".into()),
+                ));
+            }
+        }
         let pre_view =
             FrameView::new(&pre).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         // Check idle HUD on EVERY attempt (including attempt 0) to prevent accidentally casting
@@ -211,7 +229,7 @@ pub fn retract_cast_and_wait_with_guard(
             return Err(resolve_stamina_emit_block(
                 ctx,
                 guard,
-                pre_emit_guard,
+                effective_pre,
                 &pre,
                 err,
             ));
@@ -257,28 +275,26 @@ pub fn retract_cast_and_wait_with_guard(
                     return Ok(true);
                 }
                 // Secondary settle verification while waiting for `Tab` badge to finish fading in:
-                // propagate stop/capture/FrameView errors and reject if the rod becomes active again.
+                // separate the settle window (`settle_until`) from the capture budget
+                // (`frame_timeout`) so normal ~30 FPS capture (~32 ms/frame) never false-triggers
+                // `FrozenFrame` near window end, while still propagating real stop/device/capture
+                // errors and rejecting re-activated rods.
                 let settle_until = deadline.min(ctx.now() + Duration::from_millis(300));
                 let mut still_idle = true;
-                let mut settle_anchor = ctx.now();
+                let mut settle_anchor = frame.captured_at;
                 while ctx.now() < settle_until {
                     if ctx.is_stopped() {
                         return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
                     let rem = settle_until.saturating_duration_since(ctx.now());
-                    if rem.is_zero() {
+                    // Remaining tail is too short for another settle step; accept the already-
+                    // verified idle HUD frames rather than starving capture_fresh_after.
+                    if rem < Duration::from_millis(40) {
                         break;
                     }
                     let step = rem.min(Duration::from_millis(80));
-                    let sf = sleep_and_capture_settled_after(
-                        ctx,
-                        settle_anchor,
-                        step,
-                        settle_until
-                            .saturating_duration_since(ctx.now())
-                            .max(Duration::from_millis(1))
-                            .min(frame_timeout),
-                    )?;
+                    let sf =
+                        sleep_and_capture_settled_after(ctx, settle_anchor, step, frame_timeout)?;
                     settle_anchor = sf.captured_at;
                     let sv = FrameView::new(&sf)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -302,6 +318,10 @@ pub fn retract_cast_and_wait_with_guard(
 
 /// Safely reset a fishing rod left in active aiming or cast-in-water state back to idle equipped
 /// state without emitting any `MoveAbs`.
+///
+/// **Hook-free convenience wrapper**: if a [`FishingPreEmitGuard`] is registered on `ctx`,
+/// callers MUST use [`reset_active_rod_with_guard`] so transient stamina alerts consume the shared
+/// latch with their exact triggering frame.
 pub fn reset_active_rod(
     ctx: &TaskContext,
     vision: &FishingVision,
@@ -322,8 +342,20 @@ pub fn reset_active_rod_with_guard(
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
+    let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let cur = current_or_fresh_frame(ctx, frame_timeout)?;
+    if let Some(pre_hook) = effective_pre {
+        if pre_hook.has_latched_stamina_alert() {
+            return Err(resolve_stamina_emit_block(
+                ctx,
+                guard,
+                Some(pre_hook),
+                &cur,
+                RuntimeError::Other("latched stamina alert".into()),
+            ));
+        }
+    }
 
     // Step 1: Pure TTL-exempt release of all held inputs (cancels held LMB aiming if active).
     ctx.set_held_inputs(&HeldInputs::empty(), &cur)?;
@@ -367,6 +399,10 @@ pub fn reset_active_rod_with_guard(
 }
 
 /// Ensure the fishing rod is equipped in idle state using zero-OCR vision and the `Tab` tool wheel.
+///
+/// **Hook-free convenience wrapper**: if a [`FishingPreEmitGuard`] is registered on `ctx`,
+/// callers MUST use [`ensure_fishing_rod_equipped_with_guard`] so transient stamina alerts consume
+/// the shared latch with their exact triggering frame.
 pub fn ensure_fishing_rod_equipped(
     ctx: &TaskContext,
     vision: &FishingVision,
@@ -391,12 +427,19 @@ pub fn ensure_fishing_rod_equipped_with_guard(
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
     let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
-    if let (Some(g), Some(pre)) = (guard, effective_pre) {
-        pre.check_latched_stamina(ctx, g)?;
-    }
-
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let mut cur = current_or_fresh_frame(ctx, frame_timeout)?;
+    if let Some(pre_hook) = effective_pre {
+        if pre_hook.has_latched_stamina_alert() {
+            return Err(resolve_stamina_emit_block(
+                ctx,
+                guard,
+                Some(pre_hook),
+                &cur,
+                RuntimeError::Other("latched stamina alert".into()),
+            ));
+        }
+    }
     let cur_view =
         FrameView::new(&cur).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
 
