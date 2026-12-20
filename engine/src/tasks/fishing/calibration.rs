@@ -10,8 +10,8 @@
 
 use crate::runtime::RuntimeError;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -360,6 +360,17 @@ impl CalibrationStore {
     /// - `Ok(false)` in `ReadOnly` / `MemoryOnly` modes (guaranteed zero disk I/O);
     /// - `Err(RuntimeError::ConfigIo)` if validation or atomic replacement fails.
     pub fn save(&self, cal: &FlickCalibration) -> Result<bool, RuntimeError> {
+        self.save_with_seq(cal, || TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    pub(crate) fn save_with_seq<F>(
+        &self,
+        cal: &FlickCalibration,
+        next_seq: F,
+    ) -> Result<bool, RuntimeError>
+    where
+        F: FnMut() -> u64,
+    {
         let target = match &self.mode {
             CalibrationStoreMode::ReadWrite(path) => path.as_path(),
             CalibrationStoreMode::ReadOnly(_) | CalibrationStoreMode::MemoryOnly => {
@@ -384,17 +395,13 @@ impl CalibrationStore {
             RuntimeError::ConfigIo(format!("create_dir_all {}: {e}", parent.display()))
         })?;
 
-        let tmp_path = unique_sibling_temp_path(parent, target);
+        // Exclusively create a new sibling temp file BEFORE arming cleanup so a colliding
+        // `AlreadyExists` file owned by another writer can NEVER be deleted on error.
+        let (tmp_path, file) = create_unique_sibling_temp(parent, target, next_seq)?;
         let mut cleanup = TempFileCleanup::arm(tmp_path.clone());
 
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| {
-                    RuntimeError::ConfigIo(format!("create temp {}: {e}", tmp_path.display()))
-                })?;
+            let mut file = file;
             file.write_all(json.as_bytes()).map_err(|e| {
                 RuntimeError::ConfigIo(format!("write temp {}: {e}", tmp_path.display()))
             })?;
@@ -416,21 +423,43 @@ impl CalibrationStore {
     }
 }
 
-fn unique_sibling_temp_path(parent: &Path, target: &Path) -> PathBuf {
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+
+fn create_unique_sibling_temp<F>(
+    parent: &Path,
+    target: &Path,
+    mut next_seq: F,
+) -> Result<(PathBuf, File), RuntimeError>
+where
+    F: FnMut() -> u64,
+{
     let stem = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(DEFAULT_CALIBRATION_FILENAME);
     let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let seq = next_seq();
         let candidate = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
-        if !candidate.exists() {
-            return candidate;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(RuntimeError::ConfigIo(format!(
+                    "create temp {}: {err}",
+                    candidate.display()
+                )));
+            }
         }
     }
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    parent.join(format!(".{stem}.{pid}.{seq}.tmp"))
+    Err(RuntimeError::ConfigIo(format!(
+        "failed to create unique sibling temp file beside {} after {MAX_TEMP_CREATE_ATTEMPTS} attempts",
+        target.display()
+    )))
 }
 
 /// Online adaptive tracker isolating per-cast sensitivity updates until a verified cast commits.

@@ -124,7 +124,7 @@ pub(crate) fn current_or_fresh_frame(
         if ctx.now().saturating_duration_since(frame.captured_at) <= FRESH_ACTION_FRAME_MAX_AGE {
             return Ok(frame);
         }
-        return ctx.wait_frame_after_seq(frame.seq, timeout);
+        return ctx.capture_fresh_after(frame.captured_at, timeout);
     }
     ctx.wait_frame_after_seq(0, timeout)
 }
@@ -163,20 +163,22 @@ pub fn retract_cast_and_wait(
             }
         }
 
-        let seq_before = pre.seq;
         tap_mouse_left_3d(ctx, &pre, 80)?;
+        let mut min_fresh_after = ctx.now();
 
-        let deadline = ctx.now() + timeout;
-        let mut last_seq = seq_before;
+        let deadline = min_fresh_after + timeout;
         while ctx.now() < deadline {
             if ctx.is_stopped() {
                 return Err(RuntimeError::Stopped(ctx.stop_reason()));
             }
             ctx.sleep_interruptible(Duration::from_millis(120))?;
             let remain = deadline.saturating_duration_since(ctx.now());
+            if remain.is_zero() {
+                break;
+            }
             let wait = remain.min(frame_timeout).max(Duration::from_millis(1));
-            let frame = ctx.wait_frame_after_seq(last_seq, wait)?;
-            last_seq = frame.seq;
+            let frame = ctx.capture_fresh_after(min_fresh_after, wait)?;
+            min_fresh_after = frame.captured_at;
             let view = FrameView::new(&frame)
                 .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
             if is_idle_hud(vision, &view) {
@@ -188,8 +190,10 @@ pub fn retract_cast_and_wait(
                         if remain_s.is_zero() {
                             break;
                         }
-                        if let Ok(sf) = ctx.wait_frame_after_seq(last_seq, remain_s.min(frame_timeout)) {
-                            last_seq = sf.seq;
+                        if let Ok(sf) =
+                            ctx.capture_fresh_after(min_fresh_after, remain_s.min(frame_timeout))
+                        {
+                            min_fresh_after = sf.captured_at;
                             if let Ok(sv) = FrameView::new(&sf) {
                                 if vision.is_tool_visible(&sv) {
                                     break;
@@ -224,11 +228,12 @@ pub fn reset_active_rod(
 
     // Step 1: Pure TTL-exempt release of all held inputs (cancels held LMB aiming if active).
     ctx.set_held_inputs(&HeldInputs::empty(), &cur)?;
+    let released_at = ctx.now();
     if cfg.active_reset_wait_ms > 0 {
         ctx.sleep_interruptible(Duration::from_millis(cfg.active_reset_wait_ms))?;
     }
 
-    let chk = ctx.wait_frame_after_seq(cur.seq, frame_timeout)?;
+    let chk = ctx.capture_fresh_after(released_at, frame_timeout)?;
     let chk_view =
         FrameView::new(&chk).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
     if vision.is_fishing_rod_equipped(&chk_view) {
@@ -243,7 +248,8 @@ pub fn reset_active_rod(
             Duration::from_millis(cfg.retract_timeout_ms),
             cfg.retract_retries,
         )?;
-        let after = ctx.wait_frame_after_seq(chk.seq, frame_timeout)?;
+        let retracted_at = ctx.now();
+        let after = ctx.capture_fresh_after(retracted_at, frame_timeout)?;
         let after_view =
             FrameView::new(&after).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         if vision.is_fishing_rod_equipped(&after_view) {
@@ -295,26 +301,25 @@ pub fn ensure_fishing_rod_equipped(
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
         let open_frame = cur.clone();
-        let mut last_seq_inside = open_frame.seq;
 
         // Open tool wheel with RAII `Tab` hold guarantee (`Ok`, `Err`, or panic always releases `Tab`).
         let wheel_selection: Option<RefPoint> =
             ctx.with_key_held(LogicalKey::ToolWheel, &open_frame, || {
+                let tab_down_at = ctx.now();
                 if cfg.wheel_open_wait_ms > 0 {
                     ctx.sleep_interruptible(Duration::from_millis(cfg.wheel_open_wait_ms))?;
                 }
-                let mut wheel_frame = ctx.wait_frame_after_seq(last_seq_inside, frame_timeout)?;
-                last_seq_inside = wheel_frame.seq;
+                let mut wheel_frame = ctx.capture_fresh_after(tab_down_at, frame_timeout)?;
                 let mut wheel_view = FrameView::new(&wheel_frame)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
 
                 let mut slot = vision.find_wheel_rod_slot(&wheel_view);
                 if slot.is_none() {
+                    let retry_wait_at = ctx.now();
                     if cfg.wheel_retry_wait_ms > 0 {
                         ctx.sleep_interruptible(Duration::from_millis(cfg.wheel_retry_wait_ms))?;
                     }
-                    wheel_frame = ctx.wait_frame_after_seq(last_seq_inside, frame_timeout)?;
-                    last_seq_inside = wheel_frame.seq;
+                    wheel_frame = ctx.capture_fresh_after(retry_wait_at, frame_timeout)?;
                     wheel_view = FrameView::new(&wheel_frame)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                     slot = vision.find_wheel_rod_slot(&wheel_view);
@@ -328,12 +333,12 @@ pub fn ensure_fishing_rod_equipped(
                 let vx = (slot_xy.x as i32) - (WHEEL_CENTER_XY.x as i32);
                 let vy = (slot_xy.y as i32) - (WHEEL_CENTER_XY.y as i32);
                 ctx.move_rel(vx, vy, &wheel_frame)?;
+                let nudge_at = ctx.now();
                 if cfg.wheel_nudge_settle_ms > 0 {
                     ctx.sleep_interruptible(Duration::from_millis(cfg.wheel_nudge_settle_ms))?;
                 }
 
-                let sel_frame = ctx.wait_frame_after_seq(last_seq_inside, frame_timeout)?;
-                last_seq_inside = sel_frame.seq;
+                let sel_frame = ctx.capture_fresh_after(nudge_at, frame_timeout)?;
                 let sel_view = FrameView::new(&sel_frame)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
 
@@ -341,11 +346,11 @@ pub fn ensure_fishing_rod_equipped(
                     let boost_vx = (f64::from(vx) * 1.4).round() as i32;
                     let boost_vy = (f64::from(vy) * 1.4).round() as i32;
                     ctx.move_rel(boost_vx, boost_vy, &sel_frame)?;
+                    let boost_at = ctx.now();
                     if cfg.wheel_nudge_settle_ms > 0 {
                         ctx.sleep_interruptible(Duration::from_millis(cfg.wheel_nudge_settle_ms))?;
                     }
-                    let sel_frame2 = ctx.wait_frame_after_seq(last_seq_inside, frame_timeout)?;
-                    last_seq_inside = sel_frame2.seq;
+                    let sel_frame2 = ctx.capture_fresh_after(boost_at, frame_timeout)?;
                     let _ = FrameView::new(&sel_frame2)
                         .map(|v| vision.is_wheel_slot_highlighted(&v, slot_xy));
                 }
@@ -353,12 +358,14 @@ pub fn ensure_fishing_rod_equipped(
                 Ok(Some(slot_xy))
             })?;
 
+        // Anchor causal post-release freshness strictly after `Tab` release completed.
+        let tab_released_at = ctx.now();
         if wheel_selection.is_some() {
             if cfg.release_settle_ms > 0 {
                 ctx.sleep_interruptible(Duration::from_millis(cfg.release_settle_ms))?;
             }
-            // Verify on a fresh post-action frame strictly after `Tab` release.
-            let after_frame = ctx.wait_frame_after_seq(last_seq_inside, frame_timeout)?;
+            // Verify on a causal frame captured strictly after `Tab` release.
+            let after_frame = ctx.capture_fresh_after(tab_released_at, frame_timeout)?;
             let after_view = FrameView::new(&after_frame)
                 .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
             if vision.is_fishing_rod_equipped(&after_view) {
@@ -371,7 +378,7 @@ pub fn ensure_fishing_rod_equipped(
             if attempt + 1 < max_attempts && cfg.retry_cooldown_ms > 0 {
                 ctx.sleep_interruptible(Duration::from_millis(cfg.retry_cooldown_ms))?;
             }
-            let retry_frame = ctx.wait_frame_after_seq(last_seq_inside, frame_timeout)?;
+            let retry_frame = ctx.capture_fresh_after(tab_released_at, frame_timeout)?;
             let retry_view = FrameView::new(&retry_frame)
                 .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
             if vision.is_fishing_rod_equipped(&retry_view) {

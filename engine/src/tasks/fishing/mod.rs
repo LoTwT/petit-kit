@@ -36,9 +36,10 @@ pub use cast::{
     ReticleClassifier,
 };
 pub use guard::{
-    DialogueDismissPermit, FishingCoreOutcome, FishingPreEmitGuard, FishingSessionStats,
-    FishingStopGuard, FishingStopPolicy, FishingStopTrigger, StaminaAlert, StaminaGuardPolicy,
-    StaminaSnapshot, TargetFishQuality,
+    resolve_stamina_emit_block, stamina_code_from_emit_block, DialogueDismissPermit,
+    FishingCoreOutcome, FishingPreEmitGuard, FishingSessionStats, FishingStopGuard,
+    FishingStopPolicy, FishingStopTrigger, StaminaAlert, StaminaAlertEvent, StaminaGuardPolicy,
+    StaminaSnapshot, TargetFishQuality, FISHING_STAMINA_EMIT_BLOCK_PREFIX,
 };
 pub use reel::{
     dismiss_catch_dialogue, run_reel_loop, wait_for_bite, BiteOutcome, DialogueDismissConfig,

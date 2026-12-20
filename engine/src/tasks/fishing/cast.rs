@@ -8,10 +8,11 @@
 //! tolerance) or cancel safely (on `Red` land or after shoreward pull).
 
 use crate::game::RefPoint;
+use crate::platform::PlatformError;
 use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY};
 use crate::tasks::fishing::ai::{run_reticle_cls, ReticleClass, ReticleClassification};
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
-use crate::tasks::fishing::guard::FishingStopGuard;
+use crate::tasks::fishing::guard::{resolve_stamina_emit_block, FishingStopGuard};
 use crate::tasks::fishing::rod::{current_or_fresh_frame, is_idle_hud, retract_cast_and_wait};
 use crate::tasks::fishing::vision::{FishingVision, StaminaVision};
 use crate::vision::cv::{BgrImage, FrameView};
@@ -98,8 +99,11 @@ pub struct FlickCastConfig {
     pub cancel_pull_steps: usize,
     /// Relative vertical pull delta per cancel-pull step (`dy > 0` pulls toward player).
     pub cancel_pull_dy: i32,
-    /// Post-release settle wait after a cancelled release.
+    /// Post-release settle wait after cancelling directly on `Red` dry land.
     pub cancel_settle_ms: u64,
+    /// Post-release settle window when cancelling without confirmed `Red` (allows an accidental
+    /// water cast bobber to finish flying so retraction succeeds, aligned with ~1.05 s reference).
+    pub water_cancel_settle_ms: u64,
     /// Minimum classifier confidence for `ReticleClass::Solid`.
     pub min_solid_confidence: f32,
     /// Timeout waiting for each fresh post-move frame.
@@ -127,6 +131,7 @@ impl Default for FlickCastConfig {
             cancel_pull_steps: 4,
             cancel_pull_dy: 240,
             cancel_settle_ms: 150,
+            water_cancel_settle_ms: 1050,
             min_solid_confidence: 0.45,
             frame_timeout_ms: 600,
             initial_hint: None,
@@ -161,7 +166,8 @@ pub enum FlickCastOutcome {
         steps: usize,
         calibration_saved: bool,
     },
-    /// Attempt safely cancelled with zero residual held buttons and discarded working calibration.
+    /// Attempt safely cancelled with verified idle/reset HUD, zero residual held buttons,
+    /// and discarded working calibration.
     Cancelled {
         reason: FlickCancelReason,
         on_red: bool,
@@ -178,22 +184,22 @@ enum InternalAimExit {
         reason: FlickCancelReason,
         on_red: bool,
         steps: usize,
-        last_seq: u64,
     },
 }
 
 /// Execute a direct 3D `flick_cast` aiming servo toward `cfg.target`.
 ///
 /// - Holds left mouse exclusively via RAII [`TaskContext::with_mouse_left_held`] (ZERO `MoveAbs`).
-/// - Each step captures a strictly newer frame, checks stamina safety via [`FishingStopGuard`],
-///   locates the reticle via [`FishingVision::detect_cast_reticle_template_with_hint`], classifies
-///   it via `classifier` (`None / Miss / Solid / Red`), feeds observed displacement into
-///   [`AdaptiveFlickTracker`], and steers via [`TaskContext::move_rel`].
-/// - On `Solid` within `cfg.tolerance_px`: exits the RAII guard to release LMB naturally and
-///   commits calibration according to `CalibrationStoreMode` (`ReadOnly` / `MemoryOnly` write 0 bytes).
-/// - On consecutive `Red`, timeout, step limit, or lost reticle: cancels safely (releasing directly
-///   when already on `Red`, or pulling shoreward onto `Red` first, plus retracting if an accidental
-///   water cast occurred) and discards unverified working calibration updates.
+/// - Uses causal [`TaskContext::capture_fresh_after`] anchored to each action completion timestamp
+///   so pre-move cached frames can never trigger false `Solid` casts, false `Red` cancels, or
+///   corrupted calibration samples.
+/// - Consumes each `(prev_center, last_sent)` displacement at most once (`Option::take`) so
+///   stationary frames (`Miss -> Solid`) never double-count a single mouse move.
+/// - Re-checks `ctx.is_stopped()` and `deadline` AFTER frame capture and classification before
+///   accepting `CastReleased` or committing calibration.
+/// - On cancellation, explicitly verifies idle HUD on causal post-release frames (allowing
+///   `water_cancel_settle_ms` on non-`Red` water releases) and propagates any capture, view, stop,
+///   or retraction failure instead of silently returning `Cancelled` with a line still in water.
 pub fn flick_cast(
     ctx: &TaskContext,
     vision: &FishingVision,
@@ -221,12 +227,12 @@ pub fn flick_cast(
 
     let aim_res: Result<InternalAimExit, RuntimeError> =
         ctx.with_mouse_left_held(&start_frame, || {
+            let mut min_fresh_after = ctx.now();
             if cfg.initial_appear_wait_ms > 0 {
                 ctx.sleep_interruptible(Duration::from_millis(cfg.initial_appear_wait_ms))?;
             }
 
             let deadline = ctx.now() + Duration::from_millis(cfg.timeout_ms.max(1));
-            let mut last_seq = start_frame.seq;
             let mut last_frame = start_frame.clone();
             let mut hint: Option<RefPoint> = cfg.initial_hint;
             let mut prev_center: Option<RefPoint> = None;
@@ -244,7 +250,8 @@ pub fn flick_cast(
                 if ctx.is_stopped() {
                     return Err(RuntimeError::Stopped(ctx.stop_reason()));
                 }
-                if ctx.now() >= deadline {
+                let remain = deadline.saturating_duration_since(ctx.now());
+                if remain.is_zero() {
                     break FlickCancelReason::Timeout;
                 }
                 if polls >= max_polls {
@@ -252,9 +259,20 @@ pub fn flick_cast(
                 }
                 polls += 1;
 
-                let frame = ctx.wait_frame_after_seq(last_seq, frame_timeout)?;
-                last_seq = frame.seq;
+                let wait_budget = remain.min(frame_timeout);
+                let frame = match ctx.capture_fresh_after(min_fresh_after, wait_budget) {
+                    Ok(f) => f,
+                    Err(RuntimeError::Stopped(r)) => return Err(RuntimeError::Stopped(r)),
+                    Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
+                        if ctx.now() >= deadline =>
+                    {
+                        break FlickCancelReason::Timeout;
+                    }
+                    Err(err) => return Err(err),
+                };
+                min_fresh_after = frame.captured_at;
                 last_frame = frame.clone();
+
                 let view = FrameView::new(&frame)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                 guard.check_stamina(ctx, stamina, &frame, &view)?;
@@ -268,8 +286,19 @@ pub fn flick_cast(
                     .classify(view.frame_720(), probe_pt.x as i32, probe_pt.y as i32)
                     .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
 
+                // Re-check stop & deadline AFTER capture + vision + classification before
+                // acting on the result or committing a cast release.
+                if ctx.is_stopped() {
+                    return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                }
+                if ctx.now() >= deadline {
+                    break FlickCancelReason::Timeout;
+                }
+
                 match cls.label {
                     ReticleClass::Red => {
+                        prev_center = None;
+                        last_sent = None;
                         red_streak += 1;
                         missing_streak = 0;
                         on_target_miss_streak = 0;
@@ -287,6 +316,8 @@ pub fn flick_cast(
                     ReticleClass::Solid | ReticleClass::Miss => {
                         red_streak = 0;
                         let Some(hit) = tpl_hit else {
+                            prev_center = None;
+                            last_sent = None;
                             missing_streak += 1;
                             if missing_streak >= missing_limit {
                                 break FlickCancelReason::ReticleLost;
@@ -299,7 +330,11 @@ pub fn flick_cast(
 
                         missing_streak = 0;
                         let center = hit.center;
-                        if let (Some(prev), Some((sdx, sdy))) = (prev_center, last_sent) {
+                        // Consume each emitted move AT MOST ONCE so stationary re-polls
+                        // (e.g. `Miss -> Solid`) never double-count the same mouse delta.
+                        if let (Some(prev), Some((sdx, sdy))) =
+                            (prev_center.take(), last_sent.take())
+                        {
                             let travel_x = f64::from(center.x) - f64::from(prev.x);
                             let travel_y = f64::from(center.y) - f64::from(prev.y);
                             let _ = tracker.observe_move(sdx, sdy, travel_x, travel_y);
@@ -308,8 +343,8 @@ pub fn flick_cast(
                         let err_x = f64::from(cfg.target.x) - f64::from(center.x);
                         let err_y = f64::from(cfg.target.y) - f64::from(center.y);
                         let dist = err_x.hypot(err_y);
-                        let solid_ok =
-                            cls.label == ReticleClass::Solid && cls.confidence >= cfg.min_solid_confidence;
+                        let solid_ok = cls.label == ReticleClass::Solid
+                            && cls.confidence >= cfg.min_solid_confidence;
 
                         if solid_ok && dist <= cfg.tolerance_px {
                             return Ok(InternalAimExit::CastReleased {
@@ -342,6 +377,7 @@ pub fn flick_cast(
 
                         on_target_miss_streak = 0;
                         ctx.move_rel(dx, dy, &frame)?;
+                        min_fresh_after = ctx.now();
                         prev_center = Some(center);
                         last_sent = Some((dx, dy));
                         hint = Some(center);
@@ -351,6 +387,8 @@ pub fn flick_cast(
                         }
                     }
                     ReticleClass::None => {
+                        prev_center = None;
+                        last_sent = None;
                         red_streak = 0;
                         on_target_miss_streak = 0;
                         missing_streak += 1;
@@ -367,7 +405,8 @@ pub fn flick_cast(
             let mut on_red = already_on_red;
 
             // If cancelling while still over water (not yet `Red`), pull reticle back toward
-            // player/dry land via `move_rel` before releasing LMB so we don't waste an empty cast.
+            // player/dry land via `move_rel` and require a causal post-pull frame before
+            // accepting `Red`.
             if !on_red && cfg.cancel_pull_steps > 0 {
                 let pull_dy = cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
                 for _ in 0..cfg.cancel_pull_steps {
@@ -375,11 +414,11 @@ pub fn flick_cast(
                         return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
                     ctx.move_rel(0, pull_dy, &last_frame)?;
+                    let pull_at = ctx.now();
                     if cfg.step_settle_ms > 0 {
                         ctx.sleep_interruptible(Duration::from_millis(cfg.step_settle_ms))?;
                     }
-                    let chk = ctx.wait_frame_after_seq(last_seq, frame_timeout)?;
-                    last_seq = chk.seq;
+                    let chk = ctx.capture_fresh_after(pull_at, frame_timeout)?;
                     last_frame = chk.clone();
                     let chk_view = FrameView::new(&chk)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -388,13 +427,12 @@ pub fn flick_cast(
                         .map(|h| h.center)
                         .or(hint)
                         .unwrap_or(cfg.target);
-                    if let Ok(cls) =
-                        classifier.classify(chk_view.frame_720(), probe.x as i32, probe.y as i32)
-                    {
-                        if cls.label == ReticleClass::Red {
-                            on_red = true;
-                            break;
-                        }
+                    let cls = classifier
+                        .classify(chk_view.frame_720(), probe.x as i32, probe.y as i32)
+                        .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                    if cls.label == ReticleClass::Red {
+                        on_red = true;
+                        break;
                     }
                 }
             }
@@ -403,12 +441,15 @@ pub fn flick_cast(
                 reason,
                 on_red,
                 steps,
-                last_seq,
             })
         });
 
     match aim_res {
         Ok(InternalAimExit::CastReleased { drop_xy, steps }) => {
+            if ctx.is_stopped() {
+                tracker.discard_attempt();
+                return Err(RuntimeError::Stopped(ctx.stop_reason()));
+            }
             let calibration_saved = tracker.commit()?;
             guard.note_cast();
             Ok(FlickCastOutcome::CastReleased {
@@ -421,27 +462,61 @@ pub fn flick_cast(
             reason,
             on_red,
             steps,
-            last_seq,
         }) => {
             tracker.discard_attempt();
             guard.note_cancelled();
 
-            if cfg.cancel_settle_ms > 0 {
-                ctx.sleep_interruptible(Duration::from_millis(cfg.cancel_settle_ms))?;
-            }
-            if !on_red {
-                // Verify idle HUD returned; if an accidental cast landed in water, retract safely.
-                if let Ok(chk) = ctx.wait_frame_after_seq(last_seq, frame_timeout) {
-                    if let Ok(chk_view) = FrameView::new(&chk) {
-                        if !is_idle_hud(vision, &chk_view) {
-                            let _ = retract_cast_and_wait(
-                                ctx,
-                                vision,
-                                Duration::from_millis(cfg.retract_timeout_ms),
-                                2,
-                            )?;
-                        }
+            let released_at = ctx.now();
+            let mut idle_confirmed = false;
+
+            if on_red {
+                if cfg.cancel_settle_ms > 0 {
+                    ctx.sleep_interruptible(Duration::from_millis(cfg.cancel_settle_ms))?;
+                }
+                let chk = ctx.capture_fresh_after(released_at, frame_timeout)?;
+                let chk_view = FrameView::new(&chk)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                idle_confirmed = is_idle_hud(vision, &chk_view);
+            } else {
+                // Non-red release over water: wait up to `water_cancel_settle_ms` (~1.05 s) so an
+                // accidental cast finishes flying and either returns to idle or can be retracted.
+                let settle_deadline =
+                    released_at + Duration::from_millis(cfg.water_cancel_settle_ms);
+                let mut min_after = released_at;
+                loop {
+                    if ctx.is_stopped() {
+                        return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
+                    let remain = settle_deadline.saturating_duration_since(ctx.now());
+                    let step_sleep = remain.min(Duration::from_millis(150));
+                    if !step_sleep.is_zero() {
+                        ctx.sleep_interruptible(step_sleep)?;
+                    }
+                    let chk = ctx.capture_fresh_after(min_after, frame_timeout)?;
+                    min_after = chk.captured_at;
+                    let chk_view = FrameView::new(&chk)
+                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                    if is_idle_hud(vision, &chk_view) {
+                        idle_confirmed = true;
+                        break;
+                    }
+                    if ctx.now() >= settle_deadline {
+                        break;
+                    }
+                }
+            }
+
+            if !idle_confirmed {
+                let retracted = retract_cast_and_wait(
+                    ctx,
+                    vision,
+                    Duration::from_millis(cfg.retract_timeout_ms),
+                    2,
+                )?;
+                if !retracted {
+                    return Err(RuntimeError::Other(format!(
+                        "flick_cast cancel ({reason:?}, on_red={on_red}) failed to confirm idle HUD or retract active line"
+                    )));
                 }
             }
 
@@ -453,7 +528,13 @@ pub fn flick_cast(
         }
         Err(err) => {
             tracker.discard_attempt();
-            Err(err)
+            Err(resolve_stamina_emit_block(
+                ctx,
+                guard,
+                None,
+                &start_frame,
+                err,
+            ))
         }
     }
 }

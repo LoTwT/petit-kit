@@ -8,13 +8,17 @@ use crate::runtime::{
 };
 use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::fishing::ai::FishDetection;
-use crate::tasks::fishing::vision::{DialogueDetector, StaminaVision};
+use crate::tasks::fishing::vision::{DialogueDetector, DialogueKind, StaminaVision};
 use crate::tasks::pond::PondFishingConfig;
 use crate::vision::cv::FrameView;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Prefix used in [`EmitBlockReason::Other`] when [`FishingPreEmitGuard`] blocks a press due to
+/// a zero-OCR stamina alert, allowing callers to distinguish stamina stops from dialogue blocks.
+pub const FISHING_STAMINA_EMIT_BLOCK_PREFIX: &str = "fishing_stamina_alert:";
 
 /// Target fish quality filter applied to `fish_det` detections (`All` by default).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,13 +380,45 @@ impl FishingStopGuard {
         }
     }
 
-    /// Evaluate all four zero-OCR stamina signals on `view`.
-    ///
-    /// When an alert triggers under `self.policy.stamina_policy`:
+    /// Execute the unified stamina safety stop sequence for a confirmed `alert`:
     /// 1. Immediately releases all held keys & mouse buttons via the TTL-exempt pure-release path
     ///    (never emitting `MoveAbs`).
-    /// 2. Optionally enqueues a UID-masked diagnostic screenshot (`DiagnosticWriter`).
-    /// 3. Returns `Err(RuntimeError::SafetyStop { code, message })`.
+    /// 2. Optionally enqueues a UID-masked diagnostic screenshot of the exact triggering `frame`.
+    /// 3. Emits a structured warning and returns `RuntimeError::SafetyStop { code, message }`.
+    pub fn trigger_stamina_safety_stop(
+        &self,
+        ctx: &TaskContext,
+        alert: StaminaAlert,
+        snap: StaminaSnapshot,
+        frame: &Arc<Frame>,
+    ) -> RuntimeError {
+        // Pure-release all held keys & mouse buttons immediately (TTL- and hook-exempt).
+        let _ = ctx.set_held_inputs(&HeldInputs::empty(), frame);
+        if self.policy.save_safety_diagnostics {
+            let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
+            let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+        }
+        tracing::warn!(
+            code = alert.code(),
+            frame_seq = frame.seq,
+            zero_hunger = snap.zero_hunger,
+            no_stamina_icon = snap.no_stamina_icon,
+            center_toast_pill = snap.center_toast_pill,
+            food_slot_empty = snap.food_slot_empty,
+            "fishing stamina safety stop triggered"
+        );
+        RuntimeError::SafetyStop {
+            code: alert.code().to_string(),
+            message: alert.message(),
+        }
+    }
+
+    /// Evaluate all four zero-OCR stamina signals on `view`.
+    ///
+    /// When an alert triggers under `self.policy.stamina_policy`, delegates to
+    /// [`Self::trigger_stamina_safety_stop`] (immediate release + optional UID-masked diagnostic +
+    /// `RuntimeError::SafetyStop`).
     pub fn check_stamina(
         &self,
         ctx: &TaskContext,
@@ -392,26 +428,7 @@ impl FishingStopGuard {
     ) -> Result<StaminaSnapshot, RuntimeError> {
         let snap = StaminaSnapshot::inspect(stamina, view);
         if let Some(alert) = snap.first_alert(self.policy.stamina_policy) {
-            // Pure-release all held keys & mouse buttons immediately (TTL- and hook-exempt).
-            let _ = ctx.set_held_inputs(&HeldInputs::empty(), frame);
-            if self.policy.save_safety_diagnostics {
-                let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
-                let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
-            }
-            tracing::warn!(
-                code = alert.code(),
-                frame_seq = frame.seq,
-                zero_hunger = snap.zero_hunger,
-                no_stamina_icon = snap.no_stamina_icon,
-                center_toast_pill = snap.center_toast_pill,
-                food_slot_empty = snap.food_slot_empty,
-                "fishing stamina safety stop triggered"
-            );
-            return Err(RuntimeError::SafetyStop {
-                code: alert.code().to_string(),
-                message: alert.message(),
-            });
+            return Err(self.trigger_stamina_safety_stop(ctx, alert, snap, frame));
         }
         Ok(snap)
     }
@@ -421,11 +438,29 @@ impl FishingStopGuard {
 // Press-Only `PreEmitHook` Safety Guard (Dialogue / Stamina)
 // ===========================================================================
 
+/// Latched stamina alert captured by [`FishingPreEmitGuard`] on a live frame during press gating,
+/// retaining the exact triggering frame so callers route it into [`FishingStopGuard::trigger_stamina_safety_stop`]
+/// even if a brief stamina toast disappears on subsequent frames.
+#[derive(Debug, Clone)]
+pub struct StaminaAlertEvent {
+    pub alert: StaminaAlert,
+    pub snapshot: StaminaSnapshot,
+    pub frame: Arc<Frame>,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct CachedGuardFrame {
     seq: u64,
-    dialogue_present: bool,
+    dialogue_kind: Option<DialogueKind>,
+    stamina_snapshot: StaminaSnapshot,
     stamina_alert: Option<StaminaAlert>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DialoguePermitEntry {
+    token: u64,
+    frame_seq: u64,
+    expected_kind: DialogueKind,
 }
 
 /// Shared state driving the press-only fishing [`PreEmitHook`].
@@ -433,29 +468,38 @@ struct CachedGuardFrame {
 /// - **Never blocks pure releases** (`*Up`, `ReleaseAll`, pure-release `set_held_inputs`) or
 ///   cursor/camera movement (`MoveAbs`, `MoveRel3d`), because `TaskContext::run_pre_emit_hooks`
 ///   exclusively invokes hooks for press-class actions (`KeyDown`, `MouseLeftDown`, `MouseRightDown`).
-/// - Blocks unexpected press-class actions whenever a zero-OCR stamina alert or unpermitted
-///   dialogue overlay is visible on the latest frame.
-/// - While a [`DialogueDismissPermit`] is held, permits `KeyDown(LogicalKey::Interact)` (and
-///   optionally `KeyDown(LogicalKey::Cancel)`) to dismiss catch dialogues while still blocking
-///   stray movement or casting presses.
+/// - Blocks press-class actions whenever a zero-OCR stamina alert is visible on the latest frame
+///   and latches the exact [`StaminaAlertEvent`] (including the triggering frame) so callers
+///   convert it into a unified `SafetyStop` with UID-masked diagnostics.
+/// - Blocks press-class actions during unexpected dialogues; a [`DialogueDismissPermit`] scopes
+///   authorization to a single advanceable `(frame_seq, DialogueKind)` (`Typing`/`Teardrop`/`Choice`,
+///   never `Waiting` and never after the dialogue clears) and uses unique tokens so nested permits
+///   never prematurely revoke an outer permit.
 pub struct FishingPreEmitGuard {
     dialogue: Arc<DialogueDetector>,
     stamina: Arc<StaminaVision>,
     stamina_policy: StaminaGuardPolicy,
-    allow_dialogue_dismiss: AtomicBool,
+    next_permit_token: AtomicU64,
+    dialogue_permits: Mutex<Vec<DialoguePermitEntry>>,
+    latched_stamina: Mutex<Option<StaminaAlertEvent>>,
     cache: Mutex<Option<CachedGuardFrame>>,
 }
 
-/// RAII scope authorizing dialogue dismissal presses (`LogicalKey::Interact`) in [`FishingPreEmitGuard`].
+/// RAII scope authorizing a single frame- and kind-bound `LogicalKey::Interact` dialogue advance
+/// press in [`FishingPreEmitGuard`].
 pub struct DialogueDismissPermit<'a> {
     guard: &'a FishingPreEmitGuard,
+    token: u64,
 }
 
 impl Drop for DialogueDismissPermit<'_> {
     fn drop(&mut self) {
-        self.guard
-            .allow_dialogue_dismiss
-            .store(false, Ordering::Release);
+        let mut permits = self
+            .guard
+            .dialogue_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        permits.retain(|entry| entry.token != self.token);
     }
 }
 
@@ -469,15 +513,65 @@ impl FishingPreEmitGuard {
             dialogue,
             stamina,
             stamina_policy,
-            allow_dialogue_dismiss: AtomicBool::new(false),
+            next_permit_token: AtomicU64::new(0),
+            dialogue_permits: Mutex::new(Vec::new()),
+            latched_stamina: Mutex::new(None),
             cache: Mutex::new(None),
         })
     }
 
-    /// Authorize dialogue-dismissal key taps (`LogicalKey::Interact`) until the returned permit drops.
-    pub fn allow_dialogue_dismiss(&self) -> DialogueDismissPermit<'_> {
-        self.allow_dialogue_dismiss.store(true, Ordering::Release);
-        DialogueDismissPermit { guard: self }
+    /// Authorize a single `LogicalKey::Interact` press strictly while the live frame has
+    /// `frame.seq == frame_seq` AND still displays `expected_kind`.
+    ///
+    /// Returns `None` for [`DialogueKind::Waiting`] (waiting animations must never be advanced).
+    pub fn allow_dialogue_advance_for_frame(
+        &self,
+        frame_seq: u64,
+        expected_kind: DialogueKind,
+    ) -> Option<DialogueDismissPermit<'_>> {
+        if expected_kind == DialogueKind::Waiting {
+            return None;
+        }
+        let token = self.next_permit_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut permits = self
+            .dialogue_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        permits.push(DialoguePermitEntry {
+            token,
+            frame_seq,
+            expected_kind,
+        });
+        Some(DialogueDismissPermit { guard: self, token })
+    }
+
+    /// Returns `true` if the hook has latched an unconsumed stamina alert.
+    pub fn has_latched_stamina_alert(&self) -> bool {
+        self.latched_stamina
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Consume and return any latched [`StaminaAlertEvent`] captured by the hook.
+    pub fn take_latched_stamina_alert(&self) -> Option<StaminaAlertEvent> {
+        self.latched_stamina
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// If a stamina alert was latched by the hook, immediately convert it into a unified
+    /// [`RuntimeError::SafetyStop`] via `guard.trigger_stamina_safety_stop`.
+    pub fn check_latched_stamina(
+        &self,
+        ctx: &TaskContext,
+        guard: &FishingStopGuard,
+    ) -> Result<(), RuntimeError> {
+        if let Some(ev) = self.take_latched_stamina_alert() {
+            return Err(guard.trigger_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame));
+        }
+        Ok(())
     }
 
     fn inspect_cached(&self, frame: &Frame) -> CachedGuardFrame {
@@ -495,18 +589,20 @@ impl FishingPreEmitGuard {
 
         let computed = match FrameView::new(frame) {
             Ok(view) => {
-                let stamina_alert = StaminaSnapshot::inspect(&self.stamina, &view)
-                    .first_alert(self.stamina_policy);
-                let dialogue_present = self.dialogue.detect_dialogue(&view).is_some();
+                let stamina_snapshot = StaminaSnapshot::inspect(&self.stamina, &view);
+                let stamina_alert = stamina_snapshot.first_alert(self.stamina_policy);
+                let dialogue_kind = self.dialogue.detect_dialogue(&view).map(|h| h.kind);
                 CachedGuardFrame {
                     seq: frame.seq,
-                    dialogue_present,
+                    dialogue_kind,
+                    stamina_snapshot,
                     stamina_alert,
                 }
             }
             Err(_) => CachedGuardFrame {
                 seq: frame.seq,
-                dialogue_present: false,
+                dialogue_kind: None,
+                stamina_snapshot: StaminaSnapshot::default(),
                 stamina_alert: None,
             },
         };
@@ -524,17 +620,44 @@ impl FishingPreEmitGuard {
         let state = self.inspect_cached(frame);
 
         if let Some(alert) = state.stamina_alert {
+            let mut latched = self
+                .latched_stamina
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if latched.is_none() {
+                *latched = Some(StaminaAlertEvent {
+                    alert,
+                    snapshot: state.stamina_snapshot,
+                    frame: Arc::new(frame.clone()),
+                });
+            }
             return EmitGuardDecision::Abort(EmitBlockReason::Other(format!(
-                "fishing_stamina_alert:{}",
+                "{FISHING_STAMINA_EMIT_BLOCK_PREFIX}{}",
                 alert.code()
             )));
         }
 
-        if state.dialogue_present {
-            let dismiss_allowed = self.allow_dialogue_dismiss.load(Ordering::Acquire);
-            if dismiss_allowed && matches!(action, InputAction::KeyDown(LogicalKey::Interact)) {
+        let permits = self
+            .dialogue_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !permits.is_empty() {
+            let permitted = matches!(action, InputAction::KeyDown(LogicalKey::Interact))
+                && state.dialogue_kind.is_some_and(|kind| {
+                    kind != DialogueKind::Waiting
+                        && permits
+                            .iter()
+                            .any(|p| p.frame_seq == frame.seq && p.expected_kind == kind)
+                });
+            if permitted {
                 return EmitGuardDecision::Allow;
             }
+            return EmitGuardDecision::Abort(EmitBlockReason::Other(
+                "fishing_dialogue_permit_mismatch".into(),
+            ));
+        }
+
+        if state.dialogue_kind.is_some() {
             return EmitGuardDecision::Abort(EmitBlockReason::Other(
                 "fishing_dialogue_blocking_press".into(),
             ));
@@ -553,4 +676,52 @@ impl FishingPreEmitGuard {
     pub fn register_on(self: &Arc<Self>, ctx: &TaskContext) {
         ctx.register_pre_emit_hook(self.into_hook());
     }
+}
+
+/// Extract the stamina alert code if `reason` came from a [`FishingPreEmitGuard`] stamina block.
+pub fn stamina_code_from_emit_block(reason: &EmitBlockReason) -> Option<&str> {
+    match reason {
+        EmitBlockReason::Other(msg) => msg.strip_prefix(FISHING_STAMINA_EMIT_BLOCK_PREFIX),
+        EmitBlockReason::HighQualityModal { .. } => None,
+    }
+}
+
+/// Convert a press-blocking error into a unified stamina [`RuntimeError::SafetyStop`] whenever
+/// either `pre_emit_guard` latched a [`StaminaAlertEvent`] or `err` carries a stamina block code.
+///
+/// Guarantees held inputs are released first and the exact triggering frame is saved to
+/// UID-masked diagnostics when available.
+pub fn resolve_stamina_emit_block(
+    ctx: &TaskContext,
+    guard: &FishingStopGuard,
+    pre_emit_guard: Option<&FishingPreEmitGuard>,
+    fallback_frame: &Arc<Frame>,
+    err: RuntimeError,
+) -> RuntimeError {
+    if let Some(ev) = pre_emit_guard.and_then(FishingPreEmitGuard::take_latched_stamina_alert) {
+        return guard.trigger_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame);
+    }
+    if let RuntimeError::EmitBlocked(ref reason) = err {
+        if let Some(code) = stamina_code_from_emit_block(reason) {
+            let alert = match code {
+                "stamina_zero_hunger" => StaminaAlert::ZeroHunger {
+                    food_slot_empty: false,
+                },
+                "stamina_no_stamina_icon" => StaminaAlert::NoStaminaIcon,
+                "stamina_center_toast" => StaminaAlert::CenterToastPill,
+                "stamina_food_slot_empty" => StaminaAlert::FoodSlotEmpty,
+                _ => StaminaAlert::NoStaminaIcon,
+            };
+            let trig_frame = ctx
+                .latest_frame()
+                .unwrap_or_else(|| Arc::clone(fallback_frame));
+            return guard.trigger_stamina_safety_stop(
+                ctx,
+                alert,
+                StaminaSnapshot::default(),
+                &trig_frame,
+            );
+        }
+    }
+    err
 }

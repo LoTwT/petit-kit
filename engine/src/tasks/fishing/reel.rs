@@ -6,16 +6,21 @@
 //!    `MoveAbs`, `click_left`, `drag_left`, or `MouseLeftDown(pt)`. Reeling holds/releases LMB
 //!    exclusively via [`TaskContext::with_mouse_left_held`] + [`TaskContext::set_held_inputs`];
 //!    dialogue advancement uses [`TaskContext::key_tap`] (`LogicalKey::Interact`).
-//! 2. **Q5 45 ms red-line fast release**: When `>= 2` consecutive frames (~45 ms) detect a taut red
-//!    fishing line, LMB is released immediately via [`TaskContext::set_held_inputs`] with an empty
-//!    [`HeldInputs`] set — taking the atomic pure-release path exempt from both
-//!    `MIN_KEY_PULSE_MS = 70` and `DEFAULT_INTENT_TTL = 250 ms` so tension snap never waits on a
-//!    70 ms pulse floor or expires on frame age.
+//! 2. **Q5 45 ms red-line fast release**: Under default configuration (`DEFAULT_INITIAL_LIFT_MS = 0`),
+//!    every reeling frame runs red-line tension detection immediately from lift start (and frames
+//!    with red lines are NEVER fed into `ReelBackgroundModel::observe_safe`). When `>= 2`
+//!    consecutive frames (~45 ms) detect a taut red fishing line, LMB is released immediately via
+//!    [`TaskContext::set_held_inputs`] with an empty [`HeldInputs`] set — taking the atomic
+//!    pure-release path exempt from both `MIN_KEY_PULSE_MS = 70` and `DEFAULT_INTENT_TTL = 250 ms`.
+//!    Cooldown timing starts AFTER pure release completes (`ctx.now()`).
 
 use crate::game::{LogicalKey, RefPoint, RefRect};
-use crate::platform::{Frame, HeldInputs, MIN_KEY_PULSE_MS};
+use crate::platform::{Frame, HeldInputs, PlatformError, MIN_KEY_PULSE_MS};
 use crate::runtime::{RuntimeError, StopReason, TaskContext};
-use crate::tasks::fishing::guard::{FishingPreEmitGuard, FishingStopGuard, FishingStopTrigger};
+use crate::tasks::fishing::guard::{
+    resolve_stamina_emit_block, stamina_code_from_emit_block, FishingPreEmitGuard,
+    FishingStopGuard, FishingStopTrigger,
+};
 use crate::tasks::fishing::rod::{current_or_fresh_frame, is_idle_hud, retract_cast_and_wait};
 use crate::tasks::fishing::vision::{
     BiteHit, DialogueDetector, DialogueHit, DialogueKind, FishingVision, ReelBackgroundModel,
@@ -32,8 +37,9 @@ pub const DEFAULT_BITE_TIMEOUT_MS: u64 = 25_000;
 /// Default reel timeout (45 seconds).
 pub const DEFAULT_REEL_TIMEOUT_MS: u64 = 45_000;
 
-/// Default initial hookset lift protection window (1.10 s, aligned with MaaPetit).
-pub const DEFAULT_INITIAL_LIFT_MS: u64 = 1_100;
+/// Default initial hookset lift protection window (`0 ms`: Q5 red-line protection is active
+/// from frame 1 under default configuration so early real red lines always trigger release).
+pub const DEFAULT_INITIAL_LIFT_MS: u64 = 0;
 
 /// Q5: consecutive red-line frames required to trigger immediate LMB release (`>= 2` frames ≈ 45 ms).
 pub const DEFAULT_RED_TRIGGER_FRAMES: usize = 2;
@@ -321,7 +327,7 @@ impl Default for DialogueDismissConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DialogueDismissOutcome {
-    /// Dialogue disappeared cleanly (or was never present).
+    /// Dialogue disappeared cleanly and was verified absent on a fresh confirmation frame.
     Dismissed { steps: usize },
     /// Reached `max_steps` without dialogue clearing.
     StepLimitReached { steps: usize },
@@ -332,10 +338,12 @@ pub enum DialogueDismissOutcome {
 /// Dismiss new-fish / encyclopedia / friendship catch dialogue bubbles via zero-OCR
 /// [`DialogueDetector`] (`Choice / Waiting / Teardrop / Typing`, with built-in `[F]` suppression).
 ///
-/// - Acquires an RAII [`crate::tasks::fishing::guard::DialogueDismissPermit`] when `pre_emit_guard`
-///   is supplied so the press-only `PreEmitHook` permits `LogicalKey::Interact` (`F`) while
-///   continuing to block unrelated movement/cast presses.
+/// - Scopes [`crate::tasks::fishing::guard::DialogueDismissPermit`] strictly to a single
+///   advanceable `(frame.seq, hit.kind)` press (never `Waiting`, never across frame changes, and
+///   never after the dialogue clears).
 /// - Strictly bounded by `cfg.max_steps`, `cfg.max_wait_polls`, and `cfg.timeout_ms`.
+/// - Propagates confirmation capture failures and returns `TimedOut` (never false `Dismissed`)
+///   when the confirmation window expires before clear verification completes.
 /// - Emits ZERO `MoveAbs` actions.
 pub fn dismiss_catch_dialogue(
     ctx: &TaskContext,
@@ -348,7 +356,6 @@ pub fn dismiss_catch_dialogue(
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
-    let _permit = pre_emit_guard.map(FishingPreEmitGuard::allow_dialogue_dismiss);
 
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let deadline = ctx.now() + Duration::from_millis(cfg.timeout_ms.max(1));
@@ -375,15 +382,16 @@ pub fn dismiss_catch_dialogue(
             if is_idle_hud(vision, &view) {
                 return Ok(DialogueDismissOutcome::Dismissed { steps });
             }
-            // Brief confirmation frame in case a multi-page dialogue is transitioning between pages.
+            // Brief causal confirmation frame in case a multi-page dialogue is transitioning.
+            let clear_check_at = ctx.now();
             if cfg.clear_confirm_ms > 0 {
                 ctx.sleep_interruptible(Duration::from_millis(cfg.clear_confirm_ms))?;
             }
             let remain = deadline.saturating_duration_since(ctx.now());
             if remain.is_zero() {
-                return Ok(DialogueDismissOutcome::Dismissed { steps });
+                return Ok(DialogueDismissOutcome::TimedOut { steps });
             }
-            match ctx.wait_frame_after_seq(frame.seq, remain.min(frame_timeout)) {
+            match ctx.capture_fresh_after(clear_check_at, remain.min(frame_timeout)) {
                 Ok(next) => {
                     let next_view = FrameView::new(&next)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -394,7 +402,12 @@ pub fn dismiss_catch_dialogue(
                     continue;
                 }
                 Err(RuntimeError::Stopped(reason)) => return Err(RuntimeError::Stopped(reason)),
-                Err(_) => return Ok(DialogueDismissOutcome::Dismissed { steps }),
+                Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
+                    if ctx.now() >= deadline =>
+                {
+                    return Ok(DialogueDismissOutcome::TimedOut { steps });
+                }
+                Err(err) => return Err(err),
             }
         };
 
@@ -404,6 +417,7 @@ pub fn dismiss_catch_dialogue(
                 if wait_polls > cfg.max_wait_polls {
                     return Ok(DialogueDismissOutcome::TimedOut { steps });
                 }
+                let wait_at = ctx.now();
                 if cfg.waiting_poll_ms > 0 {
                     ctx.sleep_interruptible(Duration::from_millis(cfg.waiting_poll_ms))?;
                 }
@@ -411,22 +425,68 @@ pub fn dismiss_catch_dialogue(
                 if remain.is_zero() {
                     return Ok(DialogueDismissOutcome::TimedOut { steps });
                 }
-                frame = ctx.wait_frame_after_seq(frame.seq, remain.min(frame_timeout))?;
+                frame = match ctx.capture_fresh_after(wait_at, remain.min(frame_timeout)) {
+                    Ok(f) => f,
+                    Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
+                        if ctx.now() >= deadline =>
+                    {
+                        return Ok(DialogueDismissOutcome::TimedOut { steps });
+                    }
+                    Err(err) => return Err(err),
+                };
             }
             DialogueKind::Typing | DialogueKind::Teardrop | DialogueKind::Choice => {
                 if steps >= cfg.max_steps {
                     return Ok(DialogueDismissOutcome::StepLimitReached { steps });
                 }
-                ctx.key_tap(LogicalKey::Interact, MIN_KEY_PULSE_MS, &frame)?;
-                steps += 1;
-                if cfg.advance_settle_ms > 0 {
-                    ctx.sleep_interruptible(Duration::from_millis(cfg.advance_settle_ms))?;
+                // Single-press permit bound strictly to `(frame.seq, hit.kind)`.
+                let permit = pre_emit_guard
+                    .and_then(|g| g.allow_dialogue_advance_for_frame(frame.seq, hit.kind));
+                let tap_res = ctx.key_tap(LogicalKey::Interact, MIN_KEY_PULSE_MS, &frame);
+                drop(permit);
+
+                match tap_res {
+                    Ok(()) => {
+                        let tap_done_at = ctx.now();
+                        steps += 1;
+                        if cfg.advance_settle_ms > 0 {
+                            ctx.sleep_interruptible(Duration::from_millis(cfg.advance_settle_ms))?;
+                        }
+                        let remain = deadline.saturating_duration_since(ctx.now());
+                        if remain.is_zero() {
+                            return Ok(DialogueDismissOutcome::TimedOut { steps });
+                        }
+                        frame = match ctx.capture_fresh_after(tap_done_at, remain.min(frame_timeout))
+                        {
+                            Ok(f) => f,
+                            Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
+                                if ctx.now() >= deadline =>
+                            {
+                                return Ok(DialogueDismissOutcome::TimedOut { steps });
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    }
+                    Err(RuntimeError::EmitBlocked(reason)) => {
+                        // Never swallow a stamina alert captured by the PreEmitHook.
+                        if stamina_code_from_emit_block(&reason).is_some()
+                            || pre_emit_guard.is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
+                        {
+                            return Err(RuntimeError::EmitBlocked(reason));
+                        }
+                        // Live frame transitioned (e.g. Teardrop -> Waiting or dialogue vanished)
+                        // before key press; re-inspect the fresher live frame without advancing.
+                        let remain = deadline.saturating_duration_since(ctx.now());
+                        if remain.is_zero() {
+                            return Ok(DialogueDismissOutcome::TimedOut { steps });
+                        }
+                        frame = match ctx.latest_frame() {
+                            Some(latest) if latest.seq > frame.seq => latest,
+                            _ => ctx.wait_frame_after_seq(frame.seq, remain.min(frame_timeout))?,
+                        };
+                    }
+                    Err(err) => return Err(err),
                 }
-                let remain = deadline.saturating_duration_since(ctx.now());
-                if remain.is_zero() {
-                    return Ok(DialogueDismissOutcome::TimedOut { steps });
-                }
-                frame = ctx.wait_frame_after_seq(frame.seq, remain.min(frame_timeout))?;
             }
         }
     }
@@ -441,7 +501,9 @@ pub fn dismiss_catch_dialogue(
 pub struct ReelConfig {
     /// Maximum reeling duration before aborting as [`ReelOutcome::TimedOut`].
     pub timeout_ms: u64,
-    /// Initial hookset lift window (ms) during which static red background segments are learned.
+    /// Optional initial hookset lift window (ms). Defaults to `0 ms` so Q5 red-line detection
+    /// and release are active immediately from frame 1; even when configured `> 0`, frames with
+    /// detected red lines are NEVER fed into `ReelBackgroundModel::observe_safe`.
     pub initial_lift_ms: u64,
     /// Minimum elapsed time (ms) before bottom-right idle HUD confirms catch completion.
     pub idle_confirm_grace_ms: u64,
@@ -449,7 +511,8 @@ pub struct ReelConfig {
     pub idle_confirm_frames: usize,
     /// Q5: consecutive red-line frames required to trigger immediate pure LMB release (`>= 2`).
     pub red_trigger_frames: usize,
-    /// Q5: minimum safe cooldown duration (ms) after red-line release before resuming LMB pull.
+    /// Q5: minimum safe cooldown duration (ms) measured strictly AFTER pure LMB release completes
+    /// before resuming LMB pull.
     pub red_cooldown_ms: u64,
     /// Consecutive non-red frames required after cooldown before resuming LMB pull.
     pub red_clear_confirm_frames: usize,
@@ -485,11 +548,17 @@ impl Default for ReelConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReelOutcome {
-    /// Fish caught and settled (idle HUD returned or catch dialogue dismissed).
+    /// Fish caught and fully settled (idle HUD returned or catch dialogue confirmed dismissed).
     Caught {
         is_new_dialogue: bool,
         red_releases: u32,
         dialogue_steps: usize,
+    },
+    /// Catch dialogue appeared but failed to clear within step/time bounds; catch counter and
+    /// no-catch timer are intentionally NOT updated.
+    DialogueUnsettled {
+        outcome: DialogueDismissOutcome,
+        red_releases: u32,
     },
     /// Reeling exceeded `cfg.timeout_ms`.
     TimedOut { red_releases: u32 },
@@ -517,19 +586,78 @@ enum InternalReelExit {
     },
 }
 
+fn settle_reel_dialogue(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    dialogue: &DialogueDetector,
+    guard: &mut FishingStopGuard,
+    pre_emit_guard: Option<&FishingPreEmitGuard>,
+    dialogue_frame: Arc<Frame>,
+    red_releases: u32,
+    cfg: &DialogueDismissConfig,
+) -> Result<ReelOutcome, RuntimeError> {
+    let dismiss_res = dismiss_catch_dialogue(
+        ctx,
+        vision,
+        dialogue,
+        pre_emit_guard,
+        Some(Arc::clone(&dialogue_frame)),
+        cfg,
+    );
+    let dismiss_outcome = match dismiss_res {
+        Ok(out) => out,
+        Err(err) => {
+            return Err(resolve_stamina_emit_block(
+                ctx,
+                guard,
+                pre_emit_guard,
+                &dialogue_frame,
+                err,
+            ));
+        }
+    };
+    if let Some(pre) = pre_emit_guard {
+        pre.check_latched_stamina(ctx, guard)?;
+    }
+
+    guard.note_red_line_releases(red_releases);
+    match dismiss_outcome {
+        DialogueDismissOutcome::Dismissed { steps } => {
+            if steps > 0 {
+                guard.note_dialogue_dismissed();
+            }
+            guard.note_catch(ctx.now(), true);
+            Ok(ReelOutcome::Caught {
+                is_new_dialogue: true,
+                red_releases,
+                dialogue_steps: steps,
+            })
+        }
+        unsettled @ (DialogueDismissOutcome::StepLimitReached { .. }
+        | DialogueDismissOutcome::TimedOut { .. }) => Ok(ReelOutcome::DialogueUnsettled {
+            outcome: unsettled,
+            red_releases,
+        }),
+    }
+}
+
 /// Run the shared reeling state machine with [`ReelBackgroundModel`], [`RoundLineLock`],
 /// Q5 45 ms (`>= 2` frames) TTL-exempt red-line fast release, zero-OCR stamina safety stop,
 /// and zero-OCR catch dialogue dismissal.
 ///
 /// - Holds LMB inside RAII [`TaskContext::with_mouse_left_held`] (ZERO `MoveAbs`, leak-proof on
 ///   `Ok`, `Err`, `SafetyStop`, and panic unwind).
+/// - Under default config (`DEFAULT_INITIAL_LIFT_MS = 0`), every frame runs red-line detection
+///   immediately and never feeds red-line frames into `ReelBackgroundModel::observe_safe`.
 /// - On `>= cfg.red_trigger_frames` consecutive red-line frames, immediately invokes
 ///   `ctx.set_held_inputs(&HeldInputs::empty(), &frame)` (atomic pure-release path exempt from
-///   `MIN_KEY_PULSE_MS = 70` and `DEFAULT_INTENT_TTL = 250 ms`), waits until red clears for
-///   `cfg.red_clear_confirm_frames` and at least `cfg.red_cooldown_ms`, then resumes LMB hold.
-/// - Automatically dismisses catch dialogues via [`dismiss_catch_dialogue`] after LMB is released
-///   and updates [`FishingStopGuard`] statistics (`note_catch`, `note_red_line_releases`,
-///   `note_dialogue_dismissed`).
+///   `MIN_KEY_PULSE_MS = 70` and `DEFAULT_INTENT_TTL = 250 ms`), records cooldown start via
+///   `ctx.now()` AFTER release completes, waits until red clears for `cfg.red_clear_confirm_frames`
+///   and at least `cfg.red_cooldown_ms`, then resumes LMB hold.
+/// - Routes any hook-caught stamina alert into the unified [`FishingStopGuard::trigger_stamina_safety_stop`]
+///   path (preserving the triggering frame & UID-masked diagnostic) rather than swallowing `EmitBlocked`.
+/// - Increments catch statistics ONLY when catch settlement completes (`CaughtIdle` or
+///   `DialogueDismissOutcome::Dismissed`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_reel_loop(
     ctx: &TaskContext,
@@ -546,6 +674,9 @@ pub fn run_reel_loop(
             red_releases: 0,
         });
     }
+    if let Some(pre) = pre_emit_guard {
+        pre.check_latched_stamina(ctx, guard)?;
+    }
 
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let start_frame = current_or_fresh_frame(ctx, frame_timeout)?;
@@ -555,28 +686,16 @@ pub fn run_reel_loop(
 
     // If a catch dialogue is already visible on entry, dismiss directly without pressing LMB.
     if dialogue.detect_dialogue(&start_view).is_some() {
-        let dismiss_outcome = dismiss_catch_dialogue(
+        return settle_reel_dialogue(
             ctx,
             vision,
             dialogue,
+            guard,
             pre_emit_guard,
-            Some(start_frame),
+            start_frame,
+            0,
             &cfg.dialogue,
-        )?;
-        let dialogue_steps = match dismiss_outcome {
-            DialogueDismissOutcome::Dismissed { steps }
-            | DialogueDismissOutcome::StepLimitReached { steps }
-            | DialogueDismissOutcome::TimedOut { steps } => steps,
-        };
-        if dialogue_steps > 0 {
-            guard.note_dialogue_dismissed();
-        }
-        guard.note_catch(ctx.now(), true);
-        return Ok(ReelOutcome::Caught {
-            is_new_dialogue: true,
-            red_releases: 0,
-            dialogue_steps,
-        });
+        );
     }
 
     let initial_lift = Duration::from_millis(cfg.initial_lift_ms);
@@ -589,155 +708,187 @@ pub fn run_reel_loop(
     let mut bg_model = ReelBackgroundModel::new(cfg.red_line_bounds);
     let mut line_lock = RoundLineLock::new(cfg.red_line_bounds);
 
-    let reel_exit: InternalReelExit = ctx.with_mouse_left_held(&start_frame, || {
-        let reel_start = ctx.now();
-        let reel_deadline = reel_start + Duration::from_millis(cfg.timeout_ms.max(1));
-        let mut last_seq = start_frame.seq;
-        let mut lmb_held = true;
-        let mut idle_streak = 0usize;
-        let mut red_streak = 0usize;
-        let mut red_clear_streak = 0usize;
-        let mut red_released_at: Option<Instant> = None;
-        let mut red_releases = 0u32;
+    let reel_res: Result<InternalReelExit, RuntimeError> =
+        ctx.with_mouse_left_held(&start_frame, || {
+            let reel_start = ctx.now();
+            let reel_deadline = reel_start + Duration::from_millis(cfg.timeout_ms.max(1));
+            let mut last_seq = start_frame.seq;
+            let mut lmb_held = true;
+            let mut idle_streak = 0usize;
+            let mut red_streak = 0usize;
+            let mut red_clear_streak = 0usize;
+            let mut red_released_at: Option<Instant> = None;
+            let mut red_releases = 0u32;
 
-        while ctx.now() < reel_deadline {
-            if ctx.is_stopped() {
-                let _ = ctx.set_held_inputs(&HeldInputs::empty(), &start_frame);
-                return Ok(InternalReelExit::Stopped {
-                    reason: ctx.stop_reason(),
-                    red_releases,
-                });
-            }
-
-            let frame = ctx.wait_frame_after_seq(last_seq, frame_timeout)?;
-            last_seq = frame.seq;
-            let now = ctx.now();
-            let elapsed = now.saturating_duration_since(reel_start);
-            let view = FrameView::new(&frame)
-                .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-
-            // Priority 1: Stamina safety stop (releases all inputs immediately & returns SafetyStop).
-            guard.check_stamina(ctx, stamina, &frame, &view)?;
-
-            // Priority 2: New-catch / encyclopedia dialogue bubble -> release immediately.
-            if dialogue.detect_dialogue(&view).is_some() {
-                if lmb_held {
-                    ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+            while ctx.now() < reel_deadline {
+                if ctx.is_stopped() {
+                    let _ = ctx.set_held_inputs(&HeldInputs::empty(), &start_frame);
+                    return Ok(InternalReelExit::Stopped {
+                        reason: ctx.stop_reason(),
+                        red_releases,
+                    });
                 }
-                return Ok(InternalReelExit::NewCatchDialogue {
-                    frame,
-                    red_releases,
-                });
-            }
 
-            // Priority 3: Idle HUD returned -> fish caught.
-            if elapsed >= idle_grace {
-                if is_idle_hud(vision, &view) {
-                    idle_streak += 1;
-                    if idle_streak >= idle_confirm_frames {
-                        if lmb_held {
-                            ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+                let frame = ctx.wait_frame_after_seq(last_seq, frame_timeout)?;
+                last_seq = frame.seq;
+                let elapsed = ctx.now().saturating_duration_since(reel_start);
+                let view = FrameView::new(&frame)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+
+                // Priority 1: Stamina safety stop (releases all inputs immediately & returns SafetyStop).
+                guard.check_stamina(ctx, stamina, &frame, &view)?;
+
+                // Priority 2: New-catch / encyclopedia dialogue bubble -> release immediately.
+                if dialogue.detect_dialogue(&view).is_some() {
+                    if lmb_held {
+                        ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+                    }
+                    return Ok(InternalReelExit::NewCatchDialogue {
+                        frame,
+                        red_releases,
+                    });
+                }
+
+                // Priority 3: Idle HUD returned -> fish caught.
+                if elapsed >= idle_grace {
+                    if is_idle_hud(vision, &view) {
+                        idle_streak += 1;
+                        if idle_streak >= idle_confirm_frames {
+                            if lmb_held {
+                                ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+                            }
+                            return Ok(InternalReelExit::CaughtIdle { red_releases });
                         }
-                        return Ok(InternalReelExit::CaughtIdle { red_releases });
+                    } else {
+                        idle_streak = 0;
+                    }
+                }
+
+                // Hold steady for one confirmation frame if idle HUD was just spotted.
+                if idle_streak > 0 {
+                    if cfg.poll_interval_ms > 0 {
+                        ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
+                    }
+                    continue;
+                }
+
+                // Priority 4: Red-line tension detection via `ReelBackgroundModel` + `RoundLineLock`.
+                // Always run BEFORE feeding `bg_model.observe_safe` so real danger red lines can
+                // never pollute the safe background model (including when `initial_lift_ms > 0`).
+                let mut red_hit =
+                    vision.detect_red_line(&view, Some(&mut bg_model), Some(&mut line_lock));
+                if red_hit.is_none() && line_lock.region().is_some() {
+                    let fallback = vision.detect_red_line_in_region(
+                        &view,
+                        cfg.red_line_bounds,
+                        &[],
+                        Some(&mut bg_model),
+                    );
+                    if let Some(hit) = fallback {
+                        line_lock.reset();
+                        line_lock.observe(Some(hit));
+                        red_hit = Some(hit);
+                    }
+                }
+
+                // Optional explicit initial lift window: only learn truly red-free frames.
+                if elapsed < initial_lift {
+                    if red_hit.is_none() {
+                        bg_model.observe_safe(elapsed.as_secs_f64(), &view);
+                    }
+                    if cfg.poll_interval_ms > 0 {
+                        ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
+                    }
+                    continue;
+                }
+
+                if lmb_held {
+                    if red_hit.is_some() {
+                        red_streak += 1;
+                        red_clear_streak = 0;
+                        if red_streak >= red_trigger_frames {
+                            // Q5: Immediate atomic pure-release exempt from MIN_KEY_PULSE_MS (70 ms)
+                            // and DEFAULT_INTENT_TTL (250 ms) — zero MoveAbs.
+                            ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+                            // Anchor cooldown start strictly AFTER pure release completed.
+                            red_released_at = Some(ctx.now());
+                            lmb_held = false;
+                            red_releases = red_releases.saturating_add(1);
+                        }
+                    } else {
+                        red_streak = 0;
+                        bg_model.observe_safe(elapsed.as_secs_f64(), &view);
                     }
                 } else {
-                    idle_streak = 0;
+                    // Currently released for red-line tension relief: wait until red clears and
+                    // full `red_cooldown` has elapsed AFTER release before resuming LMB pull.
+                    if red_hit.is_some() {
+                        red_clear_streak = 0;
+                    } else {
+                        red_clear_streak += 1;
+                        let cooled_down = red_released_at
+                            .map(|t| ctx.now().saturating_duration_since(t) >= red_cooldown)
+                            .unwrap_or(true);
+                        if cooled_down && red_clear_streak >= red_clear_confirm {
+                            red_streak = 0;
+                            red_clear_streak = 0;
+                            red_released_at = None;
+                            line_lock.reset();
+                            match ctx.set_held_inputs(
+                                &HeldInputs::empty().with_left_mouse(true),
+                                &frame,
+                            ) {
+                                Ok(()) => {
+                                    lmb_held = true;
+                                }
+                                Err(RuntimeError::EmitBlocked(reason)) => {
+                                    // Never swallow a hook-caught stamina alert: route immediately
+                                    // into unified SafetyStop with the triggering frame & diagnostic.
+                                    if stamina_code_from_emit_block(&reason).is_some()
+                                        || pre_emit_guard
+                                            .is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
+                                    {
+                                        return Err(resolve_stamina_emit_block(
+                                            ctx,
+                                            guard,
+                                            pre_emit_guard,
+                                            &frame,
+                                            RuntimeError::EmitBlocked(reason),
+                                        ));
+                                    }
+                                    // Dialogue appeared on a fresher frame: stay released and
+                                    // let the next iteration classify/dismiss it cleanly.
+                                    lmb_held = false;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
                 }
-            }
 
-            // Priority 4: Initial hookset lift window (train safe background model, keep pulling).
-            if elapsed < initial_lift {
-                bg_model.observe_safe(elapsed.as_secs_f64(), &view);
                 if cfg.poll_interval_ms > 0 {
                     ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
-                }
-                continue;
-            }
-
-            // Hold steady for one confirmation frame if idle HUD was just spotted.
-            if idle_streak > 0 {
-                if cfg.poll_interval_ms > 0 {
-                    ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
-                }
-                continue;
-            }
-
-            // Priority 5: Red-line tension detection via `ReelBackgroundModel` + `RoundLineLock`.
-            // Search locked region first, falling back to full `red_line_bounds` on miss.
-            let mut red_hit = vision.detect_red_line(&view, Some(&mut bg_model), Some(&mut line_lock));
-            if red_hit.is_none() && line_lock.region().is_some() {
-                let fallback = vision.detect_red_line_in_region(
-                    &view,
-                    cfg.red_line_bounds,
-                    &[],
-                    Some(&mut bg_model),
-                );
-                if let Some(hit) = fallback {
-                    line_lock.reset();
-                    line_lock.observe(Some(hit));
-                    red_hit = Some(hit);
                 }
             }
 
             if lmb_held {
-                if red_hit.is_some() {
-                    red_streak += 1;
-                    red_clear_streak = 0;
-                    if red_streak >= red_trigger_frames {
-                        // Q5: Immediate atomic pure-release exempt from MIN_KEY_PULSE_MS (70 ms)
-                        // and DEFAULT_INTENT_TTL (250 ms) — zero MoveAbs.
-                        ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
-                        lmb_held = false;
-                        red_released_at = Some(now);
-                        red_releases = red_releases.saturating_add(1);
-                    }
-                } else {
-                    red_streak = 0;
-                    bg_model.observe_safe(elapsed.as_secs_f64(), &view);
-                }
-            } else {
-                // Currently released for red-line tension relief: wait until red clears and
-                // cooldown elapses before resuming LMB pull.
-                if red_hit.is_some() {
-                    red_clear_streak = 0;
-                } else {
-                    red_clear_streak += 1;
-                    let cooled_down = red_released_at
-                        .map(|t| now.saturating_duration_since(t) >= red_cooldown)
-                        .unwrap_or(true);
-                    if cooled_down && red_clear_streak >= red_clear_confirm {
-                        red_streak = 0;
-                        red_clear_streak = 0;
-                        red_released_at = None;
-                        line_lock.reset();
-                        match ctx.set_held_inputs(
-                            &HeldInputs::empty().with_left_mouse(true),
-                            &frame,
-                        ) {
-                            Ok(()) => {
-                                lmb_held = true;
-                            }
-                            Err(RuntimeError::EmitBlocked(_)) => {
-                                // A dialogue or stamina alert appeared on a fresher frame;
-                                // stay released and let the next iteration classify it cleanly.
-                                lmb_held = false;
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
+                let _ = ctx.set_held_inputs(&HeldInputs::empty(), &start_frame);
             }
+            Ok(InternalReelExit::TimedOut { red_releases })
+        });
 
-            if cfg.poll_interval_ms > 0 {
-                ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
-            }
+    let reel_exit = match reel_res {
+        Ok(exit) => exit,
+        Err(err) => {
+            return Err(resolve_stamina_emit_block(
+                ctx,
+                guard,
+                pre_emit_guard,
+                &start_frame,
+                err,
+            ));
         }
-
-        if lmb_held {
-            let _ = ctx.set_held_inputs(&HeldInputs::empty(), &start_frame);
-        }
-        Ok(InternalReelExit::TimedOut { red_releases })
-    })?;
+    };
 
     match reel_exit {
         InternalReelExit::CaughtIdle { red_releases } => {
@@ -752,31 +903,16 @@ pub fn run_reel_loop(
         InternalReelExit::NewCatchDialogue {
             frame,
             red_releases,
-        } => {
-            let dismiss_outcome = dismiss_catch_dialogue(
-                ctx,
-                vision,
-                dialogue,
-                pre_emit_guard,
-                Some(frame),
-                &cfg.dialogue,
-            )?;
-            let dialogue_steps = match dismiss_outcome {
-                DialogueDismissOutcome::Dismissed { steps }
-                | DialogueDismissOutcome::StepLimitReached { steps }
-                | DialogueDismissOutcome::TimedOut { steps } => steps,
-            };
-            guard.note_red_line_releases(red_releases);
-            if dialogue_steps > 0 {
-                guard.note_dialogue_dismissed();
-            }
-            guard.note_catch(ctx.now(), true);
-            Ok(ReelOutcome::Caught {
-                is_new_dialogue: true,
-                red_releases,
-                dialogue_steps,
-            })
-        }
+        } => settle_reel_dialogue(
+            ctx,
+            vision,
+            dialogue,
+            guard,
+            pre_emit_guard,
+            frame,
+            red_releases,
+            &cfg.dialogue,
+        ),
         InternalReelExit::TimedOut { red_releases } => {
             guard.note_red_line_releases(red_releases);
             guard.note_timed_out();
