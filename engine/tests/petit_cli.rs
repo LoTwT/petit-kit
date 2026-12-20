@@ -70,7 +70,7 @@ fn petit_cli_replay_runs_end_to_end_for_cooking_and_pond() {
     build_replay_fixture(&tmp.0, 3);
     let bin = env!("CARGO_BIN_EXE_petit-cli");
 
-    for task in ["cooking", "pond"] {
+    for task in ["cooking", "pond", "coastal"] {
         let output = Command::new(bin)
             .args(["replay", "--dir"])
             .arg(&tmp.0)
@@ -338,24 +338,78 @@ fn petit_cli_replay_cooking_emits_jsonl_annotations_and_loads_zero_onnx() {
 #[test]
 fn petit_cli_run_pond_rejects_cooking_only_flags() {
     let bin = env!("CARGO_BIN_EXE_petit-cli");
-    for extra_args in [
-        vec!["run", "pond", "--max-rounds", "1"],
-        vec!["run", "pond", "--max-quality", "purple"],
-        vec!["run", "pond", "--no-auto-max-batch"],
+    for task in ["pond", "coastal"] {
+        for extra_args in [
+            vec!["run", task, "--max-rounds", "1"],
+            vec!["run", task, "--max-quality", "purple"],
+            vec!["run", task, "--no-auto-max-batch"],
+        ] {
+            let output = Command::new(bin)
+                .args(&extra_args)
+                .output()
+                .expect("spawn petit-cli run fishing task");
+            assert!(
+                !output.status.success(),
+                "expected non-zero exit for {:?}",
+                extra_args
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("cooking"),
+                "expected error mentioning cooking-only flags, got:\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn petit_cli_replay_load_models_rejects_cooking_and_missing_fishing_models() {
+    let tmp = make_temp_dir("replay_load_models");
+    build_replay_fixture(&tmp.0, 2);
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+
+    // 1. `--task cooking --load-models` MUST be rejected immediately.
+    let out_cook = Command::new(bin)
+        .args(["replay", "--dir"])
+        .arg(&tmp.0)
+        .args(["--task", "cooking", "--load-models"])
+        .output()
+        .expect("spawn petit-cli replay cooking --load-models");
+    assert!(
+        !out_cook.status.success(),
+        "expected non-zero exit for replay --task cooking --load-models"
+    );
+    let stderr_cook = String::from_utf8_lossy(&out_cook.stderr);
+    assert!(
+        stderr_cook.contains("cooking") && stderr_cook.contains("ONNX"),
+        "expected clear zero-ONNX rejection for cooking --load-models, got:\n{stderr_cook}"
+    );
+
+    // 2. `--task pond --load-models` and `--task coastal --load-models` with missing models dir
+    //    MUST fail fast with a clear missing-model error.
+    for (task, expected_model) in [
+        ("pond", "inland_seg.onnx"),
+        ("coastal", "coastal_seg.onnx"),
     ] {
-        let output = Command::new(bin)
-            .args(&extra_args)
+        let out_fish = Command::new(bin)
+            .args([
+                "--models-dir",
+                "/nonexistent/petit/models",
+                "replay",
+                "--dir",
+            ])
+            .arg(&tmp.0)
+            .args(["--task", task, "--load-models"])
             .output()
-            .expect("spawn petit-cli run pond");
+            .expect("spawn petit-cli replay fishing --load-models");
         assert!(
-            !output.status.success(),
-            "expected non-zero exit for {:?}",
-            extra_args
+            !out_fish.status.success(),
+            "expected non-zero exit for replay --task {task} --load-models with missing models"
         );
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_fish = String::from_utf8_lossy(&out_fish.stderr);
         assert!(
-            stderr.contains("cooking"),
-            "expected error mentioning cooking-only flags, got:\n{stderr}"
+            stderr_fish.contains(expected_model),
+            "expected error mentioning {expected_model} for {task}, got:\n{stderr_fish}"
         );
     }
 }

@@ -217,6 +217,113 @@ impl WinInputController {
         }
         Ok(())
     }
+    fn apply_held_inputs_locked(
+        &self,
+        run_id: u64,
+        geometry_epoch: u64,
+        target: &HeldInputs,
+        release_only: bool,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = self.apply_pending_cleanup(&mut guard);
+        if !self.gate.check_armed_for(run_id) {
+            return Err(PlatformError::InputDisarmed);
+        }
+        self.reject_if_stale_owner(&mut guard)?;
+        self.verify_live_gate_and_window(run_id, geometry_epoch)?;
+
+        // Under `release_only`, compute `effective = live_held ∩ target` inside `io_lock` so
+        // no KeyDown / MouseDown event can ever be synthesized from a stale snapshot.
+        let effective_desired = if release_only {
+            HeldInputs {
+                keys: guard
+                    .held
+                    .keys
+                    .intersection(&target.keys)
+                    .copied()
+                    .collect(),
+                left_mouse: guard.held.left_mouse && target.left_mouse,
+                right_mouse: guard.held.right_mouse && target.right_mouse,
+            }
+        } else {
+            target.clone()
+        };
+
+        let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
+        for key in LogicalKey::ALL {
+            let was_down = guard.held.keys.contains(&key);
+            let want_down = effective_desired.keys.contains(&key);
+            if was_down && !want_down {
+                batch.push(key_input(key.default_vk(), true));
+            }
+        }
+        if !release_only {
+            for key in LogicalKey::ALL {
+                let was_down = guard.held.keys.contains(&key);
+                let want_down = effective_desired.keys.contains(&key);
+                if !was_down && want_down {
+                    batch.push(key_input(key.default_vk(), false));
+                }
+            }
+        }
+        if guard.held.left_mouse && !effective_desired.left_mouse {
+            batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
+        } else if !release_only && !guard.held.left_mouse && effective_desired.left_mouse {
+            batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN));
+        }
+        if guard.held.right_mouse && !effective_desired.right_mouse {
+            batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
+        } else if !release_only && !guard.held.right_mouse && effective_desired.right_mouse {
+            batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN));
+        }
+
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
+            let _ = self.apply_pending_cleanup(&mut guard);
+            return Err(PlatformError::InputDisarmed);
+        };
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
+            drop(syscall_guard);
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
+        };
+        let send_res = send_inputs(&batch);
+        drop(ownership_guard);
+        drop(syscall_guard);
+
+        if let Err(err) = send_res {
+            self.recover_from_send_failure(&mut guard);
+            return Err(err);
+        }
+
+        guard.held = effective_desired;
+
+        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed(_) => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
+            return Err(PlatformError::InputDisarmed);
+        }
+
+        Ok(())
+    }
 }
 
 /// Lock-free raw OS release of every whitelisted logical key + left/right mouse buttons.
@@ -410,86 +517,16 @@ impl InputController for WinInputController {
         geometry_epoch: u64,
         desired: &HeldInputs,
     ) -> Result<(), PlatformError> {
-        let mut guard = self
-            .io_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = self.apply_pending_cleanup(&mut guard);
-        if !self.gate.check_armed_for(run_id) {
-            return Err(PlatformError::InputDisarmed);
-        }
-        self.reject_if_stale_owner(&mut guard)?;
-        self.verify_live_gate_and_window(run_id, geometry_epoch)?;
+        self.apply_held_inputs_locked(run_id, geometry_epoch, desired, false)
+    }
 
-        let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
-        for key in LogicalKey::ALL {
-            let was_down = guard.held.keys.contains(&key);
-            let want_down = desired.keys.contains(&key);
-            if was_down && !want_down {
-                batch.push(key_input(key.default_vk(), true));
-            }
-        }
-        for key in LogicalKey::ALL {
-            let was_down = guard.held.keys.contains(&key);
-            let want_down = desired.keys.contains(&key);
-            if !was_down && want_down {
-                batch.push(key_input(key.default_vk(), false));
-            }
-        }
-        if guard.held.left_mouse && !desired.left_mouse {
-            batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
-        } else if !guard.held.left_mouse && desired.left_mouse {
-            batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN));
-        }
-        if guard.held.right_mouse && !desired.right_mouse {
-            batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
-        } else if !guard.held.right_mouse && desired.right_mouse {
-            batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN));
-        }
-
-        if batch.is_empty() {
-            return Ok(());
-        }
-
-        let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
-            let _ = self.apply_pending_cleanup(&mut guard);
-            return Err(PlatformError::InputDisarmed);
-        };
-        let my_gen = self.owner_gen.load(Ordering::SeqCst);
-        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
-            drop(syscall_guard);
-            self.gate.disarm();
-            self.gate.clear_needs_cleanup();
-            guard.held.clear();
-            self.gate.mark_released_cleanly();
-            return Err(PlatformError::Input("input ownership superseded".into()));
-        };
-        let send_res = send_inputs(&batch);
-        drop(ownership_guard);
-        drop(syscall_guard);
-
-        if let Err(err) = send_res {
-            self.recover_from_send_failure(&mut guard);
-            return Err(err);
-        }
-
-        guard.held = desired.clone();
-
-        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
-            match self.emit_whitelist_release_if_owner() {
-                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
-                    self.gate.clear_needs_cleanup();
-                    guard.held.clear();
-                    self.gate.mark_released_cleanly();
-                }
-                ReleaseAttempt::Failed(_) => {
-                    self.gate.mark_needs_cleanup();
-                }
-            }
-            return Err(PlatformError::InputDisarmed);
-        }
-
-        Ok(())
+    fn release_held_inputs_not_in(
+        &self,
+        run_id: u64,
+        geometry_epoch: u64,
+        keep: &HeldInputs,
+    ) -> Result<(), PlatformError> {
+        self.apply_held_inputs_locked(run_id, geometry_epoch, keep, true)
     }
 
     fn held_inputs(&self) -> HeldInputs {

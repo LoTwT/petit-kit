@@ -19,16 +19,18 @@ use petit_engine::platform::{
 };
 use petit_engine::runtime::config::DEFAULT_CONFIG_FILENAME;
 use petit_engine::runtime::{
-    save_uid_masked_png_exclusive, AppConfig, AssetPathOverrides, AssetPaths, Engine,
-    EngineBackend, EngineError, EnginePhase, EngineStatus, LogEntry, LogRing, LogRingLayer,
-    PreflightResult, PreparedRun, RuntimeError, StopReason, StopSignal, TaskRunnerFn,
-    DEFAULT_LOG_RING_CAPACITY,
+    load_task_models, save_uid_masked_png_exclusive, validate_task_models_match, AppConfig,
+    AssetPathOverrides, AssetPaths, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
+    LogEntry, LogRing, LogRingLayer, PreflightResult, PreparedRun, RuntimeError, StopReason,
+    StopSignal, TaskRunnerFn, DEFAULT_LOG_RING_CAPACITY,
 };
 use petit_engine::tasks::cooking::vision::{CookMaxQuality, CookingFrameReport, CookingVision};
 use petit_engine::tasks::cooking::CookingConfig;
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
-use petit_engine::vision::onnx_pool::PondModelPool;
+use petit_engine::vision::onnx_pool::{
+    validate_coastal_model_files, validate_pond_model_files, TaskModels,
+};
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -180,6 +182,7 @@ struct Cli {
 enum CliTask {
     Cooking,
     Pond,
+    Coastal,
 }
 
 impl CliTask {
@@ -187,6 +190,7 @@ impl CliTask {
         match self {
             Self::Cooking => TaskConfig::Cooking(config.cooking.clone()),
             Self::Pond => TaskConfig::PondFishing(config.pond.clone()),
+            Self::Coastal => TaskConfig::CoastalFishing(config.coastal.clone()),
         }
     }
 
@@ -194,6 +198,7 @@ impl CliTask {
         match self {
             Self::Cooking => "cooking",
             Self::Pond => "pond",
+            Self::Coastal => "coastal",
         }
     }
 }
@@ -238,14 +243,14 @@ fn resolve_run_task_config(
             }
             Ok(TaskConfig::Cooking(cooking))
         }
-        CliTask::Pond => {
+        CliTask::Pond | CliTask::Coastal => {
             if max_rounds.is_some() || max_quality.is_some() || no_auto_max_batch {
-                return Err(
-                    "--max-rounds, --max-quality, and --no-auto-max-batch are only valid for the 'cooking' task, not 'pond'"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "--max-rounds, --max-quality, and --no-auto-max-batch are only valid for the 'cooking' task, not '{}'",
+                    task.as_str()
+                ));
             }
-            Ok(TaskConfig::PondFishing(config.pond.clone()))
+            Ok(task.into_task_config(config))
         }
     }
 }
@@ -268,9 +273,9 @@ fn run_exit_code_for_stop_reason(reason: &StopReason) -> ExitCode {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run a live Engine task (`cooking` or `pond`) with periodic status/log snapshots and Ctrl+C graceful stop.
+    /// Run a live Engine task (`cooking`, `pond`, or `coastal`) with periodic status/log snapshots and Ctrl+C graceful stop.
     Run {
-        /// Task to run (`cooking` never loads ONNX models; `pond` warms up pond ONNX models).
+        /// Task to run (`cooking` never loads ONNX models; `pond` / `coastal` warm up their ONNX model pools).
         #[arg(value_enum)]
         task: CliTask,
 
@@ -328,9 +333,14 @@ enum Commands {
         #[arg(long)]
         dir: PathBuf,
 
-        /// Task mode to run against the replayed frames (`cooking` or `pond`).
+        /// Task mode to run against the replayed frames (`cooking`, `pond`, or `coastal`).
         #[arg(long, value_enum)]
         task: CliTask,
+
+        /// Load real ONNX model pools (`PondModelPool` / `CoastalModelPool`) during offline replay.
+        /// Defaults to `false` for offline model-free playback; forbidden for `cooking`.
+        #[arg(long, default_value_t = false)]
+        load_models: bool,
     },
 }
 
@@ -691,6 +701,7 @@ struct ReplayBackend {
     frames: Arc<ReplayFrameSource>,
     input: Arc<MockInputController>,
     client_size: [u32; 2],
+    load_models: bool,
 }
 
 impl EngineBackend for ReplayBackend {
@@ -739,14 +750,36 @@ impl EngineBackend for ReplayBackend {
         })
     }
 
+    fn validate_models_prestart(
+        &self,
+        task: &TaskConfig,
+        assets: &AssetPaths,
+    ) -> Result<(), RuntimeError> {
+        if !self.load_models {
+            return Ok(());
+        }
+        match task {
+            TaskConfig::Cooking(_) => Err(RuntimeError::Other(
+                "cooking task forbids loaded ONNX models".into(),
+            )),
+            TaskConfig::PondFishing(_) => validate_pond_model_files(&assets.models_dir)
+                .map_err(|e| RuntimeError::ModelLoad(e.to_string())),
+            TaskConfig::CoastalFishing(_) => validate_coastal_model_files(&assets.models_dir)
+                .map_err(|e| RuntimeError::ModelLoad(e.to_string())),
+        }
+    }
+
     fn load_models_for_task(
         &self,
-        _task: &TaskConfig,
-        _asset_paths: &AssetPaths,
-    ) -> Result<Option<PondModelPool>, RuntimeError> {
-        // Offline replay exercises frame decoding, CV normalization, and Engine supervision
-        // without requiring external ONNX weights or runtime DLLs.
-        Ok(None)
+        task: &TaskConfig,
+        asset_paths: &AssetPaths,
+    ) -> Result<TaskModels, RuntimeError> {
+        if !self.load_models {
+            // Default offline replay exercises frame decoding, CV normalization, and Engine
+            // supervision without requiring external ONNX weights or runtime DLLs.
+            return Ok(TaskModels::None);
+        }
+        load_task_models(task, asset_paths)
     }
 }
 
@@ -1070,17 +1103,29 @@ struct CookingReplayAnnotation {
 fn run_replay_with_cancel(
     dir: &Path,
     task: CliTask,
+    load_models: bool,
     config: AppConfig,
     asset_paths: AssetPaths,
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
-    run_replay_with_options(dir, task, config, asset_paths, cancel, per_frame_hook, true)
+    run_replay_with_options(
+        dir,
+        task,
+        load_models,
+        config,
+        asset_paths,
+        cancel,
+        per_frame_hook,
+        true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_replay_with_options(
     dir: &Path,
     task: CliTask,
+    load_models: bool,
     config: AppConfig,
     asset_paths: AssetPaths,
     cancel: CancelFlag,
@@ -1089,6 +1134,13 @@ fn run_replay_with_options(
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
+    }
+
+    if load_models && task == CliTask::Cooking {
+        return Err(
+            "--load-models is forbidden for the 'cooking' task (cooking must never load ONNX models)"
+                .to_string(),
+        );
     }
 
     let expected_frames = validate_replay_manifest(dir)?;
@@ -1148,6 +1200,7 @@ fn run_replay_with_options(
     let task_label = match task {
         CliTask::Cooking => "cooking_replay",
         CliTask::Pond => "pond_replay",
+        CliTask::Coastal => "coastal_replay",
     };
 
     let engine_slot: Arc<OnceLock<Weak<Engine>>> = Arc::new(OnceLock::new());
@@ -1155,12 +1208,18 @@ fn run_replay_with_options(
 
     let runner: TaskRunnerFn = Arc::new(move |task_cfg, ctx, models| {
         if matches!(task_cfg, TaskConfig::Cooking(_)) && models.is_some() {
-            return Err(RuntimeError::Internal(
+            return Err(RuntimeError::Other(
                 "cooking replay must never load ONNX models".into(),
             ));
         }
+        if load_models {
+            validate_task_models_match(task_cfg, models)?;
+        }
         ctx.set_phase_label(task_label);
-        tracing::info!("offline replay started (phase={task_label}, expected_frames={expected_frames})");
+        tracing::info!(
+            "offline replay started (phase={task_label}, expected_frames={expected_frames}, models={})",
+            models.kind_name()
+        );
 
         let trigger_authoritative_cancel = |ctx: &petit_engine::runtime::TaskContext| -> RuntimeError {
             // R2-3: Synchronously invoke `engine.stop()` (self-stop-safe on worker thread) so the
@@ -1251,6 +1310,7 @@ fn run_replay_with_options(
         frames,
         input,
         client_size,
+        load_models,
     });
 
     let engine = Arc::new(Engine::with_backend(
@@ -1269,7 +1329,7 @@ fn run_replay_with_options(
             max_quality: config.cooking.max_quality,
             auto_max_batch: false,
         }),
-        CliTask::Pond => task.into_task_config(&config),
+        CliTask::Pond | CliTask::Coastal => task.into_task_config(&config),
     };
 
     let (start_res, _cancel_watcher) = if spawn_watcher {
@@ -1314,10 +1374,17 @@ fn run_replay_with_options(
     Ok((total, status, logs, collected))
 }
 
-fn cmd_replay(dir: PathBuf, task: CliTask, config: AppConfig, asset_paths: AssetPaths) -> ExitCode {
+fn cmd_replay(
+    dir: PathBuf,
+    task: CliTask,
+    load_models: bool,
+    config: AppConfig,
+    asset_paths: AssetPaths,
+) -> ExitCode {
     match run_replay_with_cancel(
         &dir,
         task,
+        load_models,
         config,
         asset_paths,
         CancelFlag::Static(&CTRL_C_REQUESTED),
@@ -1411,7 +1478,11 @@ fn main() -> ExitCode {
             title,
             allow_non_16_9,
         } => cmd_record(fps, duration, out_dir, hwnd, title, allow_non_16_9),
-        Commands::Replay { dir, task } => cmd_replay(dir, task, config, asset_paths),
+        Commands::Replay {
+            dir,
+            task,
+            load_models,
+        } => cmd_replay(dir, task, load_models, config, asset_paths),
     }
 }
 
@@ -1726,6 +1797,7 @@ mod tests {
         let (count, status, _, annotations) = run_replay_with_cancel(
             &tmp.0,
             CliTask::Cooking,
+            false,
             AppConfig::default(),
             AssetPaths::default(),
             CancelFlag::Owned(Arc::clone(&cancelled)),
@@ -1768,6 +1840,7 @@ mod tests {
         let (count, status, _, annotations) = run_replay_with_options(
             &tmp.0,
             CliTask::Cooking,
+            false,
             AppConfig::default(),
             AssetPaths::default(),
             CancelFlag::Owned(Arc::clone(&cancelled)),
@@ -1868,6 +1941,7 @@ mod tests {
         let err = run_replay_with_cancel(
             &tmp.0,
             CliTask::Cooking,
+            false,
             AppConfig::default(),
             AssetPaths::default(),
             CancelFlag::Owned(pre_cancelled),
@@ -2012,10 +2086,62 @@ mod tests {
             None,
             None,
             true,
-            cfg,
+            cfg.clone(),
             AssetPaths::default(),
         );
         assert_eq!(code_batch, ExitCode::FAILURE);
+
+        // `petit-cli run coastal` with cooking-only flags MUST also fail validation,
+        // while plain `petit-cli run coastal` parses into `TaskConfig::CoastalFishing`.
+        let parsed_coastal = Cli::try_parse_from(["petit-cli", "run", "coastal"])
+            .expect("parse coastal run");
+        match parsed_coastal.command {
+            Commands::Run { task, .. } => {
+                assert_eq!(task, CliTask::Coastal);
+                let tc = resolve_run_task_config(task, &cfg, None, None, false)
+                    .expect("plain coastal run should resolve");
+                assert!(matches!(tc, TaskConfig::CoastalFishing(_)));
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+        assert!(
+            resolve_run_task_config(CliTask::Coastal, &cfg, Some(2), None, false)
+                .unwrap_err()
+                .contains("cooking")
+        );
+        assert!(resolve_run_task_config(
+            CliTask::Coastal,
+            &cfg,
+            None,
+            Some(CliCookMaxQuality::Purple),
+            false
+        )
+        .unwrap_err()
+        .contains("cooking"));
+        assert!(resolve_run_task_config(CliTask::Coastal, &cfg, None, None, true)
+            .unwrap_err()
+            .contains("cooking"));
+
+        // `petit-cli replay --dir ... --task coastal --load-models` parses `--load-models`.
+        let parsed_replay = Cli::try_parse_from([
+            "petit-cli",
+            "replay",
+            "--dir",
+            "replays/sample",
+            "--task",
+            "coastal",
+            "--load-models",
+        ])
+        .expect("parse coastal replay --load-models");
+        match parsed_replay.command {
+            Commands::Replay {
+                task, load_models, ..
+            } => {
+                assert_eq!(task, CliTask::Coastal);
+                assert!(load_models);
+            }
+            _ => panic!("expected Commands::Replay"),
+        }
     }
 
     #[test]

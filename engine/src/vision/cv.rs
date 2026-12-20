@@ -13,7 +13,7 @@
 //! - Bounds-clipped BGR24 rectangle drawing (`draw_rect_bgr`) and ONNX NCHW RGB `f32`
 //!   preprocessing (`bgr_to_nchw_rgb_f32`)
 
-use crate::game::{ClientRect, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
+use crate::game::{ClientRect, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH, UID_MASK_REF_RECT};
 use crate::platform::{decode_png_to_bgr24, Frame};
 pub use crate::vision::VisionError;
 use serde::{Deserialize, Serialize};
@@ -2070,10 +2070,59 @@ pub fn bgr_to_nchw_rgb_f32(
     Ok(tensor)
 }
 
+/// Zero out pixels falling inside canonical `UID_MASK_REF_RECT` (`1120, 692, 160×28`) on a
+/// `1280×720` working-copy `BgrImage`.
+///
+/// Ensures live WGC frames (where the player UID is visible) and UID-masked replay recordings
+/// score identically on HUD ROIs that overlap the bottom-right UID corner (`ROD_ACTION_ROI`,
+/// `ROD_ACTION_ACTIVE_ROI`, `SPRINT_GLOW_ROI`).
+pub fn mask_uid_in_720_bgr(img: &mut BgrImage) {
+    let full = RefRect::new(0, 0, img.width(), img.height());
+    mask_uid_in_720_crop(img, full);
+}
+
+/// Zero out pixels in a `1280×720` ROI crop whose canonical 720p coordinates intersect
+/// `UID_MASK_REF_RECT` (`1120, 692, 160×28`).
+///
+/// `roi.x`/`roi.y` specify the top-left origin of `crop` in `1280×720` coordinates; bounds are
+/// clamped against `crop.width()` and `crop.height()` so out-of-range ROIs never panic.
+pub fn mask_uid_in_720_crop(crop: &mut BgrImage, roi: RefRect) {
+    let uid = UID_MASK_REF_RECT;
+    let uid_x0 = uid.x;
+    let uid_y0 = uid.y;
+    let uid_x1 = uid.x.saturating_add(uid.w);
+    let uid_y1 = uid.y.saturating_add(uid.h);
+
+    let crop_x0 = roi.x;
+    let crop_y0 = roi.y;
+    let crop_x1 = roi.x.saturating_add(crop.width());
+    let crop_y1 = roi.y.saturating_add(crop.height());
+
+    let ix0 = crop_x0.max(uid_x0);
+    let iy0 = crop_y0.max(uid_y0);
+    let ix1 = crop_x1.min(uid_x1);
+    let iy1 = crop_y1.min(uid_y1);
+
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
+    }
+
+    let local_x0 = (ix0 - crop_x0) as usize;
+    let local_y0 = (iy0 - crop_y0) as usize;
+    let local_x1 = (ix1 - crop_x0) as usize;
+    let local_y1 = (iy1 - crop_y0) as usize;
+    let stride = (crop.width() as usize) * 3;
+    let data = crop.data_mut();
+
+    for y in local_y0..local_y1 {
+        let row_start = y * stride;
+        data[row_start + local_x0 * 3..row_start + local_x1 * 3].fill(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::UID_MASK_REF_RECT;
     use crate::runtime::save_uid_masked_png;
     use crate::vision::probe_metrics::verify_uid_mask_zeroed;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -2670,5 +2719,69 @@ mod tests {
                 .score,
             0.0
         );
+    }
+
+    #[test]
+    fn mask_uid_in_720_bgr_and_crop_cover_full_partial_and_disjoint_rois() {
+        let count_zero_pixels = |img: &BgrImage| -> usize {
+            img.data()
+                .chunks_exact(3)
+                .filter(|px| px == &[0, 0, 0])
+                .count()
+        };
+
+        // 1. Full 1280x720 working copy: masks exact 160x28 = 4480 UID pixels only.
+        let mut full = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [111, 122, 133]).unwrap();
+        mask_uid_in_720_bgr(&mut full);
+        assert_eq!(
+            count_zero_pixels(&full),
+            (UID_MASK_REF_RECT.w * UID_MASK_REF_RECT.h) as usize
+        );
+        assert_eq!(full.pixel(1119, 692), Some([111, 122, 133]));
+        assert_eq!(full.pixel(1120, 691), Some([111, 122, 133]));
+        assert_eq!(full.pixel(1120, 692), Some([0, 0, 0]));
+        assert_eq!(full.pixel(1279, 719), Some([0, 0, 0]));
+
+        // 2. Full overlap (ROI completely inside UID_MASK_REF_RECT).
+        let full_overlap_roi = RefRect::new(1140, 695, 100, 20);
+        let mut full_overlap_crop = BgrImage::filled(100, 20, [90, 100, 110]).unwrap();
+        mask_uid_in_720_crop(&mut full_overlap_crop, full_overlap_roi);
+        assert_eq!(count_zero_pixels(&full_overlap_crop), 100 * 20);
+
+        // 3. Partial overlap with real fishing HUD ROIs:
+        //    - ROD_ACTION_ROI = (1104, 598, 108, 114) -> overlaps [1120..1212) x [692..712) = 92x20
+        //    - ROD_ACTION_ACTIVE_ROI = (1176, 598, 90, 114) -> overlaps [1176..1266) x [692..712) = 90x20
+        //    - SPRINT_GLOW_ROI = (1205, 655, 43, 40) -> overlaps [1205..1248) x [692..695) = 43x3
+        let rod_action_roi = RefRect::new(1104, 598, 108, 114);
+        let rod_active_roi = RefRect::new(1176, 598, 90, 114);
+        let sprint_glow_roi = RefRect::new(1205, 655, 43, 40);
+
+        for (roi, expected_zeroed) in [
+            (rod_action_roi, 92 * 20),
+            (rod_active_roi, 90 * 20),
+            (sprint_glow_roi, 43 * 3),
+        ] {
+            let mut crop = BgrImage::filled(roi.w, roi.h, [111, 122, 133]).unwrap();
+            mask_uid_in_720_crop(&mut crop, roi);
+            assert_eq!(count_zero_pixels(&crop), expected_zeroed);
+
+            // Must be bit-for-bit identical to cropping the already-masked 720p full frame.
+            let from_full = crop_roi(&full, roi).unwrap();
+            assert_eq!(crop, from_full);
+        }
+
+        // Verify exact boundary pixel on ROD_ACTION_ROI (local x=16 -> global 1120, local y=94 -> global 692).
+        let mut rod_crop = BgrImage::filled(108, 114, [77, 88, 99]).unwrap();
+        mask_uid_in_720_crop(&mut rod_crop, rod_action_roi);
+        assert_eq!(rod_crop.pixel(15, 94), Some([77, 88, 99]));
+        assert_eq!(rod_crop.pixel(16, 93), Some([77, 88, 99]));
+        assert_eq!(rod_crop.pixel(16, 94), Some([0, 0, 0]));
+        assert_eq!(rod_crop.pixel(107, 113), Some([0, 0, 0]));
+
+        // 4. Disjoint ROI: zero pixels modified.
+        let disjoint_roi = RefRect::new(100, 100, 120, 80);
+        let mut disjoint_crop = BgrImage::filled(120, 80, [42, 43, 44]).unwrap();
+        mask_uid_in_720_crop(&mut disjoint_crop, disjoint_roi);
+        assert_eq!(count_zero_pixels(&disjoint_crop), 0);
     }
 }

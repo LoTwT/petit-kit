@@ -3,6 +3,7 @@
 //! No dynamic plugin registries or schema-driven forms: add a new task by adding
 //! a module here and a variant to `TaskConfig`.
 
+pub mod coastal;
 pub mod cooking;
 pub mod pond;
 
@@ -12,4 +13,5 @@ use serde::{Deserialize, Serialize};
 pub enum TaskConfig {
     Cooking(cooking::CookingConfig),
     PondFishing(pond::PondFishingConfig),
+    CoastalFishing(coastal::CoastalFishingConfig),
 }

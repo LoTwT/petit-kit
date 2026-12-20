@@ -33,15 +33,16 @@ use tracing_subscriber::Layer;
 pub use config::{AppConfig, AssetPathOverrides, AssetPaths};
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
-    DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
+    DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY,
 };
 pub use diagnostics::{
     sanitize_diagnostic_filename, DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter,
     DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DIAGNOSTIC_FILE_PREFIX,
 };
 pub use engine::{
-    default_task_runner, ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase,
-    EngineStatus, PreflightResult, PreparedRun, TaskRunnerFn,
+    default_task_runner, load_task_models, validate_task_model_kind, validate_task_models_match,
+    ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
+    PreflightResult, PreparedRun, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -607,8 +608,8 @@ mod tests {
             &self,
             _task: &TaskConfig,
             _asset_paths: &AssetPaths,
-        ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
-            Ok(None)
+        ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
+            Ok(crate::vision::onnx_pool::TaskModels::None)
         }
     }
 
@@ -1041,14 +1042,14 @@ mod tests {
                 &self,
                 _task: &TaskConfig,
                 _asset_paths: &AssetPaths,
-            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
                 if let Some(tx) = self.entered_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.allow_rx.lock().unwrap().take() {
                     let _ = rx.recv_timeout(TEST_SYNC_TIMEOUT);
                 }
-                Ok(None)
+                Ok(crate::vision::onnx_pool::TaskModels::None)
             }
         }
 
@@ -1166,9 +1167,9 @@ mod tests {
                 &self,
                 _task: &TaskConfig,
                 _asset_paths: &AssetPaths,
-            ) -> Result<Option<crate::vision::onnx_pool::PondModelPool>, RuntimeError> {
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
                 self.model_load_called.fetch_add(1, Ordering::SeqCst);
-                Ok(None)
+                Ok(crate::vision::onnx_pool::TaskModels::None)
             }
         }
 
@@ -2739,5 +2740,1324 @@ mod tests {
             );
             assert!(!input.is_armed());
         }
+    }
+
+    #[test]
+    fn task_models_hard_matching_enforced_in_debug_and_release() {
+        use crate::tasks::coastal::CoastalFishingConfig;
+        use crate::vision::onnx_pool::{TaskModelKind, TaskModels};
+
+        let cook = TaskConfig::Cooking(CookingConfig::default());
+        let pond = TaskConfig::PondFishing(PondFishingConfig::default());
+        let coastal = TaskConfig::CoastalFishing(CoastalFishingConfig::default());
+
+        // Exact 1:1 matrix across all 9 (task, model_kind) combinations.
+        assert!(validate_task_model_kind(&cook, TaskModelKind::None).is_ok());
+        assert!(validate_task_model_kind(&cook, TaskModelKind::Pond).is_err());
+        assert!(validate_task_model_kind(&cook, TaskModelKind::Coastal).is_err());
+
+        assert!(validate_task_model_kind(&pond, TaskModelKind::Pond).is_ok());
+        assert!(validate_task_model_kind(&pond, TaskModelKind::None).is_err());
+        assert!(validate_task_model_kind(&pond, TaskModelKind::Coastal).is_err());
+
+        assert!(validate_task_model_kind(&coastal, TaskModelKind::Coastal).is_ok());
+        assert!(validate_task_model_kind(&coastal, TaskModelKind::None).is_err());
+        assert!(validate_task_model_kind(&coastal, TaskModelKind::Pond).is_err());
+
+        // Verify `default_task_runner()` itself rejects Pond/Coastal paired with `TaskModels::None`
+        // (active in both debug and release builds).
+        let clock = Arc::new(MockClock::new());
+        let frame = make_frame(1, clock.now(), 1280, 720, 10);
+        let ctx = TaskContext::new(
+            1,
+            Arc::new(ReplayFrameSource::from_frames(vec![frame])),
+            Arc::new(MockInputController::new()),
+            Arc::new(StopSignal::new()),
+            clock,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let runner = default_task_runner();
+        let mut none_models = TaskModels::None;
+        let pond_err = runner(&pond, &ctx, &mut none_models).unwrap_err();
+        assert!(matches!(
+            pond_err,
+            RuntimeError::Other(ref msg) if msg.contains("TaskModels::Pond")
+        ));
+        let coastal_err = runner(&coastal, &ctx, &mut none_models).unwrap_err();
+        assert!(matches!(
+            coastal_err,
+            RuntimeError::Other(ref msg) if msg.contains("TaskModels::Coastal")
+        ));
+    }
+
+    #[test]
+    fn fishing_configs_enforce_unknown_fields_unbounded_rejection_and_defaults() {
+        use crate::tasks::coastal::CoastalFishingConfig;
+
+        // 1. Default compatibility (empty JSON object + legacy AppConfig without `coastal`).
+        let pond_def: PondFishingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(pond_def, PondFishingConfig::default());
+        assert_eq!(pond_def.no_catch_timeout_min, 5);
+        assert!(pond_def.validate_prestart().is_ok());
+
+        let coastal_def: CoastalFishingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(coastal_def, CoastalFishingConfig::default());
+        assert_eq!(coastal_def.no_catch_timeout_min, 5);
+        assert!(coastal_def.validate_prestart().is_ok());
+
+        let legacy_app: AppConfig = serde_json::from_str(
+            r#"{"estop_vk": 121, "pond": {"intra_threads": 2}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_app.pond.intra_threads, 2);
+        assert_eq!(legacy_app.pond.no_catch_timeout_min, 5);
+        assert_eq!(legacy_app.coastal, CoastalFishingConfig::default());
+
+        // 2. Unknown fields strictly rejected.
+        assert!(serde_json::from_str::<PondFishingConfig>(r#"{"bogus": 1}"#).is_err());
+        assert!(serde_json::from_str::<CoastalFishingConfig>(r#"{"bogus": 1}"#).is_err());
+
+        // 3. All-zero stop conditions rejected, while any single non-zero guardrail passes.
+        let unbounded_pond = PondFishingConfig {
+            max_catches: 0,
+            max_duration_min: 0,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        };
+        assert!(unbounded_pond.validate_prestart().is_err());
+
+        let unbounded_coastal = CoastalFishingConfig {
+            max_catches: 0,
+            max_duration_min: 0,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        };
+        assert!(unbounded_coastal.validate_prestart().is_err());
+
+        assert!(PondFishingConfig {
+            max_catches: 10,
+            max_duration_min: 0,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        }
+        .validate_prestart()
+        .is_ok());
+        assert!(CoastalFishingConfig {
+            max_catches: 0,
+            max_duration_min: 30,
+            no_catch_timeout_min: 0,
+            ..Default::default()
+        }
+        .validate_prestart()
+        .is_ok());
+    }
+
+    #[test]
+    fn engine_start_prestart_model_and_config_fail_fast_with_zero_arm_side_effects() {
+        use crate::tasks::coastal::CoastalFishingConfig;
+        use crate::vision::onnx_pool::{
+            validate_coastal_model_files, validate_pond_model_files, TaskModels,
+        };
+
+        struct PrestartValidatingBackend {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            residual_calls: Arc<AtomicUsize>,
+            preflight_calls: Arc<AtomicUsize>,
+            capture_calls: Arc<AtomicUsize>,
+        }
+
+        impl EngineBackend for PrestartValidatingBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                self.residual_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.capture_calls.fetch_add(1, Ordering::SeqCst);
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(vec![])),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+            fn validate_models_prestart(
+                &self,
+                task: &TaskConfig,
+                assets: &AssetPaths,
+            ) -> Result<(), RuntimeError> {
+                match task {
+                    TaskConfig::Cooking(_) => Ok(()),
+                    TaskConfig::PondFishing(_) => validate_pond_model_files(&assets.models_dir)
+                        .map_err(|e| RuntimeError::ModelLoad(e.to_string())),
+                    TaskConfig::CoastalFishing(_) => {
+                        validate_coastal_model_files(&assets.models_dir)
+                            .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
+                    }
+                }
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<TaskModels, RuntimeError> {
+                Ok(TaskModels::None)
+            }
+        }
+
+        let input = Arc::new(MockInputController::new());
+        let residual_calls = Arc::new(AtomicUsize::new(0));
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let capture_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(PrestartValidatingBackend {
+            clock: Arc::new(MockClock::new()),
+            input: Arc::clone(&input),
+            residual_calls: Arc::clone(&residual_calls),
+            preflight_calls: Arc::clone(&preflight_calls),
+            capture_calls: Arc::clone(&capture_calls),
+        });
+        let assets = AssetPaths {
+            models_dir: PathBuf::from("/nonexistent/petit/models_dir_prestart"),
+            ..AssetPaths::default()
+        };
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            assets,
+            backend,
+            LogRing::new(32),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        // 1. Missing pond model files -> ModelLoad error before ANY backend side effects or arming.
+        let err_pond = engine
+            .start(TaskConfig::PondFishing(PondFishingConfig::default()))
+            .unwrap_err();
+        assert!(matches!(err_pond, EngineError::ModelLoad(ref m) if m.contains("inland_seg.onnx")));
+
+        // 2. Missing coastal model files -> ModelLoad error before ANY backend side effects or arming.
+        let err_coastal = engine
+            .start(TaskConfig::CoastalFishing(CoastalFishingConfig::default()))
+            .unwrap_err();
+        assert!(
+            matches!(err_coastal, EngineError::ModelLoad(ref m) if m.contains("coastal_seg.onnx"))
+        );
+
+        // 3. Unbounded coastal config -> PreflightFailed before ANY backend side effects or arming.
+        let err_unbounded = engine
+            .start(TaskConfig::CoastalFishing(CoastalFishingConfig {
+                max_catches: 0,
+                max_duration_min: 0,
+                no_catch_timeout_min: 0,
+                ..Default::default()
+            }))
+            .unwrap_err();
+        assert!(matches!(err_unbounded, EngineError::PreflightFailed(_)));
+
+        assert_eq!(residual_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(preflight_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
+        assert!(!input.is_armed());
+    }
+
+    #[test]
+    fn set_held_inputs_pure_and_downgraded_releases_succeed_when_frame_expired_but_press_rejected() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(9).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            9,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // Hold W, D, and left mouse button while frame is fresh.
+        let initial = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight)
+            .with_left_mouse(true);
+        ctx.set_held_inputs(&initial, &frame).unwrap();
+        assert_eq!(input.held_inputs(), initial);
+
+        // Advance clock by 600 ms (> 500 ms, well past DEFAULT_INTENT_TTL = 250 ms).
+        clock.advance(Duration::from_millis(600));
+
+        // 1. Adding a new press on the expired frame MUST still be rejected with "intent expired".
+        let with_new_press = initial.clone().with_key(LogicalKey::Interact);
+        let err = ctx.set_held_inputs(&with_new_press, &frame).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::IntentRejected("intent expired")),
+            "new press on expired frame must fail with intent expired, got {err:?}"
+        );
+        assert_eq!(input.held_inputs(), initial);
+
+        // 2. Pure release (dropping left_mouse on the same 600 ms expired frame) MUST succeed.
+        let released_mouse = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight);
+        ctx.set_held_inputs(&released_mouse, &frame)
+            .expect("pure release must succeed even when source_frame is >500ms expired");
+        assert_eq!(input.held_inputs(), released_mouse);
+
+        // 3. Mixed release+press with hook blocking the press MUST still execute the downgraded
+        //    pure-release subset on the same 600 ms expired frame.
+        ctx.register_pre_emit_hook(Arc::new(|_f, _a| {
+            EmitGuardDecision::Abort(EmitBlockReason::Other("block new press".into()))
+        }));
+        let mixed = HeldInputs::empty()
+            .with_key(LogicalKey::MoveRight)
+            .with_key(LogicalKey::Interact);
+        let mixed_err = ctx.set_held_inputs(&mixed, &frame).unwrap_err();
+        assert!(matches!(mixed_err, RuntimeError::EmitBlocked(_)));
+        assert_eq!(
+            input.held_inputs(),
+            HeldInputs::empty().with_key(LogicalKey::MoveRight),
+            "downgraded release subset must succeed on expired frame"
+        );
+
+        // 4. Pure release STILL enforces geometry_epoch and StopSignal hard checks.
+        let mut stale_epoch_frame = frame.clone();
+        stale_epoch_frame.geometry_epoch = 99;
+        assert!(matches!(
+            ctx.set_held_inputs(&HeldInputs::empty(), &stale_epoch_frame),
+            Err(RuntimeError::IntentRejected("geometry_epoch changed"))
+        ));
+        stop.trigger(StopReason::Hotkey);
+        assert!(matches!(
+            ctx.set_held_inputs(&HeldInputs::empty(), &frame),
+            Err(RuntimeError::Stopped(Some(StopReason::Hotkey)))
+        ));
+    }
+
+    #[test]
+    fn move_rel_clamps_deltas_and_supports_multi_step_continuation_past_250ms() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame0 = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame0.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(11).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            11,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // 1. Verify ±MAX_MOVE_REL_DX (±600) and ±MAX_MOVE_REL_DY (±300) clamping.
+        ctx.move_rel(1500, 999, &frame0).unwrap();
+        ctx.move_rel(-2000, -750, &frame0).unwrap();
+
+        let recorded = input.recorded();
+        assert_eq!(
+            recorded[0],
+            RecordedInput::Action(InputAction::MoveRel3d {
+                dx: MAX_MOVE_REL_DX,
+                dy: MAX_MOVE_REL_DY,
+            })
+        );
+        assert_eq!(
+            recorded[1],
+            RecordedInput::Action(InputAction::MoveRel3d {
+                dx: -MAX_MOVE_REL_DX,
+                dy: -MAX_MOVE_REL_DY,
+            })
+        );
+
+        // 2. Multi-step pitch reset (10 steps x 40 ms = 400 ms > 250 ms DEFAULT_INTENT_TTL).
+        for _ in 0..10 {
+            clock.advance(Duration::from_millis(40));
+            ctx.move_rel(0, 200, &frame0)
+                .expect("multi-step move_rel past 250ms must succeed via continuation");
+        }
+        assert_eq!(input.recorded().len(), 12);
+
+        // 3. Stale geometry_epoch and StopSignal remain strictly enforced.
+        let mut bad_epoch = frame0.clone();
+        bad_epoch.geometry_epoch = 42;
+        assert!(matches!(
+            ctx.move_rel(10, 10, &bad_epoch),
+            Err(RuntimeError::IntentRejected("geometry_epoch changed"))
+        ));
+        stop.trigger(StopReason::UserRequested);
+        assert!(matches!(
+            ctx.move_rel(10, 10, &frame0),
+            Err(RuntimeError::Stopped(Some(StopReason::UserRequested)))
+        ));
+    }
+
+    #[test]
+    fn raii_hold_guards_release_on_ok_err_and_panic_without_move_abs() {
+        use crate::platform::RecordedInput;
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(15).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            15,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // 1a. `with_key_held` normal Ok return (including hold > 250 ms TTL!).
+        let val = ctx
+            .with_key_held(LogicalKey::ToolWheel, &frame, || {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                clock.advance(Duration::from_millis(400));
+                Ok(42usize)
+            })
+            .expect("with_key_held Ok path must release cleanly past 250ms");
+        assert_eq!(val, 42);
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+        // Reset clock base with a fresh frame for subsequent press checks.
+        let frame2 = make_frame(2, clock.now(), 1280, 720, 42);
+
+        // 1b. `with_key_held` Err return -> still releases ToolWheel.
+        let err = ctx
+            .with_key_held(LogicalKey::ToolWheel, &frame2, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                Err(RuntimeError::Other("tool wheel not visible".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Other(ref m) if m.contains("tool wheel")));
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+        // 1c. `with_key_held` panic unwind -> RAII Drop releases ToolWheel.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame2, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                panic!("simulated tool wheel panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+        // 2a. `with_mouse_left_held` normal Ok return (past 250 ms) with ZERO `MoveAbs`.
+        let before_len = input.recorded().len();
+        let res_mouse = ctx
+            .with_mouse_left_held(&frame2, || {
+                assert!(input.held_inputs().left_mouse);
+                clock.advance(Duration::from_millis(400));
+                Ok("caught")
+            })
+            .expect("with_mouse_left_held Ok path must release cleanly past 250ms");
+        assert_eq!(res_mouse, "caught");
+        assert!(!input.held_inputs().left_mouse);
+        let mouse_events = &input.recorded()[before_len..];
+        assert!(
+            mouse_events.iter().all(|ev| !matches!(
+                ev,
+                RecordedInput::Action(
+                    InputAction::MoveAbs(_)
+                        | InputAction::MouseLeftDown(_)
+                        | InputAction::MouseRightDown(_)
+                )
+            )),
+            "with_mouse_left_held must NEVER emit MoveAbs (events={mouse_events:?})"
+        );
+
+        let frame3 = make_frame(3, clock.now(), 1280, 720, 42);
+
+        // 2b. `with_mouse_left_held` Err return -> still releases left mouse button.
+        let mouse_err = ctx
+            .with_mouse_left_held(&frame3, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().left_mouse);
+                Err(RuntimeError::Other("line snapped".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(mouse_err, RuntimeError::Other(ref m) if m.contains("line snapped")));
+        assert!(!input.held_inputs().left_mouse);
+
+        // 2c. `with_mouse_left_held` panic unwind -> RAII Drop releases left mouse button.
+        let mouse_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_mouse_left_held(&frame3, || -> Result<(), RuntimeError> {
+                assert!(input.held_inputs().left_mouse);
+                panic!("simulated reel panic");
+            });
+        }));
+        assert!(mouse_panic.is_err());
+        assert!(!input.held_inputs().left_mouse);
+
+        // 3. If normal release fails (e.g. StopSignal triggered mid-hold), RAII guard immediately
+        //    triggers `emergency_release_all()`.
+        let er_before = input.emergency_release_count();
+        let _ = ctx.with_mouse_left_held(&frame3, || {
+            assert!(input.held_inputs().left_mouse);
+            stop.trigger(StopReason::FocusLost);
+            Ok(())
+        });
+        assert!(input.emergency_release_count() > er_before);
+        assert!(!input.held_inputs().left_mouse);
+        assert!(!input.is_armed());
+    }
+
+    #[test]
+    fn raii_hold_guards_nested_and_preheld_preserve_outer_ownership_r1() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(21).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            21,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // 1. Nested `with_key_held(ToolWheel)`: inner Ok, inner Err, inner panic (caught in outer)
+        //    must NEVER prematurely release `ToolWheel`; outer exit releases it, preserving other keys.
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+            assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+            // Inner Ok
+            let inner_ok = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                Ok(7usize)
+            })?;
+            assert_eq!(inner_ok, 7);
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "inner Ok must not release outer ToolWheel"
+            );
+
+            // Inner Err
+            let inner_err = ctx
+                .with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                    Err(RuntimeError::Other("inner failure".into()))
+                })
+                .unwrap_err();
+            assert!(matches!(inner_err, RuntimeError::Other(_)));
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "inner Err must not release outer ToolWheel"
+            );
+
+            // Inner panic caught inside outer
+            let inner_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ctx.with_key_held(
+                    LogicalKey::ToolWheel,
+                    &frame,
+                    || -> Result<(), RuntimeError> {
+                        panic!("inner panic");
+                    },
+                );
+            }));
+            assert!(inner_panic.is_err());
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "inner panic must not release outer ToolWheel"
+            );
+
+            // Also hold another key (`MoveForward`) before exiting outer; outer must preserve it!
+            ctx.set_held_inputs(
+                &HeldInputs::empty()
+                    .with_key(LogicalKey::ToolWheel)
+                    .with_key(LogicalKey::MoveForward),
+                &frame,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        assert!(
+            input.held_inputs().keys.contains(&LogicalKey::MoveForward),
+            "outer release must preserve other concurrently held keys"
+        );
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame).unwrap();
+
+        // 2. Uncaught panic propagating from nested `with_key_held` through outer releases `ToolWheel`.
+        let outer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                    panic!("nested panic unwinding through outer");
+                })
+            });
+        }));
+        assert!(outer_panic.is_err());
+        assert!(
+            !input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+            "outer guard must still release ToolWheel when nested panic unwinds through outer"
+        );
+
+        // 3. Pre-held key stays held across `with_key_held` Ok, Err, and panic.
+        ctx.set_held_inputs(&HeldInputs::empty().with_key(LogicalKey::ToolWheel), &frame)
+            .unwrap();
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || Ok(()))
+            .unwrap();
+        assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+            Err(RuntimeError::Other("preheld err".into()))
+        });
+        assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                panic!("preheld panic");
+            });
+        }));
+        assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame).unwrap();
+
+        // 4. Nested & pre-held `with_mouse_left_held` preserve outer/pre-held ownership across Ok/Err/panic.
+        ctx.with_mouse_left_held(&frame, || {
+            assert!(input.held_inputs().left_mouse);
+            ctx.with_mouse_left_held(&frame, || Ok(()))?;
+            assert!(input.held_inputs().left_mouse);
+            let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+                Err(RuntimeError::Other("inner mouse err".into()))
+            });
+            assert!(input.held_inputs().left_mouse);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+                    panic!("inner mouse panic");
+                });
+            }));
+            assert!(input.held_inputs().left_mouse);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!input.held_inputs().left_mouse);
+
+        ctx.set_held_inputs(&HeldInputs::empty().with_left_mouse(true), &frame)
+            .unwrap();
+        ctx.with_mouse_left_held(&frame, || Ok(())).unwrap();
+        assert!(input.held_inputs().left_mouse);
+        let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+            Err(RuntimeError::Other("preheld mouse err".into()))
+        });
+        assert!(input.held_inputs().left_mouse);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+                panic!("preheld mouse panic");
+            });
+        }));
+        assert!(input.held_inputs().left_mouse);
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame).unwrap();
+    }
+
+    #[test]
+    fn release_only_ttl_exempt_path_never_represses_under_reentrant_hook_or_concurrency_r2() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(22).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = Arc::new(TaskContext::new(
+            22,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+
+        // Scenario A (Astra exact reentrant PreEmitHook scenario):
+        // 1. Hold W + D on fresh frame.
+        let wd = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight);
+        ctx.set_held_inputs(&wd, &frame).unwrap();
+
+        // 2. Expire frame past DEFAULT_INTENT_TTL (600 ms).
+        clock.advance(Duration::from_millis(600));
+
+        // 3. Hook releases W directly on shared InputController while blocking F.
+        let hook_input = Arc::clone(&input);
+        ctx.register_pre_emit_hook(Arc::new(move |_f, _a| {
+            let d_only = HeldInputs::empty().with_key(LogicalKey::MoveRight);
+            hook_input
+                .release_held_inputs_not_in(22, 1, &d_only)
+                .expect("reentrant release of W succeeds");
+            EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                detail: "blocked F after releasing W".into(),
+            })
+        }));
+
+        let before_idx = input.recorded().len();
+        let wf = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::Interact);
+        let err = ctx.set_held_inputs(&wf, &frame).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+        ));
+        assert_eq!(
+            input.held_inputs(),
+            HeldInputs::empty(),
+            "D must be released and W MUST NOT be re-pressed"
+        );
+        let after_events = &input.recorded()[before_idx..];
+        assert_eq!(
+            after_events,
+            &[
+                RecordedInput::SetHeldDiff {
+                    keys_up: vec![LogicalKey::MoveForward],
+                    keys_down: vec![],
+                    left_change: None,
+                    right_change: None,
+                },
+                RecordedInput::SetHeldDiff {
+                    keys_up: vec![LogicalKey::MoveRight],
+                    keys_down: vec![],
+                    left_change: None,
+                    right_change: None,
+                },
+            ],
+            "reentrant hook + downgraded release must emit ZERO Down events"
+        );
+
+        // Scenario B1 (deterministic HAL atomic intersection test):
+        // Simulate a stale caller intending to keep `{W, left_mouse}` after another caller already
+        // released them leaving `{D}`; `release_held_inputs_not_in` computes `{D} ∩ {W, left_mouse} = {}`
+        // under `io_lock`, releasing `D` with ZERO Down events.
+        let keep_d = HeldInputs::empty().with_key(LogicalKey::MoveRight);
+        let keep_wl = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_left_mouse(true);
+        input.set_held_inputs(22, 1, &keep_d).unwrap();
+        let det_start = input.recorded().len();
+        input.release_held_inputs_not_in(22, 1, &keep_wl).unwrap();
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+        assert_eq!(
+            &input.recorded()[det_start..],
+            &[RecordedInput::SetHeldDiff {
+                keys_up: vec![LogicalKey::MoveRight],
+                keys_down: vec![],
+                left_change: None,
+                right_change: None,
+            }]
+        );
+
+        // Scenario B2 (concurrent pure-release race on expired frame):
+        // Use a fresh TaskContext without Scenario A's blocking hook, hold W + D + left_mouse on a
+        // fresh frame, expire it, then race two threads releasing disjoint subsets across 32 rounds.
+        // Regardless of thread interleaving (before or after snapshot), ZERO Down events are ever
+        // synthesized: if Thread 2 releases W+left_mouse before Thread 1's snapshot, Thread 1 sees
+        // them as new presses and rejects with `IntentRejected("intent expired")`; if after snapshot,
+        // Thread 1 takes `release_held_inputs_not_in` and releases D without re-pressing W/left_mouse.
+        let ctx_b = Arc::new(TaskContext::new(
+            22,
+            Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()])),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+        for round in 0..32u64 {
+            let fresh = make_frame(10 + round, clock.now(), 1280, 720, 42);
+            let all_three = HeldInputs::empty()
+                .with_key(LogicalKey::MoveForward)
+                .with_key(LogicalKey::MoveRight)
+                .with_left_mouse(true);
+            ctx_b.set_held_inputs(&all_three, &fresh).unwrap();
+            clock.advance(Duration::from_millis(600));
+
+            let log_start = input.recorded().len();
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&barrier);
+            let ctx1 = Arc::clone(&ctx_b);
+            let f1 = fresh.clone();
+            let keep_wl_t1 = keep_wl.clone();
+            let t1 = thread::spawn(move || {
+                b1.wait();
+                ctx1.set_held_inputs(&keep_wl_t1, &f1)
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let inp2 = Arc::clone(&input);
+            let keep_d_t2 = keep_d.clone();
+            let t2 = thread::spawn(move || {
+                b2.wait();
+                inp2.release_held_inputs_not_in(22, 1, &keep_d_t2)
+                    .expect("concurrent pure release 2 must succeed");
+            });
+
+            let res1 = t1.join().unwrap();
+            t2.join().unwrap();
+
+            match res1 {
+                Ok(()) => assert_eq!(
+                    input.held_inputs(),
+                    HeldInputs::empty(),
+                    "atomic intersection of both concurrent releases must leave nothing held (round={round})"
+                ),
+                Err(RuntimeError::IntentRejected("intent expired")) => {
+                    // Thread 2 released W+left_mouse before Thread 1 took its snapshot, so Thread 1
+                    // saw W+left_mouse as new presses and properly rejected them on the expired frame.
+                    assert_eq!(input.held_inputs(), keep_d);
+                    input
+                        .release_held_inputs_not_in(22, 1, &HeldInputs::empty())
+                        .unwrap();
+                }
+                other => panic!("unexpected concurrent release outcome in round {round}: {other:?}"),
+            }
+            for ev in &input.recorded()[log_start..] {
+                if let RecordedInput::SetHeldDiff {
+                    keys_down,
+                    left_change,
+                    right_change,
+                    ..
+                } = ev
+                {
+                    assert!(
+                        keys_down.is_empty(),
+                        "release-only path synthesized KeyDown {keys_down:?} in round {round}"
+                    );
+                    assert_ne!(
+                        *left_change,
+                        Some(true),
+                        "release-only path synthesized MouseLeftDown in round {round}"
+                    );
+                    assert_ne!(
+                        *right_change,
+                        Some(true),
+                        "release-only path synthesized MouseRightDown in round {round}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raii_hold_guards_concurrent_dual_thread_refcount_and_interleaved_exit_r4() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(24).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = Arc::new(TaskContext::new(
+            24,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+
+        let count_key_press_release = |events: &[RecordedInput], key: LogicalKey| -> (usize, usize) {
+            let mut downs = 0usize;
+            let mut ups = 0usize;
+            for ev in events {
+                if let RecordedInput::SetHeldDiff {
+                    keys_up, keys_down, ..
+                } = ev
+                {
+                    downs += keys_down.iter().filter(|&&k| k == key).count();
+                    ups += keys_up.iter().filter(|&&k| k == key).count();
+                }
+            }
+            (downs, ups)
+        };
+
+        let count_left_press_release = |events: &[RecordedInput]| -> (usize, usize) {
+            let mut downs = 0usize;
+            let mut ups = 0usize;
+            for ev in events {
+                if let RecordedInput::SetHeldDiff { left_change, .. } = ev {
+                    match left_change {
+                        Some(true) => downs += 1,
+                        Some(false) => ups += 1,
+                        None => {}
+                    }
+                }
+            }
+            (downs, ups)
+        };
+
+        // --- Part 1: Simultaneous barrier-synchronized entry (both `with_key_held` & `with_mouse_left_held`) ---
+        for round in 0..8 {
+            // 1a. `with_key_held(ToolWheel)`
+            let log_start = input.recorded().len();
+            let enter_barrier = Arc::new(Barrier::new(2));
+            let in_body_barrier = Arc::new(Barrier::new(2));
+            let (a_exited_tx, a_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_a = Arc::clone(&ctx);
+            let f_a = frame.clone();
+            let eb_a = Arc::clone(&enter_barrier);
+            let ib_a = Arc::clone(&in_body_barrier);
+            let ta = thread::spawn(move || {
+                eb_a.wait();
+                ctx_a
+                    .with_key_held(LogicalKey::ToolWheel, &f_a, || {
+                        ib_a.wait();
+                        Ok(())
+                    })
+                    .unwrap();
+                let _ = a_exited_tx.send(());
+            });
+
+            let ctx_b = Arc::clone(&ctx);
+            let inp_b = Arc::clone(&input);
+            let f_b = frame.clone();
+            let eb_b = Arc::clone(&enter_barrier);
+            let ib_b = Arc::clone(&in_body_barrier);
+            let tb = thread::spawn(move || {
+                eb_b.wait();
+                ctx_b
+                    .with_key_held(LogicalKey::ToolWheel, &f_b, || {
+                        ib_b.wait();
+                        recv_bounded(&a_exited_rx, "thread A exited simultaneous key scope");
+                        assert!(
+                            inp_b.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                            "ToolWheel must stay held until last active scope exits (round={round})"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            ta.join().unwrap();
+            tb.join().unwrap();
+
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            assert_eq!(
+                count_key_press_release(&input.recorded()[log_start..], LogicalKey::ToolWheel),
+                (1, 1),
+                "simultaneous dual-thread with_key_held must press once and release once (round={round})"
+            );
+
+            // 1b. `with_mouse_left_held`
+            let log_start_m = input.recorded().len();
+            let enter_m = Arc::new(Barrier::new(2));
+            let in_body_m = Arc::new(Barrier::new(2));
+            let (ma_exited_tx, ma_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_ma = Arc::clone(&ctx);
+            let f_ma = frame.clone();
+            let eb_ma = Arc::clone(&enter_m);
+            let ib_ma = Arc::clone(&in_body_m);
+            let tma = thread::spawn(move || {
+                eb_ma.wait();
+                ctx_ma
+                    .with_mouse_left_held(&f_ma, || {
+                        ib_ma.wait();
+                        Ok(())
+                    })
+                    .unwrap();
+                let _ = ma_exited_tx.send(());
+            });
+
+            let ctx_mb = Arc::clone(&ctx);
+            let inp_mb = Arc::clone(&input);
+            let f_mb = frame.clone();
+            let eb_mb = Arc::clone(&enter_m);
+            let ib_mb = Arc::clone(&in_body_m);
+            let tmb = thread::spawn(move || {
+                eb_mb.wait();
+                ctx_mb
+                    .with_mouse_left_held(&f_mb, || {
+                        ib_mb.wait();
+                        recv_bounded(&ma_exited_rx, "thread A exited simultaneous mouse scope");
+                        assert!(
+                            inp_mb.held_inputs().left_mouse,
+                            "left_mouse must stay held until last active scope exits (round={round})"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            tma.join().unwrap();
+            tmb.join().unwrap();
+
+            assert!(!input.held_inputs().left_mouse);
+            assert_eq!(
+                count_left_press_release(&input.recorded()[log_start_m..]),
+                (1, 1),
+                "simultaneous dual-thread with_mouse_left_held must press once and release once (round={round})"
+            );
+        }
+
+        // --- Part 2: Interleaved overlap — first entrant (A) exits BEFORE second entrant (B) ---
+        // 2a. `with_key_held(ToolWheel)`
+        {
+            let log_start = input.recorded().len();
+            let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (a_exited_tx, a_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_a = Arc::clone(&ctx);
+            let inp_a = Arc::clone(&input);
+            let f_a = frame.clone();
+            let ta = thread::spawn(move || {
+                ctx_a
+                    .with_key_held(LogicalKey::ToolWheel, &f_a, || {
+                        assert!(inp_a.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                        let _ = a_entered_tx.send(());
+                        recv_bounded(&b_entered_rx, "B entered key scope");
+                        Ok(())
+                    })
+                    .unwrap();
+                // A (the initial presser!) has now exited; B is still inside body -> MUST stay held!
+                assert!(
+                    inp_a.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                    "first entrant exiting early must not release ToolWheel while B is still active"
+                );
+                let _ = a_exited_tx.send(());
+            });
+
+            let ctx_b = Arc::clone(&ctx);
+            let inp_b = Arc::clone(&input);
+            let f_b = frame.clone();
+            let tb = thread::spawn(move || {
+                recv_bounded(&a_entered_rx, "A entered key scope");
+                ctx_b
+                    .with_key_held(LogicalKey::ToolWheel, &f_b, || {
+                        let _ = b_entered_tx.send(());
+                        recv_bounded(&a_exited_rx, "A exited key scope");
+                        assert!(
+                            inp_b.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                            "ToolWheel must remain held throughout B's body after A exited"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            ta.join().unwrap();
+            tb.join().unwrap();
+
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            assert_eq!(
+                count_key_press_release(&input.recorded()[log_start..], LogicalKey::ToolWheel),
+                (1, 1)
+            );
+        }
+
+        // 2b. `with_mouse_left_held`
+        {
+            let log_start = input.recorded().len();
+            let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel::<()>();
+            let (a_exited_tx, a_exited_rx) = std::sync::mpsc::channel::<()>();
+
+            let ctx_a = Arc::clone(&ctx);
+            let inp_a = Arc::clone(&input);
+            let f_a = frame.clone();
+            let ta = thread::spawn(move || {
+                ctx_a
+                    .with_mouse_left_held(&f_a, || {
+                        assert!(inp_a.held_inputs().left_mouse);
+                        let _ = a_entered_tx.send(());
+                        recv_bounded(&b_entered_rx, "B entered mouse scope");
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(
+                    inp_a.held_inputs().left_mouse,
+                    "first entrant exiting early must not release left_mouse while B is still active"
+                );
+                let _ = a_exited_tx.send(());
+            });
+
+            let ctx_b = Arc::clone(&ctx);
+            let inp_b = Arc::clone(&input);
+            let f_b = frame.clone();
+            let tb = thread::spawn(move || {
+                recv_bounded(&a_entered_rx, "A entered mouse scope");
+                ctx_b
+                    .with_mouse_left_held(&f_b, || {
+                        let _ = b_entered_tx.send(());
+                        recv_bounded(&a_exited_rx, "A exited mouse scope");
+                        assert!(
+                            inp_b.held_inputs().left_mouse,
+                            "left_mouse must remain held throughout B's body after A exited"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            ta.join().unwrap();
+            tb.join().unwrap();
+
+            assert!(!input.held_inputs().left_mouse);
+            assert_eq!(
+                count_left_press_release(&input.recorded()[log_start..]),
+                (1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn raii_hold_guards_reentrant_pre_emit_hook_never_deadlocks_r5() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(25).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = Arc::new(TaskContext::new(
+            25,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+
+        // Case 1: Reentrant PreEmitHook on Allow path calls `with_key_held(MoveForward)` and
+        // `with_mouse_left_held` via `Weak<TaskContext>` while `with_key_held(ToolWheel)` is
+        // acquiring — must NEVER deadlock and must leave all inputs cleanly released.
+        let block_tool_wheel = Arc::new(AtomicBool::new(false));
+        let reentrant_runs = Arc::new(AtomicUsize::new(0));
+        let weak_ctx = Arc::downgrade(&ctx);
+        let hook_input = Arc::clone(&input);
+        let hook_block = Arc::clone(&block_tool_wheel);
+        let hook_runs = Arc::clone(&reentrant_runs);
+        let hook_frame = frame.clone();
+
+        ctx.register_pre_emit_hook(Arc::new(move |_f, action| {
+            if matches!(action, InputAction::KeyDown(LogicalKey::ToolWheel)) {
+                let c = weak_ctx.upgrade().expect("TaskContext still alive");
+                c.with_key_held(LogicalKey::MoveForward, &hook_frame, || {
+                    assert!(hook_input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+                    Ok(())
+                })
+                .expect("reentrant with_key_held(MoveForward) must not deadlock");
+                assert!(!hook_input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+
+                c.with_mouse_left_held(&hook_frame, || {
+                    assert!(hook_input.held_inputs().left_mouse);
+                    Ok(())
+                })
+                .expect("reentrant with_mouse_left_held must not deadlock");
+                assert!(!hook_input.held_inputs().left_mouse);
+
+                hook_runs.fetch_add(1, Ordering::SeqCst);
+                if hook_block.load(Ordering::SeqCst) {
+                    return EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                        detail: "blocked ToolWheel after reentrant holds".into(),
+                    });
+                }
+            }
+            EmitGuardDecision::Allow
+        }));
+
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+            assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::MoveForward));
+            assert!(!input.held_inputs().left_mouse);
+            Ok(())
+        })
+        .expect("outer with_key_held(ToolWheel) succeeds without deadlock");
+        assert_eq!(reentrant_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+
+        // Case 2: Reentrant PreEmitHook on Abort path runs reentrant hold then blocks ToolWheel.
+        block_tool_wheel.store(true, Ordering::SeqCst);
+        let blocked = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || Ok(()));
+        assert!(matches!(
+            blocked,
+            Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. }))
+        ));
+        assert_eq!(reentrant_runs.load(Ordering::SeqCst), 2);
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+    }
+
+    #[test]
+    fn raii_hold_guards_repress_after_manual_early_release_with_hooks_and_ttl_r6() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(26).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            26,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        let block_next_press = Arc::new(AtomicBool::new(false));
+        let hook_block = Arc::clone(&block_next_press);
+        ctx.register_pre_emit_hook(Arc::new(move |_f, _a| {
+            if hook_block.load(Ordering::SeqCst) {
+                EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                    detail: "repress blocked by hook".into(),
+                })
+            } else {
+                EmitGuardDecision::Allow
+            }
+        }));
+
+        // 1. Keyboard (`ToolWheel`): manual early release inside outer body -> inner re-presses,
+        //    and re-press still enforces both PreEmitHook and DEFAULT_INTENT_TTL.
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+            assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+            // 1a. Blocked by PreEmitHook when re-pressing after manual release.
+            block_next_press.store(true, Ordering::SeqCst);
+            let hook_err = ctx
+                .with_key_held(LogicalKey::ToolWheel, &frame, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                hook_err,
+                RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+            ));
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+            block_next_press.store(false, Ordering::SeqCst);
+
+            // 1b. Blocked by TTL when re-pressing on an expired frame after manual release.
+            let stale_frame = make_frame(2, clock.now(), 1280, 720, 42);
+            clock.advance(Duration::from_millis(600));
+            let ttl_err = ctx
+                .with_key_held(LogicalKey::ToolWheel, &stale_frame, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                ttl_err,
+                RuntimeError::IntentRejected("intent expired")
+            ));
+            assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+            // 1c. Fresh frame re-presses ToolWheel inside inner scope and keeps it held until outer exits.
+            let fresh_repress = make_frame(3, clock.now(), 1280, 720, 42);
+            ctx.with_key_held(LogicalKey::ToolWheel, &fresh_repress, || {
+                assert!(
+                    input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                    "inner with_key_held must re-press ToolWheel after outer manually released it"
+                );
+                Ok(())
+            })?;
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "re-pressed ToolWheel must stay held until outer scope exits"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+
+        // 2. Left mouse (`MouseLeft`): manual early release inside outer body -> inner re-presses,
+        //    enforcing PreEmitHook and TTL, and releases cleanly on final exit.
+        let frame_m = make_frame(4, clock.now(), 1280, 720, 42);
+        ctx.with_mouse_left_held(&frame_m, || {
+            assert!(input.held_inputs().left_mouse);
+            ctx.set_held_inputs(&HeldInputs::empty(), &frame_m)?;
+            assert!(!input.held_inputs().left_mouse);
+
+            // 2a. Blocked by PreEmitHook on re-press.
+            block_next_press.store(true, Ordering::SeqCst);
+            let hook_err = ctx
+                .with_mouse_left_held(&frame_m, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                hook_err,
+                RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+            ));
+            assert!(!input.held_inputs().left_mouse);
+            block_next_press.store(false, Ordering::SeqCst);
+
+            // 2b. Blocked by TTL on re-press.
+            let stale_m = make_frame(5, clock.now(), 1280, 720, 42);
+            clock.advance(Duration::from_millis(600));
+            let ttl_err = ctx
+                .with_mouse_left_held(&stale_m, || Ok(()))
+                .unwrap_err();
+            assert!(matches!(
+                ttl_err,
+                RuntimeError::IntentRejected("intent expired")
+            ));
+            assert!(!input.held_inputs().left_mouse);
+
+            // 2c. Fresh frame re-presses left_mouse inside inner scope.
+            let fresh_m = make_frame(6, clock.now(), 1280, 720, 42);
+            ctx.with_mouse_left_held(&fresh_m, || {
+                assert!(
+                    input.held_inputs().left_mouse,
+                    "inner with_mouse_left_held must re-press left_mouse after outer manually released it"
+                );
+                Ok(())
+            })?;
+            assert!(
+                input.held_inputs().left_mouse,
+                "re-pressed left_mouse must stay held until outer scope exits"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
     }
 }

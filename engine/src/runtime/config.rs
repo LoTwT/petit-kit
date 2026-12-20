@@ -1,6 +1,7 @@
 //! Persistent `petit-kit.json` application configuration and CLI > env > default asset resolution.
 
 use crate::runtime::RuntimeError;
+use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::cooking::CookingConfig;
 use crate::tasks::pond::PondFishingConfig;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,8 @@ pub struct AppConfig {
     pub cooking: CookingConfig,
     /// Default pond fishing task settings.
     pub pond: PondFishingConfig,
+    /// Default coastal fishing task settings.
+    pub coastal: CoastalFishingConfig,
 }
 
 impl Default for AppConfig {
@@ -43,6 +46,7 @@ impl Default for AppConfig {
             diagnostics_dir: PathBuf::from("diagnostics"),
             cooking: CookingConfig::default(),
             pond: PondFishingConfig::default(),
+            coastal: CoastalFishingConfig::default(),
         }
     }
 }
