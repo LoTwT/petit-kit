@@ -1284,8 +1284,8 @@ impl CookingVision {
                 continue;
             }
 
-            let abs_cx = (f64::from(x0) + comp.cx).round() as i32;
-            let abs_cy = (f64::from(y0) + comp.cy).round() as i32;
+            let abs_cx = (f64::from(x0) + comp.cx).round_ties_even() as i32;
+            let abs_cy = (f64::from(y0) + comp.cy).round_ties_even() as i32;
             if abs_cx - rad < 0
                 || abs_cx + rad >= REF_WIDTH as i32
                 || abs_cy - rad < 0
@@ -1349,11 +1349,8 @@ impl CookingVision {
             let is_better = match &best {
                 None => true,
                 Some((best_dist, best_contrast, _)) => {
-                    if (dist - *best_dist).abs() < 1.0 {
-                        contrast > *best_contrast
-                    } else {
-                        dist < *best_dist
-                    }
+                    dist < *best_dist
+                        || ((dist - *best_dist).abs() < 1.0 && contrast > *best_contrast)
                 }
             };
             if is_better {
@@ -1444,8 +1441,8 @@ impl CookingVision {
                 continue;
             }
 
-            let abs_cx = (f64::from(x0) + comp.cx).round() as u32;
-            let abs_cy = (f64::from(y0) + comp.cy).round() as u32;
+            let abs_cx = (f64::from(x0) + comp.cx).round_ties_even() as u32;
+            let abs_cy = (f64::from(y0) + comp.cy).round_ties_even() as u32;
             let dy = abs_cy.abs_diff(plus_cy);
             if dy > QUANTITY_SLIDER_MAX_DY {
                 continue;
@@ -2456,13 +2453,21 @@ fn connected_components_8(mask: &mut [u8], width: usize, height: usize) -> Vec<C
     out
 }
 
-/// Pure-Rust vertical binary morphological opening with structuring element `ones((min_run, 1))`.
-/// Retains every pixel belonging to a column-wise contiguous vertical run of length `>= min_run`.
-fn morph_open_vertical(mask: &[u8], width: usize, height: usize, min_run: usize) -> Vec<u8> {
+/// Pure-Rust vertical binary morphological opening with structuring element `ones((kernel_h, 1))`,
+/// matching OpenCV `cv2.morphologyEx(mask, cv2.MORPH_OPEN, ones((kernel_h, 1)))` default border
+/// semantics (`BORDER_CONSTANT` with foreground during erosion and background during dilation):
+/// - Interior runs survive iff length `>= kernel_h`.
+/// - Runs touching only the top border survive iff length `>= kernel_h - (kernel_h / 2)` (`12` for `23`).
+/// - Runs touching only the bottom border survive iff length `>= (kernel_h / 2) + 1` (`12` for `23`).
+/// - Runs spanning the entire column (`start == 0 && end == height`) always survive.
+fn morph_open_vertical(mask: &[u8], width: usize, height: usize, kernel_h: usize) -> Vec<u8> {
     let mut out = vec![0u8; width * height];
-    if min_run == 0 || height < min_run {
+    if kernel_h == 0 || height == 0 {
         return out;
     }
+    let anchor = kernel_h / 2;
+    let top_min_run = kernel_h - anchor;
+    let bottom_min_run = anchor + 1;
     for x in 0..width {
         let mut y = 0;
         while y < height {
@@ -2474,8 +2479,16 @@ fn morph_open_vertical(mask: &[u8], width: usize, height: usize, min_run: usize)
             while y < height && mask[y * width + x] != 0 {
                 y += 1;
             }
-            if y - start >= min_run {
-                for ky in start..y {
+            let end = y;
+            let len = end - start;
+            let survives = match (start == 0, end == height) {
+                (true, true) => true,
+                (true, false) => len >= top_min_run,
+                (false, true) => len >= bottom_min_run,
+                (false, false) => len >= kernel_h,
+            };
+            if survives {
+                for ky in start..end {
                     out[ky * width + x] = 1;
                 }
             }
@@ -3950,5 +3963,139 @@ mod tests {
         let f_max = make_frame_from_bgr(&img_max);
         let v_max = FrameView::new(&f_max).unwrap();
         assert!(vision.detect_quantity_slider_knob(&v_max, None, None).is_none());
+    }
+
+    #[test]
+    fn morph_open_vertical_matches_opencv_default_border_semantics_r1() {
+        let h = 38usize;
+        let k = QUANTITY_SLIDER_OPEN_H; // 23 (radius = 11 -> top/bottom min = 12)
+
+        let run_col = |ranges: &[(usize, usize)]| -> Vec<u8> {
+            let mut col = vec![0u8; h];
+            for &(s, e) in ranges {
+                for v in &mut col[s..e] {
+                    *v = 1;
+                }
+            }
+            morph_open_vertical(&col, 1, h, k)
+        };
+
+        // Top-touching runs: length 11 removed, length 12 survives intact.
+        assert_eq!(run_col(&[(0, 11)]), vec![0u8; h]);
+        let top12 = run_col(&[(0, 12)]);
+        assert!(top12[0..12].iter().all(|&v| v == 1));
+        assert!(top12[12..h].iter().all(|&v| v == 0));
+
+        // Bottom-touching runs: length 11 removed, length 12 survives intact.
+        assert_eq!(run_col(&[(h - 11, h)]), vec![0u8; h]);
+        let bot12 = run_col(&[(h - 12, h)]);
+        assert!(bot12[0..(h - 12)].iter().all(|&v| v == 0));
+        assert!(bot12[(h - 12)..h].iter().all(|&v| v == 1));
+
+        // Interior runs: length 22 removed, length 23 survives intact.
+        assert_eq!(run_col(&[(5, 5 + 22)]), vec![0u8; h]);
+        let mid23 = run_col(&[(5, 5 + 23)]);
+        assert!(mid23[0..5].iter().all(|&v| v == 0));
+        assert!(mid23[5..(5 + 23)].iter().all(|&v| v == 1));
+        assert!(mid23[(5 + 23)..h].iter().all(|&v| v == 0));
+
+        // Full-column span survives even when column height < kernel_h.
+        let short_full = vec![1u8; 10];
+        assert_eq!(morph_open_vertical(&short_full, 1, 10, k), vec![1u8; 10]);
+    }
+
+    #[test]
+    fn quantity_plus_candidate_selection_preserves_distance_priority_r2() {
+        let vision = CookingVision::new().unwrap();
+        let start_bgr = load_template_bgr_bytes(TPL_START_BTN_PNG).unwrap();
+
+        let draw_custom_plus = |img: &mut BgrImage,
+                                cx: i32,
+                                cy: i32,
+                                circle_bgr: [u8; 3],
+                                cross_bgr: [u8; 3]| {
+            for dy in -12i32..=12 {
+                for dx in -12i32..=12 {
+                    if f64::from(dx).hypot(f64::from(dy)) <= 12.0 {
+                        let is_cross = (dx.abs() <= 2 && dy.abs() <= 6)
+                            || (dy.abs() <= 2 && dx.abs() <= 6);
+                        img.set_pixel(
+                            (cx + dx) as u32,
+                            (cy + dy) as u32,
+                            if is_cross { cross_bgr } else { circle_bgr },
+                        );
+                    }
+                }
+            }
+        };
+
+        // Case A: First-scanned candidate is farther (dist=16.492) with higher contrast;
+        // second candidate is closer (dist=16.000, diff=0.492 < 1.0) with lower contrast.
+        // Python's `dist < best_dist || (|diff| < 1.0 && contrast > best_contrast)` picks the closer one!
+        let mut img_a = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_a, &start_bgr, 1052, 647); // bcy = 668 -> expected = (986, 669)
+        draw_custom_plus(&mut img_a, 970, 665, [245, 245, 245], [20, 20, 20]); // scanned 1st, dist=16.492, high contrast
+        draw_custom_plus(&mut img_a, 1002, 669, [215, 215, 215], [110, 110, 110]); // scanned 2nd, dist=16.000, lower contrast
+        let f_a = make_frame_from_bgr(&img_a);
+        let v_a = FrameView::new(&f_a).unwrap();
+        let hit_a = vision
+            .detect_quantity_plus_button(&v_a, None)
+            .expect("must detect plus candidate in Case A");
+        assert_eq!(
+            hit_a.click_point,
+            RefPoint::new(1002, 669),
+            "closer candidate (dist=16.000 vs 16.492) must win even with lower contrast"
+        );
+
+        // Case B: First-scanned candidate is closer (dist=15.524) with lower contrast;
+        // second candidate is slightly farther (dist=16.000, diff=0.476 < 1.0) with higher contrast.
+        // The `abs(dist - best_dist) < 1.0 && contrast > best_contrast` branch selects the higher-contrast one.
+        let mut img_b = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_b, &start_bgr, 1052, 647);
+        draw_custom_plus(&mut img_b, 971, 665, [215, 215, 215], [110, 110, 110]); // scanned 1st, dist=15.524, lower contrast
+        draw_custom_plus(&mut img_b, 1002, 669, [245, 245, 245], [20, 20, 20]); // scanned 2nd, dist=16.000, high contrast
+        let f_b = make_frame_from_bgr(&img_b);
+        let v_b = FrameView::new(&f_b).unwrap();
+        let hit_b = vision
+            .detect_quantity_plus_button(&v_b, None)
+            .expect("must detect plus candidate in Case B");
+        assert_eq!(
+            hit_b.click_point,
+            RefPoint::new(1002, 669),
+            "within <1.0 px of best_dist, strictly higher contrast must still win"
+        );
+    }
+
+    #[test]
+    fn quantity_slider_centroid_uses_ties_to_even_rounding_r3() {
+        let vision = CookingVision::new().unwrap();
+        let start_bgr = load_template_bgr_bytes(TPL_START_BTN_PNG).unwrap();
+        let orange_bgr = [38u8, 162, 245];
+
+        // Case 1: plus_cy = 669; orange 20x24 block at y=651..675 (rows 651..=674) has exact
+        // centroid y = 662.5. Ties-to-even rounds 662.5 -> 662 -> dy = 7 > 6 -> REJECTED!
+        let mut img_reject = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_reject, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_reject, 986, 669, true);
+        paint_rect(&mut img_reject, 801, 651, 821, 675, orange_bgr);
+        let f_rej = make_frame_from_bgr(&img_reject);
+        let v_rej = FrameView::new(&f_rej).unwrap();
+        assert!(
+            vision.detect_quantity_slider_knob(&v_rej, None, None).is_none(),
+            "centroid y=662.5 must round ties-to-even to 662 (dy=7 > 6) and be rejected"
+        );
+
+        // Case 2: orange 20x24 block at x=801..821 (cx=810.5 -> 810 even), y=652..676 (cy=663.5 -> 664 even)
+        // has dy = |664 - 669| = 5 <= 6 -> ACCEPTED with exact ties-to-even center (810, 664)!
+        let mut img_accept = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_accept, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_accept, 986, 669, true);
+        paint_rect(&mut img_accept, 801, 652, 821, 676, orange_bgr);
+        let f_acc = make_frame_from_bgr(&img_accept);
+        let v_acc = FrameView::new(&f_acc).unwrap();
+        let knob = vision
+            .detect_quantity_slider_knob(&v_acc, None, None)
+            .expect("centroid (810.5, 663.5) must round ties-to-even to (810, 664) and pass dy<=6");
+        assert_eq!(knob.center, RefPoint::new(810, 664));
     }
 }
