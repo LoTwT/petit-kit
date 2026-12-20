@@ -3132,6 +3132,7 @@ mod tests {
     #[test]
     fn raii_hold_guards_release_on_ok_err_and_panic_without_move_abs() {
         use crate::platform::RecordedInput;
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
 
         let clock = Arc::new(MockClock::new());
         let base = clock.now();
@@ -3241,5 +3242,346 @@ mod tests {
         assert!(input.emergency_release_count() > er_before);
         assert!(!input.held_inputs().left_mouse);
         assert!(!input.is_armed());
+    }
+
+    #[test]
+    fn raii_hold_guards_nested_and_preheld_preserve_outer_ownership_r1() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(21).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = TaskContext::new(
+            21,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        // 1. Nested `with_key_held(ToolWheel)`: inner Ok, inner Err, inner panic (caught in outer)
+        //    must NEVER prematurely release `ToolWheel`; outer exit releases it, preserving other keys.
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+            assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+
+            // Inner Ok
+            let inner_ok = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || {
+                assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+                Ok(7usize)
+            })?;
+            assert_eq!(inner_ok, 7);
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "inner Ok must not release outer ToolWheel"
+            );
+
+            // Inner Err
+            let inner_err = ctx
+                .with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                    Err(RuntimeError::Other("inner failure".into()))
+                })
+                .unwrap_err();
+            assert!(matches!(inner_err, RuntimeError::Other(_)));
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "inner Err must not release outer ToolWheel"
+            );
+
+            // Inner panic caught inside outer
+            let inner_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ctx.with_key_held(
+                    LogicalKey::ToolWheel,
+                    &frame,
+                    || -> Result<(), RuntimeError> {
+                        panic!("inner panic");
+                    },
+                );
+            }));
+            assert!(inner_panic.is_err());
+            assert!(
+                input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+                "inner panic must not release outer ToolWheel"
+            );
+
+            // Also hold another key (`MoveForward`) before exiting outer; outer must preserve it!
+            ctx.set_held_inputs(
+                &HeldInputs::empty()
+                    .with_key(LogicalKey::ToolWheel)
+                    .with_key(LogicalKey::MoveForward),
+                &frame,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        assert!(
+            input.held_inputs().keys.contains(&LogicalKey::MoveForward),
+            "outer release must preserve other concurrently held keys"
+        );
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame).unwrap();
+
+        // 2. Uncaught panic propagating from nested `with_key_held` through outer releases `ToolWheel`.
+        let outer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                    panic!("nested panic unwinding through outer");
+                })
+            });
+        }));
+        assert!(outer_panic.is_err());
+        assert!(
+            !input.held_inputs().keys.contains(&LogicalKey::ToolWheel),
+            "outer guard must still release ToolWheel when nested panic unwinds through outer"
+        );
+
+        // 3. Pre-held key stays held across `with_key_held` Ok, Err, and panic.
+        ctx.set_held_inputs(&HeldInputs::empty().with_key(LogicalKey::ToolWheel), &frame)
+            .unwrap();
+        ctx.with_key_held(LogicalKey::ToolWheel, &frame, || Ok(()))
+            .unwrap();
+        assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+            Err(RuntimeError::Other("preheld err".into()))
+        });
+        assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_key_held(LogicalKey::ToolWheel, &frame, || -> Result<(), RuntimeError> {
+                panic!("preheld panic");
+            });
+        }));
+        assert!(input.held_inputs().keys.contains(&LogicalKey::ToolWheel));
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame).unwrap();
+
+        // 4. Nested & pre-held `with_mouse_left_held` preserve outer/pre-held ownership across Ok/Err/panic.
+        ctx.with_mouse_left_held(&frame, || {
+            assert!(input.held_inputs().left_mouse);
+            ctx.with_mouse_left_held(&frame, || Ok(()))?;
+            assert!(input.held_inputs().left_mouse);
+            let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+                Err(RuntimeError::Other("inner mouse err".into()))
+            });
+            assert!(input.held_inputs().left_mouse);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+                    panic!("inner mouse panic");
+                });
+            }));
+            assert!(input.held_inputs().left_mouse);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!input.held_inputs().left_mouse);
+
+        ctx.set_held_inputs(&HeldInputs::empty().with_left_mouse(true), &frame)
+            .unwrap();
+        ctx.with_mouse_left_held(&frame, || Ok(())).unwrap();
+        assert!(input.held_inputs().left_mouse);
+        let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+            Err(RuntimeError::Other("preheld mouse err".into()))
+        });
+        assert!(input.held_inputs().left_mouse);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.with_mouse_left_held(&frame, || -> Result<(), RuntimeError> {
+                panic!("preheld mouse panic");
+            });
+        }));
+        assert!(input.held_inputs().left_mouse);
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame).unwrap();
+    }
+
+    #[test]
+    fn release_only_ttl_exempt_path_never_represses_under_reentrant_hook_or_concurrency_r2() {
+        use crate::platform::RecordedInput;
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(22).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let ctx = Arc::new(TaskContext::new(
+            22,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+
+        // Scenario A (Astra exact reentrant PreEmitHook scenario):
+        // 1. Hold W + D on fresh frame.
+        let wd = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight);
+        ctx.set_held_inputs(&wd, &frame).unwrap();
+
+        // 2. Expire frame past DEFAULT_INTENT_TTL (600 ms).
+        clock.advance(Duration::from_millis(600));
+
+        // 3. Hook releases W directly on shared InputController while blocking F.
+        let hook_input = Arc::clone(&input);
+        ctx.register_pre_emit_hook(Arc::new(move |_f, _a| {
+            let d_only = HeldInputs::empty().with_key(LogicalKey::MoveRight);
+            hook_input
+                .release_held_inputs_not_in(22, 1, &d_only)
+                .expect("reentrant release of W succeeds");
+            EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                detail: "blocked F after releasing W".into(),
+            })
+        }));
+
+        let before_idx = input.recorded().len();
+        let wf = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::Interact);
+        let err = ctx.set_held_inputs(&wf, &frame).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+        ));
+        assert_eq!(
+            input.held_inputs(),
+            HeldInputs::empty(),
+            "D must be released and W MUST NOT be re-pressed"
+        );
+        let after_events = &input.recorded()[before_idx..];
+        assert_eq!(
+            after_events,
+            &[
+                RecordedInput::SetHeldDiff {
+                    keys_up: vec![LogicalKey::MoveForward],
+                    keys_down: vec![],
+                    left_change: None,
+                    right_change: None,
+                },
+                RecordedInput::SetHeldDiff {
+                    keys_up: vec![LogicalKey::MoveRight],
+                    keys_down: vec![],
+                    left_change: None,
+                    right_change: None,
+                },
+            ],
+            "reentrant hook + downgraded release must emit ZERO Down events"
+        );
+
+        // Scenario B1 (deterministic HAL atomic intersection test):
+        // Simulate a stale caller intending to keep `{W, left_mouse}` after another caller already
+        // released them leaving `{D}`; `release_held_inputs_not_in` computes `{D} ∩ {W, left_mouse} = {}`
+        // under `io_lock`, releasing `D` with ZERO Down events.
+        let keep_d = HeldInputs::empty().with_key(LogicalKey::MoveRight);
+        let keep_wl = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_left_mouse(true);
+        input.set_held_inputs(22, 1, &keep_d).unwrap();
+        let det_start = input.recorded().len();
+        input.release_held_inputs_not_in(22, 1, &keep_wl).unwrap();
+        assert_eq!(input.held_inputs(), HeldInputs::empty());
+        assert_eq!(
+            &input.recorded()[det_start..],
+            &[RecordedInput::SetHeldDiff {
+                keys_up: vec![LogicalKey::MoveRight],
+                keys_down: vec![],
+                left_change: None,
+                right_change: None,
+            }]
+        );
+
+        // Scenario B2 (concurrent pure-release race on expired frame):
+        // Use a fresh TaskContext without Scenario A's blocking hook, hold W + D + left_mouse on a
+        // fresh frame, expire it, then race two threads releasing disjoint subsets across 32 rounds.
+        // Regardless of thread interleaving (before or after snapshot), ZERO Down events are ever
+        // synthesized: if Thread 2 releases W+left_mouse before Thread 1's snapshot, Thread 1 sees
+        // them as new presses and rejects with `IntentRejected("intent expired")`; if after snapshot,
+        // Thread 1 takes `release_held_inputs_not_in` and releases D without re-pressing W/left_mouse.
+        let ctx_b = Arc::new(TaskContext::new(
+            22,
+            Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()])),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        ));
+        for round in 0..32u64 {
+            let fresh = make_frame(10 + round, clock.now(), 1280, 720, 42);
+            let all_three = HeldInputs::empty()
+                .with_key(LogicalKey::MoveForward)
+                .with_key(LogicalKey::MoveRight)
+                .with_left_mouse(true);
+            ctx_b.set_held_inputs(&all_three, &fresh).unwrap();
+            clock.advance(Duration::from_millis(600));
+
+            let log_start = input.recorded().len();
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&barrier);
+            let ctx1 = Arc::clone(&ctx_b);
+            let f1 = fresh.clone();
+            let keep_wl_t1 = keep_wl.clone();
+            let t1 = thread::spawn(move || {
+                b1.wait();
+                ctx1.set_held_inputs(&keep_wl_t1, &f1)
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let inp2 = Arc::clone(&input);
+            let keep_d_t2 = keep_d.clone();
+            let t2 = thread::spawn(move || {
+                b2.wait();
+                inp2.release_held_inputs_not_in(22, 1, &keep_d_t2)
+                    .expect("concurrent pure release 2 must succeed");
+            });
+
+            let res1 = t1.join().unwrap();
+            t2.join().unwrap();
+
+            match res1 {
+                Ok(()) => assert_eq!(
+                    input.held_inputs(),
+                    HeldInputs::empty(),
+                    "atomic intersection of both concurrent releases must leave nothing held (round={round})"
+                ),
+                Err(RuntimeError::IntentRejected("intent expired")) => {
+                    // Thread 2 released W+left_mouse before Thread 1 took its snapshot, so Thread 1
+                    // saw W+left_mouse as new presses and properly rejected them on the expired frame.
+                    assert_eq!(input.held_inputs(), keep_d);
+                    input
+                        .release_held_inputs_not_in(22, 1, &HeldInputs::empty())
+                        .unwrap();
+                }
+                other => panic!("unexpected concurrent release outcome in round {round}: {other:?}"),
+            }
+            for ev in &input.recorded()[log_start..] {
+                if let RecordedInput::SetHeldDiff {
+                    keys_down,
+                    left_change,
+                    right_change,
+                    ..
+                } = ev
+                {
+                    assert!(
+                        keys_down.is_empty(),
+                        "release-only path synthesized KeyDown {keys_down:?} in round {round}"
+                    );
+                    assert_ne!(
+                        *left_change,
+                        Some(true),
+                        "release-only path synthesized MouseLeftDown in round {round}"
+                    );
+                    assert_ne!(
+                        *right_change,
+                        Some(true),
+                        "release-only path synthesized MouseRightDown in round {round}"
+                    );
+                }
+            }
+        }
     }
 }

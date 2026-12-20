@@ -1286,6 +1286,18 @@ pub trait InputController: Send + Sync {
         desired: &HeldInputs,
     ) -> Result<(), PlatformError>;
 
+    /// Atomically release any currently held inputs NOT present in `keep` under `io_lock`.
+    ///
+    /// Computes `effective = live_held ∩ keep` inside the same `io_lock` critical section and
+    /// NEVER emits any `KeyDown` / `MouseLeftDown` / `MouseRightDown` event, even if a reentrant
+    /// hook or concurrent caller released inputs after the caller's snapshot. Must NEVER sleep.
+    fn release_held_inputs_not_in(
+        &self,
+        run_id: u64,
+        geometry_epoch: u64,
+        keep: &HeldInputs,
+    ) -> Result<(), PlatformError>;
+
     /// Read the authoritative held-input state.
     fn held_inputs(&self) -> HeldInputs;
 
@@ -1588,6 +1600,143 @@ impl MockInputController {
             }
         }
     }
+
+    fn apply_held_inputs_locked(
+        &self,
+        run_id: u64,
+        geometry_epoch: u64,
+        target: &HeldInputs,
+        release_only: bool,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = self.apply_pending_cleanup(&mut guard);
+        if !self.gate.check_armed_for(run_id) {
+            return Err(PlatformError::InputDisarmed);
+        }
+        self.reject_if_stale_owner(&mut guard)?;
+        self.check_gate_and_window(run_id, geometry_epoch)?;
+
+        // Under `release_only`, compute `effective = live_held ∩ target` inside `io_lock` so
+        // no KeyDown / MouseDown event can ever be synthesized from a stale snapshot.
+        let effective_desired = if release_only {
+            HeldInputs {
+                keys: guard
+                    .held
+                    .keys
+                    .intersection(&target.keys)
+                    .copied()
+                    .collect(),
+                left_mouse: guard.held.left_mouse && target.left_mouse,
+                right_mouse: guard.held.right_mouse && target.right_mouse,
+            }
+        } else {
+            target.clone()
+        };
+
+        let keys_up: Vec<LogicalKey> = LogicalKey::ALL
+            .iter()
+            .copied()
+            .filter(|k| guard.held.keys.contains(k) && !effective_desired.keys.contains(k))
+            .collect();
+        let keys_down: Vec<LogicalKey> = if release_only {
+            Vec::new()
+        } else {
+            LogicalKey::ALL
+                .iter()
+                .copied()
+                .filter(|k| !guard.held.keys.contains(k) && effective_desired.keys.contains(k))
+                .collect()
+        };
+        let left_change = (guard.held.left_mouse != effective_desired.left_mouse)
+            .then_some(effective_desired.left_mouse);
+        let right_change = (guard.held.right_mouse != effective_desired.right_mouse)
+            .then_some(effective_desired.right_mouse);
+
+        if keys_up.is_empty()
+            && keys_down.is_empty()
+            && left_change.is_none()
+            && right_change.is_none()
+        {
+            return Ok(());
+        }
+
+        let before_hook = self
+            .before_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = before_hook {
+            h();
+        }
+
+        let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
+            let _ = self.apply_pending_cleanup(&mut guard);
+            return Err(PlatformError::InputDisarmed);
+        };
+        let my_gen = self.owner_gen.load(Ordering::SeqCst);
+        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
+            drop(syscall_guard);
+            self.gate.disarm();
+            self.gate.clear_needs_cleanup();
+            guard.held.clear();
+            self.gate.mark_released_cleanly();
+            return Err(PlatformError::Input("input ownership superseded".into()));
+        };
+
+        let send_res = if self.fail_set_held.load(Ordering::SeqCst) {
+            Err(PlatformError::Input(
+                "simulated SendInput batch failure".into(),
+            ))
+        } else {
+            self.log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(RecordedInput::SetHeldDiff {
+                    keys_up,
+                    keys_down,
+                    left_change,
+                    right_change,
+                });
+            Ok(())
+        };
+
+        drop(ownership_guard);
+        drop(syscall_guard);
+
+        let after_hook = self
+            .after_syscall_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(h) = after_hook {
+            h();
+        }
+
+        if let Err(err) = send_res {
+            self.recover_from_send_failure(&mut guard);
+            return Err(err);
+        }
+
+        guard.held = effective_desired;
+
+        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
+            match self.emit_whitelist_release_if_owner() {
+                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
+                    self.gate.clear_needs_cleanup();
+                    guard.held.clear();
+                    self.gate.mark_released_cleanly();
+                }
+                ReleaseAttempt::Failed(_) => {
+                    self.gate.mark_needs_cleanup();
+                }
+            }
+            return Err(PlatformError::InputDisarmed);
+        }
+        Ok(())
+    }
 }
 
 impl InputController for MockInputController {
@@ -1753,113 +1902,16 @@ impl InputController for MockInputController {
         geometry_epoch: u64,
         desired: &HeldInputs,
     ) -> Result<(), PlatformError> {
-        let mut guard = self
-            .io_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = self.apply_pending_cleanup(&mut guard);
-        if !self.gate.check_armed_for(run_id) {
-            return Err(PlatformError::InputDisarmed);
-        }
-        self.reject_if_stale_owner(&mut guard)?;
-        self.check_gate_and_window(run_id, geometry_epoch)?;
+        self.apply_held_inputs_locked(run_id, geometry_epoch, desired, false)
+    }
 
-        let keys_up: Vec<LogicalKey> = LogicalKey::ALL
-            .iter()
-            .copied()
-            .filter(|k| guard.held.keys.contains(k) && !desired.keys.contains(k))
-            .collect();
-        let keys_down: Vec<LogicalKey> = LogicalKey::ALL
-            .iter()
-            .copied()
-            .filter(|k| !guard.held.keys.contains(k) && desired.keys.contains(k))
-            .collect();
-        let left_change =
-            (guard.held.left_mouse != desired.left_mouse).then_some(desired.left_mouse);
-        let right_change =
-            (guard.held.right_mouse != desired.right_mouse).then_some(desired.right_mouse);
-
-        if keys_up.is_empty()
-            && keys_down.is_empty()
-            && left_change.is_none()
-            && right_change.is_none()
-        {
-            return Ok(());
-        }
-
-        let before_hook = self
-            .before_syscall_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(h) = before_hook {
-            h();
-        }
-
-        let Some(syscall_guard) = self.gate.try_enter_syscall(run_id) else {
-            let _ = self.apply_pending_cleanup(&mut guard);
-            return Err(PlatformError::InputDisarmed);
-        };
-        let my_gen = self.owner_gen.load(Ordering::SeqCst);
-        let Some(ownership_guard) = self.ownership.try_enter_op(my_gen) else {
-            drop(syscall_guard);
-            self.gate.disarm();
-            self.gate.clear_needs_cleanup();
-            guard.held.clear();
-            self.gate.mark_released_cleanly();
-            return Err(PlatformError::Input("input ownership superseded".into()));
-        };
-
-        let send_res = if self.fail_set_held.load(Ordering::SeqCst) {
-            Err(PlatformError::Input(
-                "simulated SendInput batch failure".into(),
-            ))
-        } else {
-            self.log
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(RecordedInput::SetHeldDiff {
-                    keys_up,
-                    keys_down,
-                    left_change,
-                    right_change,
-                });
-            Ok(())
-        };
-
-        drop(ownership_guard);
-        drop(syscall_guard);
-
-        let after_hook = self
-            .after_syscall_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(h) = after_hook {
-            h();
-        }
-
-        if let Err(err) = send_res {
-            self.recover_from_send_failure(&mut guard);
-            return Err(err);
-        }
-
-        guard.held = desired.clone();
-
-        if !self.gate.is_armed() || self.gate.take_needs_cleanup() {
-            match self.emit_whitelist_release_if_owner() {
-                ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
-                    self.gate.clear_needs_cleanup();
-                    guard.held.clear();
-                    self.gate.mark_released_cleanly();
-                }
-                ReleaseAttempt::Failed(_) => {
-                    self.gate.mark_needs_cleanup();
-                }
-            }
-            return Err(PlatformError::InputDisarmed);
-        }
-        Ok(())
+    fn release_held_inputs_not_in(
+        &self,
+        run_id: u64,
+        geometry_epoch: u64,
+        keep: &HeldInputs,
+    ) -> Result<(), PlatformError> {
+        self.apply_held_inputs_locked(run_id, geometry_epoch, keep, true)
     }
 
     fn held_inputs(&self) -> HeldInputs {

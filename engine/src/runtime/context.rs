@@ -145,16 +145,23 @@ impl<'a> HeldInputGuard<'a> {
             return Ok(());
         }
         self.active = false;
-        let mut desired = self.ctx.input.held_inputs();
+        // Build an exact keep-mask retaining every input except `self.target`, then release
+        // atomically inside HAL `io_lock` (`live_held ∩ keep`) so concurrent changes to other
+        // keys are preserved and ZERO Down events can ever be synthesized.
+        let mut keep = HeldInputs {
+            keys: LogicalKey::ALL.into_iter().collect(),
+            left_mouse: true,
+            right_mouse: true,
+        };
         match self.target {
             HeldTarget::Key(key) => {
-                desired.keys.remove(&key);
+                keep.keys.remove(&key);
             }
             HeldTarget::MouseLeft => {
-                desired.left_mouse = false;
+                keep.left_mouse = false;
             }
         }
-        if let Err(err) = self.ctx.set_held_inputs(&desired, self.source_frame) {
+        if let Err(err) = self.ctx.release_held_inputs_ttl_exempt(&keep, self.source_frame) {
             self.ctx.input.emergency_release_all();
             return Err(err);
         }
@@ -463,7 +470,10 @@ impl TaskContext {
     /// release via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind (intended for e.g.
     /// holding `LogicalKey::ToolWheel` (`Tab`) while moving cursor and visually verifying slot).
     ///
-    /// If normal release fails, immediately triggers `input.emergency_release_all()`.
+    /// If `key` is already held before entering (e.g. pre-held or nested inside an outer
+    /// `with_key_held` for the same key), this inner scope does not emit a duplicate press and
+    /// does not release `key` on exit; only the scope that actually initiated the press owns
+    /// releasing it. If normal release fails, immediately triggers `input.emergency_release_all()`.
     pub fn with_key_held<F, R>(
         &self,
         key: LogicalKey,
@@ -473,7 +483,14 @@ impl TaskContext {
     where
         F: FnOnce() -> Result<R, RuntimeError>,
     {
-        let mut desired = self.input.held_inputs();
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        let current = self.input.held_inputs();
+        if current.keys.contains(&key) {
+            return body();
+        }
+        let mut desired = current;
         desired.keys.insert(key);
         self.set_held_inputs(&desired, source_frame)?;
         let mut guard = HeldInputGuard::arm(self, source_frame, HeldTarget::Key(key));
@@ -492,7 +509,10 @@ impl TaskContext {
     /// safe in 3D pointer-lock aiming/reeling) for the duration of `body` and guarantee release
     /// via an RAII `Drop` guard across `Ok`, `Err`, and panic unwind.
     ///
-    /// If normal release fails, immediately triggers `input.emergency_release_all()`.
+    /// If the left mouse button is already held before entering (pre-held or nested inside an
+    /// outer `with_mouse_left_held`), this inner scope does not release it on exit; only the
+    /// scope that initiated the press owns releasing it. If normal release fails, immediately
+    /// triggers `input.emergency_release_all()`.
     pub fn with_mouse_left_held<F, R>(
         &self,
         source_frame: &Frame,
@@ -501,7 +521,14 @@ impl TaskContext {
     where
         F: FnOnce() -> Result<R, RuntimeError>,
     {
-        let mut desired = self.input.held_inputs();
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        let current = self.input.held_inputs();
+        if current.left_mouse {
+            return body();
+        }
+        let mut desired = current;
         desired.left_mouse = true;
         self.set_held_inputs(&desired, source_frame)?;
         let mut guard = HeldInputGuard::arm(self, source_frame, HeldTarget::MouseLeft);
@@ -612,21 +639,57 @@ impl TaskContext {
         Ok(())
     }
 
+    /// Release any held inputs NOT in `keep` atomically inside HAL `io_lock` (`live_held ∩ keep`),
+    /// exempt from single-frame `DEFAULT_INTENT_TTL` expiration while still strictly validating
+    /// `StopSignal`, `run_id`, `armed`, focus/minimized, and `geometry_epoch`. Never emits any Down event.
+    fn release_held_inputs_ttl_exempt(
+        &self,
+        keep: &HeldInputs,
+        source_frame: &Frame,
+    ) -> Result<(), RuntimeError> {
+        if self.stop.is_stopped() {
+            return Err(RuntimeError::Stopped(self.stop.reason()));
+        }
+        let window = self
+            .input
+            .live_window_state()
+            .map_err(RuntimeError::Platform)?;
+        let now = self.clock.now();
+        let effective_seq = self
+            .frames
+            .latest_frame()
+            .filter(|f| f.geometry_epoch == source_frame.geometry_epoch)
+            .map(|f| f.seq)
+            .unwrap_or(source_frame.seq);
+        let sentinel = InputIntent {
+            run_id: self.run_id,
+            source_frame: effective_seq,
+            geometry_epoch: source_frame.geometry_epoch,
+            expires_at: now,
+            action: InputAction::ReleaseAll,
+        };
+        validate_intent(&sentinel, self.run_id, &self.stop, &window, now)?;
+        self.input
+            .release_held_inputs_not_in(self.run_id, source_frame.geometry_epoch, keep)
+            .map_err(RuntimeError::Platform)
+    }
+
     /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
     ///
     /// - **3D pointer-lock safe**: left/right mouse transitions emit pure button down/up events
     ///   without injecting `MoveAbs`.
     /// - **Press-only `PreEmitHook`s**: evaluated strictly for newly added keys/buttons (never for
     ///   already-held or released inputs). On a mixed release+press call where a newly added press
-    ///   is blocked by a hook, any requested releases are still safely applied before returning
-    ///   `Err(RuntimeError::EmitBlocked(_))` so released keys/buttons never stick.
+    ///   is blocked by a hook, any requested releases are still safely applied via HAL's atomic
+    ///   `release_held_inputs_not_in` before returning `Err(RuntimeError::EmitBlocked(_))` so
+    ///   released keys/buttons never stick and reentrant releases can never be re-pressed.
     /// - **Pure-release TTL exemption**: when the diff contains NO newly added keys or mouse
     ///   buttons (including the downgraded release-only subset of a hook-blocked mixed call),
-    ///   release is NEVER rejected by `source_frame.captured_at + DEFAULT_INTENT_TTL`, preventing
-    ///   stuck keys or broken fishing lines during fast red-line releases (~45 ms) or long holds.
-    ///   `StopSignal`, `run_id`, `armed`, focus/minimized, and `geometry_epoch` remain strictly
-    ///   enforced on both press and release paths, and newly added presses still enforce
-    ///   `DEFAULT_INTENT_TTL`.
+    ///   release executes via HAL `release_held_inputs_not_in` (`live_held ∩ keep` inside `io_lock`,
+    ///   mathematically incapable of emitting any Down event) and is NEVER rejected by
+    ///   `source_frame.captured_at + DEFAULT_INTENT_TTL`. `StopSignal`, `run_id`, `armed`,
+    ///   focus/minimized, and `geometry_epoch` remain strictly enforced on both press and release
+    ///   paths, and newly added presses still enforce `DEFAULT_INTENT_TTL`.
     pub fn set_held_inputs(
         &self,
         desired: &HeldInputs,
@@ -671,37 +734,6 @@ impl TaskContext {
             }
         }
 
-        let validate_and_apply =
-            |target: &HeldInputs, release_only_ttl_exempt: bool| -> Result<(), RuntimeError> {
-                let window = self
-                    .input
-                    .live_window_state()
-                    .map_err(RuntimeError::Platform)?;
-                let now = self.clock.now();
-                let (effective_seq, expires_at) = if release_only_ttl_exempt {
-                    let seq = self
-                        .frames
-                        .latest_frame()
-                        .filter(|f| f.geometry_epoch == source_frame.geometry_epoch)
-                        .map(|f| f.seq)
-                        .unwrap_or(source_frame.seq);
-                    (seq, now)
-                } else {
-                    (source_frame.seq, source_frame.captured_at + DEFAULT_INTENT_TTL)
-                };
-                let sentinel = InputIntent {
-                    run_id: self.run_id,
-                    source_frame: effective_seq,
-                    geometry_epoch: source_frame.geometry_epoch,
-                    expires_at,
-                    action: InputAction::ReleaseAll,
-                };
-                validate_intent(&sentinel, self.run_id, &self.stop, &window, now)?;
-                self.input
-                    .set_held_inputs(self.run_id, source_frame.geometry_epoch, target)
-                    .map_err(RuntimeError::Platform)
-            };
-
         if let Some(block_err) = press_block {
             let release_only = HeldInputs {
                 keys: current
@@ -713,12 +745,31 @@ impl TaskContext {
                 right_mouse: current.right_mouse && desired.right_mouse,
             };
             if release_only != current {
-                validate_and_apply(&release_only, true)?;
+                self.release_held_inputs_ttl_exempt(&release_only, source_frame)?;
             }
             return Err(block_err);
         }
 
-        validate_and_apply(desired, !has_any_press)
+        if !has_any_press {
+            return self.release_held_inputs_ttl_exempt(desired, source_frame);
+        }
+
+        let window = self
+            .input
+            .live_window_state()
+            .map_err(RuntimeError::Platform)?;
+        let now = self.clock.now();
+        let sentinel = InputIntent {
+            run_id: self.run_id,
+            source_frame: source_frame.seq,
+            geometry_epoch: source_frame.geometry_epoch,
+            expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
+            action: InputAction::ReleaseAll,
+        };
+        validate_intent(&sentinel, self.run_id, &self.stop, &window, now)?;
+        self.input
+            .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
+            .map_err(RuntimeError::Platform)
     }
 
     /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE

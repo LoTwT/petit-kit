@@ -125,11 +125,68 @@ pub fn validate_coastal_model_files(model_dir: &Path) -> Result<(), VisionError>
 }
 
 /// Extracted primary `f32` output tensor from one `LoadedModel` forward pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TensorOutput {
     pub shape: Vec<i64>,
     pub data: Vec<f32>,
     pub elapsed: Duration,
+}
+
+impl TensorOutput {
+    /// Validate and construct a `TensorOutput` from extracted ONNX shape and `f32` data.
+    ///
+    /// Rejects empty shapes, negative or zero dimensions (empty tensors), element-count overflow,
+    /// and any mismatch between the shape product and `data.len()`.
+    pub fn from_raw(
+        model: &'static str,
+        shape: Vec<i64>,
+        data: Vec<f32>,
+        elapsed: Duration,
+    ) -> Result<Self, VisionError> {
+        if shape.is_empty() {
+            return Err(VisionError::Ort {
+                model,
+                message: "output tensor shape must not be empty".into(),
+            });
+        }
+        let mut expected_len: usize = 1;
+        for &dim in &shape {
+            if dim <= 0 {
+                return Err(VisionError::Ort {
+                    model,
+                    message: format!(
+                        "output tensor shape {shape:?} contains non-positive dimension {dim}"
+                    ),
+                });
+            }
+            let dim_u = usize::try_from(dim).map_err(|_| VisionError::Ort {
+                model,
+                message: format!(
+                    "output tensor dimension {dim} in shape {shape:?} exceeds usize range"
+                ),
+            })?;
+            expected_len = expected_len.checked_mul(dim_u).ok_or_else(|| VisionError::Ort {
+                model,
+                message: format!(
+                    "output tensor shape {shape:?} element count overflows usize"
+                ),
+            })?;
+        }
+        if data.len() != expected_len {
+            return Err(VisionError::Ort {
+                model,
+                message: format!(
+                    "output tensor data length {} does not match shape {shape:?} ({expected_len} elements)",
+                    data.len()
+                ),
+            });
+        }
+        Ok(Self {
+            shape,
+            data,
+            elapsed,
+        })
+    }
 }
 
 /// Validate that a flat NCHW `f32` input buffer matches `1 × 3 × spec.input_h × spec.input_w`.
@@ -334,11 +391,12 @@ impl LoadedModel {
                 message: format!("failed to extract primary f32 output tensor: {e}"),
             })?;
 
-        Ok(TensorOutput {
-            shape: out_shape.iter().copied().collect(),
-            data: out_slice.to_vec(),
+        TensorOutput::from_raw(
+            self.spec.name,
+            out_shape.iter().copied().collect(),
+            out_slice.to_vec(),
             elapsed,
-        })
+        )
     }
 
     /// Execute one forward pass on a pre-formatted NCHW `f32` slice (`1 × 3 × H × W`),
@@ -643,5 +701,69 @@ mod tests {
         assert!(validate_coastal_model_files(&root).is_ok());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tensor_output_from_raw_validates_shape_non_empty_bounds_and_length_r3() {
+        let dur = Duration::from_millis(7);
+
+        // 1. Empty shape rejected (both with empty and non-empty data).
+        assert!(matches!(
+            TensorOutput::from_raw("fish_det", vec![], vec![], dur),
+            Err(VisionError::Ort { model: "fish_det", ref message }) if message.contains("empty")
+        ));
+        assert!(matches!(
+            TensorOutput::from_raw("fish_det", vec![], vec![1.0], dur),
+            Err(VisionError::Ort { model: "fish_det", .. })
+        ));
+
+        // 2. Negative dimension rejected.
+        assert!(matches!(
+            TensorOutput::from_raw("fish_det", vec![1, -1, 6], vec![], dur),
+            Err(VisionError::Ort { model: "fish_det", ref message }) if message.contains("non-positive")
+        ));
+
+        // 3. Zero dimension / empty tensor (e.g. [1, 0, 6]) rejected.
+        assert!(matches!(
+            TensorOutput::from_raw("fish_det", vec![1, 0, 6], vec![], dur),
+            Err(VisionError::Ort { model: "fish_det", ref message }) if message.contains("non-positive")
+        ));
+
+        // 4. Product overflow rejected without panicking (`(2^63-1)*3 > u64::MAX`, `2^32*2^32 > u64::MAX`).
+        assert!(matches!(
+            TensorOutput::from_raw("coastal_seg", vec![i64::MAX, 3], vec![], dur),
+            Err(VisionError::Ort { model: "coastal_seg", ref message }) if message.contains("overflow")
+        ));
+        assert!(matches!(
+            TensorOutput::from_raw("coastal_seg", vec![1i64 << 32, 1i64 << 32], vec![], dur),
+            Err(VisionError::Ort { model: "coastal_seg", ref message }) if message.contains("overflow")
+        ));
+
+        // 5. Element count mismatch rejected.
+        assert!(matches!(
+            TensorOutput::from_raw("reticle_cls", vec![1, 2, 3], vec![0.0; 5], dur),
+            Err(VisionError::Ort { model: "reticle_cls", ref message }) if message.contains("does not match shape")
+        ));
+        assert!(matches!(
+            TensorOutput::from_raw("reticle_cls", vec![1, 2, 3], vec![0.0; 7], dur),
+            Err(VisionError::Ort { model: "reticle_cls", ref message }) if message.contains("does not match shape")
+        ));
+
+        // 6. Valid 4D, 3D, and 2D tensors succeed with exact fields preserved.
+        let out_4d =
+            TensorOutput::from_raw("coastal_seg", vec![1, 1, 2, 3], vec![0.5; 6], dur).unwrap();
+        assert_eq!(out_4d.shape, vec![1, 1, 2, 3]);
+        assert_eq!(out_4d.data.len(), 6);
+        assert_eq!(out_4d.elapsed, dur);
+
+        let out_3d =
+            TensorOutput::from_raw("fish_det", vec![1, 2, 6], vec![1.0; 12], dur).unwrap();
+        assert_eq!(out_3d.shape, vec![1, 2, 6]);
+        assert_eq!(out_3d.data.len(), 12);
+
+        let out_2d =
+            TensorOutput::from_raw("reticle_cls", vec![1, 2], vec![0.2, 0.8], dur).unwrap();
+        assert_eq!(out_2d.shape, vec![1, 2]);
+        assert_eq!(out_2d.data, vec![0.2, 0.8]);
     }
 }
