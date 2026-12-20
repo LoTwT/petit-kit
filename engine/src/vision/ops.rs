@@ -38,7 +38,10 @@ use std::sync::OnceLock;
 const MAX_ALLOC_BYTES: usize = 256 * 1024 * 1024;
 const MAX_KERNEL_ELEMS: usize = 16 * 1024 * 1024;
 const MAX_HOUGH_THETA_STEPS: usize = 4096;
-const MAX_HOUGH_ACCUM_CELLS: usize = 16 * 1024 * 1024;
+/// Capped so worst-case `candidates: Vec<(u32, usize, usize)>` (24 B/entry on 64-bit) stays
+/// well below `MAX_ALLOC_BYTES` (`4M * 24 B = 96 MiB`), while still covering 1280x720 at
+/// sub-degree resolution by >7x.
+const MAX_HOUGH_ACCUM_CELLS: usize = 4_000_000;
 const MAX_HOUGH_HALF_BAND: i32 = 64;
 
 fn checked_alloc_len(count: usize, elem_size: usize, label: &str) -> Result<usize, VisionError> {
@@ -539,6 +542,42 @@ fn van_herk_1d_row<const IS_DILATE: bool>(
     }
 }
 
+/// Validate that the three `eff_kh * width` block scratch buffers of [`van_herk_vertical`]
+/// stay within `MAX_ALLOC_BYTES` (and `isize::MAX`). Fast full-column folding does not allocate
+/// block scratch buffers and is always permitted once the image plane itself fits in budget.
+fn validate_van_herk_vertical_budget(
+    width: usize,
+    height: usize,
+    top_reach: usize,
+    bot_reach: usize,
+) -> Result<(), VisionError> {
+    let kh = top_reach
+        .checked_add(bot_reach)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            VisionError::InvalidParameter("van_herk_vertical kernel height overflow".to_string())
+        })?;
+    if kh <= 1 || height <= 1 {
+        return Ok(());
+    }
+    let max_y = height - 1;
+    if top_reach >= max_y && bot_reach >= max_y {
+        return Ok(());
+    }
+    let block_bytes = kh.checked_mul(width).ok_or_else(|| {
+        VisionError::InvalidParameter("van_herk_vertical block buffer size overflow".to_string())
+    })?;
+    let total_scratch = block_bytes.checked_mul(3).ok_or_else(|| {
+        VisionError::InvalidParameter("van_herk_vertical scratch size overflow".to_string())
+    })?;
+    if total_scratch > MAX_ALLOC_BYTES || total_scratch > (isize::MAX as usize) {
+        return Err(VisionError::InvalidParameter(format!(
+            "van_herk_vertical scratch ({total_scratch} bytes for {width}x{height}, eff_kh={kh}) exceeds limit ({MAX_ALLOC_BYTES} bytes)"
+        )));
+    }
+    Ok(())
+}
+
 /// 1D vertical Van Herk / Gil-Werman filter over row-major `width x height` buffer in `O(W * H)`
 /// with fully contiguous inner row loops for SIMD auto-vectorization.
 ///
@@ -719,6 +758,8 @@ fn morph_rect_u8<const IS_DILATE: bool>(
     let top_reach = ((kh as u64) / 2).min(max_y) as usize;
     let bot_reach = ((kh as u64) - 1 - ((kh as u64) / 2)).min(max_y) as usize;
 
+    validate_van_herk_vertical_budget(w, h, top_reach, bot_reach)?;
+
     let id: u8 = if IS_DILATE { 0 } else { 255 };
 
     // Horizontal pass (O(W*H))
@@ -822,63 +863,72 @@ fn morph_general_u8<const IS_DILATE: bool>(
         return Ok(out);
     }
 
-    // For larger non-rectangular kernels (5x5, 11x11, 23x23, 49x49 ellipses):
-    // Precompute a 1D Van Herk horizontal pass ONCE per distinct (dx0, dx1) span
-    // (symmetric ellipses have only ~kh/2 distinct spans), then vertically combine
-    // contiguous rows for SIMD auto-vectorization.
-    let mut unique_spans: Vec<(i32, i32)> = Vec::new();
-    let mut span_index: HashMap<(i32, i32), usize> = HashMap::new();
-    let mut run_to_span = Vec::with_capacity(kernel.row_runs.len());
-    for &(dy, dx0, dx1) in &kernel.row_runs {
-        let idx = *span_index.entry((dx0, dx1)).or_insert_with(|| {
-            let next = unique_spans.len();
-            unique_spans.push((dx0, dx1));
+    // For larger non-rectangular kernels (5x5, 11x11, 23x23, 49x49 ellipses, or arbitrary
+    // custom kernels): group runs by distinct clamped (dx0, dx1) span and reuse a SINGLE
+    // w*h working plane, computing each span once and immediately merging all matching `dy`
+    // rows into `out`. This keeps peak intermediate memory strictly O(W*H) even for kernels
+    // with thousands of distinct spans.
+    let w_isize = w as isize;
+    let max_reach_x = w_isize - 1;
+    let mut span_groups: Vec<((isize, isize), Vec<i32>)> = Vec::new();
+    let mut span_index: HashMap<(isize, isize), usize> = HashMap::new();
+    for &(dy, dx0_raw, dx1_raw) in &kernel.row_runs {
+        let dx0_i = dx0_raw as isize;
+        let dx1_i = dx1_raw as isize;
+        // Skip runs whose window lies strictly outside [0, w) for every pixel in the row.
+        if dx0_i >= w_isize || dx1_i < -max_reach_x {
+            continue;
+        }
+        let eff_dx0 = dx0_i.max(-max_reach_x);
+        let eff_dx1 = dx1_i.min(max_reach_x);
+        let idx = *span_index.entry((eff_dx0, eff_dx1)).or_insert_with(|| {
+            let next = span_groups.len();
+            span_groups.push(((eff_dx0, eff_dx1), Vec::new()));
             next
         });
-        run_to_span.push((dy, idx));
+        span_groups[idx].1.push(dy);
     }
 
-    let mut horiz_planes: Vec<Vec<u8>> = Vec::with_capacity(unique_spans.len());
+    let mut out = vec![id; total];
+    let mut work_plane = vec![0u8; total];
     let mut padded = Vec::new();
     let mut prefix = Vec::new();
     let mut suffix = Vec::new();
-    for &(dx0, dx1) in &unique_spans {
-        let mut plane = vec![0u8; total];
+
+    for ((dx0, dx1), dys) in span_groups {
         for y in 0..h {
             let s_row = &src[y * w..(y + 1) * w];
-            let d_row = &mut plane[y * w..(y + 1) * w];
+            let d_row = &mut work_plane[y * w..(y + 1) * w];
             van_herk_1d_row::<IS_DILATE>(
                 s_row,
-                dx0 as isize,
-                dx1 as isize,
+                dx0,
+                dx1,
                 &mut padded,
                 &mut prefix,
                 &mut suffix,
                 d_row,
             );
         }
-        horiz_planes.push(plane);
-    }
 
-    let mut out = vec![id; total];
-    for y in 0..h {
-        let dst_row = &mut out[y * w..(y + 1) * w];
-        for &(dy, s_idx) in &run_to_span {
-            let sy = (y as i32) + dy;
-            if sy < 0 || (sy as usize) >= h {
-                continue;
-            }
-            let src_row = &horiz_planes[s_idx][(sy as usize) * w..((sy as usize) + 1) * w];
-            if IS_DILATE {
-                for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                    if s > *d {
-                        *d = s;
-                    }
+        for y in 0..h {
+            let dst_row = &mut out[y * w..(y + 1) * w];
+            for &dy in &dys {
+                let sy = (y as i32) + dy;
+                if sy < 0 || (sy as usize) >= h {
+                    continue;
                 }
-            } else {
-                for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                    if s < *d {
-                        *d = s;
+                let src_row = &work_plane[(sy as usize) * w..((sy as usize) + 1) * w];
+                if IS_DILATE {
+                    for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                        if s > *d {
+                            *d = s;
+                        }
+                    }
+                } else {
+                    for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                        if s < *d {
+                            *d = s;
+                        }
                     }
                 }
             }
@@ -1188,6 +1238,16 @@ fn uf_union(parent: &mut [u32], a: u32, b: u32) -> u32 {
     }
 }
 
+struct CcAcc {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+    area: u32,
+    sum_x: u64,
+    sum_y: u64,
+}
+
 fn validate_connected_components_dims(width: u32, height: u32) -> Result<usize, VisionError> {
     if width == 0 || height == 0 {
         return Err(VisionError::InvalidImage(format!(
@@ -1210,6 +1270,54 @@ fn validate_connected_components_dims(width: u32, height: u32) -> Result<usize, 
         std::mem::size_of::<u32>(),
         "connected_components_8 labels",
     )?;
+
+    // Under 8-connectivity, every 2x2 block can initiate at most 1 provisional label / component,
+    // so worst-case checkerboard component count is ceil(w/2) * ceil(h/2). Verify `parent`,
+    // `remap`, `CcAcc`, `ComponentStats`, and combined worst-case working memory stay within
+    // `MAX_ALLOC_BYTES`.
+    let max_comps_u64 = (width as u64).div_ceil(2) * (height as u64).div_ceil(2);
+    let max_comps = usize::try_from(max_comps_u64).map_err(|_| {
+        VisionError::InvalidImage(format!(
+            "connected_components_8 max components for {width}x{height} overflow usize"
+        ))
+    })?;
+    let max_parent = max_comps.checked_add(1).ok_or_else(|| {
+        VisionError::InvalidImage("connected_components_8 parent count overflow".to_string())
+    })?;
+    checked_alloc_len(
+        max_parent,
+        std::mem::size_of::<u32>(),
+        "connected_components_8 parent/remap",
+    )?;
+    checked_alloc_len(
+        max_comps,
+        std::mem::size_of::<CcAcc>(),
+        "connected_components_8 accumulators",
+    )?;
+    checked_alloc_len(
+        max_comps,
+        std::mem::size_of::<ComponentStats>(),
+        "connected_components_8 stats",
+    )?;
+
+    let labels_bytes = total * std::mem::size_of::<u32>();
+    let parent_remap_bytes = max_parent
+        .checked_mul(std::mem::size_of::<u32>() * 2)
+        .ok_or_else(|| {
+            VisionError::InvalidImage("connected_components_8 parent/remap bytes overflow".to_string())
+        })?;
+    let acc_bytes = max_comps * std::mem::size_of::<CcAcc>();
+    let combined = labels_bytes
+        .checked_add(parent_remap_bytes)
+        .and_then(|v| v.checked_add(acc_bytes))
+        .ok_or_else(|| {
+            VisionError::InvalidImage("connected_components_8 working memory overflow".to_string())
+        })?;
+    if combined > MAX_ALLOC_BYTES || combined > (isize::MAX as usize) {
+        return Err(VisionError::InvalidImage(format!(
+            "connected_components_8 worst-case working memory ({combined} bytes for {width}x{height}) exceeds limit ({MAX_ALLOC_BYTES} bytes)"
+        )));
+    }
     Ok(total)
 }
 
@@ -1304,16 +1412,7 @@ pub fn connected_components_8(
     let mut remap = vec![0u32; parent.len()];
     let mut next_final = 0u32;
 
-    struct Acc {
-        left: u32,
-        top: u32,
-        right: u32,
-        bottom: u32,
-        area: u32,
-        sum_x: u64,
-        sum_y: u64,
-    }
-    let mut accs: Vec<Acc> = Vec::new();
+    let mut accs: Vec<CcAcc> = Vec::new();
 
     for y in 0..h {
         let row_off = y * w;
@@ -1327,7 +1426,7 @@ pub fn connected_components_8(
             let final_lbl = if remap[root as usize] == 0 {
                 next_final += 1;
                 remap[root as usize] = next_final;
-                accs.push(Acc {
+                accs.push(CcAcc {
                     left: x as u32,
                     top: yu,
                     right: x as u32,
@@ -1785,18 +1884,29 @@ fn clip_line_to_rect(
     Some((t_min, t_max))
 }
 
-/// Deterministic pure-Rust standard Hough transform + collinear pixel-walking line segment
-/// detector (zero RNG, replacing probabilistic `cv::HoughLinesP`).
+#[derive(Debug, Clone, Copy)]
+struct HoughBufferPlan {
+    total_pixels: usize,
+    theta_steps: usize,
+    num_rho: usize,
+    rho_offset: isize,
+    acc_cells: usize,
+    inv_rho: f64,
+    half_band: i32,
+}
+
+/// Pure parameter and working-memory budget validation for [`detect_line_segments`].
 ///
-/// Output segments have canonicalized endpoints `(x1, y1) <= (x2, y2)` and are deterministically
-/// sorted by descending `length`, then lexicographical `(x1, y1, x2, y2)`.
-pub fn detect_line_segments(
-    mask: &[u8],
+/// Validates `remaining` (`W*H`), Hough accumulator (`acc`), worst-case `candidates`
+/// (`(u32, usize, usize)`), and per-line `run_pixels` (`(usize, usize)`) so every individual
+/// buffer AND their combined worst-case footprint strictly obey `MAX_ALLOC_BYTES` without
+/// allocating a full-image foreground point list.
+fn validate_hough_buffers_budget(
     width: u32,
     height: u32,
     config: LineDetectConfig,
-) -> Result<Vec<LineSegment>, VisionError> {
-    let total = validate_u8_plane(mask, width, height)?;
+) -> Result<HoughBufferPlan, VisionError> {
+    let total_pixels = checked_plane_len_for::<u8>(width, height)?;
     if !config.rho_step.is_finite() || config.rho_step <= 0.0 {
         return Err(VisionError::InvalidParameter(format!(
             "rho_step must be finite and > 0 (got {})",
@@ -1840,9 +1950,9 @@ pub fn detect_line_segments(
     let h = height as usize;
     let theta_steps = config.theta_steps;
 
-    // Validate Hough accumulator dimensions & allocation budget BEFORE scanning or allocating.
     let inv_rho = 1.0 / config.rho_step;
-    let max_rho = ((w as f64).hypot(h as f64)) + config.rho_step;
+    let diag = (w as f64).hypot(h as f64);
+    let max_rho = diag + config.rho_step;
     let raw_half_bins_f = (max_rho / config.rho_step).ceil();
     if !inv_rho.is_finite()
         || !max_rho.is_finite()
@@ -1872,27 +1982,101 @@ pub fn detect_line_segments(
             "Hough accumulator ({theta_steps} x {num_rho} = {acc_cells} cells) exceeds limit ({MAX_HOUGH_ACCUM_CELLS})"
         )));
     }
+
+    // Check accumulator, worst-case candidates, and worst-case per-line `run_pixels` budgets.
+    checked_alloc_len(acc_cells, std::mem::size_of::<u32>(), "Hough accumulator")
+        .map_err(|e| VisionError::InvalidParameter(e.to_string()))?;
     checked_alloc_len(
         acc_cells,
-        std::mem::size_of::<u32>(),
-        "Hough accumulator",
+        std::mem::size_of::<(u32, usize, usize)>(),
+        "Hough candidates",
     )
     .map_err(|e| VisionError::InvalidParameter(e.to_string()))?;
 
-    // Collect foreground pixels in deterministic row-major order.
-    let mut remaining = vec![0u8; total];
-    let mut fg_points: Vec<(i32, i32)> = Vec::new();
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            if mask[row_off + x] != 0 {
-                remaining[row_off + x] = 1;
-                fg_points.push((x as i32, y as i32));
-            }
+    let max_line_steps = (diag.ceil() as usize).checked_add(2).ok_or_else(|| {
+        VisionError::InvalidParameter("Hough line step count overflow".to_string())
+    })?;
+    let band_width = (half_band as usize)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| VisionError::InvalidParameter("Hough band width overflow".to_string()))?;
+    let max_run_pixels = max_line_steps.checked_mul(band_width).ok_or_else(|| {
+        VisionError::InvalidParameter("Hough run_pixels capacity overflow".to_string())
+    })?;
+    checked_alloc_len(
+        max_run_pixels,
+        std::mem::size_of::<(usize, usize)>(),
+        "Hough run_pixels",
+    )
+    .map_err(|e| VisionError::InvalidParameter(e.to_string()))?;
+
+    let acc_bytes = acc_cells * std::mem::size_of::<u32>();
+    let cand_bytes = acc_cells * std::mem::size_of::<(u32, usize, usize)>();
+    let run_bytes = max_run_pixels * std::mem::size_of::<(usize, usize)>();
+    let combined = total_pixels
+        .checked_add(acc_bytes)
+        .and_then(|v| v.checked_add(cand_bytes))
+        .and_then(|v| v.checked_add(run_bytes))
+        .ok_or_else(|| VisionError::InvalidParameter("Hough total budget overflow".to_string()))?;
+    if combined > MAX_ALLOC_BYTES || combined > (isize::MAX as usize) {
+        return Err(VisionError::InvalidParameter(format!(
+            "Hough worst-case working memory ({combined} bytes for {width}x{height}) exceeds limit ({MAX_ALLOC_BYTES} bytes)"
+        )));
+    }
+
+    Ok(HoughBufferPlan {
+        total_pixels,
+        theta_steps,
+        num_rho,
+        rho_offset,
+        acc_cells,
+        inv_rho,
+        half_band,
+    })
+}
+
+/// Deterministic pure-Rust standard Hough transform + collinear pixel-walking line segment
+/// detector (zero RNG, replacing probabilistic `cv::HoughLinesP`).
+///
+/// Output segments have canonicalized endpoints `(x1, y1) <= (x2, y2)` and are deterministically
+/// sorted by descending `length`, then lexicographical `(x1, y1, x2, y2)`.
+pub fn detect_line_segments(
+    mask: &[u8],
+    width: u32,
+    height: u32,
+    config: LineDetectConfig,
+) -> Result<Vec<LineSegment>, VisionError> {
+    let plan = validate_hough_buffers_budget(width, height, config)?;
+    if mask.len() != plan.total_pixels {
+        return Err(VisionError::InvalidImage(format!(
+            "plane buffer length {} does not match {}x{} ({})",
+            mask.len(),
+            width,
+            height,
+            plan.total_pixels
+        )));
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let theta_steps = plan.theta_steps;
+    let num_rho = plan.num_rho;
+    let rho_offset = plan.rho_offset;
+    let inv_rho = plan.inv_rho;
+    let half_band = plan.half_band;
+
+    // Build working binary mask and count foreground pixels without allocating a full-image
+    // coordinate list (`fg_points`).
+    let mut remaining = vec![0u8; plan.total_pixels];
+    let mut fg_count = 0usize;
+    for (dst, &src) in remaining.iter_mut().zip(mask.iter()) {
+        if src != 0 {
+            *dst = 1;
+            fg_count += 1;
         }
     }
 
-    if fg_points.len() < config.vote_threshold {
+    if fg_count < config.vote_threshold {
         return Ok(Vec::new());
     }
 
@@ -1905,20 +2089,26 @@ pub fn detect_line_segments(
         sin_tab.push(theta.sin());
     }
 
-    // Accumulate votes
-    let mut acc = vec![0u32; acc_cells];
-    for &(x, y) in &fg_points {
-        let xf = x as f64;
+    // Accumulate votes by streaming foreground pixels row-by-row from `remaining`.
+    let mut acc = vec![0u32; plan.acc_cells];
+    for y in 0..h {
+        let row = &remaining[y * w..(y + 1) * w];
         let yf = y as f64;
-        for t in 0..theta_steps {
-            let scaled = (xf * cos_tab[t] + yf * sin_tab[t]) * inv_rho;
-            if !scaled.is_finite() {
+        for (x, &v) in row.iter().enumerate() {
+            if v == 0 {
                 continue;
             }
-            let r_idx = (scaled.round() as isize).checked_add(rho_offset);
-            if let Some(idx) = r_idx {
-                if idx >= 0 && (idx as usize) < num_rho {
-                    acc[t * num_rho + (idx as usize)] += 1;
+            let xf = x as f64;
+            for t in 0..theta_steps {
+                let scaled = (xf * cos_tab[t] + yf * sin_tab[t]) * inv_rho;
+                if !scaled.is_finite() {
+                    continue;
+                }
+                let r_idx = (scaled.round() as isize).checked_add(rho_offset);
+                if let Some(idx) = r_idx {
+                    if idx >= 0 && (idx as usize) < num_rho {
+                        acc[t * num_rho + (idx as usize)] += 1;
+                    }
                 }
             }
         }
@@ -3544,6 +3734,111 @@ mod tests {
         ];
         let scores = [0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.80, 0.75, 0.70];
         assert_eq!(nms_boxes(&boxes, &scores, 0.5, 0.45), vec![6, 8]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Astra Round 2 Regression Tests (R1–R2 Auxiliary & Intermediate Budgets)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn round2_r1_hough_buffers_budget_and_streaming_voting() {
+        // 8192x8192 with theta_steps=1, rho_step=1.0: because foreground pixels are streamed
+        // from `remaining` without a 512 MiB `fg_points` Vec, total worst-case budget is ~65 MiB.
+        let cfg_8k = LineDetectConfig {
+            rho_step: 1.0,
+            theta_steps: 1,
+            vote_threshold: 10,
+            min_line_length: 10.0,
+            max_line_gap: 2.0,
+        };
+        let plan_8k = validate_hough_buffers_budget(8192, 8192, cfg_8k).unwrap();
+        assert!(plan_8k.acc_cells <= MAX_HOUGH_ACCUM_CELLS);
+
+        // ~16M accumulator cells (1400x1400, theta_steps=4096) would allow 389 MiB candidates:
+        // must be rejected before allocation.
+        let cfg_16m = LineDetectConfig {
+            rho_step: 1.0,
+            theta_steps: 4096,
+            vote_threshold: 10,
+            min_line_length: 10.0,
+            max_line_gap: 2.0,
+        };
+        assert!(matches!(
+            validate_hough_buffers_budget(1400, 1400, cfg_16m),
+            Err(VisionError::InvalidParameter(_))
+        ));
+
+        // 16384x16384 exceeds combined MAX_ALLOC_BYTES once Hough buffers are added to remaining.
+        assert!(matches!(
+            validate_hough_buffers_budget(16_384, 16_384, cfg_8k),
+            Err(VisionError::InvalidParameter(_))
+        ));
+
+        // Canonical 1280x720 default config passes comfortably.
+        assert!(validate_hough_buffers_budget(1280, 720, LineDetectConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn round2_r2_general_morph_single_plane_and_van_herk_cc_budgets() {
+        // 1. Alternating 4096x1 custom kernel (2048 distinct 1-px spans) executes with a SINGLE
+        //    reusable work plane (no 1.76 GiB plane cache) and matches brute-force erode/dilate.
+        let kw = 4096u32;
+        let k_mask: Vec<u8> = (0..kw).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect();
+        let alt_kernel = MorphKernel::from_mask(kw, 1, k_mask).unwrap();
+        assert_eq!(alt_kernel.active_count(), 2048);
+
+        let w = 1280usize;
+        let h = 4usize;
+        let img = lcg_bytes(w * h, 1207);
+        let got_erode = erode_u8(&img, w as u32, h as u32, &alt_kernel).unwrap();
+        let got_dilate = dilate_u8(&img, w as u32, h as u32, &alt_kernel).unwrap();
+
+        // Verify exact match against naive reference on row 0 and row 3
+        let ax = (kw / 2) as isize;
+        for &y in &[0usize, 3usize] {
+            let row = &img[y * w..(y + 1) * w];
+            for x in [0usize, 1, 7, 639, 640, 1278, 1279] {
+                let mut exp_min = 255u8;
+                let mut exp_max = 0u8;
+                for kx in (0..kw as isize).step_by(2) {
+                    let sx = (x as isize) + (kx - ax);
+                    if sx >= 0 && (sx as usize) < w {
+                        let v = row[sx as usize];
+                        exp_min = exp_min.min(v);
+                        exp_max = exp_max.max(v);
+                    }
+                }
+                assert_eq!(got_erode[y * w + x], exp_min, "erode mismatch at ({x},{y})");
+                assert_eq!(got_dilate[y * w + x], exp_max, "dilate mismatch at ({x},{y})");
+            }
+        }
+
+        // 2. Vertical Van Herk scratch budget rejects 16384x16384 with kh=32766 (~1.5 GiB scratch)
+        //    without allocating, while allowing full-column fast path and normal 720p kernels.
+        let top_32766 = (32_766usize / 2).min(16_383);
+        let bot_32766 = (32_766usize - 1 - 32_766usize / 2).min(16_383);
+        assert!(matches!(
+            validate_van_herk_vertical_budget(16_384, 16_384, top_32766, bot_32766),
+            Err(VisionError::InvalidParameter(_))
+        ));
+        // Full-column fast path (both reaches >= height - 1) allocates only 1 row
+        assert!(validate_van_herk_vertical_budget(16_384, 16_384, 16_383, 16_383).is_ok());
+        assert!(validate_van_herk_vertical_budget(1280, 720, 9, 9).is_ok());
+
+        // 3. Connected components worst-case checkerboard stats budget rejects 8192x8192
+        //    (16.78M components -> 640 MiB Acc) without allocating, while allowing 4K UHD.
+        assert!(matches!(
+            validate_connected_components_dims(8192, 8192),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            connected_components_8(&[], 8192, 8192),
+            Err(VisionError::InvalidImage(_))
+        ));
+        assert_eq!(
+            validate_connected_components_dims(3840, 2160).unwrap(),
+            3840 * 2160
+        );
     }
 
     // -----------------------------------------------------------------------
