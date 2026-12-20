@@ -6,8 +6,11 @@ use crate::platform::{
     Clock, Frame, FrameSource, HeldInputs, InputAction, InputController, InputIntent,
     MIN_KEY_PULSE_MS,
 };
+use crate::runtime::config::AssetPaths;
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
+use crate::tasks::cooking::vision::CookingVision;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,11 +21,39 @@ pub const DEFAULT_ACTION_SKIP_FRAMES: usize = 3;
 /// Default intent validity TTL for orchestrated actions (`click_*`, `key_tap`, `drag_left`, `set_held_inputs`).
 pub const DEFAULT_INTENT_TTL: Duration = Duration::from_millis(250);
 
-/// Decision returned by a pre-emit guard hook before any input is sent to HAL.
+/// Structured reason why a pre-emit guard hook blocked a press-class input action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitBlockReason {
+    HighQualityModal { detail: String },
+    Other(String),
+}
+
+impl fmt::Display for EmitBlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HighQualityModal { detail } => write!(f, "high_quality_modal: {detail}"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+/// Decision returned by a pre-emit guard hook before any press-class input is sent to HAL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitGuardDecision {
     Allow,
-    Abort(String),
+    Abort(EmitBlockReason),
+}
+
+/// Returns `true` strictly for press/initiation actions gated by `PreEmitHook`.
+/// Releases (`*Up`, `ReleaseAll`) and cursor movements (`MoveAbs`, `MoveRel3d`) ALWAYS bypass
+/// pre-emit hooks so a late popup can never cause stuck keys or block drag/cursor-park recovery.
+pub fn is_press_action(action: &InputAction) -> bool {
+    matches!(
+        action,
+        InputAction::MouseLeftDown(_)
+            | InputAction::MouseRightDown(_)
+            | InputAction::KeyDown(_)
+    )
 }
 
 /// Hook evaluated against the newest available frame immediately prior to emitting an input action
@@ -69,6 +100,8 @@ pub struct TaskContext {
     stop: Arc<StopSignal>,
     clock: Arc<dyn Clock>,
     diagnostics: Arc<DiagnosticWriter>,
+    asset_paths: AssetPaths,
+    preloaded_cooking_vision: Option<Arc<CookingVision>>,
     pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
     phase_updater: Option<PhaseUpdater>,
 }
@@ -91,9 +124,33 @@ impl TaskContext {
             stop,
             clock,
             diagnostics,
+            asset_paths: AssetPaths::default(),
+            preloaded_cooking_vision: None,
             pre_emit_hooks: Mutex::new(Vec::new()),
             phase_updater,
         }
+    }
+
+    pub fn with_asset_paths(mut self, asset_paths: AssetPaths) -> Self {
+        self.asset_paths = asset_paths;
+        self
+    }
+
+    pub fn with_preloaded_cooking_vision(mut self, vision: Option<Arc<CookingVision>>) -> Self {
+        self.preloaded_cooking_vision = vision;
+        self
+    }
+
+    pub fn preloaded_cooking_vision(&self) -> Option<Arc<CookingVision>> {
+        self.preloaded_cooking_vision.clone()
+    }
+
+    pub fn asset_paths(&self) -> &AssetPaths {
+        &self.asset_paths
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     pub fn run_id(&self) -> u64 {
@@ -177,7 +234,7 @@ impl TaskContext {
         skip_frames: usize,
         timeout: Duration,
     ) -> Result<Arc<Frame>, RuntimeError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = self.clock.now() + timeout;
         let mut cur_seq = self.frames.latest_frame().map(|f| f.seq).unwrap_or(0);
         let mut last_frame: Option<Arc<Frame>> = None;
 
@@ -185,7 +242,7 @@ impl TaskContext {
             if self.stop.is_stopped() {
                 return Err(RuntimeError::Stopped(self.stop.reason()));
             }
-            let remain = deadline.saturating_duration_since(Instant::now());
+            let remain = deadline.saturating_duration_since(self.clock.now());
             let next = match self.frames.wait_frame_after_seq(cur_seq, remain) {
                 Ok(f) => f,
                 Err(_) if self.stop.is_stopped() => {
@@ -217,6 +274,12 @@ impl TaskContext {
         source_frame: &Frame,
         action: &InputAction,
     ) -> Result<(), RuntimeError> {
+        // Pre-emit hooks ONLY gate press/initiation actions (`MouseLeftDown`, `MouseRightDown`,
+        // `KeyDown`). Releases (`*Up`, `ReleaseAll`) and cursor movements (`MoveAbs`, `MoveRel3d`)
+        // bypass hooks unconditionally to prevent stuck keys or stalled drags.
+        if !is_press_action(action) {
+            return Ok(());
+        }
         let hooks: Vec<PreEmitHook> = self
             .pre_emit_hooks
             .lock()
@@ -283,6 +346,14 @@ impl TaskContext {
             }
         }
         self.emit(action, source_frame, DEFAULT_INTENT_TTL + elapsed_budget)
+    }
+
+    /// Move the cursor to `pt` (in 1280×720 reference coordinates) without clicking.
+    /// Used e.g. to park the cursor away from a button after clicking so hover highlights do not
+    /// interfere with yellow-ratio or `dimmed` classification. Bypasses press-only `PreEmitHook`.
+    pub fn move_ref(&self, pt: RefPoint, source_frame: &Frame) -> Result<(), RuntimeError> {
+        let cp = pt.to_client(source_frame.width, source_frame.height);
+        self.emit(InputAction::MoveAbs(cp), source_frame, DEFAULT_INTENT_TTL)
     }
 
     /// Orchestrated left click (`MouseLeftDown` -> `sleep_interruptible(MIN_KEY_PULSE_MS)` -> `MouseLeftUp`).
@@ -382,6 +453,11 @@ impl TaskContext {
     }
 
     /// Reconcile held keys and left/right mouse buttons via differential update in `InputController`.
+    ///
+    /// Press-only `PreEmitHook`s are evaluated strictly for newly added keys/buttons (never for
+    /// already-held or released inputs). On a mixed release+press call where a newly added press
+    /// is blocked by a hook, any requested releases are still safely applied before returning
+    /// `Err(RuntimeError::EmitBlocked(_))` so released keys/buttons never stick.
     pub fn set_held_inputs(
         &self,
         desired: &HeldInputs,
@@ -391,47 +467,81 @@ impl TaskContext {
             return Err(RuntimeError::Stopped(self.stop.reason()));
         }
 
-        if desired.is_empty() {
-            self.run_pre_emit_hooks(source_frame, &InputAction::ReleaseAll)?;
-        } else {
-            for &key in &desired.keys {
-                self.run_pre_emit_hooks(source_frame, &InputAction::KeyDown(key))?;
+        let current = self.input.held_inputs();
+        let keys_to_add: Vec<LogicalKey> = desired
+            .keys
+            .iter()
+            .copied()
+            .filter(|k| !current.keys.contains(k))
+            .collect();
+        let left_to_add = desired.left_mouse && !current.left_mouse;
+        let right_to_add = desired.right_mouse && !current.right_mouse;
+
+        let mut press_block: Option<RuntimeError> = None;
+        for key in keys_to_add {
+            if let Err(err) = self.run_pre_emit_hooks(source_frame, &InputAction::KeyDown(key)) {
+                press_block = Some(err);
+                break;
             }
-            if desired.left_mouse {
-                self.run_pre_emit_hooks(
-                    source_frame,
-                    &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 }),
-                )?;
+        }
+        if press_block.is_none() && left_to_add {
+            if let Err(err) = self.run_pre_emit_hooks(
+                source_frame,
+                &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 }),
+            ) {
+                press_block = Some(err);
             }
-            if desired.right_mouse {
-                self.run_pre_emit_hooks(
-                    source_frame,
-                    &InputAction::MouseRightDown(ClientPoint { x: 0, y: 0 }),
-                )?;
+        }
+        if press_block.is_none() && right_to_add {
+            if let Err(err) = self.run_pre_emit_hooks(
+                source_frame,
+                &InputAction::MouseRightDown(ClientPoint { x: 0, y: 0 }),
+            ) {
+                press_block = Some(err);
             }
         }
 
-        let window = self
-            .input
-            .live_window_state()
-            .map_err(RuntimeError::Platform)?;
-        let sentinel = InputIntent {
-            run_id: self.run_id,
-            source_frame: source_frame.seq,
-            geometry_epoch: source_frame.geometry_epoch,
-            expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
-            action: InputAction::ReleaseAll,
+        let validate_and_apply = |target: &HeldInputs| -> Result<(), RuntimeError> {
+            let window = self
+                .input
+                .live_window_state()
+                .map_err(RuntimeError::Platform)?;
+            let sentinel = InputIntent {
+                run_id: self.run_id,
+                source_frame: source_frame.seq,
+                geometry_epoch: source_frame.geometry_epoch,
+                expires_at: source_frame.captured_at + DEFAULT_INTENT_TTL,
+                action: InputAction::ReleaseAll,
+            };
+            validate_intent(
+                &sentinel,
+                self.run_id,
+                &self.stop,
+                &window,
+                self.clock.now(),
+            )?;
+            self.input
+                .set_held_inputs(self.run_id, source_frame.geometry_epoch, target)
+                .map_err(RuntimeError::Platform)
         };
-        validate_intent(
-            &sentinel,
-            self.run_id,
-            &self.stop,
-            &window,
-            self.clock.now(),
-        )?;
-        self.input
-            .set_held_inputs(self.run_id, source_frame.geometry_epoch, desired)
-            .map_err(RuntimeError::Platform)
+
+        if let Some(block_err) = press_block {
+            let release_only = HeldInputs {
+                keys: current
+                    .keys
+                    .intersection(&desired.keys)
+                    .copied()
+                    .collect(),
+                left_mouse: current.left_mouse && desired.left_mouse,
+                right_mouse: current.right_mouse && desired.right_mouse,
+            };
+            if release_only != current {
+                validate_and_apply(&release_only)?;
+            }
+            return Err(block_err);
+        }
+
+        validate_and_apply(desired)
     }
 
     /// Non-blocking enqueue of a diagnostic PNG (overlay boxes/draw callback applied BEFORE

@@ -25,6 +25,7 @@ use petit_engine::runtime::{
     DEFAULT_LOG_RING_CAPACITY,
 };
 use petit_engine::tasks::cooking::vision::{CookMaxQuality, CookingFrameReport, CookingVision};
+use petit_engine::tasks::cooking::CookingConfig;
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::PondModelPool;
@@ -34,7 +35,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -197,6 +198,70 @@ impl CliTask {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliCookMaxQuality {
+    White,
+    Blue,
+    Purple,
+    Gold,
+}
+
+impl From<CliCookMaxQuality> for CookMaxQuality {
+    fn from(value: CliCookMaxQuality) -> Self {
+        match value {
+            CliCookMaxQuality::White => Self::White,
+            CliCookMaxQuality::Blue => Self::Blue,
+            CliCookMaxQuality::Purple => Self::Purple,
+            CliCookMaxQuality::Gold => Self::Gold,
+        }
+    }
+}
+
+fn resolve_run_task_config(
+    task: CliTask,
+    config: &AppConfig,
+    max_rounds: Option<u32>,
+    max_quality: Option<CliCookMaxQuality>,
+) -> Result<TaskConfig, String> {
+    match task {
+        CliTask::Cooking => {
+            let mut cooking = config.cooking.clone();
+            if let Some(r) = max_rounds {
+                cooking.max_rounds = r;
+            }
+            if let Some(q) = max_quality {
+                cooking.max_quality = q.into();
+            }
+            Ok(TaskConfig::Cooking(cooking))
+        }
+        CliTask::Pond => {
+            if max_rounds.is_some() || max_quality.is_some() {
+                return Err(
+                    "--max-rounds and --max-quality are only valid for the 'cooking' task, not 'pond'"
+                        .to_string(),
+                );
+            }
+            Ok(TaskConfig::PondFishing(config.pond.clone()))
+        }
+    }
+}
+
+fn run_exit_code_for_stop_reason(reason: &StopReason) -> ExitCode {
+    match reason {
+        StopReason::Completed
+        | StopReason::SafetyStop { .. }
+        | StopReason::UserRequested
+        | StopReason::Hotkey
+        | StopReason::FocusLost => ExitCode::SUCCESS,
+        StopReason::TaskError(_)
+        | StopReason::Panic(_)
+        | StopReason::Frozen
+        | StopReason::DeviceLost
+        | StopReason::WindowClosed
+        | StopReason::GeometryChanged => ExitCode::FAILURE,
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a live Engine task (`cooking` or `pond`) with periodic status/log snapshots and Ctrl+C graceful stop.
@@ -212,6 +277,14 @@ enum Commands {
         /// Optional automatic stop timeout in seconds (default: run until Ctrl+C or safety stop).
         #[arg(long)]
         max_duration: Option<u64>,
+
+        /// Override cooking max rounds (`0` = unlimited; only valid for `cooking`).
+        #[arg(long)]
+        max_rounds: Option<u32>,
+
+        /// Override cooking max ingredient quality (`white|blue|purple|gold`; only valid for `cooking`).
+        #[arg(long, value_enum)]
+        max_quality: Option<CliCookMaxQuality>,
     },
 
     /// Record a Windows WGC 8-bit SDR PNG sequence with mandatory UID masking and `manifest.json`.
@@ -687,17 +760,52 @@ fn start_supervised_run(
     (res, watcher)
 }
 
+fn handle_run_start_error(
+    task: CliTask,
+    err: EngineError,
+    engine: &Engine,
+    last_log_seq: &mut u64,
+) -> ExitCode {
+    match err {
+        EngineError::Stopped(reason) => {
+            let final_reason = reason.unwrap_or(StopReason::UserRequested);
+            println!("startup stopped before running: {final_reason}");
+            print_status_snapshot(engine);
+            let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
+            print_incremental_logs(&logs, last_log_seq);
+            println!("final_stop_reason: {final_reason}");
+            run_exit_code_for_stop_reason(&final_reason)
+        }
+        other => {
+            eprintln!("failed to start task '{}': {other}", task.as_str());
+            print_status_snapshot(engine);
+            let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
+            print_incremental_logs(&logs, last_log_seq);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_run(
     task: CliTask,
     poll_ms: u64,
     max_duration: Option<u64>,
+    max_rounds: Option<u32>,
+    max_quality: Option<CliCookMaxQuality>,
     config: AppConfig,
     asset_paths: AssetPaths,
 ) -> ExitCode {
+    let task_cfg = match resolve_run_task_config(task, &config, max_rounds, max_quality) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("invalid run arguments: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let engine = Arc::new(Engine::new(config.clone(), asset_paths));
     init_tracing(engine.log_ring());
 
-    let task_cfg = task.into_task_config(&config);
     let mut last_log_seq = 0u64;
 
     tracing::info!(
@@ -713,21 +821,7 @@ fn cmd_run(
 
     let run_id = match start_res {
         Ok(id) => id,
-        Err(EngineError::Stopped(Some(StopReason::UserRequested))) => {
-            println!("startup cancelled by Ctrl+C");
-            print_status_snapshot(&engine);
-            let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
-            print_incremental_logs(&logs, &mut last_log_seq);
-            println!("final_stop_reason: user_requested");
-            return ExitCode::SUCCESS;
-        }
-        Err(err) => {
-            eprintln!("failed to start task '{}': {err}", task.as_str());
-            print_status_snapshot(&engine);
-            let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
-            print_incremental_logs(&logs, &mut last_log_seq);
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return handle_run_start_error(task, err, &engine, &mut last_log_seq),
     };
 
     println!("started run_id={run_id} task={}", task.as_str());
@@ -776,10 +870,7 @@ fn cmd_run(
     match &final_status.phase {
         EnginePhase::Stopped { run_id, reason } => {
             println!("final_stop_reason (run_id={run_id}): {reason}");
-            match reason {
-                StopReason::TaskError(_) | StopReason::Panic(_) => ExitCode::FAILURE,
-                _ => ExitCode::SUCCESS,
-            }
+            run_exit_code_for_stop_reason(reason)
         }
         other => {
             println!("final_phase: {other:?}");
@@ -973,6 +1064,18 @@ fn run_replay_with_cancel(
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
+    run_replay_with_options(dir, task, config, asset_paths, cancel, per_frame_hook, true)
+}
+
+fn run_replay_with_options(
+    dir: &Path,
+    task: CliTask,
+    config: AppConfig,
+    asset_paths: AssetPaths,
+    cancel: CancelFlag,
+    per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    spawn_watcher: bool,
+) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
     }
@@ -1036,6 +1139,9 @@ fn run_replay_with_cancel(
         CliTask::Pond => "pond_replay",
     };
 
+    let engine_slot: Arc<OnceLock<Weak<Engine>>> = Arc::new(OnceLock::new());
+    let runner_engine = Arc::clone(&engine_slot);
+
     let runner: TaskRunnerFn = Arc::new(move |task_cfg, ctx, models| {
         if matches!(task_cfg, TaskConfig::Cooking(_)) && models.is_some() {
             return Err(RuntimeError::Internal(
@@ -1045,11 +1151,21 @@ fn run_replay_with_cancel(
         ctx.set_phase_label(task_label);
         tracing::info!("offline replay started (phase={task_label}, expected_frames={expected_frames})");
 
+        let trigger_authoritative_cancel = |ctx: &petit_engine::runtime::TaskContext| -> RuntimeError {
+            // R2-3: Synchronously invoke `engine.stop()` (self-stop-safe on worker thread) so the
+            // authoritative `StopSignal(UserRequested)` is guaranteed active without depending on
+            // `CancelWatcher` thread scheduling or fixed sleep polling.
+            if !ctx.is_stopped() {
+                if let Some(eng) = runner_engine.get().and_then(Weak::upgrade) {
+                    eng.stop();
+                }
+            }
+            RuntimeError::Stopped(ctx.stop_reason())
+        };
+
         let process_frame = |frame: &Frame| -> Result<(), RuntimeError> {
             if runner_cancel() || ctx.is_stopped() {
-                return Err(RuntimeError::Stopped(
-                    ctx.stop_reason().or(Some(StopReason::UserRequested)),
-                ));
+                return Err(trigger_authoritative_cancel(ctx));
             }
             let view = FrameView::new(frame)
                 .map_err(|e| RuntimeError::Internal(format!("invalid replay frame: {e}")))?;
@@ -1099,7 +1215,7 @@ fn run_replay_with_cancel(
 
         while !ctx.is_stopped() {
             if runner_cancel() {
-                return Err(RuntimeError::Stopped(Some(StopReason::UserRequested)));
+                return Err(trigger_authoritative_cancel(ctx));
             }
             match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(50)) {
                 Ok(next) => {
@@ -1133,10 +1249,30 @@ fn run_replay_with_cancel(
         log_ring,
         runner,
     ));
-    let task_cfg = task.into_task_config(&config);
+    let _ = engine_slot.set(Arc::downgrade(&engine));
+    // Offline replay only decodes and visually annotates frames (never emits cooking inputs),
+    // so bypass live bag-full/auto_max_batch startup guards while still exercising cooking zero-ONNX.
+    let task_cfg = match task {
+        CliTask::Cooking => TaskConfig::Cooking(CookingConfig {
+            max_rounds: 1,
+            max_quality: config.cooking.max_quality,
+            auto_max_batch: false,
+        }),
+        CliTask::Pond => task.into_task_config(&config),
+    };
 
-    let (start_res, _cancel_watcher) =
-        start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+    let (start_res, _cancel_watcher) = if spawn_watcher {
+        let (res, watcher) =
+            start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+        (res, Some(watcher))
+    } else {
+        let res = if is_cancelled() {
+            Err(EngineError::Stopped(Some(StopReason::UserRequested)))
+        } else {
+            engine.start(task_cfg)
+        };
+        (res, None)
+    };
     if let Err(err) = start_res {
         return Err(format!("engine start failed: {err}"));
     }
@@ -1243,7 +1379,17 @@ fn main() -> ExitCode {
             task,
             poll_ms,
             max_duration,
-        } => cmd_run(task, poll_ms, max_duration, config, asset_paths),
+            max_rounds,
+            max_quality,
+        } => cmd_run(
+            task,
+            poll_ms,
+            max_duration,
+            max_rounds,
+            max_quality,
+            config,
+            asset_paths,
+        ),
         Commands::Record {
             fps,
             duration,
@@ -1525,7 +1671,10 @@ mod tests {
         let t0 = Instant::now();
         let (res, _watcher) = start_supervised_run(
             Arc::clone(&engine),
-            TaskConfig::Cooking(Default::default()),
+            TaskConfig::Cooking(CookingConfig {
+                max_rounds: 1,
+                ..Default::default()
+            }),
             Arc::new(move || cancelled.load(Ordering::SeqCst)),
         );
         let elapsed = t0.elapsed();
@@ -1586,6 +1735,49 @@ mod tests {
                 }
             ),
             "expected Stopped(UserRequested), got {:?}",
+            status.phase
+        );
+    }
+
+    #[test]
+    fn ctrl_c_cancels_replay_deterministically_without_watcher_r2_3() {
+        let tmp = make_temp_dir("replay_cancel_no_watcher");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        // Simulate infinite CancelWatcher scheduling delay by disabling the watcher entirely.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let hook_cancel = Arc::clone(&cancelled);
+        let (count, status, _, annotations) = run_replay_with_options(
+            &tmp.0,
+            CliTask::Cooking,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::clone(&cancelled)),
+            Some(Arc::new(move |processed| {
+                if processed == 2 {
+                    hook_cancel.store(true, Ordering::SeqCst);
+                }
+            })),
+            false,
+        )
+        .expect("cancelled replay without watcher must still complete cleanly");
+
+        assert_eq!(count, 2);
+        assert_eq!(annotations.len(), 2);
+        assert!(
+            matches!(
+                status.phase,
+                EnginePhase::Stopped {
+                    reason: StopReason::UserRequested,
+                    ..
+                }
+            ),
+            "expected authoritative Stopped(UserRequested) even without CancelWatcher, got {:?}",
             status.phase
         );
     }
@@ -1670,5 +1862,180 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("cancelled"), "expected cancellation error, got: {err}");
+    }
+
+    #[test]
+    fn run_cli_cooking_overrides_and_rejects_pond_cooking_flags() {
+        let cfg = AppConfig::default();
+
+        // `petit-cli run cooking --max-rounds 3 --max-quality purple`
+        let parsed = Cli::try_parse_from([
+            "petit-cli",
+            "run",
+            "cooking",
+            "--max-rounds",
+            "3",
+            "--max-quality",
+            "purple",
+        ])
+        .expect("parse cooking run flags");
+        match parsed.command {
+            Commands::Run {
+                task,
+                max_rounds,
+                max_quality,
+                ..
+            } => {
+                let tc = resolve_run_task_config(task, &cfg, max_rounds, max_quality)
+                    .expect("cooking overrides should succeed");
+                match tc {
+                    TaskConfig::Cooking(c) => {
+                        assert_eq!(c.max_rounds, 3);
+                        assert_eq!(c.max_quality, CookMaxQuality::Purple);
+                        assert!(!c.auto_max_batch);
+                    }
+                    _ => panic!("expected TaskConfig::Cooking"),
+                }
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run pond --max-rounds 1` MUST fail validation.
+        let parsed_pond_rounds =
+            Cli::try_parse_from(["petit-cli", "run", "pond", "--max-rounds", "1"])
+                .expect("clap parses pond with option before task validation");
+        match parsed_pond_rounds.command {
+            Commands::Run {
+                task,
+                max_rounds,
+                max_quality,
+                ..
+            } => {
+                let err = resolve_run_task_config(task, &cfg, max_rounds, max_quality)
+                    .expect_err("pond + --max-rounds must be rejected");
+                assert!(err.contains("cooking"), "unexpected error: {err}");
+                let code = cmd_run(
+                    task,
+                    500,
+                    None,
+                    max_rounds,
+                    max_quality,
+                    cfg.clone(),
+                    AssetPaths::default(),
+                );
+                assert_eq!(code, ExitCode::FAILURE);
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run pond --max-quality gold` MUST also fail validation.
+        let err_q = resolve_run_task_config(CliTask::Pond, &cfg, None, Some(CliCookMaxQuality::Gold))
+            .expect_err("pond + --max-quality must be rejected");
+        assert!(err_q.contains("cooking"), "unexpected error: {err_q}");
+    }
+
+    #[test]
+    fn run_exit_code_matches_stop_reason_contract() {
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Completed),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::SafetyStop {
+                code: "hq_warning_modal".into(),
+                message: "cancelled".into(),
+            }),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::UserRequested),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Hotkey),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::FocusLost),
+            ExitCode::SUCCESS
+        );
+
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::TaskError("boom".into())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Panic("panic".into())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::Frozen),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::DeviceLost),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::WindowClosed),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_exit_code_for_stop_reason(&StopReason::GeometryChanged),
+            ExitCode::FAILURE
+        );
+
+        // R12: Startup-phase EngineError::Stopped(...) must use the exact same exit code mapping.
+        let engine = Engine::new(AppConfig::default(), AssetPaths::default());
+        let mut last_seq = 0u64;
+        for reason in [
+            StopReason::Hotkey,
+            StopReason::FocusLost,
+            StopReason::UserRequested,
+            StopReason::Completed,
+            StopReason::SafetyStop {
+                code: "bag_full_template_missing_unlimited_rounds".into(),
+                message: "blocked at startup".into(),
+            },
+        ] {
+            assert_eq!(
+                handle_run_start_error(
+                    CliTask::Cooking,
+                    EngineError::Stopped(Some(reason.clone())),
+                    &engine,
+                    &mut last_seq,
+                ),
+                ExitCode::SUCCESS,
+                "startup Stopped({reason:?}) must exit with SUCCESS"
+            );
+        }
+        for reason in [
+            StopReason::Frozen,
+            StopReason::WindowClosed,
+            StopReason::DeviceLost,
+            StopReason::GeometryChanged,
+            StopReason::TaskError("startup error".into()),
+            StopReason::Panic("startup panic".into()),
+        ] {
+            assert_eq!(
+                handle_run_start_error(
+                    CliTask::Cooking,
+                    EngineError::Stopped(Some(reason.clone())),
+                    &engine,
+                    &mut last_seq,
+                ),
+                ExitCode::FAILURE,
+                "startup Stopped({reason:?}) must exit with FAILURE"
+            );
+        }
+        assert_eq!(
+            handle_run_start_error(
+                CliTask::Cooking,
+                EngineError::Internal("auto_max_batch not implemented".into()),
+                &engine,
+                &mut last_seq,
+            ),
+            ExitCode::FAILURE
+        );
     }
 }

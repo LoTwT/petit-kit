@@ -32,15 +32,16 @@ use tracing_subscriber::Layer;
 
 pub use config::{AppConfig, AssetPathOverrides, AssetPaths};
 pub use context::{
-    EmitGuardDecision, PreEmitHook, TaskContext, DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
+    is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
+    DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL,
 };
 pub use diagnostics::{
     sanitize_diagnostic_filename, DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter,
     DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY, DIAGNOSTIC_FILE_PREFIX,
 };
 pub use engine::{
-    ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
-    PreflightResult, PreparedRun, TaskRunnerFn,
+    default_task_runner, ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase,
+    EngineStatus, PreflightResult, PreparedRun, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -53,7 +54,9 @@ pub enum RuntimeError {
     #[error("intent rejected: {0}")]
     IntentRejected(&'static str),
     #[error("emit blocked by guard hook: {0}")]
-    EmitBlocked(String),
+    EmitBlocked(EmitBlockReason),
+    #[error("safety stop ({code}): {message}")]
+    SafetyStop { code: String, message: String },
     #[error("task stopped ({0:?})")]
     Stopped(Option<StopReason>),
     #[error("preflight failed: {0}")]
@@ -68,6 +71,8 @@ pub enum RuntimeError {
     DiagnosticIo(String),
     #[error("internal runtime error: {0}")]
     Internal(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 /// Strongly-typed stop reason shared across safety guards, capture threads, tasks, and UI/CLI.
@@ -82,6 +87,7 @@ pub enum StopReason {
     DeviceLost,
     UserRequested,
     Completed,
+    SafetyStop { code: String, message: String },
     TaskError(String),
     Panic(String),
 }
@@ -97,6 +103,7 @@ impl fmt::Display for StopReason {
             Self::DeviceLost => write!(f, "device_lost"),
             Self::UserRequested => write!(f, "user_requested"),
             Self::Completed => write!(f, "completed"),
+            Self::SafetyStop { code, message } => write!(f, "safety_stop({code}): {message}"),
             Self::TaskError(msg) => write!(f, "task_error: {msg}"),
             Self::Panic(msg) => write!(f, "panic: {msg}"),
         }
@@ -122,6 +129,12 @@ impl StopSignal {
     /// `stopped = true` (`Release`) so any thread observing `is_stopped() == true` (`Acquire`)
     /// is guaranteed to observe `reason().is_some()`.
     pub fn trigger(&self, reason: StopReason) {
+        let _ = self.trigger_and_report(reason);
+    }
+
+    /// Same as `trigger`, returning `true` if `reason` won the first-writer race and `false`
+    /// if an earlier stop reason was already recorded.
+    pub fn trigger_and_report(&self, reason: StopReason) -> bool {
         let mut guard = self
             .reason
             .lock()
@@ -130,6 +143,9 @@ impl StopSignal {
             *guard = Some(reason);
             self.stopped.store(true, Ordering::Release);
             self.cv.notify_all();
+            true
+        } else {
+            false
         }
     }
 
@@ -503,6 +519,13 @@ mod tests {
     use std::thread;
     use tracing_subscriber::layer::SubscriberExt;
 
+    fn dummy_cooking_task() -> TaskConfig {
+        TaskConfig::Cooking(CookingConfig {
+            max_rounds: 1,
+            ..CookingConfig::default()
+        })
+    }
+
     fn make_frame(seq: u64, captured_at: Instant, w: u32, h: u32, fill: u8) -> Frame {
         Frame {
             seq,
@@ -752,7 +775,9 @@ mod tests {
 
         // Register a pre-emit guard hook simulating Stage 1 high-quality popup interception.
         ctx.register_pre_emit_hook(Arc::new(|_frame, _action| {
-            EmitGuardDecision::Abort("high-quality ingredient confirmation popup detected".into())
+            EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                detail: "high-quality ingredient confirmation popup detected".into(),
+            })
         }));
 
         let count_before = input.recorded().len();
@@ -761,16 +786,40 @@ mod tests {
             &frame,
             DEFAULT_INTENT_TTL,
         );
-        assert!(matches!(blocked, Err(RuntimeError::EmitBlocked(_))));
+        assert!(matches!(
+            blocked,
+            Err(RuntimeError::EmitBlocked(
+                EmitBlockReason::HighQualityModal { .. }
+            ))
+        ));
         assert_eq!(
             input.recorded().len(),
             count_before,
             "blocked emit must never reach InputController"
         );
+
+        // Non-press actions (releases, cursor moves, empty set_held_inputs) MUST bypass hooks.
+        ctx.move_ref(RefPoint::new(590, 660), &frame)
+            .expect("move_ref must bypass press-only pre-emit hooks");
+        ctx.emit(InputAction::KeyUp(LogicalKey::Interact), &frame, DEFAULT_INTENT_TTL)
+            .expect("KeyUp must bypass press-only pre-emit hooks");
+        ctx.emit(InputAction::MouseLeftUp, &frame, DEFAULT_INTENT_TTL)
+            .expect("MouseLeftUp must bypass press-only pre-emit hooks");
+        ctx.emit(InputAction::MouseRightUp, &frame, DEFAULT_INTENT_TTL)
+            .expect("MouseRightUp must bypass press-only pre-emit hooks");
+        ctx.emit(
+            InputAction::MoveRel3d { dx: 10, dy: -5 },
+            &frame,
+            DEFAULT_INTENT_TTL,
+        )
+        .expect("MoveRel3d must bypass press-only pre-emit hooks");
+        ctx.set_held_inputs(&HeldInputs::empty(), &frame)
+            .expect("releasing all held inputs must bypass press-only pre-emit hooks");
+        assert!(input.held_inputs().is_empty());
     }
 
     #[test]
-    fn orchestrated_gesture_emergency_releases_when_final_up_is_blocked() {
+    fn orchestrated_gesture_emergency_releases_when_final_up_fails_in_hal() {
         let clock = Arc::new(MockClock::new());
         let base = clock.now();
         let frame = make_frame(1, base, 1280, 720, 42);
@@ -789,17 +838,13 @@ mod tests {
             None,
         );
 
-        // Allow press (`MouseLeftDown` / `KeyDown`) and block ONLY the final release (`MouseLeftUp` / `KeyUp`).
-        ctx.register_pre_emit_hook(Arc::new(|_frame, action| {
-            if matches!(action, InputAction::MouseLeftUp | InputAction::KeyUp(_)) {
-                EmitGuardDecision::Abort("popup appeared before release".into())
-            } else {
-                EmitGuardDecision::Allow
-            }
-        }));
+        // Simulate HAL failing ONLY on the final release (`MouseLeftUp` / `KeyUp`).
+        input.set_fail_action_predicate(Some(Arc::new(|action| {
+            matches!(action, InputAction::MouseLeftUp | InputAction::KeyUp(_))
+        })));
 
         let err = ctx.click_left(RefPoint::new(640, 360), &frame).unwrap_err();
-        assert!(matches!(err, RuntimeError::EmitBlocked(_)));
+        assert!(matches!(err, RuntimeError::Platform(_)));
         assert!(
             input.held_inputs().is_empty(),
             "PressReleaseGuard must clear left mouse button when MouseLeftUp fails"
@@ -807,10 +852,10 @@ mod tests {
         assert!(!input.is_armed());
         assert!(input.emergency_release_count() >= 1);
 
-        // Re-arm and verify key_tap also emergency-releases when only KeyUp is blocked.
+        // Re-arm and verify key_tap also emergency-releases when only KeyUp fails in HAL.
         input.arm(4).unwrap();
         let err2 = ctx.key_tap(LogicalKey::Interact, 70, &frame).unwrap_err();
-        assert!(matches!(err2, RuntimeError::EmitBlocked(_)));
+        assert!(matches!(err2, RuntimeError::Platform(_)));
         assert!(input.held_inputs().is_empty());
         assert!(!input.is_armed());
     }
@@ -891,7 +936,7 @@ mod tests {
         assert_eq!(engine.status_snapshot().phase, EnginePhase::Idle);
 
         let run_id = engine
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .expect("first start must succeed");
         assert_eq!(run_id, 1);
 
@@ -903,7 +948,7 @@ mod tests {
         ));
         // Second concurrent start must be rejected by OwnedRunGuard with serde EngineError.
         let dup_err = engine
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap_err();
         assert_eq!(dup_err, EngineError::TaskAlreadyRunning);
         let err_json = serde_json::to_string(&dup_err).unwrap();
@@ -1033,7 +1078,7 @@ mod tests {
 
         let eng_start = Arc::clone(&engine);
         let starter =
-            thread::spawn(move || eng_start.start(TaskConfig::Cooking(CookingConfig::default())));
+            thread::spawn(move || eng_start.start(dummy_cooking_task()));
 
         recv_bounded(&entered_rx, "load_models_for_task entered");
         let eng_stop = Arc::clone(&engine);
@@ -1142,7 +1187,7 @@ mod tests {
             Arc::new(|_, _, _| Ok(())),
         );
         let err2 = engine2
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap_err();
         assert_eq!(err2, EngineError::Stopped(Some(StopReason::FocusLost)));
         assert!(!input2.is_armed());
@@ -1196,7 +1241,7 @@ mod tests {
         ));
 
         let id1 = engine3
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap();
         assert_eq!(id1, 1);
         recv_bounded(&r1_entered_rx, "run 1 entered");
@@ -1207,7 +1252,7 @@ mod tests {
         r1_rel_guard.signal();
         let wait_r2 = Instant::now();
         let id2 = loop {
-            match engine3.start(TaskConfig::Cooking(CookingConfig::default())) {
+            match engine3.start(dummy_cooking_task()) {
                 Ok(id) => break id,
                 Err(EngineError::TaskAlreadyRunning) => {
                     assert!(
@@ -1297,7 +1342,7 @@ mod tests {
         *engine_slot.lock().unwrap() = Some(Arc::downgrade(&engine));
 
         let run_id = engine
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap();
         assert_eq!(run_id, 1);
         ready_guard.signal();
@@ -1419,7 +1464,7 @@ mod tests {
 
         let t0 = Instant::now();
         engine
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap();
         let status = engine
             .wait_until_stopped(Duration::from_secs(2))
@@ -1547,7 +1592,7 @@ mod tests {
         );
 
         engine
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap();
         recv_bounded(&entered_rx, "worker entering 10s wait");
 
@@ -1743,7 +1788,7 @@ mod tests {
         // Start Run 1, stop it promptly, detaching its blocked capture thread.
         assert_eq!(
             engine
-                .start(TaskConfig::Cooking(CookingConfig::default()))
+                .start(dummy_cooking_task())
                 .unwrap(),
             1
         );
@@ -1761,7 +1806,7 @@ mod tests {
         // Start Run 2 and hold LogicalKey::MoveForward.
         assert_eq!(
             engine
-                .start(TaskConfig::Cooking(CookingConfig::default()))
+                .start(dummy_cooking_task())
                 .unwrap(),
             2
         );
@@ -1896,13 +1941,13 @@ mod tests {
         );
 
         engine1
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap();
         recv_bounded(&started_rx, "engine1 worker started");
         let gen_during_run1 = shared_ownership.current_gen();
 
         let err2 = engine2
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap_err();
         assert_eq!(err2, EngineError::TaskAlreadyRunning);
         assert_eq!(
@@ -2006,7 +2051,7 @@ mod tests {
         );
 
         let err = engine
-            .start(TaskConfig::Cooking(CookingConfig::default()))
+            .start(dummy_cooking_task())
             .unwrap_err();
         assert!(
             matches!(err, EngineError::Platform(ref m) if m.contains("UIPI mismatch")),
@@ -2273,5 +2318,427 @@ mod tests {
         assert_eq!(defaults.templates_dir, PathBuf::from("/base/assets/templates"));
         assert_eq!(defaults.models_dir, PathBuf::from("/base/assets/models"));
         assert_eq!(defaults.ort_dylib, None);
+    }
+
+    #[test]
+    fn engine_safety_stop_releases_inputs_and_preserves_structured_reason() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 10);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+        let input = Arc::new(MockInputController::new());
+        let backend = Arc::new(TestBackend {
+            clock,
+            frames,
+            input: Arc::clone(&input),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let ring = LogRing::new(32);
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            ring,
+            Arc::new(|_, _, _| {
+                Err(RuntimeError::SafetyStop {
+                    code: "hq_warning_modal".into(),
+                    message: "high quality modal blocked".into(),
+                })
+            }),
+        );
+
+        let run_id = engine
+            .start(dummy_cooking_task())
+            .unwrap();
+        let status = engine
+            .wait_until_stopped(TEST_SYNC_TIMEOUT)
+            .expect("safety stop should complete");
+        let expected_reason = StopReason::SafetyStop {
+            code: "hq_warning_modal".into(),
+            message: "high quality modal blocked".into(),
+        };
+        assert_eq!(
+            expected_reason.to_string(),
+            "safety_stop(hq_warning_modal): high quality modal blocked"
+        );
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id,
+                reason: expected_reason.clone(),
+            }
+        );
+        assert!(!input.is_armed());
+        assert!(input.emergency_release_count() >= 1);
+
+        // Serde round-trip check for StopReason::SafetyStop.
+        let json = serde_json::to_string(&expected_reason).unwrap();
+        let parsed: StopReason = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, expected_reason);
+    }
+
+    #[test]
+    fn set_held_inputs_hooks_only_added_presses_and_still_releases_on_mixed_block() {
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()]));
+        let input = Arc::new(MockInputController::new());
+        input.arm(5).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let diag = Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir()));
+        let ctx = TaskContext::new(
+            5,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            stop,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            diag,
+            None,
+        );
+
+        let initial = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight)
+            .with_left_mouse(true)
+            .with_right_mouse(true);
+        ctx.set_held_inputs(&initial, &frame).unwrap();
+        assert_eq!(input.held_inputs(), initial);
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_ref = Arc::clone(&hook_calls);
+        ctx.register_pre_emit_hook(Arc::new(move |_frame, _action| {
+            hook_calls_ref.fetch_add(1, Ordering::SeqCst);
+            EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                detail: "modal active".into(),
+            })
+        }));
+
+        // 1. Unchanged set must NOT invoke hook and succeeds.
+        ctx.set_held_inputs(&initial, &frame)
+            .expect("unchanged held set must bypass pre-emit hooks");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(input.held_inputs(), initial);
+
+        // 2. Non-empty key + mouse subset release (`{W, D, L, R} -> {W, L}`) must NOT invoke hook.
+        let subset = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_left_mouse(true);
+        ctx.set_held_inputs(&subset, &frame)
+            .expect("pure subset release must bypass pre-emit hooks");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(input.held_inputs(), subset);
+
+        // 3. Mouse-only release (`{W, L} -> {W}`) must NOT invoke hook.
+        let key_only = HeldInputs::empty().with_key(LogicalKey::MoveForward);
+        ctx.set_held_inputs(&key_only, &frame)
+            .expect("mouse release while keeping key held must bypass pre-emit hooks");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(input.held_inputs(), key_only);
+
+        // 4. Mixed release + press (`{W, D, L} -> {W, F, R}`): new press blocked, dropped inputs still released!
+        let ctx2_input = Arc::new(MockInputController::new());
+        ctx2_input.arm(6).unwrap();
+        let ctx2 = TaskContext::new(
+            6,
+            Arc::new(ReplayFrameSource::from_frames(vec![frame.clone()])),
+            Arc::clone(&ctx2_input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let start_held = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::MoveRight)
+            .with_left_mouse(true);
+        ctx2.set_held_inputs(&start_held, &frame).unwrap();
+
+        let hook_actions = Arc::new(Mutex::new(Vec::<InputAction>::new()));
+        let ha_ref = Arc::clone(&hook_actions);
+        ctx2.register_pre_emit_hook(Arc::new(move |_f, act| {
+            ha_ref.lock().unwrap().push(*act);
+            EmitGuardDecision::Abort(EmitBlockReason::HighQualityModal {
+                detail: "blocked new press".into(),
+            })
+        }));
+
+        let mixed = HeldInputs::empty()
+            .with_key(LogicalKey::MoveForward)
+            .with_key(LogicalKey::Interact)
+            .with_right_mouse(true);
+        let err = ctx2.set_held_inputs(&mixed, &frame).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { .. })
+        ));
+        let seen = hook_actions.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(seen
+            .iter()
+            .all(|a| !matches!(a, InputAction::KeyDown(LogicalKey::MoveForward))));
+        assert_eq!(
+            ctx2_input.held_inputs(),
+            HeldInputs::empty().with_key(LogicalKey::MoveForward),
+            "mixed release+press must still release dropped keys/buttons even when new press is blocked"
+        );
+    }
+
+    #[test]
+    fn engine_stopped_error_preserves_external_stop_reason() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+
+        struct ExternalStopBackend {
+            clock: Arc<MockClock>,
+            frames: Arc<ReplayFrameSource>,
+            input: Arc<MockInputController>,
+            captured_stop: Mutex<Option<Arc<StopSignal>>>,
+        }
+        impl EngineBackend for ExternalStopBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                *self.captured_stop.lock().unwrap() = Some(stop);
+                Ok(PreparedRun {
+                    frames: Arc::clone(&self.frames) as Arc<dyn FrameSource>,
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let base = clock.now();
+        let frame = make_frame(1, base, 1280, 720, 10);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+        let input = Arc::new(MockInputController::new());
+        let backend = Arc::new(ExternalStopBackend {
+            clock,
+            frames,
+            input: Arc::clone(&input),
+            captured_stop: Mutex::new(None),
+        });
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let ring = LogRing::new(32);
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&backend) as Arc<dyn EngineBackend>,
+            ring,
+            Arc::new(move |_, _, _| {
+                let _ = entered_tx.send(());
+                let _ = resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TEST_SYNC_TIMEOUT);
+                // Runner returns a conflicting Stopped reason; Engine MUST preserve the real
+                // external FocusLost reason already triggered on StopSignal.
+                Err(RuntimeError::Stopped(Some(StopReason::UserRequested)))
+            }),
+        );
+
+        let run_id = engine.start(dummy_cooking_task()).unwrap();
+        recv_bounded(&entered_rx, "worker entered");
+        backend
+            .captured_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("stop signal captured")
+            .trigger(StopReason::FocusLost);
+        let _ = resume_tx.send(());
+
+        let status = engine
+            .wait_until_stopped(TEST_SYNC_TIMEOUT)
+            .expect("stopped task should complete");
+        assert_eq!(
+            status.phase,
+            EnginePhase::Stopped {
+                run_id,
+                reason: StopReason::FocusLost,
+            }
+        );
+    }
+
+    #[test]
+    fn engine_rejects_forged_stopped_without_active_stop_signal() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+        for forged in [StopReason::FocusLost, StopReason::Completed] {
+            let clock = Arc::new(MockClock::new());
+            let base = clock.now();
+            let frame = make_frame(1, base, 1280, 720, 10);
+            let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+            let input = Arc::new(MockInputController::new());
+            let backend = Arc::new(TestBackend {
+                clock,
+                frames,
+                input: Arc::clone(&input),
+                residual_releases: Arc::new(AtomicUsize::new(0)),
+                guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let ring = LogRing::new(32);
+            let forged_clone = forged.clone();
+            let engine = Engine::with_backend(
+                AppConfig::default(),
+                AssetPaths::default(),
+                backend,
+                ring,
+                Arc::new(move |_, _, _| Err(RuntimeError::Stopped(Some(forged_clone.clone())))),
+            );
+
+            let run_id = engine.start(dummy_cooking_task()).unwrap();
+            let status = engine
+                .wait_until_stopped(TEST_SYNC_TIMEOUT)
+                .expect("forged stop should terminate as TaskError");
+            assert!(
+                matches!(
+                    status.phase,
+                    EnginePhase::Stopped {
+                        run_id: r_id,
+                        reason: StopReason::TaskError(ref msg),
+                    } if r_id == run_id && msg.contains("without active StopSignal")
+                ),
+                "forged Stopped({forged:?}) without active StopSignal must become TaskError, got {:?}",
+                status.phase
+            );
+            assert!(!input.is_armed());
+            assert!(input.emergency_release_count() >= 1);
+        }
+    }
+
+    #[test]
+    fn engine_start_cancel_during_prestart_skips_backend_and_keeps_reason_consistent_r2_2() {
+        let _hook_lock = crate::platform::emergency::lock_global_hook_tests();
+
+        // Case 1: `stop()` fires during prestart + prestart SUCCEEDS -> backend zero side effects,
+        //         both `start()` and `status_snapshot()` report `UserRequested`.
+        // Case 2: `stop()` fires during prestart + prestart FAILS (`auto_max_batch: true`) ->
+        //         backend zero side effects, `start()` returns `Stopped(Some(UserRequested))`
+        //         (NOT `Internal`) matching `status_snapshot()`.
+        for (case_label, task) in [
+            ("prestart_succeeds", dummy_cooking_task()),
+            (
+                "prestart_fails",
+                TaskConfig::Cooking(CookingConfig {
+                    max_rounds: 1,
+                    auto_max_batch: true,
+                    ..CookingConfig::default()
+                }),
+            ),
+        ] {
+            let clock = Arc::new(MockClock::new());
+            let base = clock.now();
+            let frame = make_frame(1, base, 1280, 720, 10);
+            let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+            let input = Arc::new(MockInputController::new());
+            let residual_releases = Arc::new(AtomicUsize::new(0));
+            let guards_shutdown = Arc::new(AtomicUsize::new(0));
+            let backend = Arc::new(TestBackend {
+                clock,
+                frames,
+                input: Arc::clone(&input),
+                residual_releases: Arc::clone(&residual_releases),
+                guards_shutdown_count: Arc::clone(&guards_shutdown),
+            });
+            let engine = Arc::new(Engine::with_backend(
+                AppConfig::default(),
+                AssetPaths::default(),
+                backend,
+                LogRing::new(32),
+                Arc::new(|_, _, _| Ok(())),
+            ));
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            engine.set_prestart_test_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(TEST_SYNC_TIMEOUT);
+            })));
+
+            let eng_start = Arc::clone(&engine);
+            let start_thread = thread::spawn(move || eng_start.start(task));
+
+            // Wait until `Engine::start` has published `Preflight` and entered the prestart window.
+            recv_bounded(&entered_rx, case_label);
+            // Trigger concurrent `engine.stop()` on a background thread (since `stop()` waits for `mark_done`).
+            let eng_stop = Arc::clone(&engine);
+            let stop_thread = thread::spawn(move || eng_stop.stop());
+
+            // Wait briefly until `StopSignal` is observed via `Stopping` phase, then release prestart.
+            let wait_deadline = Instant::now() + TEST_SYNC_TIMEOUT;
+            while Instant::now() < wait_deadline {
+                if engine.status_snapshot().phase == EnginePhase::Stopping {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                engine.status_snapshot().phase,
+                EnginePhase::Stopping,
+                "{case_label}: stop() should transition Preflight -> Stopping before prestart finishes"
+            );
+            let _ = release_tx.send(());
+
+            let start_res = start_thread.join().unwrap();
+            stop_thread.join().unwrap();
+
+            assert_eq!(
+                start_res,
+                Err(EngineError::Stopped(Some(StopReason::UserRequested))),
+                "{case_label}: start() return value MUST match external UserRequested stop"
+            );
+            assert!(
+                matches!(
+                    engine.status_snapshot().phase,
+                    EnginePhase::Stopped {
+                        reason: StopReason::UserRequested,
+                        ..
+                    }
+                ),
+                "{case_label}: status_snapshot() MUST be Stopped(UserRequested), got {:?}",
+                engine.status_snapshot().phase
+            );
+            assert_eq!(
+                residual_releases.load(Ordering::SeqCst),
+                0,
+                "{case_label}: cancelled prestart MUST NOT call backend release_residual_inputs"
+            );
+            assert!(!input.is_armed());
+        }
     }
 }
