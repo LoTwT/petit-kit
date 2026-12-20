@@ -38,8 +38,8 @@ petit-kit/
 | `game` | 定义《星布谷地》固定 16:9 契约（`REF_WIDTH = 1280`、`REF_HEIGHT = 720`、`RefPoint` / `RefRect` / `ClientPoint` / `ClientRect`、`LogicalKey::ALL`、`UID_MASK_REF_RECT`、`mask_uid_bgr24`、`is_valid_16_9`、`is_petit_planet_window`）。 | 不执行任何副作用（不发输入、不读文件、不做业务恢复）。 |
 | `platform` | Windows 10/11 平台抽象与离线测试替身：WGC 8-bit SDR 抓帧（`WgcSdrCapturer` / `WgcFrameSource`）、`DisplayConfig` HDR/ACM 探测与 UIPI 权限校验（`win_display`）、`SendInput` 线性化门控（`WinInputController`）、全局急停热键与失焦监视（`SafetyGuard`）、进程级 panic/Ctrl+C 兜底（`emergency`），以及跨平台 `ReplayFrameSource` / `MockInputController` / `MockClock`。 | `InputController` 内部严禁 `sleep`；复合手势不进入 HAL。 |
 | `runtime` | 生命周期与安全监督：`Engine` 4 个窄接口、进程级单任务互斥 `RunLock` + `OwnedRunGuard`、每代隔离的 `RunHandle`、`StopSignal`、`validate_intent`、`TaskContext`（复合手势编排、前置拦截钩子、3 帧因果等待）、`LogRing` / `LogRingLayer`、`AppConfig` / `AssetPaths`、有界异步 UID 遮黑诊断写盘 `DiagnosticWriter`。 | 不绕过 `InputController` 直接发 OS 输入；不将任务状态泄漏给 UI 层。 |
-| `vision` | 无状态纯 Rust 视觉原语（`vision::cv`：720p 双线性缩放与单帧惰性缓存 `FrameView`、ROI 裁剪、OpenCV 范围 `bgr_to_hsv` 与色相环绕遮罩、ZNCC 模板匹配、安全画框、ONNX NCHW RGB `f32` 预处理），以及 `ort` ONNX 模型池（`vision::onnx_pool`）与探针指标（`vision::probe_metrics`）。 | 零 OpenCV 绑定依赖；`cooking` 任务禁止触发 ONNX 环境或模型加载。 |
-| `tasks` | 强类型任务配置（`TaskConfig::{Cooking, PondFishing}`、`CookingConfig`、`PondFishingConfig`、`PondPhase`）与后续 Stage 1/2 状态机。 | 不引入动态插件注册表或 schema 驱动表单；新增玩法直接增加模块与 `TaskConfig` 枚举分支。 |
+| `vision` | 无状态纯 Rust 视觉原语（`vision::cv`：720p 面积下采样 `resize_bgr_area` / 双线性缩放与单帧惰性缓存 `FrameView`（共享 720p BGR 与 BT.601 灰度）、ROI 裁剪、OpenCV 范围 `bgr_to_hsv` 与色相环绕遮罩、整数加速 ZNCC 与带掩码模板匹配、安全画框、ONNX NCHW RGB `f32` 预处理），以及 `ort` ONNX 模型池（`vision::onnx_pool`）与探针指标（`vision::probe_metrics`）。 | 零 OpenCV 绑定依赖；`cooking` 任务禁止触发 ONNX 环境或模型加载。 |
+| `tasks` | 强类型任务配置（`TaskConfig::{Cooking, PondFishing}`、`CookingConfig`、`PondFishingConfig`、`PondPhase`）、Stage 1a 自动做菜纯视觉层（`tasks::cooking::vision`，10 张中文核心模板经 `include_bytes!` 编译期内嵌，仅可选 `cook_bag_full.png` 按需从文件系统加载）与后续 Stage 1b/2 状态机。 | 不引入动态插件注册表或 schema 驱动表单；新增玩法直接增加模块与 `TaskConfig` 枚举分支。 |
 
 ---
 
@@ -131,4 +131,4 @@ impl Engine {
 
 - `petit-cli run <cooking|pond>`：经 `Engine::new()` 走完整生产预检、采集、安全守卫与停机闭环，周期输出 `status_snapshot()` 与增量 `recent_logs()`，支持 Ctrl+C 优雅调用 `engine.stop()` 并打印最终 `StopReason`（当前任务体为只读取帧的安全骨架，不向游戏发送破坏性输入）。
 - `petit-cli record`（仅 Windows）：使用 `WgcSdrCapturer` 按指定 `--fps` 与 `--duration` 录制样本帧到输出目录；每帧均经 `save_uid_masked_png` 强制遮黑右下角 UID 并校验全零，写出与 `ReplayFrameSource::from_dir()` 完全兼容的 `manifest.json`（`ReplayManifest` / `ReplayFrameEntry`）。
-- `petit-cli replay --dir <path> --task <cooking|pond>`（跨平台）：通过 `ReplayFrameSource::from_dir_with_base` + `MockInputController` + `MockClock` + `Engine::with_backend` 离线回放录制目录，并对每帧执行 `vision::cv::FrameView` 720p 归一化校验，输出回放帧数、最终状态快照与结构化日志。
+- `petit-cli replay --dir <path> --task <cooking|pond>`（跨平台）：通过 `ReplayFrameSource::from_dir_with_cancel` + `MockInputController` + `MockClock` + `Engine::with_backend` 离线回放录制目录，并对每帧执行 `vision::cv::FrameView` 720p 归一化校验；当 `--task cooking` 时额外加载 `CookingVision::from_templates_dir` 对每帧输出一行 JSONL 视觉标注（含按钮、槽位、高品质弹窗、跳过提示、奖励界面与可选背包已满提示），随后输出回放帧数、最终状态快照与结构化日志。

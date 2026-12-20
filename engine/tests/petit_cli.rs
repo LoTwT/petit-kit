@@ -1,7 +1,10 @@
 //! End-to-end integration tests for `petit-cli`.
 
+use petit_engine::game::{REF_HEIGHT, REF_WIDTH};
 use petit_engine::platform::{Frame, ReplayFrameEntry, ReplayManifest};
 use petit_engine::runtime::save_uid_masked_png;
+use petit_engine::tasks::cooking::vision::SLOT_PATCH_RADIUS;
+use petit_engine::vision::cv::{load_template_bgr_bytes, BgrImage};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -181,4 +184,151 @@ fn petit_cli_replay_rejects_empty_and_non_monotonic_manifests() {
         stderr_dup.contains("non-strictly-increasing"),
         "expected non-monotonic seq error, got:\n{stderr_dup}"
     );
+}
+
+#[test]
+fn petit_cli_replay_cooking_emits_jsonl_annotations_and_loads_zero_onnx() {
+    let tmp = make_temp_dir("cooking_jsonl");
+    let start_btn = load_template_bgr_bytes(include_bytes!(
+        "../../assets/templates/cooking/cook_start_btn.png"
+    ))
+    .expect("decode embedded cook_start_btn.png");
+
+    // Frame 1: synthetic cooking menu (active start button + 2 safe normal/blue slots)
+    let mut img1 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 120, 130]).unwrap();
+    for y in 0..start_btn.height() {
+        for x in 0..start_btn.width() {
+            img1.set_pixel(1052 + x, 647 + y, start_btn.pixel(x, y).unwrap());
+        }
+    }
+    for (cy, swatch) in [(322i32, [198u8, 203, 203]), (415i32, [187, 181, 132])] {
+        for dy in -SLOT_PATCH_RADIUS..=SLOT_PATCH_RADIUS {
+            for dx in -SLOT_PATCH_RADIUS..=SLOT_PATCH_RADIUS {
+                let dist = f64::from(dx).hypot(f64::from(dy));
+                let px = (1206 + dx) as u32;
+                let py = (cy + dy) as u32;
+                if (31.5..=35.5).contains(&dist) {
+                    img1.set_pixel(px, py, [225, 240, 245]);
+                } else if dist < 31.5 {
+                    img1.set_pixel(px, py, swatch);
+                }
+            }
+        }
+    }
+
+    // Frame 2: neutral cutscene frame (no button, no slots)
+    let img2 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [60, 70, 80]).unwrap();
+
+    let mut entries = Vec::new();
+    for (idx, (seq, ts_ms, img)) in [(10u64, 0u64, &img1), (11u64, 250u64, &img2)]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = Frame {
+            seq,
+            captured_at: Instant::now(),
+            captured_at_reliable: true,
+            system_relative_time_100ns: Some((seq as i64) * 1_000_000),
+            geometry_epoch: 1,
+            width: REF_WIDTH,
+            height: REF_HEIGHT,
+            bgr: img.data().to_vec(),
+        };
+        let file = format!("frame_{:06}.png", idx + 1);
+        save_uid_masked_png(&tmp.0.join(&file), &frame).unwrap();
+        entries.push(ReplayFrameEntry {
+            file,
+            seq,
+            timestamp_ms: ts_ms,
+            geometry_epoch: 1,
+            system_relative_time_100ns: frame.system_relative_time_100ns,
+        });
+    }
+    let manifest = ReplayManifest {
+        version: 1,
+        frames: entries,
+    };
+    fs::write(
+        tmp.0.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+    // Point --ort-dylib / --models-dir / --templates-dir at nonexistent paths to prove:
+    // (1) core templates are embedded (no cwd dependency),
+    // (2) missing optional cook_bag_full.png does not block startup,
+    // (3) zero ONNX runtime/model loading occurs.
+    let output = Command::new(bin)
+        .args([
+            "--templates-dir",
+            "/nonexistent/petit/templates",
+            "--models-dir",
+            "/nonexistent/petit/models",
+            "--ort-dylib",
+            "/nonexistent/petit/onnxruntime.dll",
+            "replay",
+            "--dir",
+        ])
+        .arg(&tmp.0)
+        .args(["--task", "cooking"])
+        .output()
+        .expect("spawn petit-cli replay --task cooking");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "petit-cli replay --task cooking failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("replayed_frames: 2"),
+        "expected replayed_frames: 2 in stdout:\n{stdout}"
+    );
+
+    let jsonl_lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("invalid JSONL line '{line}': {e}"))
+        })
+        .collect();
+    assert_eq!(
+        jsonl_lines.len(),
+        2,
+        "expected exactly 2 JSONL annotation lines in stdout:\n{stdout}"
+    );
+
+    for (line, expected_seq, expected_ts) in [
+        (&jsonl_lines[0], 10u64, 0u64),
+        (&jsonl_lines[1], 11u64, 250u64),
+    ] {
+        let obj = line.as_object().expect("JSON object");
+        for key in [
+            "frame_seq",
+            "captured_at_ms",
+            "cook_button",
+            "slots",
+            "hq_warning",
+            "skip",
+            "reward",
+            "backpack_full",
+            "bag_full_template_loaded",
+        ] {
+            assert!(obj.contains_key(key), "missing required JSONL key '{key}': {line}");
+        }
+        assert_eq!(obj["frame_seq"].as_u64(), Some(expected_seq));
+        assert_eq!(obj["captured_at_ms"].as_u64(), Some(expected_ts));
+        assert_eq!(obj["bag_full_template_loaded"].as_bool(), Some(false));
+    }
+
+    // Frame 1 must detect active start button + 2 allowed slots; Frame 2 must have no button & blocked slots.
+    assert_eq!(jsonl_lines[0]["cook_button"]["kind"].as_str(), Some("start"));
+    assert_eq!(jsonl_lines[0]["cook_button"]["enabled"].as_bool(), Some(true));
+    assert_eq!(jsonl_lines[0]["slots"]["allowed"].as_bool(), Some(true));
+    assert_eq!(jsonl_lines[0]["slots"]["slots"].as_array().map(|a| a.len()), Some(2));
+    assert!(jsonl_lines[1]["cook_button"].is_null());
+    assert_eq!(jsonl_lines[1]["slots"]["allowed"].as_bool(), Some(false));
+    assert_eq!(jsonl_lines[1]["slots"]["blocked_reason"].as_str(), Some("no_slots"));
 }
