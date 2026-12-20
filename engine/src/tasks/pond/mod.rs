@@ -1,15 +1,24 @@
 //! Stage 2: Inland pond automatic fishing (`pond_fishing`) configuration, patrol navigation,
-//! `bank_aware` targeting, and single-threaded synchronous state machine.
+//! `bank_aware` targeting, 16:9 dual-bank perspective reach (`within_pond_cast_reach`),
+//! patrol fish velocity tracking (`PondPatrolTracker`), session latency/gain modeling
+//! (`PondResponseModel`), `PredictiveFlickAimStrategy` (40 px quick release), and
+//! single-threaded synchronous state machine.
 //!
 //! - Pure walk-only patrol & approach (`WASD` only; strictly ZERO `LShift` / sprint, User Decision Q6).
 //! - Strictly ZERO `MoveAbs` across 3D pointer-lock phases (`Patrol`, `Approach`, `Aim`, `WaitBite`, `Reel`).
-//! - Pluggable [`PondAimStrategy`] seam (PR-7a uses [`DirectFlickAimStrategy`] backed by PR-6's
-//!   `flick_cast`; PR-7b will drop in `predictive_flick` without rewriting the runner).
+//! - Pluggable [`PondAimStrategy`] seam: PR-7b defaults to [`PredictiveFlickAimStrategy`]
+//!   (`PondAimMode::PredictiveFlick`), while retaining [`DirectFlickAimStrategy`]
+//!   (`PondAimMode::DirectFlick`).
 
 pub mod patrol;
+pub mod predictive;
+pub mod response;
 pub mod runner;
 pub mod target;
+pub mod tracker;
 
+#[cfg(test)]
+mod predictive_tests;
 #[cfg(test)]
 mod tests;
 
@@ -23,16 +32,33 @@ pub use patrol::{
     plan_white_line_patrol, walk_keys_for_vector, walk_keys_unit_vector, walk_only_held_inputs,
     ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PatrolPlan, PondPatrolController,
 };
+pub use predictive::{
+    compute_safe_predicted_target, CastEscapeContext, InlandPredictiveEscapeMonitor,
+    LastPredictiveAimSummary, PredictiveFlickAimStrategy, PredictiveFlickConfig,
+    POND_QUICK_RELEASE_TOLERANCE_PX,
+};
+pub use response::{
+    AxisGainCurve, PondResponseModel, DEFAULT_RESPONSE_DELAY_S, MAX_MICKEYS_PER_PX,
+    MAX_RESPONSE_DELAY_S, MIN_MICKEYS_PER_PX, MIN_RESPONSE_DELAY_S,
+};
 pub use runner::{
     run_pond_fishing, run_pond_fishing_with_backend, DirectFlickAimStrategy, OnnxPondAiBackend,
     PondAiBackend, PondAimStrategy, PondRunSummary, PondRuntimeConfig,
 };
 pub use target::{
-    bank_offset, choose_shore_approach_keys, effective_shore_distance_px,
-    filter_castable_pond_fishes, fish_has_pond_water, fish_in_inland_reach_envelope,
+    bank_offset, choose_shore_approach_keys, clamp_point_to_pond_cast_reach,
+    effective_shore_distance_px, filter_castable_pond_fishes, filter_castable_pond_fishes_for_aim,
+    fish_has_pond_water, fish_in_inland_reach_envelope, fish_within_pond_cast_reach,
     is_fish_separated_by_land_barrier, is_inside_player_exclusion, is_ready_to_cast_pond,
-    measure_shore_distance_along_keys, measure_shore_distance_px, SkipZone, SkipZoneReason,
-    SkipZoneTracker,
+    is_ready_to_cast_pond_for_aim, measure_shore_distance_along_keys, measure_shore_distance_px,
+    safe_lead_in_water, within_pond_cast_reach, within_pond_cast_reach_with_scale, SkipZone,
+    SkipZoneReason, SkipZoneTracker, INLAND_DIRECT_SIDE_READY_MIN_Y, POND_CAST_REACH_ORIGIN_YS,
+    POND_CAST_REACH_PERSPECTIVE_Y, POND_CAST_REACH_RX, POND_CAST_REACH_RY,
+};
+pub use tracker::{
+    estimate_scene_translation_px, HalfGrayScene, PatrolHandoff, PondMotionPredictor,
+    PondPatrolTracker, TrackedPondFish, POND_DEFAULT_MAX_LEAD_PX, POND_MAX_OBSERVE_INTERVAL_S,
+    POND_MAX_SWIM_SPEED_PX_S, POND_MIN_OBSERVE_INTERVAL_S, POND_MIN_SWIM_SPEED_PX_S,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +107,18 @@ pub enum PondRouteMode {
     Turnaround,
 }
 
+/// Inland pond aiming strategy mode (`predictive_flick` by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PondAimMode {
+    /// PR-7b predictive flick: patrol fish velocity tracking, session response curve, 16:9
+    /// dual-bank perspective reach gating, and 40 px quick release.
+    #[default]
+    PredictiveFlick,
+    /// PR-7a direct flick servo (`DirectFlickAimStrategy` / `flick_cast`).
+    DirectFlick,
+}
+
 /// Strongly-typed configuration for inland pond automatic fishing (`petit-kit.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -100,6 +138,8 @@ pub struct PondFishingConfig {
     pub patrol_mode: PondPatrolMode,
     /// Route topology (`loop` by default, or `turnaround` for open-ended paths).
     pub route_mode: PondRouteMode,
+    /// Aiming strategy mode (`predictive_flick` by default, or `direct_flick`).
+    pub aim_mode: PondAimMode,
 }
 
 impl Default for PondFishingConfig {
@@ -114,6 +154,7 @@ impl Default for PondFishingConfig {
             target_quality: TargetFishQuality::All,
             patrol_mode: PondPatrolMode::Auto,
             route_mode: PondRouteMode::Loop,
+            aim_mode: PondAimMode::PredictiveFlick,
         }
     }
 }

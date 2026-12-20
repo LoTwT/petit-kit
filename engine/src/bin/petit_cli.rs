@@ -34,7 +34,7 @@ use petit_engine::tasks::fishing::vision::{
     FishingFrameReport, FishingModelSummary, FishingVisionBundle,
 };
 use petit_engine::tasks::fishing::TargetFishQuality;
-use petit_engine::tasks::pond::{PondPatrolMode, PondRouteMode};
+use petit_engine::tasks::pond::{PondAimMode, PondPatrolMode, PondRouteMode};
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::{
@@ -284,6 +284,23 @@ impl From<CliPondRouteMode> for PondRouteMode {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliPondAimMode {
+    #[value(alias = "predictive_flick", alias = "predictive-flick")]
+    Predictive,
+    #[value(alias = "direct_flick", alias = "direct-flick")]
+    Direct,
+}
+
+impl From<CliPondAimMode> for PondAimMode {
+    fn from(value: CliPondAimMode) -> Self {
+        match value {
+            CliPondAimMode::Predictive => Self::PredictiveFlick,
+            CliPondAimMode::Direct => Self::DirectFlick,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct RunTaskOverrides {
     max_rounds: Option<u32>,
@@ -295,6 +312,7 @@ struct RunTaskOverrides {
     target_quality: Option<CliTargetFishQuality>,
     patrol_mode: Option<CliPondPatrolMode>,
     route_mode: Option<CliPondRouteMode>,
+    aim_mode: Option<CliPondAimMode>,
 }
 
 fn resolve_run_task_config(
@@ -309,13 +327,15 @@ fn resolve_run_task_config(
         || overrides.max_duration_min.is_some()
         || overrides.no_catch_timeout_min.is_some()
         || overrides.target_quality.is_some();
-    let has_pond_only = overrides.patrol_mode.is_some() || overrides.route_mode.is_some();
+    let has_pond_only = overrides.patrol_mode.is_some()
+        || overrides.route_mode.is_some()
+        || overrides.aim_mode.is_some();
 
     match task {
         CliTask::Cooking => {
             if has_fishing_only || has_pond_only {
                 return Err(
-                    "--max-catches, --max-duration-min, --no-catch-timeout-min, --target-quality, --patrol-mode, and --route-mode are only valid for fishing tasks, not 'cooking'".into(),
+                    "--max-catches, --max-duration-min, --no-catch-timeout-min, --target-quality, --patrol-mode, --route-mode, and --aim-mode are only valid for fishing tasks, not 'cooking'".into(),
                 );
             }
             let mut cooking = config.cooking.clone();
@@ -355,6 +375,9 @@ fn resolve_run_task_config(
             if let Some(r) = overrides.route_mode {
                 pond.route_mode = r.into();
             }
+            if let Some(a) = overrides.aim_mode {
+                pond.aim_mode = a.into();
+            }
             Ok(TaskConfig::PondFishing(pond))
         }
         CliTask::Coastal => {
@@ -365,7 +388,7 @@ fn resolve_run_task_config(
             }
             if has_pond_only {
                 return Err(
-                    "--patrol-mode and --route-mode are only valid for the 'pond' task, not 'coastal'".into(),
+                    "--patrol-mode, --route-mode, and --aim-mode are only valid for the 'pond' task, not 'coastal'".into(),
                 );
             }
             let mut coastal = config.coastal.clone();
@@ -453,6 +476,10 @@ enum Commands {
         /// Override pond route topology (`loop|turnaround`; only valid for `pond`).
         #[arg(long, value_enum)]
         route_mode: Option<CliPondRouteMode>,
+
+        /// Override pond aiming strategy (`predictive|direct`; only valid for `pond`).
+        #[arg(long, value_enum)]
+        aim_mode: Option<CliPondAimMode>,
     },
 
     /// Record a Windows WGC 8-bit SDR PNG sequence with mandatory UID masking and `manifest.json`.
@@ -1759,6 +1786,7 @@ fn main() -> ExitCode {
             target_quality,
             patrol_mode,
             route_mode,
+            aim_mode,
         } => {
             // Live fishing runs persist `fishing_calibration.json` atomically beside `petit-kit.json`.
             // Fail closed BEFORE any OS/model/disk side effects if `--config` itself points at the
@@ -1789,6 +1817,7 @@ fn main() -> ExitCode {
                     target_quality,
                     patrol_mode,
                     route_mode,
+                    aim_mode,
                 },
                 config,
                 live_assets,
@@ -2408,11 +2437,59 @@ mod tests {
                         assert_eq!(p.target_quality, TargetFishQuality::GoldOnly);
                         assert_eq!(p.patrol_mode, PondPatrolMode::WaterEdge);
                         assert_eq!(p.route_mode, PondRouteMode::Turnaround);
+                        assert_eq!(p.aim_mode, PondAimMode::PredictiveFlick);
                     }
                     _ => panic!("expected TaskConfig::PondFishing"),
                 }
             }
             _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run pond --aim-mode direct` and `--aim-mode predictive` override `aim_mode`.
+        for (raw, expected) in [
+            ("direct", PondAimMode::DirectFlick),
+            ("predictive", PondAimMode::PredictiveFlick),
+        ] {
+            let parsed_aim =
+                Cli::try_parse_from(["petit-cli", "run", "pond", "--aim-mode", raw])
+                    .expect("parse pond --aim-mode");
+            match parsed_aim.command {
+                Commands::Run { task, aim_mode, .. } => {
+                    let tc = resolve_run_task_config(
+                        task,
+                        &cfg,
+                        RunTaskOverrides {
+                            aim_mode,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("pond --aim-mode should resolve");
+                    match tc {
+                        TaskConfig::PondFishing(p) => assert_eq!(p.aim_mode, expected),
+                        _ => panic!("expected TaskConfig::PondFishing"),
+                    }
+                }
+                _ => panic!("expected Commands::Run"),
+            }
+        }
+
+        // Cross-task `--aim-mode` MUST fail closed on both `cooking` and `coastal`.
+        for (bad_task, expected_word) in [
+            (CliTask::Cooking, "cooking"),
+            (CliTask::Coastal, "pond"),
+        ] {
+            let ov_aim = RunTaskOverrides {
+                aim_mode: Some(CliPondAimMode::Direct),
+                ..Default::default()
+            };
+            let err = resolve_run_task_config(bad_task, &cfg, ov_aim)
+                .expect_err("cross-task --aim-mode must fail closed");
+            assert!(
+                err.contains(expected_word),
+                "unexpected error for {bad_task:?}: {err}"
+            );
+            let code = cmd_run(bad_task, 500, None, ov_aim, cfg.clone(), AssetPaths::default());
+            assert_eq!(code, ExitCode::FAILURE);
         }
 
         // `petit-cli run pond --max-rounds 1` MUST fail validation.
