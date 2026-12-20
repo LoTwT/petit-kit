@@ -26,6 +26,13 @@ use petit_engine::runtime::{
 };
 use petit_engine::tasks::cooking::vision::{CookMaxQuality, CookingFrameReport, CookingVision};
 use petit_engine::tasks::cooking::CookingConfig;
+use petit_engine::tasks::fishing::ai::{
+    analyze_pier_obstacle, build_fish_hud_mask, run_coastal_seg, run_fish_det_with_lighting_norm,
+    run_inland_seg, run_reticle_cls, CoastalSegOptions, FishDetOptions, InlandSegOptions,
+};
+use petit_engine::tasks::fishing::vision::{
+    FishingFrameReport, FishingModelSummary, FishingVisionBundle,
+};
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::{
@@ -1100,6 +1107,24 @@ struct CookingReplayAnnotation {
     report: CookingFrameReport,
 }
 
+/// Structured per-frame JSONL annotation emitted by `petit-cli replay --task pond|coastal`.
+#[derive(Debug, Clone, Serialize)]
+struct FishingReplayAnnotation {
+    frame_seq: u64,
+    captured_at_ms: u64,
+    task: &'static str,
+    #[serde(flatten)]
+    report: FishingFrameReport,
+}
+
+/// Unified per-frame JSONL annotation output across all `petit-cli replay` tasks.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+enum ReplayAnnotation {
+    Cooking(CookingReplayAnnotation),
+    Fishing(FishingReplayAnnotation),
+}
+
 fn run_replay_with_cancel(
     dir: &Path,
     task: CliTask,
@@ -1108,7 +1133,7 @@ fn run_replay_with_cancel(
     asset_paths: AssetPaths,
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
+) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<ReplayAnnotation>), String> {
     run_replay_with_options(
         dir,
         task,
@@ -1131,7 +1156,7 @@ fn run_replay_with_options(
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     spawn_watcher: bool,
-) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
+) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<ReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
     }
@@ -1152,6 +1177,15 @@ fn run_replay_with_options(
     } else {
         None
     };
+
+    let fishing_vision: Option<Arc<FishingVisionBundle>> =
+        if matches!(task, CliTask::Pond | CliTask::Coastal) {
+            let bundle = FishingVisionBundle::new()
+                .map_err(|e| format!("load embedded fishing vision templates: {e}"))?;
+            Some(Arc::new(bundle))
+        } else {
+            None
+        };
 
     let clock = Arc::new(MockClock::new());
     let replay_base_time = clock.now();
@@ -1195,7 +1229,7 @@ fn run_replay_with_options(
     let replayed_count = Arc::new(AtomicU64::new(0));
     let runner_count = Arc::clone(&replayed_count);
     let runner_cancel = Arc::clone(&is_cancelled);
-    let annotations = Arc::new(Mutex::new(Vec::<CookingReplayAnnotation>::new()));
+    let annotations = Arc::new(Mutex::new(Vec::<ReplayAnnotation>::new()));
     let runner_annotations = Arc::clone(&annotations);
     let task_label = match task {
         CliTask::Cooking => "cooking_replay",
@@ -1233,27 +1267,142 @@ fn run_replay_with_options(
             RuntimeError::Stopped(ctx.stop_reason())
         };
 
-        let process_frame = |frame: &Frame| -> Result<(), RuntimeError> {
+        let mut process_frame = |frame: &Frame| -> Result<(), RuntimeError> {
             if runner_cancel() || ctx.is_stopped() {
                 return Err(trigger_authoritative_cancel(ctx));
             }
             let view = FrameView::new(frame)
                 .map_err(|e| RuntimeError::Internal(format!("invalid replay frame: {e}")))?;
             let f720 = view.frame_720();
+            let captured_at_ms = frame
+                .captured_at
+                .saturating_duration_since(replay_base_time)
+                .as_millis() as u64;
             if let Some(ref vision) = cooking_vision {
-                let captured_at_ms = frame
-                    .captured_at
-                    .saturating_duration_since(replay_base_time)
-                    .as_millis() as u64;
                 let report = vision.inspect_frame(&view, CookMaxQuality::Blue);
                 runner_annotations
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .push(CookingReplayAnnotation {
+                    .push(ReplayAnnotation::Cooking(CookingReplayAnnotation {
                         frame_seq: frame.seq,
                         captured_at_ms,
                         report,
-                    });
+                    }));
+            } else if let Some(ref bundle) = fishing_vision {
+                let mut report = bundle.inspect_frame(&view, None, None, None);
+                let reticle_center = report.reticle_template.map(|r| r.center);
+                report.models = match models {
+                    TaskModels::None => None,
+                    TaskModels::Pond(pool) => {
+                        let seg =
+                            run_inland_seg(&mut pool.inland_seg, f720, InlandSegOptions::default())
+                                .map_err(|e| {
+                                    RuntimeError::Internal(format!("inland_seg failed: {e}"))
+                                })?;
+                        let hud = build_fish_hud_mask(f720);
+                        let opts = FishDetOptions {
+                            hud_mask: Some(&hud),
+                            water_mask: Some(&seg.water_mask),
+                            max_water_dist_px: Some(28.0),
+                            ..Default::default()
+                        };
+                        let (fishes, lighting) =
+                            run_fish_det_with_lighting_norm(&mut pool.fish_det, f720, &opts)
+                                .map_err(|e| {
+                                    RuntimeError::Internal(format!("fish_det failed: {e}"))
+                                })?;
+                        let reticle_cls = match reticle_center {
+                            Some(pt) => Some(
+                                run_reticle_cls(&mut pool.reticle_cls, f720, pt.x as i32, pt.y as i32)
+                                    .map_err(|e| {
+                                        RuntimeError::Internal(format!("reticle_cls failed: {e}"))
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        let bobber_xy = bundle.fishing.detect_inland_bobber(&view, &seg.water_mask);
+                        let bobber_ripple = bobber_xy.map(|pt| {
+                            bundle
+                                .fishing
+                                .detect_inland_bobber_ripple(&view, &seg.water_mask, pt)
+                        });
+                        let gold_fish_count = fishes.iter().filter(|f| f.is_gold).count();
+                        let nearest_fish_xy = fishes.first().map(|f| [f.cx, f.cy]);
+                        Some(FishingModelSummary {
+                            mode: "pond".to_string(),
+                            water_px: seg.water_px,
+                            white_line_px: Some(seg.white_line_px),
+                            soil_px: Some(seg.soil_px),
+                            pier_px: None,
+                            pier_obstacle: None,
+                            fish_count: fishes.len(),
+                            gold_fish_count,
+                            nearest_fish_xy,
+                            bobber_xy,
+                            bobber_ripple,
+                            reticle_cls,
+                            water_lighting: Some(lighting),
+                        })
+                    }
+                    TaskModels::Coastal(pool) => {
+                        let seg = run_coastal_seg(
+                            &mut pool.coastal_seg,
+                            f720,
+                            CoastalSegOptions::default(),
+                        )
+                        .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
+                        let pier_obstacle =
+                            analyze_pier_obstacle(&seg.pier_mask, f720.width(), f720.height(), 16_000);
+                        let hud = build_fish_hud_mask(f720);
+                        let opts = FishDetOptions {
+                            hud_mask: Some(&hud),
+                            water_mask: Some(&seg.ocean_mask),
+                            max_water_dist_px: Some(28.0),
+                            pier_mask: Some(&seg.pier_mask),
+                            ..Default::default()
+                        };
+                        let (fishes, lighting) =
+                            run_fish_det_with_lighting_norm(&mut pool.fish_det, f720, &opts)
+                                .map_err(|e| {
+                                    RuntimeError::Internal(format!("fish_det failed: {e}"))
+                                })?;
+                        let reticle_cls = match reticle_center {
+                            Some(pt) => Some(
+                                run_reticle_cls(&mut pool.reticle_cls, f720, pt.x as i32, pt.y as i32)
+                                    .map_err(|e| {
+                                        RuntimeError::Internal(format!("reticle_cls failed: {e}"))
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        let gold_fish_count = fishes.iter().filter(|f| f.is_gold).count();
+                        let nearest_fish_xy = fishes.first().map(|f| [f.cx, f.cy]);
+                        Some(FishingModelSummary {
+                            mode: "coastal".to_string(),
+                            water_px: seg.ocean_px,
+                            white_line_px: None,
+                            soil_px: None,
+                            pier_px: Some(seg.pier_px),
+                            pier_obstacle: Some(pier_obstacle),
+                            fish_count: fishes.len(),
+                            gold_fish_count,
+                            nearest_fish_xy,
+                            bobber_xy: None,
+                            bobber_ripple: None,
+                            reticle_cls,
+                            water_lighting: Some(lighting),
+                        })
+                    }
+                };
+                runner_annotations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(ReplayAnnotation::Fishing(FishingReplayAnnotation {
+                        frame_seq: frame.seq,
+                        captured_at_ms,
+                        task: task.as_str(),
+                        report,
+                    }));
             }
             let count = runner_count.fetch_add(1, Ordering::SeqCst) + 1;
             tracing::info!(
@@ -1394,7 +1543,7 @@ fn cmd_replay(
             for ann in &annotations {
                 match serde_json::to_string(ann) {
                     Ok(line) => println!("{line}"),
-                    Err(err) => eprintln!("failed to serialize cooking annotation: {err}"),
+                    Err(err) => eprintln!("failed to serialize replay annotation: {err}"),
                 }
             }
             println!("replayed_frames: {count}");

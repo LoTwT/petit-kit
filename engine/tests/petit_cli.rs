@@ -413,3 +413,198 @@ fn petit_cli_replay_load_models_rejects_cooking_and_missing_fishing_models() {
         );
     }
 }
+
+#[test]
+fn petit_cli_replay_pond_and_coastal_emit_jsonl_annotations_offline() {
+    use petit_engine::tasks::fishing::vision::{FOOD_SLOT_ROI, TOOL_TAB_ROI};
+    use petit_engine::vision::cv::load_template_gray_bytes;
+
+    let tmp = make_temp_dir("fishing_jsonl");
+    let tab_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../assets/templates/fishing/tool_tab.png"
+    ))
+    .unwrap();
+    let rod_tpl = load_template_gray_bytes(include_bytes!(
+        "../../assets/templates/fishing/rod_action_icon.png"
+    ))
+    .unwrap();
+    let bite_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../assets/templates/fishing/bite_icon.png"
+    ))
+    .unwrap();
+    let empty_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../assets/templates/fishing/food_empty.png"
+    ))
+    .unwrap();
+
+    // Frame 1: Idle equipped rod + Tab badge + empty food slot
+    let mut img1 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [60, 80, 100]).unwrap();
+    for y in 0..tab_tpl.height() {
+        for x in 0..tab_tpl.width() {
+            img1.set_pixel(
+                TOOL_TAB_ROI.x + 20 + x,
+                TOOL_TAB_ROI.y + 20 + y,
+                tab_tpl.pixel(x, y).unwrap(),
+            );
+        }
+    }
+    for y in 0..rod_tpl.height() {
+        for x in 0..rod_tpl.width() {
+            if rod_tpl.pixel(x, y).unwrap_or(0) > 128 {
+                img1.set_pixel(1130 + x, 620 + y, [245, 245, 245]);
+            }
+        }
+    }
+    for y in 0..empty_tpl.height() {
+        for x in 0..empty_tpl.width() {
+            img1.set_pixel(
+                FOOD_SLOT_ROI.x + 8 + x,
+                FOOD_SLOT_ROI.y + 8 + y,
+                empty_tpl.pixel(x, y).unwrap(),
+            );
+        }
+    }
+
+    // Frame 2: Active cast rod + golden bite icon (Tab hidden)
+    let mut img2 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [140, 110, 40]).unwrap();
+    for y in 0..rod_tpl.height() {
+        for x in 0..rod_tpl.width() {
+            if rod_tpl.pixel(x, y).unwrap_or(0) > 128 {
+                img2.set_pixel(1200 + x, 620 + y, [245, 245, 245]);
+            }
+        }
+    }
+    for y in 0..bite_tpl.height() {
+        for x in 0..bite_tpl.width() {
+            img2.set_pixel(520 + x, 260 + y, bite_tpl.pixel(x, y).unwrap());
+        }
+    }
+
+    let mut entries = Vec::new();
+    for (idx, (seq, ts_ms, img)) in [(20u64, 0u64, &img1), (21u64, 200u64, &img2)]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = Frame {
+            seq,
+            captured_at: Instant::now(),
+            captured_at_reliable: true,
+            system_relative_time_100ns: Some((seq as i64) * 1_000_000),
+            geometry_epoch: 1,
+            width: REF_WIDTH,
+            height: REF_HEIGHT,
+            bgr: img.data().to_vec(),
+        };
+        let file = format!("frame_{:06}.png", idx + 1);
+        save_uid_masked_png(&tmp.0.join(&file), &frame).unwrap();
+        entries.push(ReplayFrameEntry {
+            file,
+            seq,
+            timestamp_ms: ts_ms,
+            geometry_epoch: 1,
+            system_relative_time_100ns: frame.system_relative_time_100ns,
+        });
+    }
+    let manifest = ReplayManifest {
+        version: 1,
+        frames: entries,
+    };
+    fs::write(
+        tmp.0.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+    for task in ["pond", "coastal"] {
+        let output = Command::new(bin)
+            .args([
+                "--templates-dir",
+                "/nonexistent/petit/templates",
+                "--models-dir",
+                "/nonexistent/petit/models",
+                "--ort-dylib",
+                "/nonexistent/petit/onnxruntime.dll",
+                "replay",
+                "--dir",
+            ])
+            .arg(&tmp.0)
+            .args(["--task", task])
+            .output()
+            .expect("spawn petit-cli replay fishing");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "petit-cli replay --task {task} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("replayed_frames: 2"),
+            "expected replayed_frames: 2 in stdout:\n{stdout}"
+        );
+
+        let jsonl_lines: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .unwrap_or_else(|e| panic!("invalid JSONL line '{line}': {e}"))
+            })
+            .collect();
+        assert_eq!(
+            jsonl_lines.len(),
+            2,
+            "expected 2 JSONL annotation lines for {task}, got:\n{stdout}"
+        );
+
+        for (line, expected_seq, expected_ts) in [
+            (&jsonl_lines[0], 20u64, 0u64),
+            (&jsonl_lines[1], 21u64, 200u64),
+        ] {
+            let obj = line.as_object().expect("JSON object");
+            for key in [
+                "frame_seq",
+                "captured_at_ms",
+                "task",
+                "tool_visible",
+                "rod_equipped",
+                "rod_active",
+                "sprinting",
+                "wheel_rod_slot",
+                "wheel_rod_highlighted",
+                "bite",
+                "reticle_template",
+                "red_line",
+                "dialogue",
+                "overworld_interact_f",
+                "zero_hunger",
+                "no_stamina_icon",
+                "center_toast_pill",
+                "food_slot_empty",
+                "models",
+            ] {
+                assert!(
+                    obj.contains_key(key),
+                    "missing required JSONL key '{key}' for {task}: {line}"
+                );
+            }
+            assert_eq!(obj["frame_seq"].as_u64(), Some(expected_seq));
+            assert_eq!(obj["captured_at_ms"].as_u64(), Some(expected_ts));
+            assert_eq!(obj["task"].as_str(), Some(task));
+            assert!(obj["models"].is_null(), "default offline replay must have models=null");
+        }
+
+        // Frame 1: idle equipped rod + Tab + empty food slot
+        assert_eq!(jsonl_lines[0]["tool_visible"].as_bool(), Some(true));
+        assert_eq!(jsonl_lines[0]["rod_equipped"].as_bool(), Some(true));
+        assert_eq!(jsonl_lines[0]["rod_active"].as_bool(), Some(false));
+        assert_eq!(jsonl_lines[0]["food_slot_empty"].as_bool(), Some(true));
+        assert!(jsonl_lines[0]["bite"].is_null());
+
+        // Frame 2: active rod + bite hit
+        assert_eq!(jsonl_lines[1]["tool_visible"].as_bool(), Some(false));
+        assert_eq!(jsonl_lines[1]["rod_active"].as_bool(), Some(true));
+        assert!(jsonl_lines[1]["bite"].is_object());
+    }
+}
