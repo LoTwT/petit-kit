@@ -24,15 +24,17 @@ use petit_engine::runtime::{
     PreflightResult, PreparedRun, RuntimeError, StopReason, StopSignal, TaskRunnerFn,
     DEFAULT_LOG_RING_CAPACITY,
 };
+use petit_engine::tasks::cooking::vision::{CookMaxQuality, CookingFrameReport, CookingVision};
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::PondModelPool;
+use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -954,6 +956,15 @@ fn cmd_record(
     ExitCode::FAILURE
 }
 
+/// Structured per-frame JSONL annotation emitted by `petit-cli replay --task cooking`.
+#[derive(Debug, Clone, Serialize)]
+struct CookingReplayAnnotation {
+    frame_seq: u64,
+    captured_at_ms: u64,
+    #[serde(flatten)]
+    report: CookingFrameReport,
+}
+
 fn run_replay_with_cancel(
     dir: &Path,
     task: CliTask,
@@ -961,21 +972,29 @@ fn run_replay_with_cancel(
     asset_paths: AssetPaths,
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-) -> Result<(u64, EngineStatus, Vec<LogEntry>), String> {
+) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<CookingReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
     }
 
     let expected_frames = validate_replay_manifest(dir)?;
 
+    let cooking_vision: Option<Arc<CookingVision>> = if task == CliTask::Cooking {
+        let vision = CookingVision::from_templates_dir(&asset_paths.templates_dir)
+            .map_err(|e| format!("load cooking vision templates: {e}"))?;
+        Some(Arc::new(vision))
+    } else {
+        None
+    };
+
     let clock = Arc::new(MockClock::new());
+    let replay_base_time = clock.now();
     let frames = Arc::new(
-        ReplayFrameSource::from_dir_with_cancel(dir, clock.now(), cancel.as_atomic()).map_err(
-            |e| match e {
+        ReplayFrameSource::from_dir_with_cancel(dir, replay_base_time, cancel.as_atomic())
+            .map_err(|e| match e {
                 PlatformError::ReplayCancelled => "replay cancelled during preload".to_string(),
                 other => format!("load replay directory {}: {other}", dir.display()),
-            },
-        )?,
+            })?,
     );
     if frames.len() != expected_frames {
         return Err(format!(
@@ -1010,14 +1029,18 @@ fn run_replay_with_cancel(
     let replayed_count = Arc::new(AtomicU64::new(0));
     let runner_count = Arc::clone(&replayed_count);
     let runner_cancel = Arc::clone(&is_cancelled);
+    let annotations = Arc::new(Mutex::new(Vec::<CookingReplayAnnotation>::new()));
+    let runner_annotations = Arc::clone(&annotations);
     let task_label = match task {
         CliTask::Cooking => "cooking_replay",
         CliTask::Pond => "pond_replay",
     };
 
     let runner: TaskRunnerFn = Arc::new(move |task_cfg, ctx, models| {
-        if matches!(task_cfg, TaskConfig::Cooking(_)) {
-            debug_assert!(models.is_none(), "cooking replay must never load ONNX models");
+        if matches!(task_cfg, TaskConfig::Cooking(_)) && models.is_some() {
+            return Err(RuntimeError::Internal(
+                "cooking replay must never load ONNX models".into(),
+            ));
         }
         ctx.set_phase_label(task_label);
         tracing::info!("offline replay started (phase={task_label}, expected_frames={expected_frames})");
@@ -1031,6 +1054,21 @@ fn run_replay_with_cancel(
             let view = FrameView::new(frame)
                 .map_err(|e| RuntimeError::Internal(format!("invalid replay frame: {e}")))?;
             let f720 = view.frame_720();
+            if let Some(ref vision) = cooking_vision {
+                let captured_at_ms = frame
+                    .captured_at
+                    .saturating_duration_since(replay_base_time)
+                    .as_millis() as u64;
+                let report = vision.inspect_frame(&view, CookMaxQuality::Blue);
+                runner_annotations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(CookingReplayAnnotation {
+                        frame_seq: frame.seq,
+                        captured_at_ms,
+                        report,
+                    });
+            }
             let count = runner_count.fetch_add(1, Ordering::SeqCst) + 1;
             tracing::info!(
                 "replayed frame #{count}: seq={} raw={}x{} norm={}x{} epoch={}",
@@ -1122,7 +1160,11 @@ fn run_replay_with_cancel(
         ));
     }
 
-    Ok((total, status, logs))
+    let collected = annotations
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    Ok((total, status, logs, collected))
 }
 
 fn cmd_replay(dir: PathBuf, task: CliTask, config: AppConfig, asset_paths: AssetPaths) -> ExitCode {
@@ -1134,7 +1176,13 @@ fn cmd_replay(dir: PathBuf, task: CliTask, config: AppConfig, asset_paths: Asset
         CancelFlag::Static(&CTRL_C_REQUESTED),
         None,
     ) {
-        Ok((count, status, logs)) => {
+        Ok((count, status, logs, annotations)) => {
+            for ann in &annotations {
+                match serde_json::to_string(ann) {
+                    Ok(line) => println!("{line}"),
+                    Err(err) => eprintln!("failed to serialize cooking annotation: {err}"),
+                }
+            }
             println!("replayed_frames: {count}");
             match serde_json::to_string(&status) {
                 Ok(json) => println!("status: {json}"),
@@ -1513,7 +1561,7 @@ mod tests {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let hook_cancel = Arc::clone(&cancelled);
-        let (count, status, _) = run_replay_with_cancel(
+        let (count, status, _, annotations) = run_replay_with_cancel(
             &tmp.0,
             CliTask::Cooking,
             AppConfig::default(),
@@ -1528,6 +1576,7 @@ mod tests {
         .expect("cancelled replay returns Stopped(UserRequested) status");
 
         assert_eq!(count, 2, "replay must stop after frame #2 upon Ctrl+C");
+        assert_eq!(annotations.len(), 2);
         assert!(
             matches!(
                 status.phase,

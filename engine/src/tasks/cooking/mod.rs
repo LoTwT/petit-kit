@@ -1,9 +1,11 @@
-//! Stage 1: Automatic cooking (`cooking`) safety-critical UI state machine.
+//! Stage 1: Automatic cooking (`cooking`) safety-critical vision & UI state machine.
 //!
-//! Design invariants (to be implemented after Stage 0 physical probes pass):
+//! Design invariants:
 //! - Dual-frame ingredient quality verification (fail-closed)
 //! - High-quality confirmation popup priority interception
 //! - Zero ONNX model loading (lightweight startup)
+
+pub mod vision;
 
 use serde::{Deserialize, Serialize};
 
