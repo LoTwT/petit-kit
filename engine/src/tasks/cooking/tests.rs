@@ -201,6 +201,108 @@ fn draw_hq_bands(img: &mut BgrImage) {
     paint_rect(img, 650, 560, 855, 615, [42, 46, 53]);
 }
 
+fn render_menu_base(
+    img: &mut BgrImage,
+    assets: &SynthAssets,
+    button: MenuButtonState,
+    slots: &[(u32, [u8; 3])],
+) {
+    match button {
+        MenuButtonState::Active => {
+            paste_bgr(img, &assets.start_btn, 1052, 647);
+        }
+        MenuButtonState::Dimmed => {
+            // Darkened yellow (~55% brightness) -> enabled=false, dimmed()=true.
+            let mut dim = assets.start_btn.clone();
+            for y in 0..dim.height() {
+                for x in 0..dim.width() {
+                    let p = dim.pixel(x, y).unwrap();
+                    dim.set_pixel(
+                        x,
+                        y,
+                        [
+                            ((u16::from(p[0]) * 55) / 100) as u8,
+                            ((u16::from(p[1]) * 55) / 100) as u8,
+                            ((u16::from(p[2]) * 55) / 100) as u8,
+                        ],
+                    );
+                }
+            }
+            paste_bgr(img, &dim, 1052, 647);
+        }
+        MenuButtonState::DisabledGray => {
+            let mut gray = assets.start_btn.clone();
+            for y in 0..gray.height() {
+                for x in 0..gray.width() {
+                    let p = gray.pixel(x, y).unwrap();
+                    let g = bgr_pixel_to_gray(p[0], p[1], p[2]);
+                    gray.set_pixel(x, y, [g, g, g]);
+                }
+            }
+            paste_bgr(img, &gray, 1052, 647);
+        }
+        MenuButtonState::Insufficient => {
+            paste_bgr(img, &assets.insufficient_btn, 1052, 647);
+        }
+    }
+    for &(cy, swatch) in slots {
+        draw_slot(img, 1206, cy as i32, swatch);
+    }
+}
+
+fn draw_quantity_ui(
+    img: &mut BgrImage,
+    plus_active: bool,
+    knob_cx: Option<u32>,
+    track_fill_to_x: Option<u32>,
+) {
+    let plus_cx = 986i32;
+    let plus_cy = 669i32;
+    // Dark slider capsule background behind slider + `+` button.
+    paint_rect(img, 756, 650, 1012, 688, [42, 46, 52]);
+
+    let orange_bgr = [38u8, 162, 245];
+    if let Some(fill_x1) = track_fill_to_x {
+        let fx0 = 776u32;
+        let fx1 = fill_x1.max(fx0);
+        paint_rect(img, fx0, 659, fx1, 679, orange_bgr);
+    }
+    if let Some(kcx) = knob_cx {
+        let kcx_i = kcx as i32;
+        for dy in -14i32..=14 {
+            for dx in -14i32..=14 {
+                if f64::from(dx).hypot(f64::from(dy)) <= 14.0 {
+                    img.set_pixel((kcx_i + dx) as u32, (plus_cy + dy) as u32, orange_bgr);
+                }
+            }
+        }
+    }
+
+    let circle_bgr = if plus_active {
+        [236u8, 242, 246]
+    } else {
+        [56u8, 59, 62]
+    };
+    let cross_bgr = if plus_active {
+        [52u8, 56, 62]
+    } else {
+        [32u8, 34, 38]
+    };
+    for dy in -17i32..=17 {
+        for dx in -17i32..=17 {
+            if f64::from(dx).hypot(f64::from(dy)) <= 17.0 {
+                let is_cross =
+                    (dx.abs() <= 2 && dy.abs() <= 7) || (dy.abs() <= 2 && dx.abs() <= 7);
+                img.set_pixel(
+                    (plus_cx + dx) as u32,
+                    (plus_cy + dy) as u32,
+                    if is_cross { cross_bgr } else { circle_bgr },
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuButtonState {
     Active,
@@ -214,6 +316,13 @@ enum Scene {
     Menu {
         button: MenuButtonState,
         slots: Vec<(u32, [u8; 3])>, // (cy, bgr_swatch)
+    },
+    MenuBatch {
+        button: MenuButtonState,
+        slots: Vec<(u32, [u8; 3])>,
+        plus_active: bool,
+        knob_cx: Option<u32>,
+        track_fill_to_x: Option<u32>,
     },
     HqModal {
         template_confirmed: bool,
@@ -238,6 +347,27 @@ impl Scene {
         }
     }
 
+    fn menu_batch(
+        button: MenuButtonState,
+        swatches: &[[u8; 3]],
+        plus_active: bool,
+        knob_cx: Option<u32>,
+        track_fill_to_x: Option<u32>,
+    ) -> Self {
+        let slots = swatches
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (322 + (i as u32) * 93, c))
+            .collect();
+        Self::MenuBatch {
+            button,
+            slots,
+            plus_active,
+            knob_cx,
+            track_fill_to_x,
+        }
+    }
+
     fn render_720(&self, assets: &SynthAssets) -> BgrImage {
         let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [95, 110, 125]).unwrap();
         // Paint bright non-zero pixels in bottom-right UID area so UID masking tests prove redaction.
@@ -245,47 +375,17 @@ impl Scene {
 
         match self {
             Scene::Menu { button, slots } => {
-                match button {
-                    MenuButtonState::Active => {
-                        paste_bgr(&mut img, &assets.start_btn, 1052, 647);
-                    }
-                    MenuButtonState::Dimmed => {
-                        // Darkened yellow (~55% brightness) -> enabled=false, dimmed()=true.
-                        let mut dim = assets.start_btn.clone();
-                        for y in 0..dim.height() {
-                            for x in 0..dim.width() {
-                                let p = dim.pixel(x, y).unwrap();
-                                dim.set_pixel(
-                                    x,
-                                    y,
-                                    [
-                                        ((u16::from(p[0]) * 55) / 100) as u8,
-                                        ((u16::from(p[1]) * 55) / 100) as u8,
-                                        ((u16::from(p[2]) * 55) / 100) as u8,
-                                    ],
-                                );
-                            }
-                        }
-                        paste_bgr(&mut img, &dim, 1052, 647);
-                    }
-                    MenuButtonState::DisabledGray => {
-                        let mut gray = assets.start_btn.clone();
-                        for y in 0..gray.height() {
-                            for x in 0..gray.width() {
-                                let p = gray.pixel(x, y).unwrap();
-                                let g = bgr_pixel_to_gray(p[0], p[1], p[2]);
-                                gray.set_pixel(x, y, [g, g, g]);
-                            }
-                        }
-                        paste_bgr(&mut img, &gray, 1052, 647);
-                    }
-                    MenuButtonState::Insufficient => {
-                        paste_bgr(&mut img, &assets.insufficient_btn, 1052, 647);
-                    }
-                }
-                for &(cy, swatch) in slots {
-                    draw_slot(&mut img, 1206, cy as i32, swatch);
-                }
+                render_menu_base(&mut img, assets, *button, slots);
+            }
+            Scene::MenuBatch {
+                button,
+                slots,
+                plus_active,
+                knob_cx,
+                track_fill_to_x,
+            } => {
+                render_menu_base(&mut img, assets, *button, slots);
+                draw_quantity_ui(&mut img, *plus_active, *knob_cx, *track_fill_to_x);
             }
             Scene::HqModal { template_confirmed } => {
                 draw_hq_bands(&mut img);
@@ -1887,20 +1987,27 @@ fn cook_start_no_response_retry_dual_check_and_timeouts() {
 }
 
 #[test]
-fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
-    // 1. CookingConfig serde defaults for missing fields + fail-closed rejection of deprecated fields (R4).
+fn config_compat_defaults_prestart_zero_side_effects_and_release_zero_onnx_check() {
+    // 1. CookingConfig serde defaults for missing fields (`auto_max_batch = true`) +
+    //    fail-closed rejection of deprecated fields (R4).
     let empty: CookingConfig = serde_json::from_str("{}").expect("empty JSON uses defaults");
     assert_eq!(empty, CookingConfig::default());
     assert_eq!(empty.max_rounds, 0);
     assert_eq!(empty.max_quality, CookMaxQuality::Blue);
-    assert!(!empty.auto_max_batch);
+    assert!(empty.auto_max_batch);
 
     let partial: CookingConfig =
         serde_json::from_str(r#"{"max_rounds": 4, "max_quality": "purple"}"#)
             .expect("partial new-schema JSON loads cleanly");
     assert_eq!(partial.max_rounds, 4);
     assert_eq!(partial.max_quality, CookMaxQuality::Purple);
-    assert!(!partial.auto_max_batch);
+    assert!(partial.auto_max_batch);
+
+    let explicit_false: CookingConfig =
+        serde_json::from_str(r#"{"max_rounds": 2, "auto_max_batch": false}"#)
+            .expect("explicit auto_max_batch=false loads cleanly");
+    assert_eq!(explicit_false.max_rounds, 2);
+    assert!(!explicit_false.auto_max_batch);
 
     for (raw, expected_field) in [
         (r#"{"max_batches": 5}"#, "max_batches"),
@@ -1925,7 +2032,7 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         );
     }
 
-    // 2. auto_max_batch: true fails fast at Engine::start BEFORE ANY backend/OS side effects (R11).
+    // 2. max_rounds=0 without cook_bag_full.png fails fast at Engine::start BEFORE ANY backend/OS side effects (R11).
     let assets = SynthAssets::shared();
     let clock = Arc::new(MockClock::new());
     let input = make_input(1280, 720);
@@ -1940,7 +2047,7 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         None,
     );
     let cfg = CookingConfig {
-        max_rounds: 2,
+        max_rounds: 0,
         max_quality: CookMaxQuality::Blue,
         auto_max_batch: true,
     };
@@ -1953,20 +2060,23 @@ fn config_compat_auto_max_batch_fail_fast_and_release_zero_onnx_check() {
         Arc::clone(&input),
         [1280, 720],
     );
-    assert!(matches!(start_res, Err(EngineError::Internal(_))));
-    match reason {
-        StopReason::TaskError(msg) => {
-            assert!(
-                msg.contains("auto_max_batch") && msg.contains("PR-4"),
-                "unexpected fail-fast error message: {msg}"
-            );
-        }
-        other => panic!("expected TaskError for auto_max_batch=true, got {other:?}"),
-    }
+    assert!(matches!(
+        start_res,
+        Err(EngineError::Stopped(Some(StopReason::SafetyStop { ref code, .. })))
+            if code == "bag_full_template_missing_unlimited_rounds"
+    ));
+    assert!(
+        matches!(
+            reason,
+            StopReason::SafetyStop { ref code, .. }
+                if code == "bag_full_template_missing_unlimited_rounds"
+        ),
+        "expected SafetyStop(bag_full_template_missing_unlimited_rounds), got {reason:?}"
+    );
     assert_eq!(
         calls.total_side_effects(),
         0,
-        "auto_max_batch=true must fail BEFORE any backend/OS side effects (calls={calls:?})"
+        "prestart failure must happen BEFORE any backend/OS side effects (calls={calls:?})"
     );
     assert!(!input.is_armed());
     assert!(input.recorded().is_empty());
@@ -2857,4 +2967,892 @@ fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
         );
         assert_eq!(frames.snapshot_counters().3, 0);
     }
+}
+
+// ===========================================================================
+// PR-4: Automatic per-round batch maximization (`auto_max_batch`) tests
+// ===========================================================================
+
+const PLUS_REF_PT: RefPoint = RefPoint::new(986, 669);
+const PLUS_PARK_REF_PT: RefPoint = RefPoint::new(986 - QUANTITY_PLUS_CURSOR_PARK_DX, 669);
+const SLIDER_KNOB_START_REF_PT: RefPoint = RefPoint::new(795, 669);
+
+#[test]
+fn auto_max_batch_slider_drag_parks_cursor_rechecks_dual_frame_and_completes_round() {
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+
+    // Start at qty=1 (knob at x=795, active `+`). Dragging knob -> MAX (dimmed `+`),
+    // then complete a full cooking round via Skip -> Stage2 -> Reward -> Menu.
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_batch(
+            MenuButtonState::Active,
+            &[SWATCH_NORMAL, SWATCH_BLUE],
+            true,
+            Some(795),
+            None,
+        ),
+        Box::new(|sim, act| match act {
+            InputAction::MouseLeftDown(cp)
+                if is_click_near_ref(*cp, SLIDER_KNOB_START_REF_PT, sim.width, sim.height, 16) =>
+            {
+                sim.custom_counter += 1; // slider drag started
+                sim.scene = Scene::menu_batch(
+                    MenuButtonState::Active,
+                    &[SWATCH_NORMAL, SWATCH_BLUE],
+                    false, // reached MAX -> `+` dimmed
+                    Some(954),
+                    Some(954),
+                );
+            }
+            InputAction::MouseLeftDown(cp) if is_click_in_start_btn(*cp, sim.width, sim.height) => {
+                sim.scene = Scene::Skip {
+                    with_bag_full_toast: false,
+                };
+            }
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+            }
+            InputAction::MouseLeftDown(cp)
+                if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                match sim.scene {
+                    Scene::Stage2 => sim.scene = Scene::Reward,
+                    Scene::Reward => {
+                        sim.scene = Scene::menu_batch(
+                            MenuButtonState::Active,
+                            &[SWATCH_NORMAL, SWATCH_BLUE],
+                            true,
+                            Some(795),
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }),
+        None,
+    );
+
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: true,
+    };
+    let (reason, onnx_loaded) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        Arc::clone(&input),
+        [1280, 720],
+    );
+
+    assert_eq!(reason, StopReason::Completed);
+    assert!(!onnx_loaded);
+    let (starts, cancels, _, escs, _, _, deltas) = frames.snapshot_counters();
+    assert_eq!(starts, 1, "must click start exactly once after post-drag dual check");
+    assert_eq!(cancels, 0);
+    assert_eq!(escs, 1);
+    assert!(
+        deltas.len() >= 2 && deltas.iter().all(|d| *d >= DOUBLE_CHECK_INTERVAL),
+        "must perform post-drag dual-frame >= 140ms causal verification (deltas={deltas:?})"
+    );
+
+    // Inspect recorded actions to prove exact order:
+    // 1. Slider drag MouseLeftDown near (795, 669) -> MoveAbs to drag_end (954, 669) -> MouseLeftUp
+    // 2. Cursor park MoveAbs to (902, 669) (`plus_cx - 84`)
+    // 3. Start button MouseLeftDown only AFTER cursor park and dual-frame recheck.
+    let recorded = input.recorded();
+    let drag_down_idx = recorded
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                    if is_click_near_ref(*cp, SLIDER_KNOB_START_REF_PT, 1280, 720, 16)
+            )
+        })
+        .expect("must drag slider knob from (795, 669)");
+    let drag_end_move_idx = recorded[drag_down_idx..]
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                RecordedInput::Action(InputAction::MoveAbs(cp))
+                    if is_click_near_ref(*cp, RefPoint::new(954, 669), 1280, 720, 3)
+            )
+        })
+        .map(|i| drag_down_idx + i)
+        .expect("slider drag must reach drag_end (954, 669)");
+    let park_idx = recorded[drag_end_move_idx..]
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                RecordedInput::Action(InputAction::MoveAbs(cp))
+                    if is_click_near_ref(*cp, PLUS_PARK_REF_PT, 1280, 720, 3)
+            )
+        })
+        .map(|i| drag_end_move_idx + i)
+        .expect("must park cursor at plus_cx - 84 (902, 669) after slider drag");
+    let start_idx = recorded
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                    if is_click_in_start_btn(*cp, 1280, 720)
+            )
+        })
+        .expect("must click start button after dual-frame recheck");
+    assert!(drag_down_idx < drag_end_move_idx && drag_end_move_idx < park_idx && park_idx < start_idx);
+}
+
+#[test]
+fn auto_max_batch_fallback_plus_clicks_and_6_action_budget_cap() {
+    // Part A: Slider drag stops short of MAX -> fallback `+` clicks (with cursor park at `plus_cx - 84`)
+    //         until `+` dims, then proceeds to start & complete round.
+    {
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                true,
+                Some(795),
+                None,
+            ),
+            Box::new(|sim, act| match act {
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, SLIDER_KNOB_START_REF_PT, sim.width, sim.height, 16) =>
+                {
+                    // Slider drag stopped short at qty=3 (`+` still active, knob near right).
+                    sim.scene = Scene::menu_batch(
+                        MenuButtonState::Active,
+                        &[SWATCH_NORMAL],
+                        true,
+                        Some(940),
+                        Some(940),
+                    );
+                }
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, PLUS_REF_PT, sim.width, sim.height, 18) =>
+                {
+                    sim.custom_counter += 1;
+                    // Needs 2 `+` clicks to reach MAX.
+                    let still_active = sim.custom_counter < 2;
+                    sim.scene = Scene::menu_batch(
+                        MenuButtonState::Active,
+                        &[SWATCH_NORMAL],
+                        still_active,
+                        Some(950),
+                        Some(950),
+                    );
+                }
+                InputAction::MouseLeftDown(cp)
+                    if is_click_in_start_btn(*cp, sim.width, sim.height) =>
+                {
+                    sim.scene = Scene::Skip {
+                        with_bag_full_toast: false,
+                    };
+                }
+                InputAction::KeyDown(LogicalKey::Cancel)
+                    if matches!(sim.scene, Scene::Skip { .. }) =>
+                {
+                    sim.scene = Scene::Stage2;
+                }
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+                {
+                    match sim.scene {
+                        Scene::Stage2 => sim.scene = Scene::Reward,
+                        Scene::Reward => {
+                            sim.scene = Scene::menu_batch(
+                                MenuButtonState::Active,
+                                &[SWATCH_NORMAL],
+                                false,
+                                None,
+                                None,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }),
+            None,
+        );
+
+        let cfg = CookingConfig {
+            max_rounds: 1,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            [1280, 720],
+        );
+        assert_eq!(reason, StopReason::Completed);
+
+        let recorded = input.recorded();
+        let plus_clicks = recorded
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                        if is_click_near_ref(*cp, PLUS_REF_PT, 1280, 720, 18)
+                )
+            })
+            .count();
+        let plus_parks = recorded
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    RecordedInput::Action(InputAction::MoveAbs(cp))
+                        if is_click_near_ref(*cp, PLUS_PARK_REF_PT, 1280, 720, 3)
+                )
+            })
+            .count();
+        assert_eq!(plus_clicks, 2, "must click `+` twice after short slider drag");
+        assert_eq!(plus_parks, 3, "must park cursor after 1 drag + 2 `+` clicks");
+    }
+
+    // Part B: Slider absent and `+` NEVER dims -> strictly stops after 6 clicks (budget cap, no infinite loop).
+    {
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                true,
+                None, // no slider knob -> pure `+` fallback
+                None,
+            ),
+            Box::new(|sim, act| match act {
+                InputAction::MouseLeftDown(cp)
+                    if is_click_in_start_btn(*cp, sim.width, sim.height) =>
+                {
+                    sim.scene = Scene::Skip {
+                        with_bag_full_toast: false,
+                    };
+                }
+                InputAction::KeyDown(LogicalKey::Cancel)
+                    if matches!(sim.scene, Scene::Skip { .. }) =>
+                {
+                    sim.scene = Scene::Stage2;
+                }
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+                {
+                    match sim.scene {
+                        Scene::Stage2 => sim.scene = Scene::Reward,
+                        Scene::Reward => {
+                            sim.scene = Scene::menu_batch(
+                                MenuButtonState::Active,
+                                &[SWATCH_NORMAL],
+                                false,
+                                None,
+                                None,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }),
+            None,
+        );
+
+        let cfg = CookingConfig {
+            max_rounds: 1,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            [1280, 720],
+        );
+        assert_eq!(reason, StopReason::Completed);
+
+        let recorded = input.recorded();
+        let plus_clicks = recorded
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                        if is_click_near_ref(*cp, PLUS_REF_PT, 1280, 720, 18)
+                )
+            })
+            .count();
+        assert_eq!(
+            plus_clicks,
+            QUANTITY_MAX_ACTIONS as usize,
+            "persistent active `+` must strictly stop at QUANTITY_MAX_ACTIONS=6"
+        );
+        assert_eq!(frames.snapshot_counters().0, 1);
+    }
+}
+
+#[test]
+fn auto_max_batch_blocks_post_maximize_purple_and_gold_slots_with_zero_start_clicks() {
+    for (rarity_swatch, expected_code) in [(SWATCH_PURPLE, "purple_slot"), (SWATCH_GOLD, "gold_slot")]
+    {
+        let tmp = make_temp_dir(&format!("post_max_{expected_code}"));
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1920, 1080);
+
+        // At 1x: Normal + Blue (safe under max_quality=Blue).
+        // Dragging slider to 5x pulls a Purple / Gold ingredient into slot #2!
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1920,
+            1080,
+            Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL, SWATCH_BLUE],
+                true,
+                Some(795),
+                None,
+            ),
+            Box::new(move |sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_near_ref(
+                        *cp,
+                        SLIDER_KNOB_START_REF_PT,
+                        sim.width,
+                        sim.height,
+                        16,
+                    ) {
+                        sim.scene = Scene::menu_batch(
+                            MenuButtonState::Active,
+                            &[SWATCH_NORMAL, rarity_swatch],
+                            false,
+                            Some(954),
+                            Some(954),
+                        );
+                    }
+                }
+            }),
+            None,
+        );
+
+        let mut app_cfg = AppConfig::default();
+        app_cfg.diagnostics_dir = tmp.0.clone();
+        let cfg = CookingConfig {
+            max_rounds: 3,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            app_cfg,
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            [1920, 1080],
+        );
+
+        match reason {
+            StopReason::SafetyStop { code, .. } => assert_eq!(
+                code, expected_code,
+                "post-maximize {expected_code} must be intercepted before start click"
+            ),
+            other => panic!("expected SafetyStop({expected_code}), got {other:?}"),
+        }
+
+        let (starts, _, _, _, _, _, _) = frames.snapshot_counters();
+        assert_eq!(
+            starts, 0,
+            "CRITICAL: must NEVER click start when maximizing quantity pulls in {expected_code}"
+        );
+
+        // Verify UID-masked diagnostic PNG was saved to disk with 0 non-zero UID bytes.
+        let diag_files: Vec<PathBuf> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
+            .collect();
+        assert!(
+            !diag_files.is_empty(),
+            "post-maximize {expected_code} block must save UID-masked diagnostic PNG"
+        );
+        let (dw, dh, dbgr) = decode_png_to_bgr24(&diag_files[0]).unwrap();
+        assert_eq!((dw, dh), (1920, 1080));
+        assert_eq!(
+            verify_uid_mask_zeroed(&dbgr, dw, dh).1,
+            0,
+            "diagnostic PNG must have 100% zeroed UID region"
+        );
+    }
+}
+
+#[test]
+fn auto_max_batch_cancels_hq_modal_after_action_and_on_pre_emit_hook_race() {
+    // Case 1: HQ warning modal appears right after slider drag -> unified cancel + SafetyStop("hq_warning_modal").
+    {
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                true,
+                Some(795),
+                None,
+            ),
+            Box::new(|sim, act| match act {
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, SLIDER_KNOB_START_REF_PT, sim.width, sim.height, 16) =>
+                {
+                    sim.scene = Scene::HqModal {
+                        template_confirmed: true,
+                    };
+                }
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, sim.width, sim.height, 60) =>
+                {
+                    sim.scene = Scene::menu_batch(
+                        MenuButtonState::Active,
+                        &[SWATCH_NORMAL],
+                        false,
+                        None,
+                        None,
+                    );
+                }
+                _ => {}
+            }),
+            None,
+        );
+
+        let cfg = CookingConfig {
+            max_rounds: 2,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "hq_warning_modal"),
+            "HQ modal after drag must cancel and SafetyStop(hq_warning_modal), got {reason:?}"
+        );
+        let (starts, cancels, confirms, _, _, _, _) = frames.snapshot_counters();
+        assert_eq!(starts, 0);
+        assert!(cancels >= 1);
+        assert_eq!(confirms, 0);
+    }
+
+    // Case 2: PreEmitHook race right before `drag_left` AND right before `+` `click_left`
+    //         (newest frame flips to HQ modal BEFORE press reaches HAL) -> MUST NOT fail as
+    //         TaskError; MUST catch latest frame, cancel HQ modal, and return SafetyStop!
+    for (with_slider, label) in [(true, "drag_left_race"), (false, "plus_click_race")] {
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+
+        struct LatestHqRaceSource {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            menu_frame: Frame,
+            hq_frame: Frame,
+            post_cancel_frame: Frame,
+            state: Mutex<(u64, u32, bool)>, // (seq, menu_reads, cancelled)
+        }
+
+        impl FrameSource for LatestHqRaceSource {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let mut st = self.state.lock().unwrap();
+                let cancelled = self.input.recorded().iter().any(|r| {
+                    matches!(
+                        r,
+                        RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                            if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, 1280, 720, 60)
+                    )
+                });
+                if cancelled {
+                    st.2 = true;
+                }
+                let mut f = if st.2 {
+                    self.post_cancel_frame.clone()
+                } else if st.1 >= 2 {
+                    // Right when `maximize_batch_quantity` attempts drag/click, latest_frame is HQ!
+                    self.hq_frame.clone()
+                } else {
+                    self.menu_frame.clone()
+                };
+                f.seq = st.0.max(1) + u64::from(st.1 >= 2 && !st.2);
+                f.captured_at = self.clock.now();
+                Some(Arc::new(f))
+            }
+
+            fn wait_frame_after_seq(
+                &self,
+                _prev_seq: u64,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                let mut st = self.state.lock().unwrap();
+                let cancelled = self.input.recorded().iter().any(|r| {
+                    matches!(
+                        r,
+                        RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                            if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, 1280, 720, 60)
+                    )
+                });
+                if cancelled {
+                    st.2 = true;
+                }
+                self.clock.advance(Duration::from_millis(31));
+                st.0 += 1;
+                st.1 += 1;
+                let mut f = if st.2 {
+                    self.post_cancel_frame.clone()
+                } else {
+                    self.menu_frame.clone()
+                };
+                f.seq = st.0;
+                f.captured_at = self.clock.now();
+                Ok(Arc::new(f))
+            }
+
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock
+                        .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+                }
+                self.wait_frame_after_seq(0, timeout)
+            }
+        }
+
+        let base = clock.now();
+        let mk = |scene: Scene| Frame {
+            seq: 1,
+            captured_at: base,
+            captured_at_reliable: true,
+            system_relative_time_100ns: None,
+            geometry_epoch: 1,
+            width: 1280,
+            height: 720,
+            bgr: scene.render_at_resolution(&assets, 1280, 720),
+        };
+        let src = Arc::new(LatestHqRaceSource {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            menu_frame: mk(Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                true,
+                if with_slider { Some(795) } else { None },
+                None,
+            )),
+            hq_frame: mk(Scene::HqModal {
+                template_confirmed: true,
+            }),
+            post_cancel_frame: mk(Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                false,
+                None,
+                None,
+            )),
+            state: Mutex::new((0, 0, false)),
+        });
+
+        let cfg = CookingConfig {
+            max_rounds: 2,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            src,
+            Arc::clone(&input),
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "hq_warning_modal"),
+            "{label}: PreEmitHook HQ race during quantity adjust must return SafetyStop(hq_warning_modal) (never TaskError), got {reason:?}"
+        );
+        let recorded = input.recorded();
+        let cancel_clicks = recorded
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                        if is_click_near_ref(*cp, HQ_CANCEL_FALLBACK, 1280, 720, 60)
+                )
+            })
+            .count();
+        let start_clicks = recorded
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                        if is_click_in_start_btn(*cp, 1280, 720)
+                )
+            })
+            .count();
+        assert!(cancel_clicks >= 1, "{label}: must click HQ cancel");
+        assert_eq!(start_clicks, 0, "{label}: must never click start");
+    }
+}
+
+#[test]
+fn auto_max_batch_handles_ui_closed_and_button_disabled_after_adjust() {
+    // Case 1: Cooking UI closes right after slider drag -> SafetyStop("cooking_ui_closed").
+    {
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                true,
+                Some(795),
+                None,
+            ),
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_near_ref(*cp, SLIDER_KNOB_START_REF_PT, sim.width, sim.height, 16) {
+                        sim.scene = Scene::Stage2; // cooking UI closed (no cook button)
+                    }
+                }
+            }),
+            None,
+        );
+
+        let cfg = CookingConfig {
+            max_rounds: 2,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            [1280, 720],
+        );
+        assert!(
+            matches!(reason, StopReason::SafetyStop { ref code, .. } if code == "cooking_ui_closed"),
+            "UI closed after quantity adjust must SafetyStop(cooking_ui_closed), got {reason:?}"
+        );
+        assert_eq!(frames.snapshot_counters().0, 0);
+    }
+
+    // Case 2: Cook button becomes disabled (`Insufficient`) after `+` click -> Completed.
+    {
+        let assets = SynthAssets::shared();
+        let clock = Arc::new(MockClock::new());
+        let input = make_input(1280, 720);
+
+        let frames = ResponsiveFrameSource::new(
+            assets,
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            1280,
+            720,
+            Scene::menu_batch(
+                MenuButtonState::Active,
+                &[SWATCH_NORMAL],
+                true,
+                None,
+                None,
+            ),
+            Box::new(|sim, act| {
+                if let InputAction::MouseLeftDown(cp) = act {
+                    if is_click_near_ref(*cp, PLUS_REF_PT, sim.width, sim.height, 18) {
+                        sim.scene = Scene::menu_batch(
+                            MenuButtonState::Insufficient,
+                            &[SWATCH_NORMAL],
+                            false,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }),
+            None,
+        );
+
+        let cfg = CookingConfig {
+            max_rounds: 2,
+            max_quality: CookMaxQuality::Blue,
+            auto_max_batch: true,
+        };
+        let (reason, _) = run_cooking_engine(
+            cfg,
+            AppConfig::default(),
+            AssetPaths::default(),
+            clock,
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            [1280, 720],
+        );
+        assert_eq!(
+            reason,
+            StopReason::Completed,
+            "disabled cook button after quantity adjust must finish cleanly as Completed"
+        );
+        assert_eq!(frames.snapshot_counters().0, 0);
+    }
+}
+
+#[test]
+fn auto_max_batch_false_skips_slider_and_plus_actions() {
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+
+    // Active `+` AND orange slider knob are visibly present, but `auto_max_batch: false` MUST skip them!
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_batch(
+            MenuButtonState::Active,
+            &[SWATCH_NORMAL, SWATCH_BLUE],
+            true,
+            Some(795),
+            None,
+        ),
+        Box::new(|sim, act| match act {
+            InputAction::MouseLeftDown(cp) if is_click_in_start_btn(*cp, sim.width, sim.height) => {
+                sim.scene = Scene::Skip {
+                    with_bag_full_toast: false,
+                };
+            }
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+            }
+            InputAction::MouseLeftDown(cp)
+                if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                match sim.scene {
+                    Scene::Stage2 => sim.scene = Scene::Reward,
+                    Scene::Reward => {
+                        sim.scene = Scene::menu_batch(
+                            MenuButtonState::Active,
+                            &[SWATCH_NORMAL, SWATCH_BLUE],
+                            true,
+                            Some(795),
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }),
+        None,
+    );
+
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        Arc::clone(&input),
+        [1280, 720],
+    );
+    assert_eq!(reason, StopReason::Completed);
+
+    let recorded = input.recorded();
+    let any_qty_action = recorded.iter().any(|r| {
+        matches!(
+            r,
+            RecordedInput::Action(InputAction::MouseLeftDown(cp))
+                if is_click_near_ref(*cp, SLIDER_KNOB_START_REF_PT, 1280, 720, 20)
+                    || is_click_near_ref(*cp, PLUS_REF_PT, 1280, 720, 20)
+        )
+    });
+    assert!(
+        !any_qty_action,
+        "auto_max_batch=false must NEVER touch slider knob or `+` button"
+    );
+    assert_eq!(frames.snapshot_counters().0, 1);
 }

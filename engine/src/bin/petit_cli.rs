@@ -222,6 +222,7 @@ fn resolve_run_task_config(
     config: &AppConfig,
     max_rounds: Option<u32>,
     max_quality: Option<CliCookMaxQuality>,
+    no_auto_max_batch: bool,
 ) -> Result<TaskConfig, String> {
     match task {
         CliTask::Cooking => {
@@ -232,12 +233,15 @@ fn resolve_run_task_config(
             if let Some(q) = max_quality {
                 cooking.max_quality = q.into();
             }
+            if no_auto_max_batch {
+                cooking.auto_max_batch = false;
+            }
             Ok(TaskConfig::Cooking(cooking))
         }
         CliTask::Pond => {
-            if max_rounds.is_some() || max_quality.is_some() {
+            if max_rounds.is_some() || max_quality.is_some() || no_auto_max_batch {
                 return Err(
-                    "--max-rounds and --max-quality are only valid for the 'cooking' task, not 'pond'"
+                    "--max-rounds, --max-quality, and --no-auto-max-batch are only valid for the 'cooking' task, not 'pond'"
                         .to_string(),
                 );
             }
@@ -285,6 +289,10 @@ enum Commands {
         /// Override cooking max ingredient quality (`white|blue|purple|gold`; only valid for `cooking`).
         #[arg(long, value_enum)]
         max_quality: Option<CliCookMaxQuality>,
+
+        /// Disable automatic per-round batch maximization (only valid for `cooking`; default enabled).
+        #[arg(long)]
+        no_auto_max_batch: bool,
     },
 
     /// Record a Windows WGC 8-bit SDR PNG sequence with mandatory UID masking and `manifest.json`.
@@ -786,16 +794,19 @@ fn handle_run_start_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     task: CliTask,
     poll_ms: u64,
     max_duration: Option<u64>,
     max_rounds: Option<u32>,
     max_quality: Option<CliCookMaxQuality>,
+    no_auto_max_batch: bool,
     config: AppConfig,
     asset_paths: AssetPaths,
 ) -> ExitCode {
-    let task_cfg = match resolve_run_task_config(task, &config, max_rounds, max_quality) {
+    let task_cfg =
+        match resolve_run_task_config(task, &config, max_rounds, max_quality, no_auto_max_batch) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("invalid run arguments: {err}");
@@ -1381,12 +1392,14 @@ fn main() -> ExitCode {
             max_duration,
             max_rounds,
             max_quality,
+            no_auto_max_batch,
         } => cmd_run(
             task,
             poll_ms,
             max_duration,
             max_rounds,
             max_quality,
+            no_auto_max_batch,
             config,
             asset_paths,
         ),
@@ -1868,7 +1881,7 @@ mod tests {
     fn run_cli_cooking_overrides_and_rejects_pond_cooking_flags() {
         let cfg = AppConfig::default();
 
-        // `petit-cli run cooking --max-rounds 3 --max-quality purple`
+        // `petit-cli run cooking --max-rounds 3 --max-quality purple` keeps default auto_max_batch = true.
         let parsed = Cli::try_parse_from([
             "petit-cli",
             "run",
@@ -1884,14 +1897,53 @@ mod tests {
                 task,
                 max_rounds,
                 max_quality,
+                no_auto_max_batch,
                 ..
             } => {
-                let tc = resolve_run_task_config(task, &cfg, max_rounds, max_quality)
-                    .expect("cooking overrides should succeed");
+                assert!(!no_auto_max_batch);
+                let tc = resolve_run_task_config(
+                    task,
+                    &cfg,
+                    max_rounds,
+                    max_quality,
+                    no_auto_max_batch,
+                )
+                .expect("cooking overrides should succeed");
                 match tc {
                     TaskConfig::Cooking(c) => {
                         assert_eq!(c.max_rounds, 3);
                         assert_eq!(c.max_quality, CookMaxQuality::Purple);
+                        assert!(c.auto_max_batch);
+                    }
+                    _ => panic!("expected TaskConfig::Cooking"),
+                }
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        // `petit-cli run cooking --no-auto-max-batch` overrides auto_max_batch = false.
+        let parsed_no_batch =
+            Cli::try_parse_from(["petit-cli", "run", "cooking", "--no-auto-max-batch"])
+                .expect("parse cooking --no-auto-max-batch");
+        match parsed_no_batch.command {
+            Commands::Run {
+                task,
+                max_rounds,
+                max_quality,
+                no_auto_max_batch,
+                ..
+            } => {
+                assert!(no_auto_max_batch);
+                let tc = resolve_run_task_config(
+                    task,
+                    &cfg,
+                    max_rounds,
+                    max_quality,
+                    no_auto_max_batch,
+                )
+                .expect("cooking --no-auto-max-batch should succeed");
+                match tc {
+                    TaskConfig::Cooking(c) => {
                         assert!(!c.auto_max_batch);
                     }
                     _ => panic!("expected TaskConfig::Cooking"),
@@ -1909,10 +1961,17 @@ mod tests {
                 task,
                 max_rounds,
                 max_quality,
+                no_auto_max_batch,
                 ..
             } => {
-                let err = resolve_run_task_config(task, &cfg, max_rounds, max_quality)
-                    .expect_err("pond + --max-rounds must be rejected");
+                let err = resolve_run_task_config(
+                    task,
+                    &cfg,
+                    max_rounds,
+                    max_quality,
+                    no_auto_max_batch,
+                )
+                .expect_err("pond + --max-rounds must be rejected");
                 assert!(err.contains("cooking"), "unexpected error: {err}");
                 let code = cmd_run(
                     task,
@@ -1920,6 +1979,7 @@ mod tests {
                     None,
                     max_rounds,
                     max_quality,
+                    no_auto_max_batch,
                     cfg.clone(),
                     AssetPaths::default(),
                 );
@@ -1928,10 +1988,34 @@ mod tests {
             _ => panic!("expected Commands::Run"),
         }
 
-        // `petit-cli run pond --max-quality gold` MUST also fail validation.
-        let err_q = resolve_run_task_config(CliTask::Pond, &cfg, None, Some(CliCookMaxQuality::Gold))
-            .expect_err("pond + --max-quality must be rejected");
+        // `petit-cli run pond --max-quality gold` and `--no-auto-max-batch` MUST also fail validation.
+        let err_q = resolve_run_task_config(
+            CliTask::Pond,
+            &cfg,
+            None,
+            Some(CliCookMaxQuality::Gold),
+            false,
+        )
+        .expect_err("pond + --max-quality must be rejected");
         assert!(err_q.contains("cooking"), "unexpected error: {err_q}");
+
+        let err_batch = resolve_run_task_config(CliTask::Pond, &cfg, None, None, true)
+            .expect_err("pond + --no-auto-max-batch must be rejected");
+        assert!(
+            err_batch.contains("cooking"),
+            "unexpected error: {err_batch}"
+        );
+        let code_batch = cmd_run(
+            CliTask::Pond,
+            500,
+            None,
+            None,
+            None,
+            true,
+            cfg,
+            AssetPaths::default(),
+        );
+        assert_eq!(code_batch, ExitCode::FAILURE);
     }
 
     #[test]

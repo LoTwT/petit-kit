@@ -309,6 +309,8 @@ fn petit_cli_replay_cooking_emits_jsonl_annotations_and_loads_zero_onnx() {
             "frame_seq",
             "captured_at_ms",
             "cook_button",
+            "quantity_plus",
+            "quantity_slider_knob",
             "slots",
             "hq_warning",
             "skip",
@@ -337,11 +339,12 @@ fn petit_cli_replay_cooking_emits_jsonl_annotations_and_loads_zero_onnx() {
 fn petit_cli_run_pond_rejects_cooking_only_flags() {
     let bin = env!("CARGO_BIN_EXE_petit-cli");
     for extra_args in [
-        ["run", "pond", "--max-rounds", "1"],
-        ["run", "pond", "--max-quality", "purple"],
+        vec!["run", "pond", "--max-rounds", "1"],
+        vec!["run", "pond", "--max-quality", "purple"],
+        vec!["run", "pond", "--no-auto-max-batch"],
     ] {
         let output = Command::new(bin)
-            .args(extra_args)
+            .args(&extra_args)
             .output()
             .expect("spawn petit-cli run pond");
         assert!(

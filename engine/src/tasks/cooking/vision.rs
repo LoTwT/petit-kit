@@ -119,6 +119,48 @@ pub const BACKPACK_FULL_MAX_SQDIFF_ERROR: f64 = 0.06;
 pub const BACKPACK_FULL_MIN_STD: f64 = 15.0;
 pub const BACKPACK_FULL_MIN_RANGE: u8 = 40;
 
+// Quantity `+` circular button anchored immediately left of `开始烹饪` (1280×720 16:9).
+pub const QUANTITY_PLUS_HUD_X: u32 = 986;
+pub const QUANTITY_PLUS_ROI_HALF_W: u32 = 30;
+pub const QUANTITY_PLUS_ROI_HALF_H: u32 = 26;
+pub const QUANTITY_PLUS_EXPECTED_DY: i32 = 1;
+pub const QUANTITY_PLUS_WHITE_MAX_SAT: u8 = 70;
+pub const QUANTITY_PLUS_WHITE_MIN_VAL: u8 = 180;
+pub const QUANTITY_PLUS_MIN_W: u32 = 22;
+pub const QUANTITY_PLUS_MAX_W: u32 = 46;
+pub const QUANTITY_PLUS_MIN_H: u32 = 20;
+pub const QUANTITY_PLUS_MAX_H: u32 = 46;
+pub const QUANTITY_PLUS_MIN_AREA: u32 = 240;
+pub const QUANTITY_PLUS_MIN_ASPECT: f64 = 0.65;
+pub const QUANTITY_PLUS_MAX_ASPECT: f64 = 1.45;
+pub const QUANTITY_PLUS_MIN_FILL: f64 = 0.40;
+pub const QUANTITY_PLUS_MAX_FILL: f64 = 0.85;
+pub const QUANTITY_PLUS_PATCH_RADIUS: i32 = 12;
+pub const QUANTITY_PLUS_DIAG_MIN_VAL: f64 = 180.0;
+pub const QUANTITY_PLUS_CROSS_MAX_VAL: f64 = 175.0;
+pub const QUANTITY_PLUS_CONTRAST_MIN: f64 = 45.0;
+
+// Quantity slider orange circular knob anchored left of the active `+` button (1280×720 16:9).
+// Vertical ROI half-height (±19 px) strictly stays inside the dark slider capsule below the
+// floating quantity number bubble, while a 23 px vertical morphological opening strips orange
+// track fill bars (~19–21 px tall) when quantity > 1 so only the circular knob core remains.
+pub const QUANTITY_SLIDER_ROI_LEFT_OFFSET: u32 = 225;
+pub const QUANTITY_SLIDER_ROI_RIGHT_OFFSET: u32 = 24;
+pub const QUANTITY_SLIDER_ROI_HALF_H: u32 = 19;
+pub const QUANTITY_SLIDER_END_OFFSET: u32 = 32;
+pub const QUANTITY_SLIDER_ORANGE_H_MIN: u8 = 12;
+pub const QUANTITY_SLIDER_ORANGE_H_MAX: u8 = 34;
+pub const QUANTITY_SLIDER_ORANGE_S_MIN: u8 = 100;
+pub const QUANTITY_SLIDER_ORANGE_V_MIN: u8 = 170;
+pub const QUANTITY_SLIDER_OPEN_H: usize = 23;
+pub const QUANTITY_SLIDER_MIN_W: u32 = 12;
+pub const QUANTITY_SLIDER_MAX_W: u32 = 44;
+pub const QUANTITY_SLIDER_MIN_H: u32 = 23;
+pub const QUANTITY_SLIDER_MAX_H: u32 = 38;
+pub const QUANTITY_SLIDER_MIN_AREA: u32 = 220;
+pub const QUANTITY_SLIDER_MIN_FILL: f64 = 0.55;
+pub const QUANTITY_SLIDER_MAX_DY: u32 = 6;
+
 const REWARD_GOLD_HSV: HsvRange = HsvRange::new(14, 38, 60, 255, 150, 255);
 const EXPLORE_TEAL_HSV: HsvRange = HsvRange::new(80, 105, 80, 255, 120, 255);
 
@@ -263,6 +305,20 @@ impl HighQualityWarningHit {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuantityPlusButton {
+    pub click_point: RefPoint,
+    pub box_rect: RefRect,
+    pub contrast: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantitySliderKnob {
+    pub center: RefPoint,
+    pub box_rect: RefRect,
+    pub drag_end: RefPoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackpackFullHit {
     pub box_rect: RefRect,
     pub score: f64,
@@ -273,6 +329,8 @@ pub struct BackpackFullHit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CookingFrameReport {
     pub cook_button: Option<CookStartButton>,
+    pub quantity_plus: Option<QuantityPlusButton>,
+    pub quantity_slider_knob: Option<QuantitySliderKnob>,
     pub explore_menu: Option<CookingHit>,
     pub slots: SlotSafetyReport,
     pub hq_warning: Option<HighQualityWarningHit>,
@@ -1149,14 +1207,287 @@ impl CookingVision {
         })
     }
 
+    /// Detect the active (clickable) bright cream-white circular `+` button left of `开始烹饪`.
+    ///
+    /// Returns `None` when the cook button is absent/disabled, when `+` is dimmed/disabled
+    /// (already at MAX or max craftable), or when no matching white circle + dark cross is found.
+    pub fn detect_quantity_plus_button(
+        &self,
+        view: &FrameView,
+        cook_btn: Option<&CookStartButton>,
+    ) -> Option<QuantityPlusButton> {
+        let owned_btn;
+        let btn = match cook_btn {
+            Some(b) => b,
+            None => {
+                owned_btn = self.detect_cook_button(view)?;
+                &owned_btn
+            }
+        };
+        if !btn.enabled {
+            return None;
+        }
+
+        let bgr = view.as_720_bytes();
+        let stride = (REF_WIDTH as usize) * 3;
+        let expected_cx = QUANTITY_PLUS_HUD_X;
+        let bcy = btn.click_point.y;
+        let x0 = expected_cx.saturating_sub(QUANTITY_PLUS_ROI_HALF_W);
+        let x1 = (expected_cx + QUANTITY_PLUS_ROI_HALF_W).min(REF_WIDTH);
+        let y0 = bcy.saturating_sub(QUANTITY_PLUS_ROI_HALF_H);
+        let y1 = (bcy + QUANTITY_PLUS_ROI_HALF_H).min(REF_HEIGHT);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if rw < QUANTITY_PLUS_MIN_W || rh < QUANTITY_PLUS_MIN_H {
+            return None;
+        }
+
+        let rw_u = rw as usize;
+        let rh_u = rh as usize;
+        let mut white_mask = vec![0u8; rw_u * rh_u];
+        for ly in 0..rh_u {
+            let row_off = ((y0 as usize) + ly) * stride + (x0 as usize) * 3;
+            let dst_row = ly * rw_u;
+            for lx in 0..rw_u {
+                let off = row_off + lx * 3;
+                let (_, s, v) = bgr_to_hsv(bgr[off], bgr[off + 1], bgr[off + 2]);
+                if s <= QUANTITY_PLUS_WHITE_MAX_SAT && v >= QUANTITY_PLUS_WHITE_MIN_VAL {
+                    white_mask[dst_row + lx] = 1;
+                }
+            }
+        }
+
+        let components = connected_components_8(&mut white_mask, rw_u, rh_u);
+        if components.is_empty() {
+            return None;
+        }
+
+        let rad = QUANTITY_PLUS_PATCH_RADIUS;
+        let expected_cy = f64::from(bcy) + f64::from(QUANTITY_PLUS_EXPECTED_DY);
+        let mut best: Option<(f64, f64, QuantityPlusButton)> = None;
+
+        for comp in components {
+            if comp.area < QUANTITY_PLUS_MIN_AREA
+                || !(QUANTITY_PLUS_MIN_W..=QUANTITY_PLUS_MAX_W).contains(&comp.width)
+                || !(QUANTITY_PLUS_MIN_H..=QUANTITY_PLUS_MAX_H).contains(&comp.height)
+            {
+                continue;
+            }
+            let aspect = f64::from(comp.width) / f64::from(comp.height);
+            let fill = f64::from(comp.area) / f64::from(comp.width * comp.height);
+            if !(QUANTITY_PLUS_MIN_ASPECT..=QUANTITY_PLUS_MAX_ASPECT).contains(&aspect)
+                || !(QUANTITY_PLUS_MIN_FILL..=QUANTITY_PLUS_MAX_FILL).contains(&fill)
+            {
+                continue;
+            }
+
+            let abs_cx = (f64::from(x0) + comp.cx).round() as i32;
+            let abs_cy = (f64::from(y0) + comp.cy).round() as i32;
+            if abs_cx - rad < 0
+                || abs_cx + rad >= REF_WIDTH as i32
+                || abs_cy - rad < 0
+                || abs_cy + rad >= REF_HEIGHT as i32
+            {
+                continue;
+            }
+
+            let mut diag_sum = 0u64;
+            let mut diag_cnt = 0u64;
+            let mut cross_sum = 0u64;
+            let mut cross_cnt = 0u64;
+            for dy in -rad..=rad {
+                let row_off = ((abs_cy + dy) as usize) * stride;
+                let ady = dy.abs();
+                for dx in -rad..=rad {
+                    let adx = dx.abs();
+                    let is_cross = (adx <= 2 && ady <= 6) || (ady <= 2 && adx <= 6);
+                    let is_diag = if adx >= 4 && ady >= 4 {
+                        let d = f64::from(dx).hypot(f64::from(dy));
+                        (6.0..=11.0).contains(&d)
+                    } else {
+                        false
+                    };
+                    if !(is_cross || is_diag) {
+                        continue;
+                    }
+                    let off = row_off + ((abs_cx + dx) as usize) * 3;
+                    // OpenCV HSV V channel equals max(B, G, R).
+                    let v = u64::from(bgr[off].max(bgr[off + 1]).max(bgr[off + 2]));
+                    if is_cross {
+                        cross_sum += v;
+                        cross_cnt += 1;
+                    }
+                    if is_diag {
+                        diag_sum += v;
+                        diag_cnt += 1;
+                    }
+                }
+            }
+            if diag_cnt == 0 || cross_cnt == 0 {
+                continue;
+            }
+            let diag_v = (diag_sum as f64) / (diag_cnt as f64);
+            let cross_v = (cross_sum as f64) / (cross_cnt as f64);
+            let contrast = diag_v - cross_v;
+            if diag_v < QUANTITY_PLUS_DIAG_MIN_VAL
+                || cross_v > QUANTITY_PLUS_CROSS_MAX_VAL
+                || contrast < QUANTITY_PLUS_CONTRAST_MIN
+            {
+                continue;
+            }
+
+            let dist = (f64::from(abs_cx) - f64::from(expected_cx))
+                .hypot(f64::from(abs_cy) - expected_cy);
+            let candidate = QuantityPlusButton {
+                click_point: RefPoint::new(abs_cx as u32, abs_cy as u32),
+                box_rect: RefRect::new(x0 + comp.left, y0 + comp.top, comp.width, comp.height),
+                contrast,
+            };
+            let is_better = match &best {
+                None => true,
+                Some((best_dist, best_contrast, _)) => {
+                    if (dist - *best_dist).abs() < 1.0 {
+                        contrast > *best_contrast
+                    } else {
+                        dist < *best_dist
+                    }
+                }
+            };
+            if is_better {
+                best = Some((dist, contrast, candidate));
+            }
+        }
+
+        best.map(|(_, _, candidate)| candidate)
+    }
+
+    /// Detect the orange circular quantity slider knob left of the active `+` button.
+    ///
+    /// Uses a 23 px vertical morphological opening (retaining per-column runs of length `>= 23`)
+    /// to cleanly strip orange progress fill bars (~19–21 px tall) when quantity > 1.
+    pub fn detect_quantity_slider_knob(
+        &self,
+        view: &FrameView,
+        cook_btn: Option<&CookStartButton>,
+        plus_btn: Option<&QuantityPlusButton>,
+    ) -> Option<QuantitySliderKnob> {
+        let owned_plus;
+        let plus = match plus_btn {
+            Some(p) => p,
+            None => {
+                owned_plus = self.detect_quantity_plus_button(view, cook_btn)?;
+                &owned_plus
+            }
+        };
+
+        let bgr = view.as_720_bytes();
+        let stride = (REF_WIDTH as usize) * 3;
+        let plus_cx = plus.click_point.x;
+        let plus_cy = plus.click_point.y;
+
+        let x0 = plus_cx.saturating_sub(QUANTITY_SLIDER_ROI_LEFT_OFFSET);
+        let x1 = plus_cx
+            .saturating_sub(QUANTITY_SLIDER_ROI_RIGHT_OFFSET)
+            .min(REF_WIDTH);
+        let y0 = plus_cy.saturating_sub(QUANTITY_SLIDER_ROI_HALF_H);
+        let y1 = (plus_cy + QUANTITY_SLIDER_ROI_HALF_H).min(REF_HEIGHT);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if rw < QUANTITY_SLIDER_MIN_W || rh < QUANTITY_SLIDER_MIN_H {
+            return None;
+        }
+
+        let rw_u = rw as usize;
+        let rh_u = rh as usize;
+        let mut orange_mask = vec![0u8; rw_u * rh_u];
+        for ly in 0..rh_u {
+            let row_off = ((y0 as usize) + ly) * stride + (x0 as usize) * 3;
+            let dst_row = ly * rw_u;
+            for lx in 0..rw_u {
+                let off = row_off + lx * 3;
+                let (h, s, v) = bgr_to_hsv(bgr[off], bgr[off + 1], bgr[off + 2]);
+                if (QUANTITY_SLIDER_ORANGE_H_MIN..=QUANTITY_SLIDER_ORANGE_H_MAX).contains(&h)
+                    && s >= QUANTITY_SLIDER_ORANGE_S_MIN
+                    && v >= QUANTITY_SLIDER_ORANGE_V_MIN
+                {
+                    orange_mask[dst_row + lx] = 1;
+                }
+            }
+        }
+
+        let mut opened = morph_open_vertical(&orange_mask, rw_u, rh_u, QUANTITY_SLIDER_OPEN_H);
+        let components = connected_components_8(&mut opened, rw_u, rh_u);
+        if components.is_empty() {
+            return None;
+        }
+
+        let drag_end_x = plus_cx
+            .saturating_sub(QUANTITY_SLIDER_END_OFFSET)
+            .min(REF_WIDTH - 1);
+        let mut best: Option<(u32, u32, QuantitySliderKnob)> = None;
+
+        for comp in components {
+            if comp.area < QUANTITY_SLIDER_MIN_AREA
+                || !(QUANTITY_SLIDER_MIN_W..=QUANTITY_SLIDER_MAX_W).contains(&comp.width)
+                || !(QUANTITY_SLIDER_MIN_H..=QUANTITY_SLIDER_MAX_H).contains(&comp.height)
+            {
+                continue;
+            }
+            let fill = f64::from(comp.area) / f64::from(comp.width * comp.height);
+            if fill < QUANTITY_SLIDER_MIN_FILL {
+                continue;
+            }
+
+            let abs_cx = (f64::from(x0) + comp.cx).round() as u32;
+            let abs_cy = (f64::from(y0) + comp.cy).round() as u32;
+            let dy = abs_cy.abs_diff(plus_cy);
+            if dy > QUANTITY_SLIDER_MAX_DY {
+                continue;
+            }
+
+            let candidate = QuantitySliderKnob {
+                center: RefPoint::new(abs_cx, abs_cy),
+                box_rect: RefRect::new(x0 + comp.left, y0 + comp.top, comp.width, comp.height),
+                drag_end: RefPoint::new(abs_cx.max(drag_end_x), plus_cy),
+            };
+            let is_better = match &best {
+                None => true,
+                Some((best_area, best_dy, _)) => {
+                    comp.area > *best_area || (comp.area == *best_area && dy < *best_dy)
+                }
+            };
+            if is_better {
+                best = Some((comp.area, dy, candidate));
+            }
+        }
+
+        best.map(|(_, _, candidate)| candidate)
+    }
+
     /// Run all cooking vision detectors once on a shared `FrameView` and return a structured report.
     pub fn inspect_frame(
         &self,
         view: &FrameView,
         max_quality: CookMaxQuality,
     ) -> CookingFrameReport {
+        let cook_button = self.detect_cook_button(view);
+        let quantity_plus = cook_button
+            .as_ref()
+            .filter(|b| b.enabled)
+            .and_then(|b| self.detect_quantity_plus_button(view, Some(b)));
+        let quantity_slider_knob = quantity_plus.as_ref().and_then(|p| {
+            self.detect_quantity_slider_knob(view, cook_button.as_ref(), Some(p))
+        });
         CookingFrameReport {
-            cook_button: self.detect_cook_button(view),
+            cook_button,
+            quantity_plus,
+            quantity_slider_knob,
             explore_menu: self.detect_explore_menu(view),
             slots: self.inspect_slots(view, max_quality),
             hq_warning: self.detect_high_quality_warning(view, false),
@@ -2040,6 +2371,117 @@ fn gray_patch_std_and_range(gray: &GrayImage, rect: RefRect) -> (f64, u8) {
     let mean = (sum as f64) / n;
     let var = ((sum_sq as f64) / n - mean * mean).max(0.0);
     (var.sqrt(), max_v.saturating_sub(min_v))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConnectedComponent {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    area: u32,
+    cx: f64,
+    cy: f64,
+}
+
+/// Pure-Rust 8-connected components with bounding box, pixel area, and centroid (matches
+/// `cv2.connectedComponentsWithStats(..., connectivity=8)`). Consumes `mask` in place.
+fn connected_components_8(mask: &mut [u8], width: usize, height: usize) -> Vec<ConnectedComponent> {
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let start_idx = row + x;
+            if mask[start_idx] == 0 {
+                continue;
+            }
+            mask[start_idx] = 0;
+            stack.push(start_idx);
+
+            let mut min_x = x;
+            let mut max_x = x;
+            let mut min_y = y;
+            let mut max_y = y;
+            let mut area = 0u32;
+            let mut sum_x = 0u64;
+            let mut sum_y = 0u64;
+
+            while let Some(idx) = stack.pop() {
+                let py = idx / width;
+                let px = idx % width;
+                area += 1;
+                sum_x += px as u64;
+                sum_y += py as u64;
+                if px < min_x {
+                    min_x = px;
+                }
+                if px > max_x {
+                    max_x = px;
+                }
+                if py < min_y {
+                    min_y = py;
+                }
+                if py > max_y {
+                    max_y = py;
+                }
+
+                let ny0 = py.saturating_sub(1);
+                let ny1 = (py + 1).min(height - 1);
+                let nx0 = px.saturating_sub(1);
+                let nx1 = (px + 1).min(width - 1);
+                for ny in ny0..=ny1 {
+                    let nrow = ny * width;
+                    for nx in nx0..=nx1 {
+                        let nidx = nrow + nx;
+                        if mask[nidx] != 0 {
+                            mask[nidx] = 0;
+                            stack.push(nidx);
+                        }
+                    }
+                }
+            }
+
+            out.push(ConnectedComponent {
+                left: min_x as u32,
+                top: min_y as u32,
+                width: (max_x - min_x + 1) as u32,
+                height: (max_y - min_y + 1) as u32,
+                area,
+                cx: (sum_x as f64) / f64::from(area),
+                cy: (sum_y as f64) / f64::from(area),
+            });
+        }
+    }
+    out
+}
+
+/// Pure-Rust vertical binary morphological opening with structuring element `ones((min_run, 1))`.
+/// Retains every pixel belonging to a column-wise contiguous vertical run of length `>= min_run`.
+fn morph_open_vertical(mask: &[u8], width: usize, height: usize, min_run: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height];
+    if min_run == 0 || height < min_run {
+        return out;
+    }
+    for x in 0..width {
+        let mut y = 0;
+        while y < height {
+            if mask[y * width + x] == 0 {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < height && mask[y * width + x] != 0 {
+                y += 1;
+            }
+            if y - start >= min_run {
+                for ky in start..y {
+                    out[ky * width + x] = 1;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3299,5 +3741,214 @@ mod tests {
         let d_dlg_after = ctrl_dlg.step(&vision, &v_skip, 15.5);
         assert_eq!(d_dlg_after.action, SkipAction::None);
         assert_eq!(d_dlg_after.kind, SkipDecisionKind::Idle);
+    }
+
+    fn draw_quantity_plus(img: &mut BgrImage, cx: i32, cy: i32, active: bool) {
+        let circle_bgr = if active {
+            [236u8, 242, 246]
+        } else {
+            [56u8, 59, 62]
+        };
+        let cross_bgr = if active {
+            [52u8, 56, 62]
+        } else {
+            [32u8, 34, 38]
+        };
+        for dy in -17i32..=17 {
+            for dx in -17i32..=17 {
+                let dist = f64::from(dx).hypot(f64::from(dy));
+                if dist <= 17.0 {
+                    let is_cross = (dx.abs() <= 2 && dy.abs() <= 7) || (dy.abs() <= 2 && dx.abs() <= 7);
+                    let px = (cx + dx) as u32;
+                    let py = (cy + dy) as u32;
+                    img.set_pixel(px, py, if is_cross { cross_bgr } else { circle_bgr });
+                }
+            }
+        }
+    }
+
+    fn draw_quantity_slider(
+        img: &mut BgrImage,
+        plus_cx: i32,
+        plus_cy: i32,
+        knob_cx: Option<i32>,
+        track_fill_to_x: Option<i32>,
+    ) {
+        // Dark slider capsule background (strictly surrounding the track & knob).
+        let cap_x0 = (plus_cx - 230).max(0) as u32;
+        let cap_x1 = (plus_cx - 20).min(REF_WIDTH as i32) as u32;
+        let cap_y0 = (plus_cy - 18).max(0) as u32;
+        let cap_y1 = (plus_cy + 18).min(REF_HEIGHT as i32) as u32;
+        paint_rect(img, cap_x0, cap_y0, cap_x1, cap_y1, [42, 46, 52]);
+
+        let orange_bgr = [38u8, 162, 245]; // OpenCV HSV ~= (19, 215, 245)
+        // Optional 20 px tall orange progress fill bar (`qty > 1`).
+        if let Some(fill_x1) = track_fill_to_x {
+            let fx0 = (plus_cx - 210).max(0) as u32;
+            let fx1 = (fill_x1.max(plus_cx - 210)) as u32;
+            let fy0 = (plus_cy - 10) as u32;
+            let fy1 = (plus_cy + 10) as u32; // height = 20 px (< 23 px opening kernel)
+            paint_rect(img, fx0, fy0, fx1, fy1, orange_bgr);
+        }
+
+        // Optional circular orange knob (`r = 14`, diameter ~ 29 px >= 23 px).
+        if let Some(kcx) = knob_cx {
+            for dy in -14i32..=14 {
+                for dx in -14i32..=14 {
+                    if f64::from(dx).hypot(f64::from(dy)) <= 14.0 {
+                        img.set_pixel((kcx + dx) as u32, (plus_cy + dy) as u32, orange_bgr);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantity_plus_button_detects_active_and_rejects_dimmed_max_or_disabled_cook() {
+        let vision = CookingVision::new().unwrap();
+        let start_bgr = load_template_bgr_bytes(TPL_START_BTN_PNG).unwrap();
+        let ins_bgr = load_template_bgr_bytes(TPL_INSUFFICIENT_BTN_PNG).unwrap();
+
+        // 1. Active bright cream-white `+` with dark cross left of active `开始烹饪` (bcy = 668).
+        let mut img_active = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_active, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_active, 986, 669, true);
+        let f_act = make_frame_from_bgr(&img_active);
+        let v_act = FrameView::new(&f_act).unwrap();
+        let btn = vision.detect_cook_button(&v_act).expect("active cook button");
+        let plus = vision
+            .detect_quantity_plus_button(&v_act, Some(&btn))
+            .expect("active plus button must be detected");
+        assert!((plus.click_point.x as i32 - 986).abs() <= 1);
+        assert!((plus.click_point.y as i32 - 669).abs() <= 1);
+        assert!(plus.contrast >= QUANTITY_PLUS_CONTRAST_MIN);
+        assert!(
+            vision.detect_quantity_plus_button(&v_act, None).is_some(),
+            "auto-detecting cook_btn when None must also succeed"
+        );
+
+        // 2. Dimmed MAX state (`V ~ 61`) -> must return None.
+        let mut img_dim = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_dim, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_dim, 986, 669, false);
+        let f_dim = make_frame_from_bgr(&img_dim);
+        let v_dim = FrameView::new(&f_dim).unwrap();
+        assert!(
+            vision.detect_quantity_plus_button(&v_dim, None).is_none(),
+            "dimmed MAX `+` button must return None"
+        );
+
+        // 3. Solid bright circle without dark `+` cross -> must return None.
+        let mut img_no_cross = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_no_cross, &start_bgr, 1052, 647);
+        for dy in -17i32..=17 {
+            for dx in -17i32..=17 {
+                if f64::from(dx).hypot(f64::from(dy)) <= 17.0 {
+                    img_no_cross.set_pixel((986 + dx) as u32, (669 + dy) as u32, [236, 242, 246]);
+                }
+            }
+        }
+        let f_nc = make_frame_from_bgr(&img_no_cross);
+        let v_nc = FrameView::new(&f_nc).unwrap();
+        assert!(
+            vision.detect_quantity_plus_button(&v_nc, None).is_none(),
+            "solid white circle without dark `+` cross must be rejected"
+        );
+
+        // 4. Disabled `食材不足` cook button -> must return None even if `+` looks bright.
+        let mut img_ins = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_ins, &ins_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_ins, 986, 669, true);
+        let f_ins = make_frame_from_bgr(&img_ins);
+        let v_ins = FrameView::new(&f_ins).unwrap();
+        assert!(
+            vision.detect_quantity_plus_button(&v_ins, None).is_none(),
+            "disabled cook button must short-circuit plus detection to None"
+        );
+    }
+
+    #[test]
+    fn quantity_slider_knob_detects_qty1_and_strips_20px_progress_bar_at_qty_gt1() {
+        let vision = CookingVision::new().unwrap();
+        let start_bgr = load_template_bgr_bytes(TPL_START_BTN_PNG).unwrap();
+
+        // 1. qty=1 (no orange progress bar) + floating orange quantity bubble above ROI.
+        let mut img_q1 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_q1, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_q1, 986, 669, true);
+        draw_quantity_slider(&mut img_q1, 986, 669, Some(795), None);
+        // Floating orange quantity bubble (~30 px above knob, strictly outside ±19 px ROI).
+        paint_rect(&mut img_q1, 780, 628, 815, 648, [38, 162, 245]);
+
+        let f_q1 = make_frame_from_bgr(&img_q1);
+        let v_q1 = FrameView::new(&f_q1).unwrap();
+        let knob_q1 = vision
+            .detect_quantity_slider_knob(&v_q1, None, None)
+            .expect("qty=1 slider knob must be detected");
+        assert!((knob_q1.center.x as i32 - 795).abs() <= 1);
+        assert!((knob_q1.center.y as i32 - 669).abs() <= 1);
+        assert_eq!(knob_q1.drag_end, RefPoint::new(986 - QUANTITY_SLIDER_END_OFFSET, 669));
+
+        // 2. qty>1 (20 px tall orange progress bar attached to left of knob at x=865).
+        //    23 px vertical opening MUST completely strip the 20 px bar so centroid stays at ~865.
+        let mut img_q3 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_q3, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_q3, 986, 669, true);
+        draw_quantity_slider(&mut img_q3, 986, 669, Some(865), Some(865));
+
+        let f_q3 = make_frame_from_bgr(&img_q3);
+        let v_q3 = FrameView::new(&f_q3).unwrap();
+        let knob_q3 = vision
+            .detect_quantity_slider_knob(&v_q3, None, None)
+            .expect("qty>1 slider knob must survive 23px vertical opening");
+        assert!(
+            (knob_q3.center.x as i32 - 865).abs() <= 2,
+            "20px progress bar must be stripped so centroid stays on knob (~865), got {:?}",
+            knob_q3
+        );
+        assert!((knob_q3.center.y as i32 - 669).abs() <= 1);
+        assert!(knob_q3.box_rect.w <= QUANTITY_SLIDER_MAX_W);
+        assert_eq!(knob_q3.drag_end, RefPoint::new(986 - QUANTITY_SLIDER_END_OFFSET, 669));
+
+        // Verify `inspect_frame` exposes both `quantity_plus` and `quantity_slider_knob`.
+        let report = vision.inspect_frame(&v_q3, CookMaxQuality::Blue);
+        assert!(report.quantity_plus.is_some());
+        assert_eq!(report.quantity_slider_knob, Some(knob_q3));
+
+        // 3. Progress bar alone (20 px tall, no circular knob) -> must return None.
+        let mut img_bar_only = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_bar_only, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_bar_only, 986, 669, true);
+        draw_quantity_slider(&mut img_bar_only, 986, 669, None, Some(940));
+        let f_bar = make_frame_from_bgr(&img_bar_only);
+        let v_bar = FrameView::new(&f_bar).unwrap();
+        assert!(
+            vision.detect_quantity_slider_knob(&v_bar, None, None).is_none(),
+            "20px orange track bar alone must be stripped by 23px vertical opening"
+        );
+
+        // 4. Knob near right end (already past `plus_cx - 32`? Wait: ROI x1 = plus_cx - 24 = 962,
+        //    so knob at x=948 has center=948, drag_end_x=954; verify drag_end clamps to >= center.x
+        //    when knob is very close to right edge of ROI).
+        let mut img_right = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_right, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_right, 986, 669, true);
+        // Knob centered at 947 (within ROI [761..962)) -> distance to drag_end(954) is 7 < 12px.
+        draw_quantity_slider(&mut img_right, 986, 669, Some(947), Some(947));
+        let f_right = make_frame_from_bgr(&img_right);
+        let v_right = FrameView::new(&f_right).unwrap();
+        let knob_right = vision
+            .detect_quantity_slider_knob(&v_right, None, None)
+            .expect("near-right knob should still be detected");
+        assert!(knob_right.drag_end.x >= knob_right.center.x);
+
+        // 5. Dimmed `+` (MAX state) -> knob detector must return None.
+        let mut img_max = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut img_max, &start_bgr, 1052, 647);
+        draw_quantity_plus(&mut img_max, 986, 669, false);
+        draw_quantity_slider(&mut img_max, 986, 669, Some(940), Some(940));
+        let f_max = make_frame_from_bgr(&img_max);
+        let v_max = FrameView::new(&f_max).unwrap();
+        assert!(vision.detect_quantity_slider_knob(&v_max, None, None).is_none());
     }
 }
