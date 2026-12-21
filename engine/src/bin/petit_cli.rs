@@ -2,11 +2,12 @@
 //! sequences, and replaying recorded frame directories offline across platforms.
 //!
 //! Subcommands:
-//! - `run <cooking|pond>`: Runs `Engine::new()` with periodic status & incremental `LogRing`
-//!   output and graceful Ctrl+C shutdown (`engine.stop()`), including during preflight/startup.
+//! - `run <cooking|pond|coastal>`: Runs `Engine::new()` with periodic status & incremental
+//!   `LogRing` output and graceful Ctrl+C shutdown (`engine.stop()`), including during
+//!   preflight/startup.
 //! - `record`: Captures a UID-masked PNG frame sequence + `ReplayFrameSource`-compatible
 //!   `manifest.json` using `WgcSdrCapturer` (Windows only), refusing to overwrite non-empty dirs.
-//! - `replay --dir <path> --task <cooking|pond>`: Cross-platform offline replay via
+//! - `replay --dir <path> --task <cooking|pond|coastal>`: Cross-platform offline replay via
 //!   `ReplayFrameSource::from_dir` + `MockInputController` + `Engine::with_backend`.
 
 use clap::{Parser, Subcommand, ValueEnum};

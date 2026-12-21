@@ -1,11 +1,80 @@
-//! Stage 2: Coastal automatic fishing (`coastal_fishing`) configuration and pre-start validation.
+//! Stage 2: Coastal automatic fishing (`coastal_fishing`) configuration, `contour_2d` shoreline
+//! Pure Pursuit patrol, rock sidestep, cliff/beach-end 180° turnaround, target filtering
+//! (excluding `wooden_pier`), direct PR-6 `flick_cast` aiming, and synchronous state machine.
 //!
-//! Stage 2 business loop is implemented in subsequent PRs; this module provides the
-//! strongly-typed configuration contract and fail-closed startup guardrails.
+//! - Walk-Only patrol, sidestep, approach, and return (`WASD` only; strictly ZERO `LShift` /
+//!   sprint, User Decision Q6).
+//! - Strictly ZERO `MoveAbs` across 3D pointer-lock phases.
+//! - Direct PR-6 `flick_cast` aiming (NO `predictive_flick`, NO SIFT).
+//! - Pluggable [`CoastalContourObstaclePolicy`] seam (default [`NoOpPierBypassPolicy`]) reserved
+//!   for PR-8b unified wooden-pier bypass without rewriting PR-8a.
+
+pub mod patrol;
+pub mod runner;
+pub mod target;
+
+#[cfg(test)]
+mod tests;
 
 use crate::runtime::RuntimeError;
 use crate::tasks::fishing::TargetFishQuality;
 use serde::{Deserialize, Serialize};
+
+pub use patrol::{
+    ahead_corridor_water_ratio, bearing_to_coastal_walk_keys, coastal_walk_keys_unit_vector,
+    coastal_walk_only_held_inputs, contour_2d_steer_step, detect_ocean_side,
+    detect_ocean_side_from_mask, evaluate_walk_progress, inland_half_ocean_ratio,
+    invert_coastal_walk_keys, measure_coastal_ground_shift_px, ocean_band_coverage,
+    plan_coastal_contour_2d, CoastalContourObstaclePolicy, CoastalContourOptions,
+    CoastalContourPlan, CoastalObstacleAugment, CoastalPatrolCommand, CoastalPatrolConfig,
+    CoastalPatrolController, MotionAssessment, NoOpPierBypassPolicy, OceanSide,
+    COASTAL_CONTOUR_BAND_HALF_PX, COASTAL_CONTOUR_LOOKAHEAD_PX, COASTAL_CONTOUR_PREVIEW_PX,
+    COASTAL_CONTOUR_STANDOFF_PX, COASTAL_DEFAULT_STALL_SHIFT_PX, COASTAL_MIN_ACTIVE_OCEAN_RATIO,
+    COASTAL_MIN_FORWARD_REACH_PX, COASTAL_MIN_OCEAN_COVERAGE, COASTAL_TURNAROUND_MAX_DX,
+    COASTAL_TURNAROUND_MIN_DX, COASTAL_TURNAROUND_STEP_DX,
+};
+pub use runner::{
+    run_coastal_fishing, run_coastal_fishing_with_backend, run_coastal_fishing_with_policy,
+    CoastalAiBackend, CoastalRunSummary, CoastalRuntimeConfig, OnnxCoastalAiBackend,
+    COASTAL_ESCAPE_FISH_RADIUS_PX, DEFAULT_COASTAL_MAX_APPROACH_DISPLACEMENT_PX,
+};
+pub use target::{
+    choose_coastal_approach_keys, filter_castable_coastal_fishes,
+    is_inside_coastal_player_exclusion, is_plan_on_coastal_route, is_ready_to_cast_coastal,
+    measure_coastal_shore_distance_px, CoastalSkipZone, CoastalSkipZoneReason,
+    CoastalSkipZoneTracker, COASTAL_AT_SHORE_READY_MAX_DIST_PX, COASTAL_FISH_DEFAULT_MIN_CONF,
+    COASTAL_FISH_MAX_DIST_PX, COASTAL_FISH_MAX_OCEAN_DIST_PX, COASTAL_FISH_MAX_Y,
+    COASTAL_FISH_MIN_OCEAN_COVERAGE, COASTAL_FISH_MIN_Y, COASTAL_READY_MAX_DIST_PX,
+    COASTAL_SHORE_ALREADY_AT_EDGE_PX, COASTAL_SKIP_ZONE_OUT_OF_RANGE_TTL,
+    COASTAL_SKIP_ZONE_RADIUS_PX, COASTAL_SKIP_ZONE_TTL,
+};
+
+/// Observable synchronous state-machine phase for coastal automatic fishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoastalPhase {
+    Patrol,
+    Sidestep,
+    Turnaround,
+    Approach,
+    Aim,
+    WaitBite,
+    Reel,
+}
+
+impl CoastalPhase {
+    /// Human- and UI-readable phase label published to `EnginePhase::Running { phase_label, .. }`.
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Patrol => "coastal_patrol",
+            Self::Sidestep => "coastal_sidestep",
+            Self::Turnaround => "coastal_turnaround",
+            Self::Approach => "coastal_approach",
+            Self::Aim => "coastal_aim",
+            Self::WaitBite => "coastal_wait_bite",
+            Self::Reel => "coastal_reel",
+        }
+    }
+}
 
 /// Strongly-typed configuration for coastal automatic fishing (`petit-kit.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

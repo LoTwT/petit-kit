@@ -287,43 +287,6 @@ pub fn validate_task_models_match(
     validate_task_model_kind(task, models.kind())
 }
 
-fn run_fishing_skeleton(label: &'static str, ctx: &TaskContext) -> Result<(), RuntimeError> {
-    ctx.set_phase_label(label);
-    tracing::info!(
-        "task skeleton ready (task={label}, models_loaded=true); observing frames without emitting inputs until stopped"
-    );
-
-    let mut last_seq = ctx.latest_frame().map(|f| f.seq).unwrap_or(0);
-    let mut observed_frames: u64 = 0;
-
-    while !ctx.is_stopped() {
-        match ctx.wait_frame_after_seq(last_seq, Duration::from_millis(500)) {
-            Ok(frame) => {
-                last_seq = frame.seq;
-                observed_frames += 1;
-                if observed_frames == 1 || observed_frames % 30 == 0 {
-                    tracing::info!(
-                        "task={label} frame seq={} ({}x{}, epoch={}, observed={observed_frames})",
-                        frame.seq,
-                        frame.width,
-                        frame.height,
-                        frame.geometry_epoch
-                    );
-                }
-            }
-            Err(RuntimeError::Stopped(reason)) => {
-                return Err(RuntimeError::Stopped(reason));
-            }
-            Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) => {
-                // Normal polling slice timeout; FreezeWatchdog owns true freeze detection.
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
 /// Default production/shared task runner dispatching `TaskConfig` variants to their vertical-slice
 /// state machines using the `AssetPaths` resolved by `Engine`.
 pub fn default_task_runner() -> TaskRunnerFn {
@@ -340,8 +303,8 @@ pub fn default_task_runner() -> TaskRunnerFn {
             (TaskConfig::PondFishing(cfg), TaskModels::Pond(pool)) => {
                 crate::tasks::pond::run_pond_fishing(cfg, ctx, pool)
             }
-            (TaskConfig::CoastalFishing(_), TaskModels::Coastal(_)) => {
-                run_fishing_skeleton("coastal_skeleton", ctx)
+            (TaskConfig::CoastalFishing(cfg), TaskModels::Coastal(pool)) => {
+                crate::tasks::coastal::run_coastal_fishing(cfg, ctx, pool)
             }
             _ => unreachable!("validate_task_models_match enforces exact task-model pairing"),
         }

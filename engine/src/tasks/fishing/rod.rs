@@ -423,6 +423,30 @@ pub fn ensure_fishing_rod_equipped_with_guard(
     pre_emit_guard: Option<&FishingPreEmitGuard>,
     cfg: &RodEquipConfig,
 ) -> Result<RodEquipOutcome, RuntimeError> {
+    ensure_fishing_rod_equipped_inner(ctx, vision, guard, pre_emit_guard, cfg, false)
+}
+
+/// Strict fail-closed variant of [`ensure_fishing_rod_equipped_with_guard`]: if an active rod is
+/// observed on the fetched frame and [`reset_active_rod_with_guard`] returns `Ok(false)`, this
+/// immediately aborts fail-closed without falling through to `Tab` tool-wheel switching.
+pub fn ensure_fishing_rod_equipped_strict_with_guard(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    guard: Option<&FishingStopGuard>,
+    pre_emit_guard: Option<&FishingPreEmitGuard>,
+    cfg: &RodEquipConfig,
+) -> Result<RodEquipOutcome, RuntimeError> {
+    ensure_fishing_rod_equipped_inner(ctx, vision, guard, pre_emit_guard, cfg, true)
+}
+
+fn ensure_fishing_rod_equipped_inner(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    guard: Option<&FishingStopGuard>,
+    pre_emit_guard: Option<&FishingPreEmitGuard>,
+    cfg: &RodEquipConfig,
+    fail_closed_on_active_reset: bool,
+) -> Result<RodEquipOutcome, RuntimeError> {
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
@@ -450,6 +474,13 @@ pub fn ensure_fishing_rod_equipped_with_guard(
     if vision.is_fishing_rod_active(&cur_view) {
         if reset_active_rod_with_guard(ctx, vision, guard, effective_pre, cfg)? {
             return Ok(RodEquipOutcome::ResetFromActive);
+        }
+        if fail_closed_on_active_reset {
+            let _ = ctx.set_held_inputs(&HeldInputs::empty(), &cur);
+            return Err(RuntimeError::Other(
+                "failed to confirm idle fishing rod after active rod reset; aborting fail-closed"
+                    .into(),
+            ));
         }
         cur = current_or_fresh_frame(ctx, frame_timeout)?;
     }

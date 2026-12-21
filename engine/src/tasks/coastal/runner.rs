@@ -1,0 +1,1857 @@
+//! Single-threaded synchronous coastal fishing state machine
+//! (`CoastalPhase::{Patrol, Sidestep, Turnaround, Approach, Aim, WaitBite, Reel}`).
+//!
+//! ## Hard Invariants Enforced Throughout
+//! - **Walk-Only Patrol, Sidestep, Approach & Return (User Decision Q6)**: Strictly pure `WASD`
+//!   via [`coastal_walk_only_held_inputs`] — ZERO `LogicalKey::Sprint` (`LShift`) and ZERO
+//!   right-mouse sprint.
+//! - **3D Zero `MoveAbs`**: Never calls `click_left`, `drag_left`, `move_ref`, or `MouseLeftDown(pt)`.
+//! - **Direct PR-6 `flick_cast`**: Coastal fishing uses PR-6 [`flick_cast`] directly (NO
+//!   `predictive_flick`, NO SIFT).
+//! - **Single Shared `Arc<FishingPreEmitGuard>`**: Built once, registered on `TaskContext`,
+//!   attached to `FishingStopGuard::with_pre_emit_guard`, and forwarded to every `*_with_guard`
+//!   entry point.
+//! - **Causal Post-Action Frames & Fail-Closed Recovery**: Every post-action verification anchors
+//!   `TaskContext::capture_fresh_after(action_done_at + settle, ...)`; any rod reset/retract
+//!   returning `Ok(false)` aborts fail-closed; RAII exit guard releases all held inputs on every
+//!   termination path.
+//! - **PR-8b Pier Bypass Seam**: [`CoastalContourObstaclePolicy`] defaults to
+//!   [`NoOpPierBypassPolicy`] in PR-8a so PR-8b plugs in unified `wooden_pier` contour bypass
+//!   without rewriting this runner.
+
+use crate::game::{LogicalKey, RefPoint, REF_HEIGHT, REF_WIDTH};
+use crate::platform::{Frame, HeldInputs, PlatformError};
+use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX};
+use crate::tasks::coastal::patrol::{
+    coastal_walk_keys_unit_vector, coastal_walk_only_held_inputs, evaluate_walk_progress,
+    invert_coastal_walk_keys, measure_coastal_ground_shift_px, ocean_band_coverage,
+    CoastalContourObstaclePolicy, CoastalContourPlan, CoastalPatrolCommand, CoastalPatrolConfig,
+    CoastalPatrolController, MotionAssessment, NoOpPierBypassPolicy, OceanSide,
+    COASTAL_DEFAULT_STALL_SHIFT_PX,
+};
+use crate::tasks::coastal::target::{
+    choose_coastal_approach_keys, filter_castable_coastal_fishes, is_plan_on_coastal_route,
+    is_ready_to_cast_coastal, measure_coastal_shore_distance_px, CoastalSkipZoneReason,
+    CoastalSkipZoneTracker, COASTAL_FISH_DEFAULT_MIN_CONF, COASTAL_FISH_MAX_OCEAN_DIST_PX,
+    COASTAL_FISH_MAX_Y, COASTAL_SHORE_ALREADY_AT_EDGE_PX,
+};
+use crate::tasks::coastal::{CoastalFishingConfig, CoastalPhase};
+use crate::tasks::fishing::ai::{
+    build_fish_hud_mask, run_coastal_seg, run_fish_det_with_lighting_norm, CoastalSegOptions,
+    CoastalSegResult, FishDetOptions, FishDetection, DEFAULT_PLAYER_XY,
+};
+use crate::tasks::fishing::calibration::{
+    AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
+};
+use crate::tasks::fishing::cast::{
+    flick_cast, FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier,
+    ReticleClassifier,
+};
+use crate::tasks::fishing::guard::{
+    resolve_stamina_emit_block, FishingCoreOutcome, FishingPreEmitGuard, FishingStopGuard,
+    FishingStopPolicy, FishingStopTrigger,
+};
+use crate::tasks::fishing::reel::{
+    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
+    DialogueDismissOutcome, ReelConfig, ReelOutcome, WaitBiteConfig,
+};
+use crate::tasks::fishing::rod::{
+    ensure_fishing_rod_equipped_strict_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
+    PitchConfig, RodEquipConfig,
+};
+use crate::tasks::fishing::vision::{FishingVisionBundle, StaminaVision};
+use crate::vision::cv::{BgrImage, FrameView};
+use crate::vision::onnx_pool::{CoastalModelPool, LoadedModel};
+use crate::vision::VisionError;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Maximum Euclidean shift (720p px) to re-match a tracked coastal target fish across steps.
+const COASTAL_FISH_CONFIRM_MATCH_PX: f64 = 120.0;
+
+/// Maximum horizontal relative mouse chunk per camera rotation step.
+const COASTAL_YAW_CHUNK_DX: i32 = 260;
+
+/// Maximum age of a cached frame allowed to authorize a new press intent (`< DEFAULT_INTENT_TTL`).
+const FRESH_ACTION_FRAME_MAX_AGE: Duration = Duration::from_millis(80);
+
+/// Default cumulative visual displacement cap during coastal shore approach (720p px).
+pub const DEFAULT_COASTAL_MAX_APPROACH_DISPLACEMENT_PX: f64 = 220.0;
+
+/// Default radius around bobber drop point checked by coastal bite-escape monitor (720p px).
+pub const COASTAL_ESCAPE_FISH_RADIUS_PX: f64 = 185.0;
+
+// ===========================================================================
+// 1. Injectable AI Backend (`CoastalAiBackend` / `OnnxCoastalAiBackend`)
+// ===========================================================================
+
+/// Injectable AI inference backend for coastal fishing (`coastal_seg` + `fish_det` + `reticle_cls`).
+///
+/// Production code wraps [`CoastalModelPool`] via [`OnnxCoastalAiBackend`]; offline deterministic
+/// tests inject mock implementations with zero `.onnx` files.
+pub trait CoastalAiBackend {
+    fn segment_coastal(&mut self, bgr_720: &BgrImage) -> Result<CoastalSegResult, VisionError>;
+
+    fn detect_fish(
+        &mut self,
+        bgr_720: &BgrImage,
+        opts: &FishDetOptions<'_>,
+    ) -> Result<Vec<FishDetection>, VisionError>;
+
+    fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier;
+}
+
+/// Production [`CoastalAiBackend`] backed by [`CoastalModelPool`].
+pub struct OnnxCoastalAiBackend<'a> {
+    coastal_seg: &'a mut LoadedModel,
+    fish_det: &'a mut LoadedModel,
+    reticle: OnnxReticleClassifier<'a>,
+    seg_opts: CoastalSegOptions,
+}
+
+impl<'a> OnnxCoastalAiBackend<'a> {
+    pub fn new(pool: &'a mut CoastalModelPool) -> Self {
+        Self {
+            coastal_seg: &mut pool.coastal_seg,
+            fish_det: &mut pool.fish_det,
+            reticle: OnnxReticleClassifier::new(&mut pool.reticle_cls),
+            seg_opts: CoastalSegOptions::default(),
+        }
+    }
+}
+
+impl CoastalAiBackend for OnnxCoastalAiBackend<'_> {
+    fn segment_coastal(&mut self, bgr_720: &BgrImage) -> Result<CoastalSegResult, VisionError> {
+        run_coastal_seg(self.coastal_seg, bgr_720, self.seg_opts)
+    }
+
+    fn detect_fish(
+        &mut self,
+        bgr_720: &BgrImage,
+        opts: &FishDetOptions<'_>,
+    ) -> Result<Vec<FishDetection>, VisionError> {
+        run_fish_det_with_lighting_norm(self.fish_det, bgr_720, opts).map(|(fishes, _)| fishes)
+    }
+
+    fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+        &mut self.reticle
+    }
+}
+
+// ===========================================================================
+// 2. Runtime Configuration & Outcome Summary
+// ===========================================================================
+
+/// Detailed timing and threshold configuration for the coastal fishing state machine.
+#[derive(Debug, Clone)]
+pub struct CoastalRuntimeConfig {
+    pub rod: RodEquipConfig,
+    pub pitch: PitchConfig,
+    pub cast: FlickCastConfig,
+    pub wait_bite: WaitBiteConfig,
+    pub reel: ReelConfig,
+    pub patrol: CoastalPatrolConfig,
+    /// Minimum fish detection confidence threshold (default `0.36`).
+    pub min_fish_confidence: f32,
+    /// Maximum Walk-Only shore-approach pulses per target.
+    pub max_approach_pulses: usize,
+    /// Duration of each shore-approach walk pulse (ms).
+    pub approach_pulse_ms: u64,
+    /// Settle delay after releasing walk keys before capturing causal post-move frame (ms).
+    pub move_settle_ms: u64,
+    /// Minimum visual ground shift (720p px) below which an approach pulse counts as stalled.
+    pub airwall_stall_px: f64,
+    /// Consecutive confirmed stalled approach pulses required to declare an air wall.
+    pub airwall_confirm_streak: usize,
+    /// Cumulative confirmed visual displacement cap during shore approach (720p px).
+    pub max_approach_displacement_px: f64,
+    /// Maximum contour distance (720p px) below which return-to-coastline finishes early.
+    pub return_done_lane_dist_px: f64,
+    /// Grace window (ms) after casting before coastal fish-departure escape checks activate.
+    pub escape_grace_ms: u64,
+    /// Minimum interval (ms) between coastal fish-departure checks during `WaitBite`.
+    pub escape_check_interval_ms: u64,
+    /// Consecutive checks with zero fish shadows near `drop_xy` required to retract early.
+    pub escape_missing_checks: usize,
+    /// Per-frame capture wait timeout (ms).
+    pub frame_timeout_ms: u64,
+    /// Optional cap on patrol loop iterations (`None` = bounded by `FishingStopGuard`).
+    pub max_patrol_ticks: Option<usize>,
+    /// Whether to save UID-masked diagnostic screenshots on stamina safety stops.
+    pub save_safety_diagnostics: bool,
+}
+
+impl CoastalRuntimeConfig {
+    pub fn from_coastal_config(_cfg: &CoastalFishingConfig) -> Self {
+        Self {
+            rod: RodEquipConfig::default(),
+            pitch: PitchConfig::default(),
+            cast: FlickCastConfig::default(),
+            wait_bite: WaitBiteConfig::default(),
+            reel: ReelConfig::default(),
+            patrol: CoastalPatrolConfig::default(),
+            min_fish_confidence: COASTAL_FISH_DEFAULT_MIN_CONF,
+            max_approach_pulses: 4,
+            approach_pulse_ms: 200,
+            move_settle_ms: 60,
+            airwall_stall_px: COASTAL_DEFAULT_STALL_SHIFT_PX,
+            airwall_confirm_streak: 2,
+            max_approach_displacement_px: DEFAULT_COASTAL_MAX_APPROACH_DISPLACEMENT_PX,
+            return_done_lane_dist_px: 65.0,
+            escape_grace_ms: 7_500,
+            escape_check_interval_ms: 450,
+            escape_missing_checks: 3,
+            frame_timeout_ms: 600,
+            max_patrol_ticks: None,
+            save_safety_diagnostics: true,
+        }
+    }
+}
+
+/// Summary metrics returned by [`run_coastal_fishing_with_backend`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoastalRunSummary {
+    pub core: FishingCoreOutcome,
+    pub ocean_side: Option<OceanSide>,
+    pub patrol_ticks: u32,
+    pub sidesteps: u32,
+    pub turnarounds: u32,
+    pub approach_attempts: u32,
+    pub airwall_aborts: u32,
+    pub return_steps: u32,
+    pub skip_zones_recorded: u32,
+    pub phases_visited: Vec<CoastalPhase>,
+}
+
+// ===========================================================================
+// 3. Internal Helpers (Guaranteed Pure-Release, Causal Frames, Sidestep, Turnaround)
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+struct CoastalApproachPulseRecord {
+    keys: Vec<LogicalKey>,
+    pulse_ms: u64,
+    confirmed_motion: bool,
+}
+
+#[derive(Debug, Default)]
+struct CoastalApproachTrace {
+    moved_pulses: Vec<CoastalApproachPulseRecord>,
+    cum_displacement_px: f64,
+    unmeasured_pulses: usize,
+    hit_airwall: bool,
+    pre_approach_plan: Option<CoastalContourPlan>,
+}
+
+enum SidestepOutcome {
+    Cleared,
+    Blocked,
+    LimitReached(FishingStopTrigger),
+}
+
+enum TurnaroundOutcome {
+    Locked,
+    NotLocked,
+    LimitReached(FishingStopTrigger),
+}
+
+fn set_phase(ctx: &TaskContext, phase: CoastalPhase, visited: &mut Vec<CoastalPhase>) {
+    ctx.set_phase_label(phase.as_label());
+    if visited.last().copied() != Some(phase) {
+        visited.push(phase);
+    }
+}
+
+fn release_all_held_best_effort(ctx: &TaskContext, fallback_frame: &Arc<Frame>) {
+    let f = ctx
+        .latest_frame()
+        .unwrap_or_else(|| Arc::clone(fallback_frame));
+    let _ = ctx.set_held_inputs(&HeldInputs::empty(), &f);
+}
+
+fn capture_next_or_fresh(
+    ctx: &TaskContext,
+    last_seq: u64,
+    timeout: Duration,
+) -> Result<Arc<Frame>, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    match ctx.wait_frame_after_seq(last_seq, timeout) {
+        Ok(f) => Ok(f),
+        Err(RuntimeError::Stopped(r)) => Err(RuntimeError::Stopped(r)),
+        Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
+            Err(RuntimeError::Stopped(ctx.stop_reason()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Strictly require a causal post-action frame captured AFTER `min_captured_at` (`action_done_at + settle`).
+fn capture_fresh_settled_after(
+    ctx: &TaskContext,
+    min_captured_at: Instant,
+    timeout: Duration,
+) -> Result<Arc<Frame>, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    match ctx.capture_fresh_after(min_captured_at, timeout) {
+        Ok(f) => Ok(f),
+        Err(RuntimeError::Stopped(r)) => Err(RuntimeError::Stopped(r)),
+        Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
+            Err(RuntimeError::Stopped(ctx.stop_reason()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Refresh `cur_frame` whenever its age exceeds `FRESH_ACTION_FRAME_MAX_AGE` so long recoveries
+/// never pass stale frames to `validate_intent`.
+fn ensure_fresh_frame(
+    ctx: &TaskContext,
+    cur_frame: &mut Arc<Frame>,
+    timeout: Duration,
+) -> Result<(), RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    let now = ctx.now();
+    if let Some(latest) = ctx.latest_frame() {
+        if latest.seq >= cur_frame.seq
+            && now.saturating_duration_since(latest.captured_at) <= FRESH_ACTION_FRAME_MAX_AGE
+        {
+            *cur_frame = latest;
+            return Ok(());
+        }
+    }
+    if now.saturating_duration_since(cur_frame.captured_at) <= FRESH_ACTION_FRAME_MAX_AGE {
+        return Ok(());
+    }
+    let min_after = cur_frame
+        .captured_at
+        .max(now.checked_sub(Duration::from_millis(50)).unwrap_or(now));
+    let fresh = match ctx.capture_fresh_after(min_after, timeout) {
+        Ok(f) => f,
+        Err(RuntimeError::Stopped(r)) => return Err(RuntimeError::Stopped(r)),
+        Err(RuntimeError::Platform(PlatformError::FrozenFrame(_))) if ctx.is_stopped() => {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        Err(err) => return Err(err),
+    };
+    *cur_frame = fresh;
+    Ok(())
+}
+
+/// Fail closed whenever rod reset/retraction returns `Ok(false)`.
+fn require_idle_rod_recovery(
+    recovered: bool,
+    context: &str,
+    ctx: &TaskContext,
+    fallback_frame: &Arc<Frame>,
+) -> Result<(), RuntimeError> {
+    if recovered {
+        return Ok(());
+    }
+    release_all_held_best_effort(ctx, fallback_frame);
+    Err(RuntimeError::Other(format!(
+        "coastal_fishing failed to confirm idle fishing rod after {context}; aborting fail-closed"
+    )))
+}
+
+/// Emit chunked horizontal relative camera yaw (`ZERO MoveAbs`), returning `done_at + settle`
+/// for causal post-yaw frame capture.
+fn emit_chunked_yaw(
+    ctx: &TaskContext,
+    source_frame: &Frame,
+    mut total_dx: i32,
+    settle_ms: u64,
+) -> Result<Instant, RuntimeError> {
+    let chunk_limit = COASTAL_YAW_CHUNK_DX.min(MAX_MOVE_REL_DX);
+    while total_dx != 0 {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let step = total_dx.clamp(-chunk_limit, chunk_limit);
+        ctx.move_rel(step, 0, source_frame)?;
+        total_dx -= step;
+        if total_dx != 0 {
+            ctx.sleep_interruptible(Duration::from_millis(35))?;
+        }
+    }
+    let done_at = ctx.now();
+    let settle = Duration::from_millis(settle_ms);
+    let settled_at = done_at + settle;
+    if !settle.is_zero() {
+        ctx.sleep_interruptible(settle)?;
+    }
+    Ok(settled_at)
+}
+
+/// Outcome of a single Walk-Only `WASD` pulse with final pre-press limit gating.
+enum WalkPulseOutcome {
+    /// Walk keys were held, released, and settled; carries `release_done_at + settle`.
+    Completed(Instant),
+    /// A stop limit (`max_catches` / `max_duration_min` / `no_catch_timeout_min`) fired
+    /// immediately before key press; ZERO walk keys were emitted.
+    LimitReached(FishingStopTrigger),
+}
+
+/// Execute one strictly Walk-Only `WASD` pulse (`ZERO LShift`, `ZERO MoveAbs`) using nested
+/// RAII [`TaskContext::with_key_held`] scopes so ANY interruption (`StopSignal` mid-sleep,
+/// `PreEmitHook` block, focus loss, or panic unwind) guarantees immediate release with
+/// `emergency_release_all()` fallback even outside `Engine`.
+///
+/// Performs a final stop-signal, latched-stamina, and [`FishingStopGuard::check_limits`] check
+/// strictly AFTER any preceding frame capture / segmentation / planning and IMMEDIATELY BEFORE
+/// pressing keys, returning [`WalkPulseOutcome::LimitReached`] with zero input if expired.
+#[allow(clippy::too_many_arguments)]
+fn execute_walk_pulse(
+    ctx: &TaskContext,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    source_frame: &Arc<Frame>,
+    keys: &[LogicalKey],
+    pulse_ms: u64,
+    settle_ms: u64,
+) -> Result<WalkPulseOutcome, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    pre_emit_guard.check_latched_stamina(ctx, guard)?;
+    if let Some(trigger) = guard.check_limits(ctx.now()) {
+        return Ok(WalkPulseOutcome::LimitReached(trigger));
+    }
+
+    let desired = coastal_walk_only_held_inputs(keys);
+    if desired.is_empty() || pulse_ms == 0 {
+        return Ok(WalkPulseOutcome::Completed(ctx.now()));
+    }
+    let mut walk_keys: Vec<LogicalKey> = desired.keys.into_iter().collect();
+    walk_keys.sort_by_key(|k| match k {
+        LogicalKey::MoveForward => 0u8,
+        LogicalKey::MoveBackward => 1,
+        LogicalKey::MoveLeft => 2,
+        LogicalKey::MoveRight => 3,
+        _ => 4,
+    });
+
+    fn hold_walk_keys_recursively(
+        ctx: &TaskContext,
+        source_frame: &Frame,
+        keys: &[LogicalKey],
+        hold: Duration,
+    ) -> Result<(), RuntimeError> {
+        match keys.split_first() {
+            Some((&first, rest)) => ctx.with_key_held(first, source_frame, || {
+                hold_walk_keys_recursively(ctx, source_frame, rest, hold)
+            }),
+            None => ctx.sleep_interruptible(hold),
+        }
+    }
+
+    let hold_dur = Duration::from_millis(pulse_ms);
+    if let Err(err) = hold_walk_keys_recursively(ctx, source_frame, &walk_keys, hold_dur) {
+        return Err(resolve_stamina_emit_block(
+            ctx,
+            Some(guard),
+            Some(pre_emit_guard),
+            source_frame,
+            err,
+        ));
+    }
+
+    let release_done_at = ctx.now();
+    let settle = Duration::from_millis(settle_ms);
+    let settled_at = release_done_at + settle;
+    if !settle.is_zero() {
+        ctx.sleep_interruptible(settle)?;
+    }
+    Ok(WalkPulseOutcome::Completed(settled_at))
+}
+
+fn detect_coastal_fishes(
+    backend: &mut dyn CoastalAiBackend,
+    bgr_720: &BgrImage,
+    seg: &CoastalSegResult,
+    min_conf: f32,
+) -> Result<Vec<FishDetection>, RuntimeError> {
+    let hud = build_fish_hud_mask(bgr_720);
+    let water_opt = if seg.ocean_px > 0 {
+        Some(seg.ocean_mask.as_slice())
+    } else {
+        None
+    };
+    let pier_opt = if seg.pier_px > 0 {
+        Some(seg.pier_mask.as_slice())
+    } else {
+        None
+    };
+    let opts = FishDetOptions {
+        conf_fish: min_conf,
+        conf_gold: min_conf.max(0.35),
+        max_y: COASTAL_FISH_MAX_Y as i32,
+        hud_mask: Some(&hud),
+        exclude_xy: Some(DEFAULT_PLAYER_XY),
+        water_mask: water_opt,
+        max_water_dist_px: water_opt.map(|_| COASTAL_FISH_MAX_OCEAN_DIST_PX),
+        pier_mask: pier_opt,
+        ..FishDetOptions::default()
+    };
+    backend
+        .detect_fish(bgr_720, &opts)
+        .map_err(|e| RuntimeError::Internal(format!("fish_det failed: {e}")))
+}
+
+fn match_nearby_fish(
+    fishes: &[FishDetection],
+    prev: &FishDetection,
+    max_dist_px: f64,
+) -> Option<FishDetection> {
+    fishes
+        .iter()
+        .filter(|f| (f.cx - prev.cx).hypot(f.cy - prev.cy) <= max_dist_px)
+        .min_by(|a, b| {
+            let da = (a.cx - prev.cx).hypot(a.cy - prev.cy);
+            let db = (b.cx - prev.cx).hypot(b.cy - prev.cy);
+            da.total_cmp(&db)
+        })
+        .cloned()
+}
+
+/// Execute a bounded Walk-Only inland rock sidestep (`inland_key` strafe + forward probe) with
+/// causal post-step frame shift measurement, Skip Zone translation, and ocean coverage guardrail.
+#[allow(clippy::too_many_arguments)]
+fn execute_coastal_sidestep(
+    ctx: &TaskContext,
+    stamina: &StaminaVision,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    backend: &mut dyn CoastalAiBackend,
+    patrol: &mut CoastalPatrolController,
+    skip_zones: &mut CoastalSkipZoneTracker,
+    inland_key: LogicalKey,
+    max_steps: usize,
+    pulse_ms: u64,
+    settle_ms: u64,
+    frame_timeout: Duration,
+    cur_frame: &mut Arc<Frame>,
+) -> Result<SidestepOutcome, RuntimeError> {
+    release_all_held_best_effort(ctx, cur_frame);
+    let steps_cap = max_steps.max(1);
+    let min_ocean_ratio = patrol.config().sidestep_min_ocean_ratio;
+    let min_shift_px = patrol.config().stall_min_shift_px;
+    let ocean_side = patrol.ocean_side();
+
+    for _step in 0..steps_cap {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            return Ok(SidestepOutcome::LimitReached(trigger));
+        }
+        ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+
+        // 1. Walk-Only inland strafe pulse around the beach rock.
+        let prev_inland_720: BgrImage = (**FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
+            .frame_720())
+        .clone();
+        let strafe_keys = [inland_key];
+        let strafe_settled_at = match execute_walk_pulse(
+            ctx,
+            guard,
+            pre_emit_guard,
+            cur_frame,
+            &strafe_keys,
+            pulse_ms,
+            settle_ms,
+        )? {
+            WalkPulseOutcome::Completed(t) => t,
+            WalkPulseOutcome::LimitReached(trigger) => {
+                return Ok(SidestepOutcome::LimitReached(trigger));
+            }
+        };
+        *cur_frame = capture_fresh_settled_after(ctx, strafe_settled_at, frame_timeout)?;
+        let strafe_view = FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        guard.check_stamina(ctx, stamina, cur_frame, &strafe_view)?;
+        if let Some((dx, dy)) =
+            measure_coastal_ground_shift_px(&prev_inland_720, strafe_view.frame_720(), ocean_side)
+        {
+            skip_zones.shift(dx, dy);
+        }
+
+        // Guardrail: abort sidestep early if ocean coverage fell too low (never wander inland).
+        let strafe_seg = backend
+            .segment_coastal(strafe_view.frame_720())
+            .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
+        if ocean_band_coverage(&strafe_seg.ocean_mask, strafe_seg.width, strafe_seg.height)
+            < min_ocean_ratio
+        {
+            patrol.note_sidestep_result(false);
+            return Ok(SidestepOutcome::Blocked);
+        }
+
+        // 2. Forward probe pulse to test whether the rock obstacle has been cleared.
+        // R5: Independently re-check stop signal, latched stamina, and stop limits BEFORE
+        // emitting the forward probe pulse so an expired timer never emits an extra walk key.
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            return Ok(SidestepOutcome::LimitReached(trigger));
+        }
+        ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+        let prev_fwd_720: BgrImage = (**FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
+            .frame_720())
+        .clone();
+        let fwd_keys = [LogicalKey::MoveForward];
+        let fwd_settled_at = match execute_walk_pulse(
+            ctx,
+            guard,
+            pre_emit_guard,
+            cur_frame,
+            &fwd_keys,
+            pulse_ms,
+            settle_ms,
+        )? {
+            WalkPulseOutcome::Completed(t) => t,
+            WalkPulseOutcome::LimitReached(trigger) => {
+                return Ok(SidestepOutcome::LimitReached(trigger));
+            }
+        };
+        *cur_frame = capture_fresh_settled_after(ctx, fwd_settled_at, frame_timeout)?;
+        let fwd_view = FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        guard.check_stamina(ctx, stamina, cur_frame, &fwd_view)?;
+        let fwd_shift =
+            measure_coastal_ground_shift_px(&prev_fwd_720, fwd_view.frame_720(), ocean_side);
+        if let Some((dx, dy)) = fwd_shift {
+            skip_zones.shift(dx, dy);
+        }
+        if matches!(
+            evaluate_walk_progress(&fwd_keys, fwd_shift, min_shift_px),
+            MotionAssessment::Progressed { .. }
+        ) {
+            patrol.note_sidestep_result(true);
+            return Ok(SidestepOutcome::Cleared);
+        }
+    }
+
+    patrol.note_sidestep_result(false);
+    Ok(SidestepOutcome::Blocked)
+}
+
+/// Execute a bounded, interruptible segmented 180° turnaround (`move_rel` only, last step clipped
+/// to remaining budget). Confirms reverse coastline + opposite [`OceanSide`] on causal post-move
+/// frames (`capture_fresh_after(move_done_at + settle)`) and ONLY commits the `OceanSide` flip
+/// when visual lock succeeds.
+#[allow(clippy::too_many_arguments)]
+fn execute_coastal_turnaround(
+    ctx: &TaskContext,
+    stamina: &StaminaVision,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    backend: &mut dyn CoastalAiBackend,
+    patrol: &mut CoastalPatrolController,
+    obstacle_policy: &mut dyn CoastalContourObstaclePolicy,
+    turn_sign: i32,
+    step_dx: i32,
+    min_total_dx: i32,
+    max_total_dx: i32,
+    settle_ms: u64,
+    frame_timeout: Duration,
+    cur_frame: &mut Arc<Frame>,
+) -> Result<TurnaroundOutcome, RuntimeError> {
+    release_all_held_best_effort(ctx, cur_frame);
+    ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+
+    let Some(old_side) = patrol.ocean_side() else {
+        patrol.commit_turnaround(false);
+        return Ok(TurnaroundOutcome::NotLocked);
+    };
+
+    let sign = if turn_sign >= 0 { 1 } else { -1 };
+    let step_abs = step_dx.abs().clamp(40, MAX_MOVE_REL_DX);
+    let max_dx = max_total_dx.max(1);
+    let min_dx = min_total_dx.clamp(1, max_dx);
+    let mut total_dx = 0i32;
+
+    while total_dx < max_dx {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            patrol.commit_turnaround(false);
+            return Ok(TurnaroundOutcome::LimitReached(trigger));
+        }
+
+        // Clip final step strictly to remaining yaw budget so total_dx NEVER exceeds max_dx.
+        let remaining = max_dx.saturating_sub(total_dx);
+        let step = step_abs.min(remaining);
+        if step <= 0 {
+            break;
+        }
+
+        ctx.move_rel(sign * step, 0, cur_frame)?;
+        let move_done_at = ctx.now();
+        total_dx = total_dx.saturating_add(step);
+        let settle = Duration::from_millis(settle_ms);
+        let min_captured_at = move_done_at + settle;
+        if !settle.is_zero() {
+            ctx.sleep_interruptible(settle)?;
+        }
+
+        if total_dx < min_dx && total_dx < max_dx {
+            continue;
+        }
+
+        // Strictly require a causal post-move frame captured AFTER `move_done_at + settle`.
+        let next = capture_fresh_settled_after(ctx, min_captured_at, frame_timeout)?;
+        *cur_frame = next;
+        let view = FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
+        let seg = backend
+            .segment_coastal(view.frame_720())
+            .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
+
+        // Verify pure reverse ocean contour without polluting stateful PR-8b obstacle debounce.
+        let mut pure_ocean = NoOpPierBypassPolicy;
+        if patrol.is_turnaround_locked(&seg, old_side, &mut pure_ocean) {
+            patrol.commit_turnaround(true);
+            obstacle_policy.reset();
+            return Ok(TurnaroundOutcome::Locked);
+        }
+    }
+
+    tracing::warn!(
+        total_dx,
+        max_dx,
+        old_side = old_side.as_str(),
+        "coastal turnaround exhausted yaw budget without locking opposite ocean flank"
+    );
+    patrol.commit_turnaround(false);
+    Ok(TurnaroundOutcome::NotLocked)
+}
+
+/// Decide whether an unconfirmed low-texture approach pulse should be reversed on return (R3).
+///
+/// Requires ALL of:
+/// 1. Both current and pre-approach plans have an attached coastal route, and the character is
+///    currently off-route (`!is_plan_on_coastal_route`).
+/// 2. The full 2D nearest-contour offset projects meaningfully onto the reverse walk unit vector
+///    `(rx, ry)` (`cur_proj_toward > return_done_lane_dist_px * 0.5` and cosine alignment `>= 0.35`),
+///    preventing diagonal reverse pulses (`S+D`) from walking away from a contour ahead of the player.
+/// 3. Both the 2D projection along `rev_keys` and `dist_to_lane_px` grew by at least `12 px`
+///    compared to `pre_plan`, proving the unconfirmed pulse genuinely moved off-route.
+pub(crate) fn should_reverse_unconfirmed_coastal_pulse(
+    rev_keys: &[LogicalKey],
+    cur_plan: &CoastalContourPlan,
+    pre_plan: Option<&CoastalContourPlan>,
+    return_done_lane_dist_px: f64,
+) -> bool {
+    if !cur_plan.has_attached_route()
+        || is_plan_on_coastal_route(cur_plan, return_done_lane_dist_px)
+    {
+        return false;
+    }
+    let Some(pre) = pre_plan.filter(|p| p.has_attached_route()) else {
+        return false;
+    };
+    let (rx, ry) = coastal_walk_keys_unit_vector(rev_keys);
+    if rx == 0.0 && ry == 0.0 {
+        return false;
+    }
+    let (cur_ox, cur_oy) = cur_plan.nearest_offset_xy;
+    let (pre_ox, pre_oy) = pre.nearest_offset_xy;
+    if !(cur_ox.is_finite() && cur_oy.is_finite() && pre_ox.is_finite() && pre_oy.is_finite()) {
+        return false;
+    }
+    let cur_proj_toward = rx * cur_ox + ry * cur_oy;
+    if cur_proj_toward <= return_done_lane_dist_px * 0.5 {
+        return false;
+    }
+    let cur_norm = cur_ox.hypot(cur_oy);
+    if cur_norm < 1e-6 || (cur_proj_toward / cur_norm) < 0.35 {
+        return false;
+    }
+    const MIN_PROVEN_OFFSET_GROWTH_PX: f64 = 12.0;
+    let pre_proj_toward = rx * pre_ox + ry * pre_oy;
+    let growth_along_rev = cur_proj_toward - pre_proj_toward;
+    let dist_growth = cur_plan.dist_to_lane_px - pre.dist_to_lane_px;
+    growth_along_rev >= MIN_PROVEN_OFFSET_GROWTH_PX && dist_growth >= MIN_PROVEN_OFFSET_GROWTH_PX
+}
+
+/// Walk safely back to the coastal `contour_2d` route by reversing recorded approach pulses
+/// (`WASD` only, ZERO `LShift`, ZERO `MoveAbs`). Shifts active Skip Zones on every causal post-step
+/// frame, independently checks stop limits before every pulse (R5), and terminates early ONLY on a
+/// verified attached coastal contour (never synthetic recovery).
+#[allow(clippy::too_many_arguments)]
+fn return_to_coastal_route(
+    ctx: &TaskContext,
+    stamina: &StaminaVision,
+    guard: &FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    backend: &mut dyn CoastalAiBackend,
+    patrol: &mut CoastalPatrolController,
+    obstacle_policy: &mut dyn CoastalContourObstaclePolicy,
+    skip_zones: &mut CoastalSkipZoneTracker,
+    runtime_cfg: &CoastalRuntimeConfig,
+    trace: &CoastalApproachTrace,
+    cur_frame: &mut Arc<Frame>,
+    return_steps_counter: &mut u32,
+) -> Result<Option<FishingStopTrigger>, RuntimeError> {
+    if trace.moved_pulses.is_empty() {
+        return Ok(None);
+    }
+    let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
+    let mut latest_plan: Option<CoastalContourPlan> = None;
+
+    for pulse in trace.moved_pulses.iter().rev() {
+        if ctx.is_stopped() {
+            release_all_held_best_effort(ctx, cur_frame);
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            release_all_held_best_effort(ctx, cur_frame);
+            return Ok(Some(trigger));
+        }
+        ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+
+        let rev_keys = invert_coastal_walk_keys(&pulse.keys);
+        if rev_keys.is_empty() {
+            continue;
+        }
+
+        if !pulse.confirmed_motion {
+            if latest_plan.is_none() {
+                let cur_view = FrameView::new(cur_frame)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                let cur_seg = backend
+                    .segment_coastal(cur_view.frame_720())
+                    .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
+                latest_plan = patrol.plan_frame(&cur_seg, obstacle_policy);
+            }
+            let Some(ref cur_plan) = latest_plan else {
+                continue;
+            };
+            if !should_reverse_unconfirmed_coastal_pulse(
+                &rev_keys,
+                cur_plan,
+                trace.pre_approach_plan.as_ref(),
+                runtime_cfg.return_done_lane_dist_px,
+            ) {
+                continue;
+            }
+        }
+
+        let prev_720: BgrImage = (**FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
+            .frame_720())
+        .clone();
+
+        let settled_at = match execute_walk_pulse(
+            ctx,
+            guard,
+            pre_emit_guard,
+            cur_frame,
+            &rev_keys,
+            pulse.pulse_ms,
+            runtime_cfg.move_settle_ms,
+        )? {
+            WalkPulseOutcome::Completed(t) => t,
+            WalkPulseOutcome::LimitReached(trigger) => {
+                release_all_held_best_effort(ctx, cur_frame);
+                return Ok(Some(trigger));
+            }
+        };
+        *return_steps_counter = return_steps_counter.saturating_add(1);
+
+        let next = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
+        *cur_frame = next;
+        let view = FrameView::new(cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
+
+        if let Some((dx, dy)) =
+            measure_coastal_ground_shift_px(&prev_720, view.frame_720(), patrol.ocean_side())
+        {
+            skip_zones.shift(dx, dy);
+        }
+
+        let seg = backend
+            .segment_coastal(view.frame_720())
+            .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
+        latest_plan = patrol.plan_frame(&seg, obstacle_policy);
+        if latest_plan
+            .as_ref()
+            .is_some_and(|p| is_plan_on_coastal_route(p, runtime_cfg.return_done_lane_dist_px))
+        {
+            break;
+        }
+    }
+
+    release_all_held_best_effort(ctx, cur_frame);
+    Ok(None)
+}
+
+// ===========================================================================
+// 4. Main Synchronous Coastal Fishing Entry Points
+// ===========================================================================
+
+/// Production entry point wired into `Engine::default_task_runner` for
+/// `(TaskConfig::CoastalFishing, TaskModels::Coastal)`.
+///
+/// Calibration persistence follows `ctx.asset_paths().calibration_path`:
+/// - `Some(path)` -> `CalibrationStoreMode::ReadWrite(path)` (atomic persistence beside `petit-kit.json`)
+/// - `None` -> `CalibrationStoreMode::MemoryOnly` (zero disk writes in offline/replay runs)
+pub fn run_coastal_fishing(
+    cfg: &CoastalFishingConfig,
+    ctx: &TaskContext,
+    pool: &mut CoastalModelPool,
+) -> Result<(), RuntimeError> {
+    let store = match ctx.asset_paths().calibration_path.clone() {
+        Some(path) => CalibrationStore::new(CalibrationStoreMode::ReadWrite(path)),
+        None => CalibrationStore::memory_only(),
+    };
+    let mut backend = OnnxCoastalAiBackend::new(pool);
+    let runtime_cfg = CoastalRuntimeConfig::from_coastal_config(cfg);
+    let summary =
+        run_coastal_fishing_with_backend(cfg, ctx, &mut backend, store, &runtime_cfg)?;
+    tracing::info!(
+        catches = summary.core.stats.catches,
+        casts = summary.core.stats.casts,
+        cancelled = summary.core.stats.cancelled,
+        escaped = summary.core.stats.escaped,
+        patrol_ticks = summary.patrol_ticks,
+        sidesteps = summary.sidesteps,
+        turnarounds = summary.turnarounds,
+        ocean_side = ?summary.ocean_side,
+        stop_trigger = ?summary.core.stop_trigger,
+        "coastal_fishing completed cleanly"
+    );
+    Ok(())
+}
+
+/// Injectable coastal fishing state machine using PR-8a's default [`NoOpPierBypassPolicy`]
+/// (zero `.onnx` required in tests).
+pub fn run_coastal_fishing_with_backend(
+    cfg: &CoastalFishingConfig,
+    ctx: &TaskContext,
+    backend: &mut dyn CoastalAiBackend,
+    calibration_store: CalibrationStore,
+    runtime_cfg: &CoastalRuntimeConfig,
+) -> Result<CoastalRunSummary, RuntimeError> {
+    let mut no_op_pier = NoOpPierBypassPolicy;
+    run_coastal_fishing_with_policy(
+        cfg,
+        ctx,
+        backend,
+        &mut no_op_pier,
+        calibration_store,
+        runtime_cfg,
+    )
+}
+
+/// Full injectable coastal fishing state machine accepting a custom [`CoastalContourObstaclePolicy`]
+/// (the PR-8b pluggable wooden-pier bypass seam).
+#[allow(clippy::too_many_arguments)]
+pub fn run_coastal_fishing_with_policy(
+    cfg: &CoastalFishingConfig,
+    ctx: &TaskContext,
+    backend: &mut dyn CoastalAiBackend,
+    obstacle_policy: &mut dyn CoastalContourObstaclePolicy,
+    calibration_store: CalibrationStore,
+    runtime_cfg: &CoastalRuntimeConfig,
+) -> Result<CoastalRunSummary, RuntimeError> {
+    cfg.validate_prestart()?;
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+
+    let bundle = FishingVisionBundle::new()
+        .map_err(|e| RuntimeError::Internal(format!("load fishing vision bundle: {e}")))?;
+    let dialogue_arc = Arc::new(bundle.dialogue);
+    let stamina_arc = Arc::new(bundle.stamina);
+    let fishing_vision = bundle.fishing;
+
+    let mut stop_policy = FishingStopPolicy::from(cfg);
+    stop_policy.save_safety_diagnostics = runtime_cfg.save_safety_diagnostics;
+
+    // 1. Construct ONE shared `Arc<FishingPreEmitGuard>`, register on `ctx`, and attach to
+    //    `FishingStopGuard::with_pre_emit_guard` so every fishing press path shares the same gate.
+    let pre_emit_guard = FishingPreEmitGuard::new(
+        Arc::clone(&dialogue_arc),
+        Arc::clone(&stamina_arc),
+        stop_policy.stamina_policy,
+    );
+    pre_emit_guard.register_on(ctx);
+    let mut stop_guard = FishingStopGuard::new(stop_policy, ctx.now())
+        .with_pre_emit_guard(Arc::clone(&pre_emit_guard));
+
+    let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
+    let mut cur_frame = match ctx.latest_frame() {
+        Some(f) => f,
+        None => ctx.wait_frame_after_seq(0, frame_timeout)?,
+    };
+
+    // Always pure-release all held inputs on EVERY exit path (normal, SafetyStop, stop, Err, panic).
+    struct CoastalExitGuard<'a> {
+        ctx: &'a TaskContext,
+        fallback: Arc<Frame>,
+    }
+    impl Drop for CoastalExitGuard<'_> {
+        fn drop(&mut self) {
+            release_all_held_best_effort(self.ctx, &self.fallback);
+        }
+    }
+    let _exit_guard = CoastalExitGuard {
+        ctx,
+        fallback: Arc::clone(&cur_frame),
+    };
+
+    let mut phases_visited = Vec::<CoastalPhase>::new();
+    set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+
+    // 2. Startup stamina check, rod equip/reset (fail-closed), and top-down pitch (ZERO MoveAbs).
+    let init_view =
+        FrameView::new(&cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &init_view)?;
+    if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+        return Ok(CoastalRunSummary {
+            core: stop_guard.outcome(Some(trigger)),
+            ocean_side: None,
+            patrol_ticks: 0,
+            sidesteps: 0,
+            turnarounds: 0,
+            approach_attempts: 0,
+            airwall_aborts: 0,
+            return_steps: 0,
+            skip_zones_recorded: 0,
+            phases_visited,
+        });
+    }
+
+    // R2: If the rod is already active on startup, reset it FIRST and fail closed immediately
+    // on `Ok(false)` rather than falling through `ensure_fishing_rod_equipped_with_guard` into
+    // `Tab` tool-wheel switching.
+    if fishing_vision.is_fishing_rod_active(&init_view) {
+        let recovered = reset_active_rod_with_guard(
+            ctx,
+            &fishing_vision,
+            Some(&stop_guard),
+            Some(&pre_emit_guard),
+            &runtime_cfg.rod,
+        )?;
+        require_idle_rod_recovery(recovered, "startup active rod reset", ctx, &cur_frame)?;
+        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+    } else {
+        let _equip = ensure_fishing_rod_equipped_strict_with_guard(
+            ctx,
+            &fishing_vision,
+            Some(&stop_guard),
+            Some(&pre_emit_guard),
+            &runtime_cfg.rod,
+        )?;
+        cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+        let post_equip_view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        if fishing_vision.is_fishing_rod_active(&post_equip_view) {
+            let recovered = reset_active_rod_with_guard(
+                ctx,
+                &fishing_vision,
+                Some(&stop_guard),
+                Some(&pre_emit_guard),
+                &runtime_cfg.rod,
+            )?;
+            require_idle_rod_recovery(recovered, "post-equip active rod reset", ctx, &cur_frame)?;
+            ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+        }
+    }
+
+    pitch_to_top_down(ctx, &cur_frame, &runtime_cfg.pitch)?;
+    cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+
+    let mut tracker = AdaptiveFlickTracker::new(calibration_store);
+    let mut patrol = CoastalPatrolController::new(runtime_cfg.patrol);
+    let mut skip_zones = CoastalSkipZoneTracker::new();
+
+    let mut patrol_ticks = 0u32;
+    let mut approach_attempts = 0u32;
+    let mut airwall_aborts = 0u32;
+    let mut return_steps = 0u32;
+    let mut skip_zones_recorded = 0u32;
+    let mut prev_patrol_720: Option<BgrImage> = None;
+    let mut last_walk_keys: Vec<LogicalKey> = Vec::new();
+
+    let stop_trigger: Option<FishingStopTrigger> = 'main_loop: loop {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+            break Some(trigger);
+        }
+        if let Some(cap) = runtime_cfg.max_patrol_ticks {
+            if (patrol_ticks as usize) >= cap {
+                break None;
+            }
+        }
+
+        set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+        let view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &view)?;
+
+        // Dismiss unexpected dialogue safely before continuing patrol.
+        if dialogue_arc.detect_dialogue(&view).is_some() {
+            release_all_held_best_effort(ctx, &cur_frame);
+            let _ = dismiss_catch_dialogue_with_guard(
+                ctx,
+                &fishing_vision,
+                &dialogue_arc,
+                Some(&stop_guard),
+                Some(&pre_emit_guard),
+                Some(Arc::clone(&cur_frame)),
+                &runtime_cfg.reel.dialogue,
+            )?;
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            prev_patrol_720 = None;
+            last_walk_keys.clear();
+            continue;
+        }
+
+        // Evaluate directional-projection ground motion after a patrol walk step & shift Skip Zones.
+        let cur_720 = view.frame_720();
+        if !last_walk_keys.is_empty() {
+            if let Some(ref prev_img) = prev_patrol_720 {
+                let shift =
+                    measure_coastal_ground_shift_px(prev_img, cur_720, patrol.ocean_side());
+                let _assessment = patrol.observe_walk_motion(&last_walk_keys, shift);
+                if let Some((dx, dy)) = shift {
+                    skip_zones.shift(dx, dy);
+                }
+            }
+        }
+        last_walk_keys.clear();
+
+        let seg = backend
+            .segment_coastal(cur_720)
+            .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
+        let plan_opt = patrol.plan_frame(&seg, obstacle_policy);
+        let now = ctx.now();
+        skip_zones.prune_expired(now);
+
+        // Scan for castable coastal fish shadows (only when ocean coverage meets guardrail;
+        // excludes `wooden_pier` mask, player ellipse, HUD, and active Skip Zones).
+        let hud_mask = build_fish_hud_mask(cur_720);
+        let candidates = if plan_opt.is_some() {
+            let raw_fishes =
+                detect_coastal_fishes(backend, cur_720, &seg, runtime_cfg.min_fish_confidence)?;
+            filter_castable_coastal_fishes(
+                &raw_fishes,
+                cfg.target_quality,
+                runtime_cfg.min_fish_confidence,
+                &skip_zones,
+                now,
+                &seg,
+                Some(&hud_mask),
+            )
+        } else {
+            Vec::new()
+        };
+
+        if let Some(initial_target) = candidates.into_iter().next() {
+            // Pure-release all movement keys before shore approach / aiming.
+            release_all_held_best_effort(ctx, &cur_frame);
+            prev_patrol_720 = None;
+
+            let mut active_target = Some(initial_target);
+            let mut active_seg = seg;
+            let mut trace = CoastalApproachTrace {
+                pre_approach_plan: plan_opt.clone(),
+                ..CoastalApproachTrace::default()
+            };
+
+            if let Some(ref tgt) = active_target {
+                let init_keys = choose_coastal_approach_keys(tgt, patrol.ocean_side());
+                let shore_dist = measure_coastal_shore_distance_px(&active_seg, &init_keys);
+                let at_shore_init =
+                    shore_dist.is_some_and(|d| d <= COASTAL_SHORE_ALREADY_AT_EDGE_PX);
+                let ready_now = is_ready_to_cast_coastal(tgt, &active_seg, at_shore_init);
+                let needs_approach = runtime_cfg.max_approach_pulses > 0
+                    && (!ready_now
+                        || shore_dist.is_some_and(|d| d > COASTAL_SHORE_ALREADY_AT_EDGE_PX));
+
+                if needs_approach {
+                    set_phase(ctx, CoastalPhase::Approach, &mut phases_visited);
+                    approach_attempts = approach_attempts.saturating_add(1);
+                    let mut airwall_streak = 0usize;
+
+                    for _pulse in 0..runtime_cfg.max_approach_pulses {
+                        if ctx.is_stopped() {
+                            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                        }
+                        pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                            return Ok(CoastalRunSummary {
+                                core: stop_guard.outcome(Some(trigger)),
+                                ocean_side: patrol.ocean_side(),
+                                patrol_ticks,
+                                sidesteps: patrol.sidestep_count(),
+                                turnarounds: patrol.turnaround_count(),
+                                approach_attempts,
+                                airwall_aborts,
+                                return_steps,
+                                skip_zones_recorded,
+                                phases_visited,
+                            });
+                        }
+
+                        if trace.cum_displacement_px >= runtime_cfg.max_approach_displacement_px {
+                            break;
+                        }
+
+                        let Some(ref cur_tgt) = active_target else {
+                            break;
+                        };
+                        let step_keys =
+                            choose_coastal_approach_keys(cur_tgt, patrol.ocean_side());
+                        if step_keys.is_empty() {
+                            break;
+                        }
+                        let dist_before =
+                            measure_coastal_shore_distance_px(&active_seg, &step_keys);
+                        if dist_before.is_some_and(|d| d <= COASTAL_SHORE_ALREADY_AT_EDGE_PX)
+                            && is_ready_to_cast_coastal(cur_tgt, &active_seg, true)
+                        {
+                            break;
+                        }
+
+                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                        let prev_img: BgrImage = (**FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
+                            .frame_720())
+                        .clone();
+
+                        let settled_at = match execute_walk_pulse(
+                            ctx,
+                            &stop_guard,
+                            &pre_emit_guard,
+                            &cur_frame,
+                            &step_keys,
+                            runtime_cfg.approach_pulse_ms,
+                            runtime_cfg.move_settle_ms,
+                        )? {
+                            WalkPulseOutcome::Completed(t) => t,
+                            WalkPulseOutcome::LimitReached(trigger) => {
+                                break 'main_loop Some(trigger);
+                            }
+                        };
+
+                        cur_frame = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
+                        let next_view = FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
+
+                        let shift = measure_coastal_ground_shift_px(
+                            &prev_img,
+                            next_view.frame_720(),
+                            patrol.ocean_side(),
+                        );
+                        match evaluate_walk_progress(
+                            &step_keys,
+                            shift,
+                            runtime_cfg.airwall_stall_px,
+                        ) {
+                            MotionAssessment::Progressed {
+                                total_shift_px,
+                                expected_proj_px,
+                                shift_px: (dx, dy),
+                            } => {
+                                if total_shift_px >= 1.0 {
+                                    skip_zones.shift(dx, dy);
+                                }
+                                airwall_streak = 0;
+                                trace.cum_displacement_px += expected_proj_px;
+                                trace.moved_pulses.push(CoastalApproachPulseRecord {
+                                    keys: step_keys,
+                                    pulse_ms: runtime_cfg.approach_pulse_ms,
+                                    confirmed_motion: true,
+                                });
+                            }
+                            MotionAssessment::Stalled {
+                                total_shift_px,
+                                expected_proj_px,
+                                shift_px: (dx, dy),
+                            } => {
+                                if total_shift_px >= 1.0 {
+                                    skip_zones.shift(dx, dy);
+                                }
+                                airwall_streak += 1;
+                                if airwall_streak >= runtime_cfg.airwall_confirm_streak.max(1) {
+                                    trace.hit_airwall = true;
+                                    airwall_aborts = airwall_aborts.saturating_add(1);
+                                    tracing::info!(
+                                        airwall_streak,
+                                        total_shift_px,
+                                        expected_proj_px,
+                                        "coastal shore approach stopped on directional air wall"
+                                    );
+                                }
+                            }
+                            MotionAssessment::Unmeasurable => {
+                                airwall_streak = 0;
+                                trace.unmeasured_pulses =
+                                    trace.unmeasured_pulses.saturating_add(1);
+                                trace.moved_pulses.push(CoastalApproachPulseRecord {
+                                    keys: step_keys,
+                                    pulse_ms: runtime_cfg.approach_pulse_ms,
+                                    confirmed_motion: false,
+                                });
+                            }
+                        }
+
+                        // Always refresh segmentation & target fish on the final frame BEFORE
+                        // breaking on air wall so a vanished fish is never cast at from stale state.
+                        active_seg = backend
+                            .segment_coastal(next_view.frame_720())
+                            .map_err(|e| {
+                                RuntimeError::Internal(format!("coastal_seg failed: {e}"))
+                            })?;
+                        let updated_hud = build_fish_hud_mask(next_view.frame_720());
+                        let updated_raw = detect_coastal_fishes(
+                            backend,
+                            next_view.frame_720(),
+                            &active_seg,
+                            runtime_cfg.min_fish_confidence,
+                        )?;
+                        let updated_castable = filter_castable_coastal_fishes(
+                            &updated_raw,
+                            cfg.target_quality,
+                            runtime_cfg.min_fish_confidence,
+                            &skip_zones,
+                            ctx.now(),
+                            &active_seg,
+                            Some(&updated_hud),
+                        );
+                        active_target = match_nearby_fish(
+                            &updated_castable,
+                            cur_tgt,
+                            COASTAL_FISH_CONFIRM_MATCH_PX,
+                        )
+                        .or_else(|| updated_castable.into_iter().next());
+
+                        if trace.hit_airwall || active_target.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Unconditionally re-verify cast readiness on the final target after approach budget.
+            let cast_target = active_target
+                .as_ref()
+                .filter(|tgt| {
+                    let keys_now = choose_coastal_approach_keys(tgt, patrol.ocean_side());
+                    let shore_dist_now = measure_coastal_shore_distance_px(&active_seg, &keys_now);
+                    let at_shore_now = trace.hit_airwall
+                        || shore_dist_now.is_some_and(|d| d <= COASTAL_SHORE_ALREADY_AT_EDGE_PX);
+                    is_ready_to_cast_coastal(tgt, &active_seg, at_shore_now)
+                })
+                .cloned();
+
+            if let Some(target) = cast_target {
+                pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                    break Some(trigger);
+                }
+                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                let pre_cast_view = FrameView::new(&cur_frame)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
+
+                // Phase: Aim & Cast using PR-6 direct `flick_cast` (NO predictive_flick, NO SIFT).
+                set_phase(ctx, CoastalPhase::Aim, &mut phases_visited);
+                let mut cast_cfg = runtime_cfg.cast;
+                cast_cfg.target = RefPoint::new(
+                    target.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                    target.cy.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                );
+                let cast_outcome = flick_cast(
+                    ctx,
+                    &fishing_vision,
+                    &stamina_arc,
+                    &mut stop_guard,
+                    backend.reticle_classifier(),
+                    &mut tracker,
+                    &cast_cfg,
+                )?;
+                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+
+                match cast_outcome {
+                    FlickCastOutcome::CastReleased { drop_xy, .. } => {
+                        set_phase(ctx, CoastalPhase::WaitBite, &mut phases_visited);
+                        let escape_grace = Duration::from_millis(runtime_cfg.escape_grace_ms);
+                        let escape_interval =
+                            Duration::from_millis(runtime_cfg.escape_check_interval_ms);
+                        let escape_missing_limit = runtime_cfg.escape_missing_checks.max(1);
+                        let min_conf = runtime_cfg.min_fish_confidence;
+                        let target_quality = cfg.target_quality;
+                        let mut last_escape_check_at: Option<Instant> = None;
+                        let mut no_nearby_fish_streak = 0usize;
+
+                        let bite_outcome = wait_for_bite(
+                            ctx,
+                            &fishing_vision,
+                            &dialogue_arc,
+                            &stamina_arc,
+                            &mut stop_guard,
+                            &runtime_cfg.wait_bite,
+                            Some(|v: &FrameView<'_>, check_now: Instant, started: Instant| {
+                                if check_now.saturating_duration_since(started) < escape_grace {
+                                    return false;
+                                }
+                                if let Some(prev_chk) = last_escape_check_at {
+                                    if check_now.saturating_duration_since(prev_chk)
+                                        < escape_interval
+                                    {
+                                        return false;
+                                    }
+                                }
+                                last_escape_check_at = Some(check_now);
+                                let Ok(seg_b) = backend.segment_coastal(v.frame_720()) else {
+                                    return false;
+                                };
+                                let Ok(fishes_b) =
+                                    detect_coastal_fishes(backend, v.frame_720(), &seg_b, min_conf)
+                                else {
+                                    return false;
+                                };
+                                let has_nearby = fishes_b.iter().any(|f| {
+                                    target_quality.matches_detection(f)
+                                        && (f.cx - f64::from(drop_xy.x))
+                                            .hypot(f.cy - f64::from(drop_xy.y))
+                                            <= COASTAL_ESCAPE_FISH_RADIUS_PX
+                                });
+                                if has_nearby {
+                                    no_nearby_fish_streak = 0;
+                                    false
+                                } else {
+                                    no_nearby_fish_streak += 1;
+                                    no_nearby_fish_streak >= escape_missing_limit
+                                }
+                            }),
+                        )?;
+                        cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+
+                        match bite_outcome {
+                            BiteOutcome::Bitten { .. } => {
+                                set_phase(ctx, CoastalPhase::Reel, &mut phases_visited);
+                                let reel_outcome = run_reel_loop(
+                                    ctx,
+                                    &fishing_vision,
+                                    &dialogue_arc,
+                                    &stamina_arc,
+                                    &mut stop_guard,
+                                    Some(&pre_emit_guard),
+                                    &runtime_cfg.reel,
+                                )?;
+                                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                                match reel_outcome {
+                                    ReelOutcome::Caught { .. } => {
+                                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                                            break Some(trigger);
+                                        }
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                    ReelOutcome::DialogueUnsettled { outcome, .. } => {
+                                        tracing::warn!(
+                                            ?outcome,
+                                            "coastal catch dialogue unsettled; catch count not incremented"
+                                        );
+                                        let recovered = reset_active_rod_with_guard(
+                                            ctx,
+                                            &fishing_vision,
+                                            Some(&stop_guard),
+                                            Some(&pre_emit_guard),
+                                            &runtime_cfg.rod,
+                                        )?;
+                                        require_idle_rod_recovery(
+                                            recovered,
+                                            "unsettled coastal catch dialogue",
+                                            ctx,
+                                            &cur_frame,
+                                        )?;
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                    ReelOutcome::TimedOut { .. } => {
+                                        skip_zones.record_target_failure(
+                                            target.cx,
+                                            target.cy,
+                                            ctx.now(),
+                                            CoastalSkipZoneReason::EscapedOrTimedOut,
+                                        );
+                                        skip_zones_recorded =
+                                            skip_zones_recorded.saturating_add(1);
+                                        let recovered = reset_active_rod_with_guard(
+                                            ctx,
+                                            &fishing_vision,
+                                            Some(&stop_guard),
+                                            Some(&pre_emit_guard),
+                                            &runtime_cfg.rod,
+                                        )?;
+                                        require_idle_rod_recovery(
+                                            recovered,
+                                            "coastal reel timeout",
+                                            ctx,
+                                            &cur_frame,
+                                        )?;
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                    ReelOutcome::Stopped { reason, .. } => {
+                                        return Err(RuntimeError::Stopped(reason));
+                                    }
+                                }
+                            }
+                            BiteOutcome::EarlyDialogue { frame, .. } => {
+                                set_phase(ctx, CoastalPhase::Reel, &mut phases_visited);
+                                let dismiss = dismiss_catch_dialogue_with_guard(
+                                    ctx,
+                                    &fishing_vision,
+                                    &dialogue_arc,
+                                    Some(&stop_guard),
+                                    Some(&pre_emit_guard),
+                                    Some(frame),
+                                    &runtime_cfg.reel.dialogue,
+                                )?;
+                                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                                match dismiss {
+                                    DialogueDismissOutcome::Dismissed { steps } => {
+                                        if steps > 0 {
+                                            stop_guard.note_dialogue_dismissed();
+                                        }
+                                        stop_guard.note_catch(ctx.now(), true);
+                                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                                            break Some(trigger);
+                                        }
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                    other => {
+                                        tracing::warn!(
+                                            ?other,
+                                            "coastal early catch dialogue unsettled"
+                                        );
+                                        let chk_view = FrameView::new(&cur_frame).map_err(|e| {
+                                            RuntimeError::Other(format!("frame view: {e}"))
+                                        })?;
+                                        if fishing_vision.is_fishing_rod_active(&chk_view) {
+                                            let recovered = reset_active_rod_with_guard(
+                                                ctx,
+                                                &fishing_vision,
+                                                Some(&stop_guard),
+                                                Some(&pre_emit_guard),
+                                                &runtime_cfg.rod,
+                                            )?;
+                                            require_idle_rod_recovery(
+                                                recovered,
+                                                "unsettled early coastal dialogue",
+                                                ctx,
+                                                &cur_frame,
+                                            )?;
+                                        }
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                }
+                            }
+                            BiteOutcome::Escaped { retracted }
+                            | BiteOutcome::TimedOut { retracted } => {
+                                skip_zones.record_target_failure(
+                                    target.cx,
+                                    target.cy,
+                                    ctx.now(),
+                                    CoastalSkipZoneReason::EscapedOrTimedOut,
+                                );
+                                skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                                // R2: `wait_for_bite` already ran full retraction retries; fail
+                                // closed immediately when `retracted == false` without issuing
+                                // another retraction press.
+                                require_idle_rod_recovery(
+                                    retracted,
+                                    "coastal bite escape/timeout retraction",
+                                    ctx,
+                                    &cur_frame,
+                                )?;
+                                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                            }
+                            BiteOutcome::CastCancelled => {
+                                skip_zones.record_target_failure(
+                                    target.cx,
+                                    target.cy,
+                                    ctx.now(),
+                                    CoastalSkipZoneReason::AimCancelled,
+                                );
+                                skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                            }
+                            BiteOutcome::LimitReached(trigger) => {
+                                break Some(trigger);
+                            }
+                            BiteOutcome::Stopped(reason) => {
+                                return Err(RuntimeError::Stopped(reason));
+                            }
+                        }
+                    }
+                    FlickCastOutcome::Cancelled { reason, on_red, .. } => {
+                        let skip_reason = if on_red || reason == FlickCancelReason::OutOfRangeRed {
+                            CoastalSkipZoneReason::OutOfRangeRed
+                        } else {
+                            CoastalSkipZoneReason::AimCancelled
+                        };
+                        skip_zones.record_target_failure(
+                            target.cx,
+                            target.cy,
+                            ctx.now(),
+                            skip_reason,
+                        );
+                        skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+
+                        let chk_view = FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        if fishing_vision.is_fishing_rod_active(&chk_view) {
+                            let recovered = reset_active_rod_with_guard(
+                                ctx,
+                                &fishing_vision,
+                                Some(&stop_guard),
+                                Some(&pre_emit_guard),
+                                &runtime_cfg.rod,
+                            )?;
+                            require_idle_rod_recovery(
+                                recovered,
+                                "cancelled coastal flick cast",
+                                ctx,
+                                &cur_frame,
+                            )?;
+                        }
+                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                    }
+                }
+            } else if let Some(ref unready_tgt) = active_target {
+                skip_zones.record_target_failure(
+                    unready_tgt.cx,
+                    unready_tgt.cy,
+                    ctx.now(),
+                    CoastalSkipZoneReason::ApproachBlocked,
+                );
+                skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+            }
+
+            // Safely reverse walk back onto the coastal contour after shore approach.
+            if !trace.moved_pulses.is_empty() {
+                set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                if let Some(trigger) = return_to_coastal_route(
+                    ctx,
+                    &stamina_arc,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    backend,
+                    &mut patrol,
+                    obstacle_policy,
+                    &mut skip_zones,
+                    runtime_cfg,
+                    &trace,
+                    &mut cur_frame,
+                    &mut return_steps,
+                )? {
+                    break Some(trigger);
+                }
+            }
+
+            patrol.reset_transient_streaks();
+            obstacle_policy.reset();
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            continue;
+        }
+
+        // No ready fish detected: execute one coastal patrol / sidestep / turnaround command.
+        patrol_ticks = patrol_ticks.saturating_add(1);
+        let cmd = match plan_opt {
+            Some(ref plan) => patrol.decide_command(plan),
+            None => patrol.decide_initial_search_sweep(),
+        };
+
+        // RR2: Re-check stop limits after segmentation/detection/planning before emitting
+        // any yaw or walk command for this patrol tick.
+        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+            break Some(trigger);
+        }
+
+        let mut next_fresh_after: Option<Instant> = None;
+        match cmd {
+            CoastalPatrolCommand::Walk {
+                keys,
+                yaw_dx,
+                pulse_ms,
+            } => {
+                // R4: Isolate camera yaw from walk translation measurement by capturing a causal
+                // post-yaw settled baseline frame before pressing walk keys.
+                if yaw_dx != 0 {
+                    let yaw_settled_at =
+                        emit_chunked_yaw(ctx, &cur_frame, yaw_dx, runtime_cfg.move_settle_ms)?;
+                    cur_frame = capture_fresh_settled_after(ctx, yaw_settled_at, frame_timeout)?;
+                    let post_yaw_view = FrameView::new(&cur_frame)
+                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &post_yaw_view)?;
+                    pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                    if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                        break Some(trigger);
+                    }
+                    prev_patrol_720 = Some((**post_yaw_view.frame_720()).clone());
+                } else {
+                    prev_patrol_720 = Some((**cur_720).clone());
+                }
+                let settled_at = match execute_walk_pulse(
+                    ctx,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    &cur_frame,
+                    &keys,
+                    pulse_ms,
+                    runtime_cfg.move_settle_ms,
+                )? {
+                    WalkPulseOutcome::Completed(t) => t,
+                    WalkPulseOutcome::LimitReached(trigger) => break Some(trigger),
+                };
+                last_walk_keys = keys;
+                next_fresh_after = Some(settled_at);
+            }
+            CoastalPatrolCommand::Pivot { yaw_dx, settle_ms }
+            | CoastalPatrolCommand::SearchSweep { yaw_dx, settle_ms } => {
+                release_all_held_best_effort(ctx, &cur_frame);
+                prev_patrol_720 = None;
+                let settled_at = emit_chunked_yaw(ctx, &cur_frame, yaw_dx, settle_ms)?;
+                next_fresh_after = Some(settled_at);
+            }
+            CoastalPatrolCommand::Sidestep {
+                inland_key,
+                max_steps,
+                pulse_ms,
+                settle_ms,
+            } => {
+                prev_patrol_720 = None;
+                set_phase(ctx, CoastalPhase::Sidestep, &mut phases_visited);
+                match execute_coastal_sidestep(
+                    ctx,
+                    &stamina_arc,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    backend,
+                    &mut patrol,
+                    &mut skip_zones,
+                    inland_key,
+                    max_steps,
+                    pulse_ms,
+                    settle_ms,
+                    frame_timeout,
+                    &mut cur_frame,
+                )? {
+                    SidestepOutcome::Cleared => {}
+                    SidestepOutcome::LimitReached(trigger) => break Some(trigger),
+                    SidestepOutcome::Blocked => {
+                        // Sidestep could not clear the obstacle -> escalate to 180° turnaround.
+                        if let Some(side) = patrol.ocean_side() {
+                            if let CoastalPatrolCommand::Turnaround {
+                                turn_sign,
+                                step_dx,
+                                min_total_dx,
+                                max_total_dx,
+                                settle_ms: t_settle,
+                            } = patrol.make_turnaround_command(side)
+                            {
+                                set_phase(ctx, CoastalPhase::Turnaround, &mut phases_visited);
+                                match execute_coastal_turnaround(
+                                    ctx,
+                                    &stamina_arc,
+                                    &stop_guard,
+                                    &pre_emit_guard,
+                                    backend,
+                                    &mut patrol,
+                                    obstacle_policy,
+                                    turn_sign,
+                                    step_dx,
+                                    min_total_dx,
+                                    max_total_dx,
+                                    t_settle,
+                                    frame_timeout,
+                                    &mut cur_frame,
+                                )? {
+                                    TurnaroundOutcome::Locked | TurnaroundOutcome::NotLocked => {}
+                                    TurnaroundOutcome::LimitReached(trigger) => {
+                                        break Some(trigger);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CoastalPatrolCommand::Turnaround {
+                turn_sign,
+                step_dx,
+                min_total_dx,
+                max_total_dx,
+                settle_ms,
+            } => {
+                prev_patrol_720 = None;
+                set_phase(ctx, CoastalPhase::Turnaround, &mut phases_visited);
+                match execute_coastal_turnaround(
+                    ctx,
+                    &stamina_arc,
+                    &stop_guard,
+                    &pre_emit_guard,
+                    backend,
+                    &mut patrol,
+                    obstacle_policy,
+                    turn_sign,
+                    step_dx,
+                    min_total_dx,
+                    max_total_dx,
+                    settle_ms,
+                    frame_timeout,
+                    &mut cur_frame,
+                )? {
+                    TurnaroundOutcome::Locked | TurnaroundOutcome::NotLocked => {}
+                    TurnaroundOutcome::LimitReached(trigger) => break Some(trigger),
+                }
+            }
+        }
+
+        cur_frame = match next_fresh_after {
+            Some(min_at) => capture_fresh_settled_after(ctx, min_at, frame_timeout)?,
+            None => capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?,
+        };
+    };
+
+    release_all_held_best_effort(ctx, &cur_frame);
+    Ok(CoastalRunSummary {
+        core: stop_guard.outcome(stop_trigger),
+        ocean_side: patrol.ocean_side(),
+        patrol_ticks,
+        sidesteps: patrol.sidestep_count(),
+        turnarounds: patrol.turnaround_count(),
+        approach_attempts,
+        airwall_aborts,
+        return_steps,
+        skip_zones_recorded,
+        phases_visited,
+    })
+}
