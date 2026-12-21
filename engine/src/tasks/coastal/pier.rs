@@ -6,13 +6,17 @@
 //! shoreline contour smoothly curves inland around the pier and returns to the shore afterward.
 //!
 //! ## Core Safeguards
-//! - **Denoised Connected-Component Evaluation**:
-//!   - Downsamples `wooden_pier` to quarter-resolution (`small_w × small_h`) and filters out
-//!     sub-threshold noise components (`< min_component_small_cells`) WITHOUT falling back to
-//!     raw noise pixels when all components are rejected.
-//!   - Runs [`analyze_pier_obstacle`] independently per denoised candidate pier component so
-//!     disconnected regions (e.g. a distant top-horizon pier plus a pier already behind feet)
-//!     can never splice their statistics to bypass `pier_bottom_y` / `pier_top_y` gating.
+//! - **Full-Resolution 8-CC Filtering, Per-Component Gating & Conservative 1/4-Res Projection**:
+//!   - Runs full-resolution 8-connected component filtering (`connected_components_8` on
+//!     `seg.pier_mask`, enforcing `area >= max(4000, min_component_small_cells * cell_area_full)`)
+//!     WITHOUT falling back to raw noise pixels when all components are rejected, avoiding
+//!     boundary loss from 4× nearest-neighbor downsampling.
+//!   - Runs [`analyze_pier_obstacle`] and `pier_bottom_y` / `pier_top_y` geometry gating
+//!     independently per surviving full-resolution component so disconnected regions (e.g. a
+//!     distant top-horizon pier plus a pier already behind feet) can never splice their statistics.
+//!   - Conservatively projects ONLY the selected obstructing full-resolution components onto the
+//!     quarter-resolution (`small_w × small_h`) grid, applies lightweight elliptical safety
+//!     dilation (`pier_pad_px`) for piling/railing clearance, and OR-merges into `blocked_small`.
 //! - **2-Frame Anti-Flicker Debounce**:
 //!   - Entry requires `>= 2` consecutive frames with a single denoised pier component satisfying
 //!     both `triggers_bypass` and `pier_bottom_y` / `pier_top_y` approach-band gating.
@@ -526,8 +530,10 @@ impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
             1.0
         };
 
-        // 1. Denoise `wooden_pier` at quarter-resolution and evaluate each surviving connected
-        //    component independently (prevents cross-pier splicing and raw-noise reintroduction).
+        // 1. Run full-resolution 8-CC filtering on `wooden_pier` and evaluate each surviving
+        //    component independently via `analyze_pier_obstacle` + geometry gating (prevents
+        //    4x downscale boundary loss, cross-pier splicing, and raw-noise reintroduction);
+        //    only selected obstructing components are conservatively projected to 1/4 res below.
         let denoised = if valid_pier_plane {
             self.evaluate_denoised_components(
                 &seg.pier_mask,

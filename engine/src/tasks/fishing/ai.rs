@@ -1634,19 +1634,46 @@ pub fn preprocess_reticle_cls(
 }
 
 /// Pure decoder for `reticle_cls` 4-class logits (`[1, 4]` or `[4]`).
+///
+/// Explicitly validates the allowed output shapes (`[1, 4]` or `[4]`), exact element count (`4`),
+/// and rejects non-finite (`NaN` / `±Inf`) logits with [`VisionError::Ort`].
 pub fn decode_reticle_output(output: &TensorOutput) -> Result<ReticleClassification, VisionError> {
-    if output.data.len() < 4 {
+    match output.shape.as_slice() {
+        [1, 4] | [4] => {}
+        other => {
+            return Err(VisionError::Ort {
+                model: "reticle_cls",
+                message: format!("expected [1, 4] or [4] output shape, got {other:?}"),
+            });
+        }
+    }
+    if output.data.len() != 4 {
         return Err(VisionError::Ort {
             model: "reticle_cls",
             message: format!(
-                "expected at least 4 class logits, got {} (shape {:?})",
+                "reticle_cls output data length {} does not match shape {:?} (expected 4 logits)",
                 output.data.len(),
                 output.shape
             ),
         });
     }
-    let probs_vec = softmax_1d(&output.data[..4]);
+    if let Some((idx, &bad)) = output.data.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(VisionError::Ort {
+            model: "reticle_cls",
+            message: format!(
+                "reticle_cls logit[{idx}] is non-finite ({bad}) for shape {:?}",
+                output.shape
+            ),
+        });
+    }
+    let probs_vec = softmax_1d(&output.data);
     let probs = [probs_vec[0], probs_vec[1], probs_vec[2], probs_vec[3]];
+    if probs.iter().any(|p| !p.is_finite()) {
+        return Err(VisionError::Ort {
+            model: "reticle_cls",
+            message: format!("reticle_cls softmax produced non-finite probabilities: {probs:?}"),
+        });
+    }
     let mut best_idx = 0usize;
     let mut best_p = probs[0];
     for (idx, &p) in probs.iter().enumerate().skip(1) {

@@ -490,8 +490,8 @@ fn execute_turnaround(
 
     let sign = if turn_sign >= 0 { 1 } else { -1 };
     let step_abs = step_dx.abs().clamp(40, MAX_MOVE_REL_DX);
-    let min_dx = min_total_dx.max(step_abs);
-    let max_dx = max_total_dx.max(min_dx);
+    let max_dx = max_total_dx.max(1);
+    let min_dx = min_total_dx.clamp(1, max_dx);
     let mut total_dx = 0i32;
 
     while total_dx < max_dx {
@@ -504,16 +504,23 @@ fn execute_turnaround(
             return Ok(Some(trigger));
         }
 
-        ctx.move_rel(sign * step_abs, 0, cur_frame)?;
+        // Clip final step strictly to remaining yaw budget so total_dx NEVER exceeds max_dx.
+        let remaining = max_dx.saturating_sub(total_dx);
+        let step = step_abs.min(remaining);
+        if step <= 0 {
+            break;
+        }
+
+        ctx.move_rel(sign * step, 0, cur_frame)?;
         let move_done_at = ctx.now();
-        total_dx = total_dx.saturating_add(step_abs);
+        total_dx = total_dx.saturating_add(step);
         let settle = Duration::from_millis(settle_ms);
         let min_captured_at = move_done_at + settle;
         if !settle.is_zero() {
             ctx.sleep_interruptible(settle)?;
         }
 
-        if total_dx < min_dx {
+        if total_dx < min_dx && total_dx < max_dx {
             continue;
         }
 

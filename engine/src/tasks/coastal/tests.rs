@@ -3236,3 +3236,298 @@ fn coastal_fishing_config_serde_compat_unknown_field_rejection_and_unbounded_gua
     assert_eq!(CoastalPhase::WaitBite.as_label(), "coastal_wait_bite");
     assert_eq!(CoastalPhase::Reel.as_label(), "coastal_reel");
 }
+
+// ===========================================================================
+// Stage 2 Follow-up Hardening Regression Tests (PR-9: Group 5)
+// ===========================================================================
+
+/// PR-9 (Group 5): After startup `pitch_to_top_down`, the initial `OceanSide` frame MUST be
+/// captured via `capture_fresh_after(pitch_done_at + settle, ...)` rather than
+/// `wait_frame_after_seq`, so buffered mid-pitch frames cannot corrupt initial ocean-side
+/// detection.
+#[test]
+fn followup_pitch_to_top_down_anchors_initial_ocean_side_on_causal_post_settle_frame() {
+    let tmp = make_temp_dir("followup_pitch_causal");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let pitch_steps = 3usize;
+    let pitch_step_delay_ms = 20u64;
+    let pitch_settle_ms = 90u64;
+    // Expected lower bound: startup t0 + (3 * 20 ms) + 90 ms = t0 + 150 ms.
+    let t0 = clock.now();
+    let expected_min_settled_at =
+        t0 + Duration::from_millis(pitch_steps as u64 * pitch_step_delay_ms + pitch_settle_ms);
+
+    struct PitchCausalFrameSource {
+        clock: Arc<MockClock>,
+        stop: Arc<StopSignal>,
+        next_seq: AtomicU64,
+        latest: Mutex<Option<Arc<Frame>>>,
+        fresh_after_calls: Mutex<Vec<Instant>>,
+        wait_seq_calls: AtomicU64,
+        min_settled_at: Instant,
+    }
+
+    impl PitchCausalFrameSource {
+        fn build_frame(&self, seq: u64, captured_at: Instant, marker: [u8; 3]) -> Arc<Frame> {
+            let mut img = textured_coastal_scene(0, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img.set_pixel(12, 12, marker);
+            let f = Arc::new(Frame {
+                seq,
+                captured_at,
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((seq as i64) * 330_000),
+                geometry_epoch: 1,
+                width: img.width(),
+                height: img.height(),
+                bgr: img.into_data(),
+            });
+            *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+            f
+        }
+    }
+
+    impl FrameSource for PitchCausalFrameSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.latest.lock().unwrap().clone()
+        }
+
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.stop.is_stopped() {
+                return Err(PlatformError::WindowClosed);
+            }
+            self.wait_seq_calls.fetch_add(1, Ordering::SeqCst);
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            // Serve a buffered mid-pitch frame carrying the WRONG `OceanSide::Right` marker
+            // `[11, 22, 233]` to prove `wait_frame_after_seq` would misclassify initial ocean side!
+            self.clock.advance(Duration::from_millis(10));
+            Ok(self.build_frame(seq, self.clock.now(), [11, 22, 233]))
+        }
+
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.stop.is_stopped() {
+                return Err(PlatformError::WindowClosed);
+            }
+            self.fresh_after_calls.lock().unwrap().push(after);
+            if self.clock.now() <= after {
+                let delta = after.saturating_duration_since(self.clock.now())
+                    + Duration::from_millis(15);
+                self.clock.advance(delta);
+            } else {
+                self.clock.advance(Duration::from_millis(15));
+            }
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            // Only frames strictly after `min_settled_at` reflect the true top-down `OceanSide::Left`
+            // marker `[233, 22, 11]`; anything earlier carries mid-pitch `OceanSide::Right`.
+            let marker = if after >= self.min_settled_at {
+                [233, 22, 11]
+            } else {
+                [11, 22, 233]
+            };
+            Ok(self.build_frame(seq, self.clock.now(), marker))
+        }
+    }
+
+    let source = Arc::new(PitchCausalFrameSource {
+        clock: Arc::clone(&clock),
+        stop: Arc::clone(&stop),
+        next_seq: AtomicU64::new(1),
+        latest: Mutex::new(None),
+        fresh_after_calls: Mutex::new(Vec::new()),
+        wait_seq_calls: AtomicU64::new(0),
+        min_settled_at: expected_min_settled_at,
+    });
+    // Seed initial pre-pitch frame (seq=1) at t0 with wrong mid-pitch marker.
+    let _ = source.build_frame(1, t0, [11, 22, 233]);
+
+    let (ctx, _diag) = make_ctx(
+        Arc::clone(&source) as Arc<dyn FrameSource>,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let seg_left = make_straight_ocean_seg(OceanSide::Left);
+    let seg_right = make_straight_ocean_seg(OceanSide::Right);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |bgr| {
+            if bgr.pixel(12, 12) == Some([233, 22, 11]) {
+                seg_left.clone()
+            } else {
+                seg_right.clone()
+            }
+        }),
+        fish_fn: Box::new(|_, _| Vec::new()),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.9,
+            probs: [0.9, 0.04, 0.03, 0.03],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = pitch_steps;
+    rt_cfg.pitch.step_delay_ms = pitch_step_delay_ms;
+    rt_cfg.pitch.settle_ms = pitch_settle_ms;
+    rt_cfg.max_patrol_ticks = Some(1);
+    rt_cfg.save_safety_diagnostics = false;
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("pitch causal anchor run succeeds");
+
+    let first_fresh_after = source
+        .fresh_after_calls
+        .lock()
+        .unwrap()
+        .first()
+        .copied()
+        .expect("pitch_to_top_down must use capture_fresh_after for initial OceanSide frame");
+    assert!(
+        first_fresh_after >= expected_min_settled_at,
+        "initial OceanSide capture_fresh_after ({first_fresh_after:?}) must be >= pitch_done_at + settle ({expected_min_settled_at:?})"
+    );
+    assert_eq!(
+        source.wait_seq_calls.load(Ordering::SeqCst),
+        0,
+        "startup pitch_to_top_down must not fall back to wait_frame_after_seq"
+    );
+    assert_eq!(
+        summary.ocean_side,
+        Some(OceanSide::Left),
+        "initial OceanSide must reflect causal post-pitch frame (Left), not buffered mid-pitch frame (Right)"
+    );
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+}
+
+/// PR-9 (Group 5): During `execute_coastal_sidestep`, a purely low-texture `Unmeasurable` (`None`)
+/// forward probe MUST NOT be treated as a confirmed `Stalled` obstruction to blindly escalate into
+/// a 180° turnaround; sidestep must stay bounded and resume patrol without flipping `OceanSide`.
+#[test]
+fn followup_sidestep_low_texture_unmeasurable_forward_probe_avoids_blind_turnaround() {
+    let tmp = make_temp_dir("followup_sidestep_unmeasurable");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let inp_f = Arc::clone(&input);
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |_seq| {
+            let rec = inp_f.recorded();
+            // Count completed walk pulses:
+            // - First 2 patrol forward walk pulses return identical textured frames (0 px shift ->
+            //   2 confirmed `Stalled` observations -> enters `CoastalPhase::Sidestep`).
+            // - Once sidestep begins (inland `MoveRight` key pressed), return uniform low-texture
+            //   sand so `measure_coastal_ground_shift_px` returns `None` (`Unmeasurable`) on the
+            //   forward probes!
+            let entered_sidestep = rec.iter().any(|r| match r {
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::MoveRight)) => true,
+                RecordedInput::SetHeldDiff { keys_down, .. } => {
+                    keys_down.contains(&LogicalKey::MoveRight)
+                }
+                _ => false,
+            });
+            let mut img = if entered_sidestep {
+                BgrImage::filled(REF_WIDTH, REF_HEIGHT, [135, 145, 155]).unwrap()
+            } else {
+                textured_coastal_scene(0, 0)
+            };
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let seg_left = make_straight_ocean_seg(OceanSide::Left);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| seg_left.clone()),
+        fish_fn: Box::new(|_, _| Vec::new()),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.9,
+            probs: [0.9, 0.04, 0.03, 0.03],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.patrol.stall_confirm_ticks = 2;
+    rt_cfg.patrol.sidestep_max_steps = 2;
+    rt_cfg.patrol.sidestep_pulse_ms = 80;
+    rt_cfg.patrol.walk_pulse_ms = 80;
+    rt_cfg.patrol.pivot_settle_ms = 20;
+    rt_cfg.move_settle_ms = 20;
+    rt_cfg.max_patrol_ticks = Some(4);
+    rt_cfg.save_safety_diagnostics = false;
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("low-texture sidestep run succeeds");
+
+    assert_eq!(
+        summary.sidesteps, 1,
+        "2 confirmed textured patrol stalls must trigger 1 bounded sidestep"
+    );
+    assert!(
+        summary.phases_visited.contains(&CoastalPhase::Sidestep),
+        "CoastalPhase::Sidestep must be visited"
+    );
+    assert_eq!(
+        summary.turnarounds, 0,
+        "purely low-texture Unmeasurable forward probe must NOT trigger a 180° turnaround"
+    );
+    assert!(
+        !summary.phases_visited.contains(&CoastalPhase::Turnaround),
+        "CoastalPhase::Turnaround must NOT be entered when forward probes were only Unmeasurable"
+    );
+    assert_eq!(
+        summary.ocean_side,
+        Some(OceanSide::Left),
+        "OceanSide must remain Left without blind flip"
+    );
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+}

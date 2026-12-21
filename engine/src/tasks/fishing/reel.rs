@@ -411,23 +411,17 @@ pub fn dismiss_catch_dialogue_with_guard(
     }
 
     let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
+    if let Some(pre) = effective_pre {
+        if pre.has_latched_stamina_alert() {
+            pre.check_latched_stamina_optional(ctx, guard)?;
+        }
+    }
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let deadline = ctx.now() + Duration::from_millis(cfg.timeout_ms.max(1));
     let mut frame = match initial_frame {
         Some(f) => f,
         None => current_or_fresh_frame(ctx, frame_timeout)?,
     };
-    if let Some(pre) = effective_pre {
-        if pre.has_latched_stamina_alert() {
-            return Err(resolve_stamina_emit_block(
-                ctx,
-                guard,
-                Some(pre),
-                &frame,
-                RuntimeError::Other("latched stamina alert".into()),
-            ));
-        }
-    }
     let mut steps = 0usize;
     let mut wait_polls = 0usize;
 
@@ -847,8 +841,16 @@ pub fn run_reel_loop(
                 // Priority 4: Red-line tension detection via `ReelBackgroundModel` + `RoundLineLock`.
                 // Always run BEFORE feeding `bg_model.observe_safe` so real danger red lines can
                 // never pollute the safe background model (including when `initial_lift_ms > 0`).
-                let mut red_hit =
-                    vision.detect_red_line(&view, Some(&mut bg_model), Some(&mut line_lock));
+                // Use `cfg.red_line_bounds` on unlocked frames as well as locked-region fallback
+                // so custom bounds are respected consistently before and after lock acquisition.
+                let search_region = line_lock.region().unwrap_or(cfg.red_line_bounds);
+                let mut red_hit = vision.detect_red_line_in_region(
+                    &view,
+                    search_region,
+                    &[],
+                    Some(&mut bg_model),
+                );
+                line_lock.observe(red_hit);
                 if red_hit.is_none() && line_lock.region().is_some() {
                     let fallback = vision.detect_red_line_in_region(
                         &view,

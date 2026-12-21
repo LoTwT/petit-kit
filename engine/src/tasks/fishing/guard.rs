@@ -585,8 +585,27 @@ impl FishingPreEmitGuard {
         ctx: &TaskContext,
         guard: &FishingStopGuard,
     ) -> Result<(), RuntimeError> {
+        self.check_latched_stamina_optional(ctx, Some(guard))
+    }
+
+    /// If a stamina alert was latched by the hook, immediately consume it and convert it into a
+    /// unified [`RuntimeError::SafetyStop`] (using `guard` when present or standalone diagnostic
+    /// fallback otherwise) without requiring a fresh frame capture.
+    pub fn check_latched_stamina_optional(
+        &self,
+        ctx: &TaskContext,
+        guard: Option<&FishingStopGuard>,
+    ) -> Result<(), RuntimeError> {
         if let Some(ev) = self.take_latched_stamina_alert() {
-            return Err(guard.trigger_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame));
+            return Err(match guard {
+                Some(g) => g.trigger_stamina_safety_stop(ctx, ev.alert, ev.snapshot, &ev.frame),
+                None => trigger_standalone_stamina_safety_stop(
+                    ctx,
+                    ev.alert,
+                    ev.snapshot,
+                    &ev.frame,
+                ),
+            });
         }
         Ok(())
     }

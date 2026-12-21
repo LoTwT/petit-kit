@@ -1297,6 +1297,47 @@ enum ReplayAnnotation {
     Fishing(FishingReplayAnnotation),
 }
 
+/// Default per-frame progress stall timeout during offline replay (refreshed after each frame
+/// completes so longer recordings with `--load-models` never time out while making progress).
+const DEFAULT_REPLAY_PROGRESS_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Polling granularity for checking offline replay frame progress against the stall timeout.
+const REPLAY_PROGRESS_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Wait for an offline replay `Engine` to stop, refreshing the stall deadline whenever
+/// `replayed_count` advances. If no frame completes for `stall_timeout`, stops the engine and
+/// returns an explicit stall timeout error.
+fn wait_for_replay_with_progress(
+    engine: &Engine,
+    replayed_count: &AtomicU64,
+    stall_timeout: Duration,
+) -> Result<EngineStatus, String> {
+    let effective_timeout = stall_timeout.max(Duration::from_millis(1));
+    let poll_slice = REPLAY_PROGRESS_POLL_SLICE.min(effective_timeout);
+    let mut last_count = replayed_count.load(Ordering::SeqCst);
+    let mut last_progress_at = Instant::now();
+
+    loop {
+        let elapsed = last_progress_at.elapsed();
+        let remaining = effective_timeout.saturating_sub(elapsed);
+        let wait = remaining.min(poll_slice);
+        if let Some(status) = engine.wait_until_stopped(wait) {
+            return Ok(status);
+        }
+        let current = replayed_count.load(Ordering::SeqCst);
+        if current != last_count {
+            last_count = current;
+            last_progress_at = Instant::now();
+        } else if last_progress_at.elapsed() >= effective_timeout {
+            engine.stop();
+            return Err(format!(
+                "timed out waiting for offline replay progress (stalled for {:?} after {current} frame(s))",
+                effective_timeout
+            ));
+        }
+    }
+}
+
 fn run_replay_with_cancel(
     dir: &Path,
     task: CliTask,
@@ -1315,6 +1356,7 @@ fn run_replay_with_cancel(
         cancel,
         per_frame_hook,
         true,
+        DEFAULT_REPLAY_PROGRESS_STALL_TIMEOUT,
     )
 }
 
@@ -1328,6 +1370,7 @@ fn run_replay_with_options(
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     spawn_watcher: bool,
+    stall_timeout: Duration,
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<ReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
@@ -1669,9 +1712,7 @@ fn run_replay_with_options(
         return Err(format!("engine start failed: {err}"));
     }
 
-    let status = engine
-        .wait_until_stopped(Duration::from_secs(30))
-        .ok_or_else(|| "timed out waiting for offline replay to complete".to_string())?;
+    let status = wait_for_replay_with_progress(&engine, &replayed_count, stall_timeout)?;
     let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
     let total = replayed_count.load(Ordering::SeqCst);
 
@@ -2204,6 +2245,7 @@ mod tests {
                 }
             })),
             false,
+            DEFAULT_REPLAY_PROGRESS_STALL_TIMEOUT,
         )
         .expect("cancelled replay without watcher must still complete cleanly");
 
@@ -2741,6 +2783,94 @@ mod tests {
                 &mut last_seq,
             ),
             ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn replay_progress_timeout_completes_long_running_multi_frame_playback() {
+        let tmp = make_temp_dir("replay_progress_ok");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        // Each frame sleeps 350 ms (~1.75 s+ total > 1.2 s stall_timeout), so a fixed total timeout
+        // of 1.2 s would fail while progress-based timeout refreshes after each frame and preserves
+        // all 5 JSONL annotations (margin keeps debug builds under parallel CPU load deterministic).
+        let stall_timeout = Duration::from_millis(1_200);
+        let started = Instant::now();
+        let (count, status, _, annotations) = run_replay_with_options(
+            &tmp.0,
+            CliTask::Pond,
+            false,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::new(AtomicBool::new(false))),
+            Some(Arc::new(|_processed| {
+                std::thread::sleep(Duration::from_millis(350));
+            })),
+            true,
+            stall_timeout,
+        )
+        .expect("multi-frame replay making steady progress must not time out");
+
+        assert!(
+            started.elapsed() >= stall_timeout,
+            "total replay duration ({:?}) should exceed single-frame stall timeout ({stall_timeout:?})",
+            started.elapsed()
+        );
+        assert_eq!(count, 5);
+        assert_eq!(annotations.len(), 5, "all 5 JSONL annotations must be preserved");
+        assert!(matches!(
+            status.phase,
+            EnginePhase::Stopped {
+                reason: StopReason::Completed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn replay_progress_timeout_aborts_when_frame_processing_truly_stalls() {
+        let tmp = make_temp_dir("replay_progress_stall");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        let frames_seen = Arc::new(AtomicU64::new(0));
+        let hook_seen = Arc::clone(&frames_seen);
+        let err = run_replay_with_options(
+            &tmp.0,
+            CliTask::Pond,
+            false,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::new(AtomicBool::new(false))),
+            Some(Arc::new(move |processed| {
+                hook_seen.store(processed, Ordering::SeqCst);
+                if processed == 2 {
+                    // Simulate a genuinely stalled frame exceeding the 900 ms stall timeout.
+                    std::thread::sleep(Duration::from_millis(1_300));
+                }
+            })),
+            true,
+            Duration::from_millis(900),
+        )
+        .expect_err("genuinely stalled replay must time out");
+
+        assert!(
+            err.contains("timed out") && err.contains("stalled"),
+            "expected progress stall timeout error, got: {err}"
+        );
+        assert_eq!(
+            frames_seen.load(Ordering::SeqCst),
+            2,
+            "engine.stop() on stall timeout must prevent processing subsequent frames"
         );
     }
 }

@@ -148,7 +148,7 @@ const RIPPLE_MIN_RATIO: f64 = 0.11;
 /// pixels in `roi` outside `UID_MASK_REF_RECT` whose resampling footprint intersects
 /// `uid_mask_rect(raw_w, raw_h)` is recomputed with raw UID pixels zeroed using the exact
 /// `resize_bgr_area` / `resize_bgr` kernel, guaranteeing bit-for-bit identical crops between
-/// live unmasked captures and UID-masked recordings with sub-microsecond overhead.
+/// live unmasked captures and UID-masked recordings.
 fn crop_uid_masked_720(view: &FrameView<'_>, roi: RefRect) -> Result<BgrImage, VisionError> {
     let mut crop = crop_roi(view.frame_720(), roi)?;
     if !view.is_native_720() {
@@ -760,6 +760,10 @@ impl RoundLineLock {
             bbox: None,
             samples: 0,
         }
+    }
+
+    pub fn bounds(&self) -> RefRect {
+        self.bounds
     }
 
     pub fn region(&self) -> Option<RefRect> {
@@ -1972,7 +1976,7 @@ impl FishingVision {
     ) -> Option<RedLineHit> {
         let region = line_lock
             .as_deref()
-            .and_then(RoundLineLock::region)
+            .map(|lock| lock.region().unwrap_or_else(|| lock.bounds()))
             .unwrap_or(RED_LINE_ROI);
         let hit = self.detect_red_line_in_region(view, region, &[], bg_model);
         if let Some(lock) = line_lock {

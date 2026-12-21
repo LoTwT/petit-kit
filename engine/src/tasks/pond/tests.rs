@@ -2127,10 +2127,109 @@ fn r4_turnaround_requires_visual_lock_after_min_yaw_and_never_commits_early() {
         fail_yaw >= 3_800,
         "R4: unconfirmed turnaround must sweep up to max budget before aborting, got {fail_yaw}"
     );
+    assert!(
+        fail_yaw <= 2 * 3_800,
+        "R4: two unconfirmed turnaround ticks must never exceed 2 * max_total_dx (7600), got {fail_yaw}"
+    );
     assert_eq!(
         fail_summary.turnarounds, 0,
         "R4: must NOT commit turnaround when reverse white line never locks"
     );
+
+    // PR-9 (Group 3): Single unconfirmed turnaround with default budget (step_dx=180,
+    // max_total_dx=3800) MUST clip the final step to remaining budget (20 dx) so total yaw
+    // equals 3800 dx and NEVER overshoots to 3960 dx.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(TurnaroundWorld {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            seq: 0,
+            last_frame: None,
+            cum_yaw_dx: 0,
+            lock_at_yaw_dx: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(TurnFrames {
+            world: Arc::clone(&world),
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("followup_pond_turnaround_clip");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = TurnBackend {
+            world: Arc::clone(&world),
+            reticle: DummyReticle,
+        };
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            patrol_mode: PondPatrolMode::WhiteLine,
+            route_mode: PondRouteMode::Turnaround,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.patrol.dead_end_confirm_ticks = 1;
+        rcfg.patrol.pivot_settle_ms = 10;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("single turnaround budget clip run succeeds");
+        assert_eq!(summary.turnarounds, 0);
+        let yaw_steps: Vec<i32> = input
+            .recorded()
+            .iter()
+            .filter_map(|r| match r {
+                RecordedInput::Action(InputAction::MoveRel3d { dx, .. }) if *dx != 0 => {
+                    Some(dx.abs())
+                }
+                _ => None,
+            })
+            .collect();
+        let total_yaw: i32 = yaw_steps.iter().sum();
+        assert_eq!(
+            total_yaw,
+            crate::tasks::pond::patrol::TURNAROUND_MAX_DX,
+            "single pond turnaround must clip final step to exact default budget (3800), not overshoot to 3960; got {total_yaw} (steps={yaw_steps:?})"
+        );
+        assert!(
+            total_yaw <= crate::tasks::pond::patrol::TURNAROUND_MAX_DX,
+            "total yaw {total_yaw} must never exceed TURNAROUND_MAX_DX {}",
+            crate::tasks::pond::patrol::TURNAROUND_MAX_DX
+        );
+        assert_eq!(
+            yaw_steps.last().copied(),
+            Some(20),
+            "last yaw step under default 3800/180 budget must be clipped to 20 dx, got {yaw_steps:?}"
+        );
+    }
 }
 
 #[test]
