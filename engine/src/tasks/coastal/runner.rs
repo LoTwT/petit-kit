@@ -15,9 +15,10 @@
 //!   `TaskContext::capture_fresh_after(action_done_at + settle, ...)`; any rod reset/retract
 //!   returning `Ok(false)` aborts fail-closed; RAII exit guard releases all held inputs on every
 //!   termination path.
-//! - **PR-8b Pier Bypass Seam**: [`CoastalContourObstaclePolicy`] defaults to
-//!   [`NoOpPierBypassPolicy`] in PR-8a so PR-8b plugs in unified `wooden_pier` contour bypass
-//!   without rewriting this runner.
+//! - **PR-8b Unified Wooden-Pier Bypass**: [`CoastalContourObstaclePolicy`] defaults to
+//!   [`UnifiedPierBypassPolicy`] when `cfg.pier_bypass_enabled == true` (default), merging
+//!   `coastal_seg` class 2 (`wooden_pier`) into `contour_2d`'s distance field with 2-frame
+//!   debounce and `pier_bottom_y` gating while suppressing fish casting during active bypass.
 
 use crate::game::{LogicalKey, RefPoint, REF_HEIGHT, REF_WIDTH};
 use crate::platform::{Frame, HeldInputs, PlatformError};
@@ -29,6 +30,7 @@ use crate::tasks::coastal::patrol::{
     CoastalPatrolController, MotionAssessment, NoOpPierBypassPolicy, OceanSide,
     COASTAL_DEFAULT_STALL_SHIFT_PX,
 };
+use crate::tasks::coastal::pier::{UnifiedPierBypassConfig, UnifiedPierBypassPolicy};
 use crate::tasks::coastal::target::{
     choose_coastal_approach_keys, filter_castable_coastal_fishes, is_plan_on_coastal_route,
     is_ready_to_cast_coastal, measure_coastal_shore_distance_px, CoastalSkipZoneReason,
@@ -152,6 +154,8 @@ pub struct CoastalRuntimeConfig {
     pub wait_bite: WaitBiteConfig,
     pub reel: ReelConfig,
     pub patrol: CoastalPatrolConfig,
+    /// Unified `contour_2d` wooden-pier bypass parameters (PR-8b).
+    pub pier_bypass: UnifiedPierBypassConfig,
     /// Minimum fish detection confidence threshold (default `0.36`).
     pub min_fish_confidence: f32,
     /// Maximum Walk-Only shore-approach pulses per target.
@@ -191,6 +195,7 @@ impl CoastalRuntimeConfig {
             wait_bite: WaitBiteConfig::default(),
             reel: ReelConfig::default(),
             patrol: CoastalPatrolConfig::default(),
+            pier_bypass: UnifiedPierBypassConfig::default(),
             min_fish_confidence: COASTAL_FISH_DEFAULT_MIN_CONF,
             max_approach_pulses: 4,
             approach_pulse_ms: 200,
@@ -217,6 +222,8 @@ pub struct CoastalRunSummary {
     pub patrol_ticks: u32,
     pub sidesteps: u32,
     pub turnarounds: u32,
+    pub pier_bypasses: u32,
+    pub pier_bypass_ticks: u32,
     pub approach_attempts: u32,
     pub airwall_aborts: u32,
     pub return_steps: u32,
@@ -934,6 +941,8 @@ pub fn run_coastal_fishing(
         patrol_ticks = summary.patrol_ticks,
         sidesteps = summary.sidesteps,
         turnarounds = summary.turnarounds,
+        pier_bypasses = summary.pier_bypasses,
+        pier_bypass_ticks = summary.pier_bypass_ticks,
         ocean_side = ?summary.ocean_side,
         stop_trigger = ?summary.core.stop_trigger,
         "coastal_fishing completed cleanly"
@@ -941,7 +950,8 @@ pub fn run_coastal_fishing(
     Ok(())
 }
 
-/// Injectable coastal fishing state machine using PR-8a's default [`NoOpPierBypassPolicy`]
+/// Injectable coastal fishing state machine using [`UnifiedPierBypassPolicy`] by default when
+/// `cfg.pier_bypass_enabled` is `true`, or [`NoOpPierBypassPolicy`] when disabled
 /// (zero `.onnx` required in tests).
 pub fn run_coastal_fishing_with_backend(
     cfg: &CoastalFishingConfig,
@@ -950,19 +960,36 @@ pub fn run_coastal_fishing_with_backend(
     calibration_store: CalibrationStore,
     runtime_cfg: &CoastalRuntimeConfig,
 ) -> Result<CoastalRunSummary, RuntimeError> {
-    let mut no_op_pier = NoOpPierBypassPolicy;
-    run_coastal_fishing_with_policy(
-        cfg,
-        ctx,
-        backend,
-        &mut no_op_pier,
-        calibration_store,
-        runtime_cfg,
-    )
+    if cfg.pier_bypass_enabled {
+        let mut pier_policy = UnifiedPierBypassPolicy::new(runtime_cfg.pier_bypass);
+        run_coastal_fishing_with_policy(
+            cfg,
+            ctx,
+            backend,
+            &mut pier_policy,
+            calibration_store,
+            runtime_cfg,
+        )
+    } else {
+        let mut no_op_pier = NoOpPierBypassPolicy;
+        run_coastal_fishing_with_policy(
+            cfg,
+            ctx,
+            backend,
+            &mut no_op_pier,
+            calibration_store,
+            runtime_cfg,
+        )
+    }
 }
 
 /// Full injectable coastal fishing state machine accepting a custom [`CoastalContourObstaclePolicy`]
 /// (the PR-8b pluggable wooden-pier bypass seam).
+///
+/// Policy task lifecycle: `obstacle_policy.reset()` is invoked unconditionally at run entry AND
+/// on every exit path (normal completion, stop limits, `SafetyStop`, `Stopped`, `Err`, or panic)
+/// so transient debounce state and cached masks never leak across separate runs reusing the same
+/// policy instance.
 #[allow(clippy::too_many_arguments)]
 pub fn run_coastal_fishing_with_policy(
     cfg: &CoastalFishingConfig,
@@ -972,6 +999,25 @@ pub fn run_coastal_fishing_with_policy(
     calibration_store: CalibrationStore,
     runtime_cfg: &CoastalRuntimeConfig,
 ) -> Result<CoastalRunSummary, RuntimeError> {
+    struct ObstaclePolicyLifecycleGuard<'a> {
+        policy: &'a mut dyn CoastalContourObstaclePolicy,
+    }
+    impl<'a> ObstaclePolicyLifecycleGuard<'a> {
+        fn new(policy: &'a mut dyn CoastalContourObstaclePolicy) -> Self {
+            policy.reset();
+            Self { policy }
+        }
+        fn as_mut_policy(&mut self) -> &mut dyn CoastalContourObstaclePolicy {
+            self.policy
+        }
+    }
+    impl Drop for ObstaclePolicyLifecycleGuard<'_> {
+        fn drop(&mut self) {
+            self.policy.reset();
+        }
+    }
+
+    let mut obstacle_policy_guard = ObstaclePolicyLifecycleGuard::new(obstacle_policy);
     cfg.validate_prestart()?;
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
@@ -1032,6 +1078,8 @@ pub fn run_coastal_fishing_with_policy(
             patrol_ticks: 0,
             sidesteps: 0,
             turnarounds: 0,
+            pier_bypasses: 0,
+            pier_bypass_ticks: 0,
             approach_attempts: 0,
             airwall_aborts: 0,
             return_steps: 0,
@@ -1085,6 +1133,9 @@ pub fn run_coastal_fishing_with_policy(
     let mut skip_zones = CoastalSkipZoneTracker::new();
 
     let mut patrol_ticks = 0u32;
+    let mut pier_bypasses = 0u32;
+    let mut pier_bypass_ticks = 0u32;
+    let mut was_pier_bypass_active = false;
     let mut approach_attempts = 0u32;
     let mut airwall_aborts = 0u32;
     let mut return_steps = 0u32;
@@ -1146,14 +1197,31 @@ pub fn run_coastal_fishing_with_policy(
         let seg = backend
             .segment_coastal(cur_720)
             .map_err(|e| RuntimeError::Internal(format!("coastal_seg failed: {e}")))?;
-        let plan_opt = patrol.plan_frame(&seg, obstacle_policy);
+        let plan_opt = patrol.plan_frame(&seg, obstacle_policy_guard.as_mut_policy());
         let now = ctx.now();
         skip_zones.prune_expired(now);
 
-        // Scan for castable coastal fish shadows (only when ocean coverage meets guardrail;
-        // excludes `wooden_pier` mask, player ellipse, HUD, and active Skip Zones).
-        let hud_mask = build_fish_hud_mask(cur_720);
-        let candidates = if plan_opt.is_some() {
+        let pier_bypass_active = plan_opt
+            .as_ref()
+            .is_some_and(|p| p.obstacle_augment.is_pier_bypass_active());
+        if pier_bypass_active {
+            pier_bypass_ticks = pier_bypass_ticks.saturating_add(1);
+            was_pier_bypass_active = true;
+        } else if was_pier_bypass_active {
+            was_pier_bypass_active = false;
+            pier_bypasses = pier_bypasses.saturating_add(1);
+            tracing::info!(
+                pier_bypasses,
+                pier_bypass_ticks,
+                "coastal_fishing completed unified contour_2d wooden-pier bypass"
+            );
+        }
+
+        // Scan for castable coastal fish shadows ONLY when ocean coverage meets guardrail AND
+        // wooden-pier bypass is inactive (suppresses Approach/Aim mis-casts beside or occluded by
+        // the pier; also excludes `wooden_pier` mask, player ellipse, HUD, and active Skip Zones).
+        let candidates = if plan_opt.is_some() && !pier_bypass_active {
+            let hud_mask = build_fish_hud_mask(cur_720);
             let raw_fishes =
                 detect_coastal_fishes(backend, cur_720, &seg, runtime_cfg.min_fish_confidence)?;
             filter_castable_coastal_fishes(
@@ -1176,6 +1244,7 @@ pub fn run_coastal_fishing_with_policy(
 
             let mut active_target = Some(initial_target);
             let mut active_seg = seg;
+            let mut aborted_for_pier_bypass = false;
             let mut trace = CoastalApproachTrace {
                 pre_approach_plan: plan_opt.clone(),
                 ..CoastalApproachTrace::default()
@@ -1208,6 +1277,8 @@ pub fn run_coastal_fishing_with_policy(
                                 patrol_ticks,
                                 sidesteps: patrol.sidestep_count(),
                                 turnarounds: patrol.turnaround_count(),
+                                pier_bypasses,
+                                pier_bypass_ticks,
                                 approach_attempts,
                                 airwall_aborts,
                                 return_steps,
@@ -1267,6 +1338,7 @@ pub fn run_coastal_fishing_with_policy(
                             next_view.frame_720(),
                             patrol.ocean_side(),
                         );
+                        let mut step_shift_xy = (0.0f64, 0.0f64);
                         match evaluate_walk_progress(
                             &step_keys,
                             shift,
@@ -1279,6 +1351,7 @@ pub fn run_coastal_fishing_with_policy(
                             } => {
                                 if total_shift_px >= 1.0 {
                                     skip_zones.shift(dx, dy);
+                                    step_shift_xy = (dx, dy);
                                 }
                                 airwall_streak = 0;
                                 trace.cum_displacement_px += expected_proj_px;
@@ -1295,6 +1368,7 @@ pub fn run_coastal_fishing_with_policy(
                             } => {
                                 if total_shift_px >= 1.0 {
                                     skip_zones.shift(dx, dy);
+                                    step_shift_xy = (dx, dy);
                                 }
                                 airwall_streak += 1;
                                 if airwall_streak >= runtime_cfg.airwall_confirm_streak.max(1) {
@@ -1327,6 +1401,33 @@ pub fn run_coastal_fishing_with_policy(
                             .map_err(|e| {
                                 RuntimeError::Internal(format!("coastal_seg failed: {e}"))
                             })?;
+                        // R4 + RR2: Advance the pier bypass policy on every fresh Approach
+                        // segmentation frame; when bypass activates, record a temporary Skip Zone
+                        // at the aborted target's current screen position (translated back during
+                        // `return_to_coastal_route`) so returning to a clear shore never loops on
+                        // the same fish, then abort approach and skip Aim.
+                        let approach_plan = patrol
+                            .plan_frame(&active_seg, obstacle_policy_guard.as_mut_policy());
+                        if approach_plan
+                            .as_ref()
+                            .is_some_and(|p| p.obstacle_augment.is_pier_bypass_active())
+                        {
+                            skip_zones.record_target_failure(
+                                cur_tgt.cx + step_shift_xy.0,
+                                cur_tgt.cy + step_shift_xy.1,
+                                ctx.now(),
+                                CoastalSkipZoneReason::ApproachBlocked,
+                            );
+                            skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                            aborted_for_pier_bypass = true;
+                            pier_bypass_ticks = pier_bypass_ticks.saturating_add(1);
+                            was_pier_bypass_active = true;
+                            active_target = None;
+                            tracing::info!(
+                                "coastal shore approach aborted: wooden-pier bypass activated on fresh segmentation"
+                            );
+                            break;
+                        }
                         let updated_hud = build_fish_hud_mask(next_view.frame_720());
                         let updated_raw = detect_coastal_fishes(
                             backend,
@@ -1665,7 +1766,7 @@ pub fn run_coastal_fishing_with_policy(
                     &pre_emit_guard,
                     backend,
                     &mut patrol,
-                    obstacle_policy,
+                    obstacle_policy_guard.as_mut_policy(),
                     &mut skip_zones,
                     runtime_cfg,
                     &trace,
@@ -1677,7 +1778,10 @@ pub fn run_coastal_fishing_with_policy(
             }
 
             patrol.reset_transient_streaks();
-            obstacle_policy.reset();
+            if !aborted_for_pier_bypass {
+                obstacle_policy_guard.as_mut_policy().reset();
+                was_pier_bypass_active = false;
+            }
             cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             continue;
         }
@@ -1785,7 +1889,7 @@ pub fn run_coastal_fishing_with_policy(
                                     &pre_emit_guard,
                                     backend,
                                     &mut patrol,
-                                    obstacle_policy,
+                                    obstacle_policy_guard.as_mut_policy(),
                                     turn_sign,
                                     step_dx,
                                     min_total_dx,
@@ -1794,7 +1898,10 @@ pub fn run_coastal_fishing_with_policy(
                                     frame_timeout,
                                     &mut cur_frame,
                                 )? {
-                                    TurnaroundOutcome::Locked | TurnaroundOutcome::NotLocked => {}
+                                    TurnaroundOutcome::Locked => {
+                                        was_pier_bypass_active = false;
+                                    }
+                                    TurnaroundOutcome::NotLocked => {}
                                     TurnaroundOutcome::LimitReached(trigger) => {
                                         break Some(trigger);
                                     }
@@ -1820,7 +1927,7 @@ pub fn run_coastal_fishing_with_policy(
                     &pre_emit_guard,
                     backend,
                     &mut patrol,
-                    obstacle_policy,
+                    obstacle_policy_guard.as_mut_policy(),
                     turn_sign,
                     step_dx,
                     min_total_dx,
@@ -1829,7 +1936,10 @@ pub fn run_coastal_fishing_with_policy(
                     frame_timeout,
                     &mut cur_frame,
                 )? {
-                    TurnaroundOutcome::Locked | TurnaroundOutcome::NotLocked => {}
+                    TurnaroundOutcome::Locked => {
+                        was_pier_bypass_active = false;
+                    }
+                    TurnaroundOutcome::NotLocked => {}
                     TurnaroundOutcome::LimitReached(trigger) => break Some(trigger),
                 }
             }
@@ -1848,6 +1958,8 @@ pub fn run_coastal_fishing_with_policy(
         patrol_ticks,
         sidesteps: patrol.sidestep_count(),
         turnarounds: patrol.turnaround_count(),
+        pier_bypasses,
+        pier_bypass_ticks,
         approach_attempts,
         airwall_aborts,
         return_steps,

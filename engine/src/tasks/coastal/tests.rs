@@ -92,14 +92,14 @@ impl CoastalTestAssets {
     }
 }
 
-struct TempDirGuard(PathBuf);
+pub(super) struct TempDirGuard(pub(super) PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn make_temp_dir(tag: &str) -> TempDirGuard {
+pub(super) fn make_temp_dir(tag: &str) -> TempDirGuard {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     let nanos = SystemTime::now()
@@ -173,7 +173,7 @@ fn draw_line(
     }
 }
 
-fn textured_coastal_scene(shift_x: i32, shift_y: i32) -> BgrImage {
+pub(super) fn textured_coastal_scene(shift_x: i32, shift_y: i32) -> BgrImage {
     static BASE: OnceLock<BgrImage> = OnceLock::new();
     let base = BASE.get_or_init(|| {
         let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 125, 95]).unwrap();
@@ -218,12 +218,12 @@ fn textured_coastal_scene(shift_x: i32, shift_y: i32) -> BgrImage {
     BgrImage::new(REF_WIDTH, REF_HEIGHT, dst).unwrap()
 }
 
-fn draw_tool_tab(img: &mut BgrImage) {
+pub(super) fn draw_tool_tab(img: &mut BgrImage) {
     let assets = CoastalTestAssets::shared();
     paste_bgr(img, &assets.tool_tab, TOOL_TAB_ROI.x + 20, TOOL_TAB_ROI.y + 20);
 }
 
-fn draw_white_rod_icon(img: &mut BgrImage, roi: RefRect) {
+pub(super) fn draw_white_rod_icon(img: &mut BgrImage, roi: RefRect) {
     let assets = CoastalTestAssets::shared();
     let ox = roi.x + 24;
     let oy = roi.y + 20;
@@ -264,7 +264,7 @@ fn draw_wheel_rod(img: &mut BgrImage, center: RefPoint, highlighted: bool) {
     }
 }
 
-fn draw_reticle_template(img: &mut BgrImage, center: RefPoint) {
+pub(super) fn draw_reticle_template(img: &mut BgrImage, center: RefPoint) {
     let assets = CoastalTestAssets::shared();
     let cx = center.x as i32;
     let cy = center.y as i32;
@@ -308,16 +308,16 @@ fn draw_reticle_template(img: &mut BgrImage, center: RefPoint) {
     }
 }
 
-fn draw_bite(img: &mut BgrImage) {
+pub(super) fn draw_bite(img: &mut BgrImage) {
     let assets = CoastalTestAssets::shared();
     paste_bgr(img, &assets.bite_icon, 560, 260);
 }
 
-fn draw_red_tension_line(img: &mut BgrImage) {
+pub(super) fn draw_red_tension_line(img: &mut BgrImage) {
     draw_line(img, 540, 210, 740, 360, [30, 35, 250], 1);
 }
 
-fn draw_catch_dialogue_teardrop(img: &mut BgrImage) {
+pub(super) fn draw_catch_dialogue_teardrop(img: &mut BgrImage) {
     let assets = CoastalTestAssets::shared();
     fill_rect(img, BUBBLE_INTERIOR_ROI, [212, 234, 236]);
     fill_rect(img, RefRect::new(420, 580, 260, 18), [60, 75, 95]);
@@ -330,7 +330,7 @@ fn draw_catch_dialogue_teardrop(img: &mut BgrImage) {
     );
 }
 
-fn draw_no_stamina_toast(img: &mut BgrImage) {
+pub(super) fn draw_no_stamina_toast(img: &mut BgrImage) {
     let assets = CoastalTestAssets::shared();
     fill_rect(img, RefRect::new(410, 162, 462, 46), [42, 44, 48]);
     for y in 0..assets.no_stamina.height() {
@@ -341,7 +341,7 @@ fn draw_no_stamina_toast(img: &mut BgrImage) {
     }
 }
 
-fn fill_mask_rect(mask: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32) {
+pub(super) fn fill_mask_rect(mask: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32) {
     let w = REF_WIDTH as usize;
     for y in y0.min(REF_HEIGHT)..y1.min(REF_HEIGHT) {
         let row = &mut mask[(y as usize) * w..(y as usize + 1) * w];
@@ -349,7 +349,7 @@ fn fill_mask_rect(mask: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32) {
     }
 }
 
-fn make_coastal_seg(ocean: Vec<u8>, pier: Vec<u8>) -> CoastalSegResult {
+pub(super) fn make_coastal_seg(ocean: Vec<u8>, pier: Vec<u8>) -> CoastalSegResult {
     let ocean_px = ocean.iter().filter(|&&v| v > 0).count();
     let pier_px = pier.iter().filter(|&&v| v > 0).count();
     CoastalSegResult {
@@ -362,7 +362,7 @@ fn make_coastal_seg(ocean: Vec<u8>, pier: Vec<u8>) -> CoastalSegResult {
     }
 }
 
-fn make_straight_ocean_seg(side: OceanSide) -> CoastalSegResult {
+pub(super) fn make_straight_ocean_seg(side: OceanSide) -> CoastalSegResult {
     let mut ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
     let pier = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
     match side {
@@ -394,7 +394,7 @@ fn make_curved_ocean_seg(side: OceanSide) -> CoastalSegResult {
     make_coastal_seg(ocean, pier)
 }
 
-fn make_cliff_end_ocean_seg(side: OceanSide) -> CoastalSegResult {
+pub(super) fn make_cliff_end_ocean_seg(side: OceanSide) -> CoastalSegResult {
     // Narrow coastal spit / cove dead-end: ocean borders `side`, floods the entire forward
     // corridor (`y < 395`), and closes the opposite flank so no forward `contour_2d` band exists
     // while `detect_ocean_side` still unambiguously resolves `side`.
@@ -414,7 +414,7 @@ fn make_cliff_end_ocean_seg(side: OceanSide) -> CoastalSegResult {
     make_coastal_seg(ocean, pier)
 }
 
-fn make_fish(cx: f64, cy: f64, confidence: f32, is_gold: bool) -> FishDetection {
+pub(super) fn make_fish(cx: f64, cy: f64, confidence: f32, is_gold: bool) -> FishDetection {
     let dist = (cx - 640.0).hypot(cy - 420.0);
     FishDetection {
         cx,
@@ -431,7 +431,7 @@ fn make_fish(cx: f64, cy: f64, confidence: f32, is_gold: bool) -> FishDetection 
 /// - ZERO `LogicalKey::Sprint` (`LShift`)
 /// - ZERO right-mouse press (`MouseRightDown` / `SetHeldDiff { right_mouse: Some(true) }`)
 /// - ZERO `MoveAbs` / absolute-coordinate mouse press events
-fn assert_walk_only_no_right_sprint_and_zero_move_abs(recorded: &[RecordedInput]) {
+pub(super) fn assert_walk_only_no_right_sprint_and_zero_move_abs(recorded: &[RecordedInput]) {
     let mut sprint_events = 0usize;
     let mut right_mouse_events = 0usize;
     let mut move_abs_events = 0usize;
@@ -502,7 +502,7 @@ fn recorded_key_down_count(recorded: &[RecordedInput], key: LogicalKey) -> usize
 }
 
 /// Reactive deterministic `FrameSource` driven by `MockClock` (zero real sleeps).
-struct ReactiveFrameSource {
+pub(super) struct ReactiveFrameSource {
     clock: Arc<MockClock>,
     stop: Arc<StopSignal>,
     closed: AtomicBool,
@@ -513,7 +513,7 @@ struct ReactiveFrameSource {
 }
 
 impl ReactiveFrameSource {
-    fn new(
+    pub(super) fn new(
         clock: Arc<MockClock>,
         stop: Arc<StopSignal>,
         frame_step: Duration,
@@ -549,7 +549,7 @@ impl ReactiveFrameSource {
         frame
     }
 
-    fn inject_latest(&self, bgr: BgrImage) -> u64 {
+    pub(super) fn inject_latest(&self, bgr: BgrImage) -> u64 {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let frame = Arc::new(Frame {
             seq,
@@ -610,7 +610,7 @@ impl FrameSource for ReactiveFrameSource {
     }
 }
 
-fn make_ctx_with_clock(
+pub(super) fn make_ctx_with_clock(
     frames: Arc<dyn FrameSource>,
     input: Arc<MockInputController>,
     stop: Arc<StopSignal>,
@@ -631,7 +631,7 @@ fn make_ctx_with_clock(
     (ctx, diag)
 }
 
-fn make_ctx(
+pub(super) fn make_ctx(
     frames: Arc<dyn FrameSource>,
     input: Arc<MockInputController>,
     stop: Arc<StopSignal>,
@@ -641,7 +641,7 @@ fn make_ctx(
     make_ctx_with_clock(frames, input, stop, clock as Arc<dyn Clock>, diag_dir)
 }
 
-fn recorded_left_mouse_down_count(recorded: &[RecordedInput]) -> usize {
+pub(super) fn recorded_left_mouse_down_count(recorded: &[RecordedInput]) -> usize {
     recorded
         .iter()
         .filter(|r| {
@@ -656,7 +656,7 @@ fn recorded_left_mouse_down_count(recorded: &[RecordedInput]) -> usize {
         .count()
 }
 
-fn make_mock_input() -> Arc<MockInputController> {
+pub(super) fn make_mock_input() -> Arc<MockInputController> {
     Arc::new(MockInputController::with_window(WindowState {
         hwnd: 1,
         client_origin: [0, 0],
@@ -667,10 +667,10 @@ fn make_mock_input() -> Arc<MockInputController> {
     }))
 }
 
-struct MockCoastalBackend {
-    seg_fn: Box<dyn FnMut(&BgrImage) -> CoastalSegResult + Send>,
-    fish_fn: Box<dyn FnMut(&BgrImage, &FishDetOptions<'_>) -> Vec<FishDetection> + Send>,
-    reticle_fn: Box<dyn FnMut(&BgrImage, i32, i32) -> ReticleClassification + Send>,
+pub(super) struct MockCoastalBackend {
+    pub(super) seg_fn: Box<dyn FnMut(&BgrImage) -> CoastalSegResult + Send>,
+    pub(super) fish_fn: Box<dyn FnMut(&BgrImage, &FishDetOptions<'_>) -> Vec<FishDetection> + Send>,
+    pub(super) reticle_fn: Box<dyn FnMut(&BgrImage, i32, i32) -> ReticleClassification + Send>,
 }
 
 impl ReticleClassifier for Box<dyn FnMut(&BgrImage, i32, i32) -> ReticleClassification + Send> {
@@ -802,6 +802,7 @@ fn contour_2d_pluggable_obstacle_policy_seam_allows_pr8b_pier_merge() {
                 lookahead_override_px: Some(135.0),
                 standoff_bonus_px: 12.0,
                 pier_beside_player: true,
+                ..CoastalObstacleAugment::default()
             }
         }
     }
