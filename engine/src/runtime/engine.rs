@@ -323,6 +323,9 @@ struct RunHandle {
     done_cv: Condvar,
     worker_tid: Mutex<Option<ThreadId>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Signals when the worker OS thread has truly exited (`JoinHandle::join()` completed,
+    /// AFTER all closure and OS `thread_local!` destructors have finished).
+    worker_joined: Arc<(Mutex<bool>, Condvar)>,
     /// Set by `Engine::stop_with_timeout` when a wedged worker fails to exit within the bounded
     /// stop grace window after `StopSignal` + `emergency_release_all()` + `frames.close()`, so
     /// `Engine::drop()` will not block indefinitely waiting on an uninterruptible worker thread.
@@ -340,6 +343,7 @@ impl RunHandle {
             done_cv: Condvar::new(),
             worker_tid: Mutex::new(None),
             worker: Mutex::new(None),
+            worker_joined: Arc::new((Mutex::new(false), Condvar::new())),
             detached_on_timeout: AtomicBool::new(false),
         }
     }
@@ -408,7 +412,7 @@ impl RunHandle {
         self.done_cv.notify_all();
     }
 
-    fn join_worker_if_present(&self) {
+    fn join_worker_blocking(&self) {
         let handle = self
             .worker
             .lock()
@@ -418,12 +422,108 @@ impl RunHandle {
             if h.thread().id() != thread::current().id() {
                 let _ = h.join();
             }
+            let (lock, cv) = &*self.worker_joined;
+            let mut joined = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *joined = true;
+            cv.notify_all();
+            return;
+        }
+        // If a bounded waiter already moved the `JoinHandle` into its OS-join helper thread,
+        // wait synchronously on `worker_joined` so `Engine::stop()` still guarantees full OS
+        // thread exit (including TLS destructors).
+        let has_worker = self
+            .worker_tid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !has_worker || self.is_current_thread_worker() {
+            return;
+        }
+        let (lock, cv) = &*self.worker_joined;
+        let mut joined = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*joined {
+            joined = cv
+                .wait(joined)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Wait until the worker OS thread has actually exited (`JoinHandle::join()` completed,
+    /// strictly AFTER all closure and OS `thread_local!` destructors finish), bounded by
+    /// `deadline`.
+    ///
+    /// Note: `JoinHandle::is_finished()` can flip `true` BEFORE OS-level TLS destructors run, so
+    /// bounded waits delegate the blocking OS `join()` to a single per-handle helper thread and
+    /// wait on `worker_joined` with `Condvar::wait_timeout`. Returns `false` if the worker is
+    /// still blocked past `deadline`.
+    fn join_worker_until(&self, deadline: Instant) -> bool {
+        if self.is_current_thread_worker() {
+            return true;
+        }
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let joined_state = Arc::clone(&self.worker_joined);
+            let spawn_res = thread::Builder::new()
+                .name(format!("petit-worker-join-{}", self.run_id))
+                .spawn(move || {
+                    let _ = h.join();
+                    let (lock, cv) = &*joined_state;
+                    let mut joined = lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *joined = true;
+                    cv.notify_all();
+                });
+            if spawn_res.is_err() {
+                return false;
+            }
+        } else {
+            let has_worker = self
+                .worker_tid
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+            if !has_worker {
+                return true;
+            }
+        }
+
+        let (lock, cv) = &*self.worker_joined;
+        let mut joined = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if *joined {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remain = deadline.saturating_duration_since(now);
+            let (next_guard, _) = cv
+                .wait_timeout(joined, remain)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            joined = next_guard;
         }
     }
 
     /// Wait strictly for THIS `RunHandle`'s completion, joining ONLY THIS `RunHandle`'s worker.
-    /// Returns `None` immediately if invoked from this run's own worker thread (no self-deadlock)
-    /// or if `timeout` elapses before completion.
+    ///
+    /// - When `timeout` is `None` (`Engine::stop()` / normal `Engine::drop()`), waits and joins
+    ///   strictly synchronously.
+    /// - When `timeout` is `Some(dur)` (`Engine::stop_with_timeout` / `Engine::wait_until_stopped`),
+    ///   the single deadline covers BOTH `done_reason` publication AND actual OS thread exit
+    ///   (including thread-local / closure destructors after `mark_done()`), returning `None` if
+    ///   the thread is still blocked when `deadline` elapses.
     fn wait_done(&self, timeout: Option<Duration>) -> Option<StopReason> {
         if self.is_current_thread_worker() {
             return None;
@@ -463,7 +563,14 @@ impl RunHandle {
                 }
             }
         };
-        self.join_worker_if_present();
+        match deadline {
+            None => self.join_worker_blocking(),
+            Some(dl) => {
+                if !self.join_worker_until(dl) {
+                    return None;
+                }
+            }
+        }
         Some(reason)
     }
 }
@@ -662,7 +769,9 @@ impl Engine {
             prev
         };
         if let Some(prev) = prev_handle {
-            prev.join_worker_if_present();
+            if !prev.detached_on_timeout.load(Ordering::Acquire) {
+                prev.join_worker_blocking();
+            }
         }
 
         let finalize_start_abort = |err: RuntimeError| -> EngineError {

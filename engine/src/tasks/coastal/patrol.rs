@@ -1493,10 +1493,11 @@ impl CoastalPatrolController {
                 self.unmeasurable_reframe_attempts = 0;
             }
             MotionAssessment::Stalled { .. } => {
+                // R2-2: An isolated unconfirmed `Stalled` (`stall_streak < stall_confirm_ticks`)
+                // MUST NOT clear `post_sidestep_unmeasurable_watch` or its recovery budget; only
+                // real `Progressed` or formally entering stall recovery in `decide_command` clears
+                // the low-texture guard.
                 self.stall_streak = self.stall_streak.saturating_add(1);
-                self.post_sidestep_unmeasurable_watch = false;
-                self.post_sidestep_unmeasurable_ticks = 0;
-                self.unmeasurable_reframe_attempts = 0;
             }
             MotionAssessment::Unmeasurable => {
                 self.stall_streak = 0;
@@ -1572,6 +1573,9 @@ impl CoastalPatrolController {
             self.stall_streak = 0;
             self.pivot_streak = 0;
             self.no_walk_recovery_ticks = 0;
+            self.post_sidestep_unmeasurable_watch = false;
+            self.post_sidestep_unmeasurable_ticks = 0;
+            self.unmeasurable_reframe_attempts = 0;
             let solid_land_deadend = plan.at_coast_end
                 || (plan.ahead_water_ratio < 0.15
                     && plan.player_ocean_dist_px.is_finite()

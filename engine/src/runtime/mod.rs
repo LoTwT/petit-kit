@@ -4060,4 +4060,99 @@ mod tests {
         .unwrap();
         assert_eq!(input.held_inputs(), HeldInputs::empty());
     }
+
+    /// PR-9 (Astra R2-3): If the worker thread publishes `mark_done()` and then blocks inside a
+    /// `thread_local!` destructor, bounded waits (`wait_until_stopped(timeout)` and
+    /// `stop_with_timeout(timeout)`) MUST stay strictly bounded (never entering an unbounded
+    /// `join()`), mark `detached_on_timeout` so `Engine::drop()` returns immediately, and keep
+    /// physical inputs disarmed.
+    #[test]
+    fn pr9_r2_3_bounded_waits_cover_worker_tls_destructor_exit_without_hanging() {
+        use std::cell::RefCell;
+
+        struct BlockingTlsGuard {
+            entered_drop_tx: std::sync::mpsc::Sender<()>,
+            unblock_rx: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingTlsGuard {
+            fn drop(&mut self) {
+                let _ = self.entered_drop_tx.send(());
+                let _ = self.unblock_rx.recv();
+            }
+        }
+
+        thread_local! {
+            static BLOCKING_TLS: RefCell<Option<BlockingTlsGuard>> = const { RefCell::new(None) };
+        }
+
+        let (entered_drop_tx, entered_drop_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock_guard = UnblockOnDrop::new(unblock_tx);
+
+        let rx_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+        let tx_slot = Arc::new(Mutex::new(Some(entered_drop_tx)));
+        let input = Arc::new(MockInputController::new());
+        let backend = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::clone(&input),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            Arc::new(move |_, _, _| {
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                let rx = rx_slot.lock().unwrap().take().unwrap();
+                BLOCKING_TLS.with(|cell| {
+                    *cell.borrow_mut() = Some(BlockingTlsGuard {
+                        entered_drop_tx: tx,
+                        unblock_rx: rx,
+                    });
+                });
+                // Runner returns normally -> worker calls `mark_done()` -> enters blocked TLS drop!
+                Ok(())
+            }),
+        );
+
+        engine.start(dummy_cooking_task()).expect("start engine");
+        // Confirm worker already ran `mark_done()` and is now stuck inside TLS `Drop`.
+        recv_bounded(&entered_drop_rx, "worker entering blocked TLS Drop after mark_done");
+
+        // 1. `wait_until_stopped(timeout)` must NOT hang in `join()` even though `done_reason` is set.
+        let t_wait = Instant::now();
+        let wait_res = engine.wait_until_stopped(Duration::from_millis(80));
+        let wait_elapsed = t_wait.elapsed();
+        assert!(
+            wait_res.is_none(),
+            "wait_until_stopped must return None when worker thread is still stuck in TLS Drop"
+        );
+        assert!(
+            wait_elapsed < Duration::from_secs(1),
+            "wait_until_stopped must stay bounded on blocked TLS Drop, took {wait_elapsed:?}"
+        );
+
+        // 2. `stop_with_timeout(timeout)` must return None, set `detached_on_timeout`, disarm
+        //    inputs, and allow `Engine::drop()` to complete immediately without deadlocking.
+        let t_stop = Instant::now();
+        let stop_res = engine.stop_with_timeout(Duration::from_millis(80));
+        drop(engine);
+        let stop_elapsed = t_stop.elapsed();
+        assert!(
+            stop_res.is_none(),
+            "stop_with_timeout must return None when worker thread is still stuck in TLS Drop"
+        );
+        assert!(
+            stop_elapsed < Duration::from_secs(1),
+            "stop_with_timeout + Engine::drop must stay bounded on blocked TLS Drop, took {stop_elapsed:?}"
+        );
+        assert!(
+            !input.is_armed(),
+            "inputs must be disarmed even when worker is stuck in TLS Drop"
+        );
+    }
 }

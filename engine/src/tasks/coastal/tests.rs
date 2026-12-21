@@ -3653,3 +3653,189 @@ fn pr9_r1_4_persistent_low_texture_after_unconfirmed_sidestep_exits_within_bound
     assert!(input.held_inputs().is_empty());
     assert_walk_only_no_right_sprint_and_zero_move_abs(&recorded);
 }
+
+/// PR-9 (Astra R2-2): After an `Unconfirmed` sidestep, an isolated single `Stalled` observation
+/// interleaved between `Unmeasurable` frames (`Unmeasurable -> Unmeasurable -> Stalled ->
+/// Unmeasurable -> ...`) MUST NOT clear `post_sidestep_unmeasurable_watch` or its recovery budget.
+/// Under `max_catches: 1, max_duration_min: 0, no_catch_timeout_min: 0` with `max_patrol_ticks = None`,
+/// coastal patrol must still exhaust its bounded low-texture budget and exit via `SafetyStop`.
+#[test]
+fn pr9_r2_2_isolated_stalled_frame_does_not_clear_post_sidestep_unmeasurable_guard() {
+    let tmp = make_temp_dir("pr9_r2_2_isolated_stall");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    // Unit-level state-machine check of exact Astra R2-2 sequence:
+    // `Unmeasurable -> Unmeasurable -> Stalled -> Unmeasurable -> ...`
+    {
+        let mut cfg = CoastalPatrolConfig::default();
+        cfg.stall_confirm_ticks = 2;
+        cfg.post_sidestep_unmeasurable_reframe_ticks = 3;
+        cfg.max_unmeasurable_reframe_attempts = 2;
+        let mut ctrl = CoastalPatrolController::new(cfg);
+        let seg = make_straight_ocean_seg(OceanSide::Left);
+        let mut noop = NoOpPierBypassPolicy;
+        let plan = ctrl.plan_frame(&seg, &mut noop).expect("initial plan");
+        ctrl.note_sidestep_unconfirmed();
+
+        let fwd = [LogicalKey::MoveForward];
+        // 2 unmeasurable + 1 isolated stall (streak=1 < 2) + 1 unmeasurable -> reaches 3 -> reframe #1!
+        assert_eq!(ctrl.observe_walk_motion(&fwd, None), MotionAssessment::Unmeasurable);
+        assert!(matches!(ctrl.decide_command(&plan), CoastalPatrolCommand::Walk { .. }));
+        assert_eq!(ctrl.observe_walk_motion(&fwd, None), MotionAssessment::Unmeasurable);
+        assert!(matches!(ctrl.decide_command(&plan), CoastalPatrolCommand::Walk { .. }));
+        assert!(matches!(
+            ctrl.observe_walk_motion(&fwd, Some((0.0, 0.0))),
+            MotionAssessment::Stalled { .. }
+        ));
+        assert!(matches!(ctrl.decide_command(&plan), CoastalPatrolCommand::Walk { .. }));
+        assert_eq!(ctrl.observe_walk_motion(&fwd, None), MotionAssessment::Unmeasurable);
+        assert!(
+            matches!(ctrl.decide_command(&plan), CoastalPatrolCommand::SearchSweep { .. }),
+            "R2-2: isolated single Stalled must NOT reset post-sidestep unmeasurable counter; 3rd Unmeasurable must trigger reframe #1"
+        );
+    }
+
+    // End-to-end runner test under exact Astra R2-2 config (`max_catches: 1, max_duration_min: 0,
+    // no_catch_timeout_min: 0, max_patrol_ticks: None`):
+    // - First 2 patrol walks: textured static scene -> 2 Stalled -> enters Sidestep.
+    // - During Sidestep: uniform low-texture frames -> `Unconfirmed`.
+    // - After Sidestep: 2 Unmeasurable walks, then 1 isolated textured static pair (1 Stalled),
+    //   then continuous low-texture Unmeasurable walks -> MUST terminate via SafetyStop (not loop).
+    let inp_f = Arc::clone(&input);
+    let post_sidestep_walks = Arc::new(AtomicU64::new(0));
+    let last_recorded_len = Arc::new(AtomicU64::new(0));
+    let walks_c = Arc::clone(&post_sidestep_walks);
+    let last_len_c = Arc::clone(&last_recorded_len);
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |_seq| {
+            let rec = inp_f.recorded();
+            let sidestep_idx = rec.iter().position(|r| match r {
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::MoveRight)) => true,
+                RecordedInput::SetHeldDiff { keys_down, .. } => {
+                    keys_down.contains(&LogicalKey::MoveRight)
+                }
+                _ => false,
+            });
+            let mut img = if let Some(s_idx) = sidestep_idx {
+                // Count MoveForward releases after sidestep finished (sidestep has 2 steps ->
+                // 2 MoveForward key-ups inside sidestep, subsequent ones are patrol walks).
+                let fwd_ups = rec[s_idx..]
+                    .iter()
+                    .filter(|r| match r {
+                        RecordedInput::Action(InputAction::KeyUp(LogicalKey::MoveForward)) => true,
+                        RecordedInput::SetHeldDiff { keys_up, .. } => {
+                            keys_up.contains(&LogicalKey::MoveForward)
+                        }
+                        _ => false,
+                    })
+                    .count() as u64;
+                let prev_len = last_len_c.swap(rec.len() as u64, Ordering::SeqCst);
+                if rec.len() as u64 > prev_len && fwd_ups >= 2 {
+                    walks_c.store(fwd_ups - 2, Ordering::SeqCst);
+                }
+                let post_walks = walks_c.load(Ordering::SeqCst);
+                // On post-sidestep patrol walk #3 (after 2 Unmeasurable walks), serve identical
+                // textured frames across the walk pulse to inject an isolated single `Stalled`,
+                // then return to continuous uniform low-texture frames.
+                if post_walks == 2 || post_walks == 3 {
+                    // Only serve textured scene during the 3rd patrol walk (pre + post frame).
+                    let fwd_downs = rec[s_idx..]
+                        .iter()
+                        .filter(|r| match r {
+                            RecordedInput::Action(InputAction::KeyDown(LogicalKey::MoveForward)) => {
+                                true
+                            }
+                            RecordedInput::SetHeldDiff { keys_down, .. } => {
+                                keys_down.contains(&LogicalKey::MoveForward)
+                            }
+                            _ => false,
+                        })
+                        .count() as u64;
+                    if (post_walks == 2 && fwd_downs >= 5) || (post_walks == 3 && fwd_downs == 5) {
+                        textured_coastal_scene(0, 0)
+                    } else {
+                        BgrImage::filled(REF_WIDTH, REF_HEIGHT, [135, 145, 155]).unwrap()
+                    }
+                } else {
+                    BgrImage::filled(REF_WIDTH, REF_HEIGHT, [135, 145, 155]).unwrap()
+                }
+            } else {
+                textured_coastal_scene(0, 0)
+            };
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let seg_calls = Arc::new(AtomicU64::new(0));
+    let seg_calls_c = Arc::clone(&seg_calls);
+    let seg_left = make_straight_ocean_seg(OceanSide::Left);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            seg_calls_c.fetch_add(1, Ordering::SeqCst);
+            seg_left.clone()
+        }),
+        fish_fn: Box::new(|_, _| Vec::new()),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.9,
+            probs: [0.9, 0.04, 0.03, 0.03],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        max_duration_min: 0,
+        no_catch_timeout_min: 0,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.patrol.stall_confirm_ticks = 2;
+    rt_cfg.patrol.sidestep_max_steps = 2;
+    rt_cfg.patrol.sidestep_pulse_ms = 80;
+    rt_cfg.patrol.walk_pulse_ms = 80;
+    rt_cfg.patrol.pivot_settle_ms = 20;
+    rt_cfg.patrol.post_sidestep_unmeasurable_reframe_ticks = 3;
+    rt_cfg.patrol.max_unmeasurable_reframe_attempts = 2;
+    rt_cfg.move_settle_ms = 20;
+    rt_cfg.max_patrol_ticks = None;
+    rt_cfg.save_safety_diagnostics = false;
+
+    let err = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect_err("R2-2: isolated Stalled between Unmeasurable frames must still exit via SafetyStop");
+
+    assert!(
+        matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "coastal_unmeasurable_recovery_exhausted"),
+        "expected SafetyStop(coastal_unmeasurable_recovery_exhausted), got {err:?}"
+    );
+    assert!(
+        seg_calls.load(Ordering::SeqCst) <= 35,
+        "R2-2: bounded recovery must terminate promptly instead of looping"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+}

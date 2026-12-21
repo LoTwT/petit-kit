@@ -119,15 +119,20 @@ fn install_graceful_ctrl_c_handler() {
 fn install_graceful_ctrl_c_handler() {}
 
 /// Background cancellation supervisor that forwards Ctrl+C (or an injected cancellation predicate)
-/// to `engine.stop()` immediately — including while `engine.start()` is blocked in foreground
-/// handover or ONNX model warmup, and while `replay` is executing.
+/// to `engine.stop()` (live runs) or `engine.stop_with_timeout(grace)` (offline replay)
+/// immediately — including while `engine.start()` is blocked in foreground handover or ONNX model
+/// warmup, and while `replay` is executing.
 struct CancelWatcher {
     done: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CancelWatcher {
-    fn spawn(engine: Arc<Engine>, is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+    fn spawn_with_stop_timeout(
+        engine: Arc<Engine>,
+        is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop_timeout: Option<Duration>,
+    ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let t_done = Arc::clone(&done);
         let handle = std::thread::Builder::new()
@@ -135,9 +140,32 @@ impl CancelWatcher {
             .spawn(move || {
                 while !t_done.load(Ordering::Acquire) {
                     if is_cancelled() {
-                        engine.stop();
-                        if matches!(engine.status_snapshot().phase, EnginePhase::Stopped { .. }) {
-                            break;
+                        match stop_timeout {
+                            None => {
+                                engine.stop();
+                                if matches!(
+                                    engine.status_snapshot().phase,
+                                    EnginePhase::Stopped { .. }
+                                ) {
+                                    break;
+                                }
+                            }
+                            Some(grace) => {
+                                let phase_before = engine.status_snapshot().phase;
+                                let _ = engine.stop_with_timeout(grace);
+                                // Once an active replay run has received bounded stop +
+                                // emergency release + frame closure (setting
+                                // `detached_on_timeout` if wedged), exit watcher cleanly so
+                                // `CancelWatcher::drop()` never deadlocks on a wedged worker.
+                                if !matches!(phase_before, EnginePhase::Idle)
+                                    || matches!(
+                                        engine.status_snapshot().phase,
+                                        EnginePhase::Stopped { .. }
+                                    )
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     std::thread::sleep(Duration::from_millis(15));
@@ -966,14 +994,28 @@ impl EngineBackend for ReplayBackend {
     }
 }
 
-/// Start and supervise an `Arc<Engine>` with a `CancelWatcher` active BEFORE `engine.start()`
-/// so Ctrl+C cancels foreground handover / model warmup as well as active task execution.
+/// Start and supervise an `Arc<Engine>` for live runs with a synchronous `CancelWatcher` active
+/// BEFORE `engine.start()` so Ctrl+C cancels foreground handover / model warmup as well as active
+/// task execution while preserving the strict synchronous `engine.stop()` contract.
 fn start_supervised_run(
     engine: Arc<Engine>,
     task_cfg: TaskConfig,
     is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> (Result<u64, EngineError>, CancelWatcher) {
-    let watcher = CancelWatcher::spawn(Arc::clone(&engine), Arc::clone(&is_cancelled));
+    start_supervised_with_stop_timeout(engine, task_cfg, is_cancelled, None)
+}
+
+fn start_supervised_with_stop_timeout(
+    engine: Arc<Engine>,
+    task_cfg: TaskConfig,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    stop_timeout: Option<Duration>,
+) -> (Result<u64, EngineError>, CancelWatcher) {
+    let watcher = CancelWatcher::spawn_with_stop_timeout(
+        Arc::clone(&engine),
+        Arc::clone(&is_cancelled),
+        stop_timeout,
+    );
     if is_cancelled() {
         return (
             Err(EngineError::Stopped(Some(StopReason::UserRequested))),
@@ -1703,8 +1745,12 @@ fn run_replay_with_options(
     };
 
     let (start_res, _cancel_watcher) = if spawn_watcher {
-        let (res, watcher) =
-            start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+        let (res, watcher) = start_supervised_with_stop_timeout(
+            Arc::clone(&engine),
+            task_cfg,
+            Arc::clone(&is_cancelled),
+            Some(REPLAY_STALL_STOP_GRACE),
+        );
         (res, Some(watcher))
     } else {
         let res = if is_cancelled() {
@@ -3003,5 +3049,66 @@ mod tests {
             // Release the blocked background test thread cleanly after Engine::drop() returned.
             let _ = unblock_tx.send(());
         }
+    }
+
+    /// PR-9 (Astra R2-1): When a replay worker is permanently wedged AND Ctrl+C (`CancelFlag`)
+    /// fires before the stall timeout elapses, `CancelWatcher` MUST use bounded stop so
+    /// `CancelWatcher::drop()` (`join()`) and `Engine::drop()` never deadlock the main thread.
+    #[test]
+    fn pr9_r2_1_permanent_replay_stall_with_ctrl_c_does_not_deadlock_cancel_watcher() {
+        let tmp = make_temp_dir("replay_permanent_stall_ctrl_c");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=4u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(unblock_rx));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let bg_cancel = Arc::clone(&cancelled);
+
+        // Trigger Ctrl+C right after frame 1 enters its permanent block (well before stall_timeout).
+        let trigger = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("worker must enter permanently blocked hook");
+            bg_cancel.store(true, Ordering::SeqCst);
+        });
+
+        let t0 = Instant::now();
+        let err = run_replay_with_options(
+            &tmp.0,
+            CliTask::Cooking,
+            false,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::clone(&cancelled)),
+            Some(Arc::new(move |processed| {
+                if processed == 1 {
+                    let _ = entered_tx.send(());
+                    let _ = rx.lock().unwrap().recv();
+                }
+            })),
+            true,
+            Duration::from_millis(500),
+        )
+        .expect_err("permanently wedged replay with Ctrl+C must still return bounded timeout error");
+        let elapsed = t0.elapsed();
+        trigger.join().unwrap();
+
+        assert!(
+            err.contains("timed out") && err.contains("stalled"),
+            "expected stall timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Ctrl+C during permanent replay stall must NOT deadlock CancelWatcher::drop, took {elapsed:?}"
+        );
+
+        // Release the blocked background test thread cleanly after verifying bounded return.
+        let _ = unblock_tx.send(());
     }
 }
