@@ -57,7 +57,7 @@ use crate::tasks::fishing::reel::{
 };
 use crate::tasks::fishing::rod::{
     ensure_fishing_rod_equipped_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
-    retract_cast_and_wait_with_guard, PitchConfig, RodEquipConfig,
+    PitchConfig, RodEquipConfig,
 };
 use crate::tasks::fishing::vision::{FishingVisionBundle, StaminaVision};
 use crate::vision::cv::{BgrImage, FrameView};
@@ -389,8 +389,10 @@ fn emit_chunked_yaw(
     Ok(settled_at)
 }
 
-/// Execute one strictly Walk-Only `WASD` pulse (`ZERO LShift`, `ZERO MoveAbs`) with guaranteed
-/// pure-release on `Ok`, `Err`, or early stop. Returns `release_done_at + settle`.
+/// Execute one strictly Walk-Only `WASD` pulse (`ZERO LShift`, `ZERO MoveAbs`) using nested
+/// RAII [`TaskContext::with_key_held`] scopes so ANY interruption (`StopSignal` mid-sleep,
+/// `PreEmitHook` block, focus loss, or panic unwind) guarantees immediate release with
+/// `emergency_release_all()` fallback even outside `Engine`. Returns `release_done_at + settle`.
 #[allow(clippy::too_many_arguments)]
 fn execute_walk_pulse(
     ctx: &TaskContext,
@@ -405,8 +407,31 @@ fn execute_walk_pulse(
     if desired.is_empty() || pulse_ms == 0 {
         return Ok(ctx.now());
     }
-    if let Err(err) = ctx.set_held_inputs(&desired, source_frame) {
-        release_all_held_best_effort(ctx, source_frame);
+    let mut walk_keys: Vec<LogicalKey> = desired.keys.into_iter().collect();
+    walk_keys.sort_by_key(|k| match k {
+        LogicalKey::MoveForward => 0u8,
+        LogicalKey::MoveBackward => 1,
+        LogicalKey::MoveLeft => 2,
+        LogicalKey::MoveRight => 3,
+        _ => 4,
+    });
+
+    fn hold_walk_keys_recursively(
+        ctx: &TaskContext,
+        source_frame: &Frame,
+        keys: &[LogicalKey],
+        hold: Duration,
+    ) -> Result<(), RuntimeError> {
+        match keys.split_first() {
+            Some((&first, rest)) => ctx.with_key_held(first, source_frame, || {
+                hold_walk_keys_recursively(ctx, source_frame, rest, hold)
+            }),
+            None => ctx.sleep_interruptible(hold),
+        }
+    }
+
+    let hold_dur = Duration::from_millis(pulse_ms);
+    if let Err(err) = hold_walk_keys_recursively(ctx, source_frame, &walk_keys, hold_dur) {
         return Err(resolve_stamina_emit_block(
             ctx,
             Some(guard),
@@ -416,19 +441,6 @@ fn execute_walk_pulse(
         ));
     }
 
-    let sleep_res = ctx.sleep_interruptible(Duration::from_millis(pulse_ms));
-    let release_frame = ctx
-        .latest_frame()
-        .unwrap_or_else(|| Arc::clone(source_frame));
-    let release_res = ctx.set_held_inputs(&HeldInputs::empty(), &release_frame);
-
-    if let Err(err) = sleep_res {
-        return Err(err);
-    }
-    if let Err(err) = release_res {
-        release_all_held_best_effort(ctx, &release_frame);
-        return Err(err);
-    }
     let release_done_at = ctx.now();
     let settle = Duration::from_millis(settle_ms);
     let settled_at = release_done_at + settle;
@@ -558,6 +570,15 @@ fn execute_coastal_sidestep(
         }
 
         // 2. Forward probe pulse to test whether the rock obstacle has been cleared.
+        // R5: Independently re-check stop signal, latched stamina, and stop limits BEFORE
+        // emitting the forward probe pulse so an expired timer never emits an extra walk key.
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            return Ok(SidestepOutcome::LimitReached(trigger));
+        }
         ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
         let prev_fwd_720: BgrImage = (**FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?
@@ -689,8 +710,17 @@ fn execute_coastal_turnaround(
     Ok(TurnaroundOutcome::NotLocked)
 }
 
-/// Decide whether an unconfirmed low-texture approach pulse should be reversed on return.
-fn should_reverse_unconfirmed_coastal_pulse(
+/// Decide whether an unconfirmed low-texture approach pulse should be reversed on return (R3).
+///
+/// Requires ALL of:
+/// 1. Both current and pre-approach plans have an attached coastal route, and the character is
+///    currently off-route (`!is_plan_on_coastal_route`).
+/// 2. The full 2D nearest-contour offset projects meaningfully onto the reverse walk unit vector
+///    `(rx, ry)` (`cur_proj_toward > return_done_lane_dist_px * 0.5` and cosine alignment `>= 0.35`),
+///    preventing diagonal reverse pulses (`S+D`) from walking away from a contour ahead of the player.
+/// 3. Both the 2D projection along `rev_keys` and `dist_to_lane_px` grew by at least `12 px`
+///    compared to `pre_plan`, proving the unconfirmed pulse genuinely moved off-route.
+pub(crate) fn should_reverse_unconfirmed_coastal_pulse(
     rev_keys: &[LogicalKey],
     cur_plan: &CoastalContourPlan,
     pre_plan: Option<&CoastalContourPlan>,
@@ -701,35 +731,37 @@ fn should_reverse_unconfirmed_coastal_pulse(
     {
         return false;
     }
-    let (rx, ry) = coastal_walk_keys_unit_vector(rev_keys);
-    let moves_toward_route = if rx.abs() > 0.1 {
-        rx * cur_plan.signed_lateral_px > 0.0
-            && cur_plan.signed_lateral_px.abs() > return_done_lane_dist_px * 0.5
-    } else if ry.abs() > 0.1 {
-        ry * (cur_plan.target_xy.1 - DEFAULT_PLAYER_XY.1) > 0.0
-    } else {
-        false
+    let Some(pre) = pre_plan.filter(|p| p.has_attached_route()) else {
+        return false;
     };
-    if !moves_toward_route {
+    let (rx, ry) = coastal_walk_keys_unit_vector(rev_keys);
+    if rx == 0.0 && ry == 0.0 {
+        return false;
+    }
+    let (cur_ox, cur_oy) = cur_plan.nearest_offset_xy;
+    let (pre_ox, pre_oy) = pre.nearest_offset_xy;
+    if !(cur_ox.is_finite() && cur_oy.is_finite() && pre_ox.is_finite() && pre_oy.is_finite()) {
+        return false;
+    }
+    let cur_proj_toward = rx * cur_ox + ry * cur_oy;
+    if cur_proj_toward <= return_done_lane_dist_px * 0.5 {
+        return false;
+    }
+    let cur_norm = cur_ox.hypot(cur_oy);
+    if cur_norm < 1e-6 || (cur_proj_toward / cur_norm) < 0.35 {
         return false;
     }
     const MIN_PROVEN_OFFSET_GROWTH_PX: f64 = 12.0;
-    if let Some(pre) = pre_plan.filter(|p| p.has_attached_route()) {
-        if rx.abs() > 0.1 {
-            let lat_shift = (cur_plan.signed_lateral_px - pre.signed_lateral_px) * rx;
-            if lat_shift < MIN_PROVEN_OFFSET_GROWTH_PX {
-                return false;
-            }
-        } else if cur_plan.dist_to_lane_px - pre.dist_to_lane_px < MIN_PROVEN_OFFSET_GROWTH_PX {
-            return false;
-        }
-    }
-    true
+    let pre_proj_toward = rx * pre_ox + ry * pre_oy;
+    let growth_along_rev = cur_proj_toward - pre_proj_toward;
+    let dist_growth = cur_plan.dist_to_lane_px - pre.dist_to_lane_px;
+    growth_along_rev >= MIN_PROVEN_OFFSET_GROWTH_PX && dist_growth >= MIN_PROVEN_OFFSET_GROWTH_PX
 }
 
 /// Walk safely back to the coastal `contour_2d` route by reversing recorded approach pulses
 /// (`WASD` only, ZERO `LShift`, ZERO `MoveAbs`). Shifts active Skip Zones on every causal post-step
-/// frame and terminates early ONLY on a verified attached coastal contour (never synthetic recovery).
+/// frame, independently checks stop limits before every pulse (R5), and terminates early ONLY on a
+/// verified attached coastal contour (never synthetic recovery).
 #[allow(clippy::too_many_arguments)]
 fn return_to_coastal_route(
     ctx: &TaskContext,
@@ -744,9 +776,9 @@ fn return_to_coastal_route(
     trace: &CoastalApproachTrace,
     cur_frame: &mut Arc<Frame>,
     return_steps_counter: &mut u32,
-) -> Result<(), RuntimeError> {
+) -> Result<Option<FishingStopTrigger>, RuntimeError> {
     if trace.moved_pulses.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
     let mut latest_plan: Option<CoastalContourPlan> = None;
@@ -757,6 +789,10 @@ fn return_to_coastal_route(
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
         pre_emit_guard.check_latched_stamina(ctx, guard)?;
+        if let Some(trigger) = guard.check_limits(ctx.now()) {
+            release_all_held_best_effort(ctx, cur_frame);
+            return Ok(Some(trigger));
+        }
         ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
 
         let rev_keys = invert_coastal_walk_keys(&pulse.keys);
@@ -827,7 +863,7 @@ fn return_to_coastal_route(
     }
 
     release_all_held_best_effort(ctx, cur_frame);
-    Ok(())
+    Ok(None)
 }
 
 // ===========================================================================
@@ -967,17 +1003,10 @@ pub fn run_coastal_fishing_with_policy(
         });
     }
 
-    let _equip = ensure_fishing_rod_equipped_with_guard(
-        ctx,
-        &fishing_vision,
-        Some(&stop_guard),
-        Some(&pre_emit_guard),
-        &runtime_cfg.rod,
-    )?;
-    cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
-    let post_equip_view =
-        FrameView::new(&cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-    if fishing_vision.is_fishing_rod_active(&post_equip_view) {
+    // R2: If the rod is already active on startup, reset it FIRST and fail closed immediately
+    // on `Ok(false)` rather than falling through `ensure_fishing_rod_equipped_with_guard` into
+    // `Tab` tool-wheel switching.
+    if fishing_vision.is_fishing_rod_active(&init_view) {
         let recovered = reset_active_rod_with_guard(
             ctx,
             &fishing_vision,
@@ -987,6 +1016,28 @@ pub fn run_coastal_fishing_with_policy(
         )?;
         require_idle_rod_recovery(recovered, "startup active rod reset", ctx, &cur_frame)?;
         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+    } else {
+        let _equip = ensure_fishing_rod_equipped_with_guard(
+            ctx,
+            &fishing_vision,
+            Some(&stop_guard),
+            Some(&pre_emit_guard),
+            &runtime_cfg.rod,
+        )?;
+        cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+        let post_equip_view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        if fishing_vision.is_fishing_rod_active(&post_equip_view) {
+            let recovered = reset_active_rod_with_guard(
+                ctx,
+                &fishing_vision,
+                Some(&stop_guard),
+                Some(&pre_emit_guard),
+                &runtime_cfg.rod,
+            )?;
+            require_idle_rod_recovery(recovered, "post-equip active rod reset", ctx, &cur_frame)?;
+            ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+        }
     }
 
     pitch_to_top_down(ctx, &cur_frame, &runtime_cfg.pitch)?;
@@ -1488,22 +1539,15 @@ pub fn run_coastal_fishing_with_policy(
                                     CoastalSkipZoneReason::EscapedOrTimedOut,
                                 );
                                 skip_zones_recorded = skip_zones_recorded.saturating_add(1);
-                                if !retracted {
-                                    let recovered = retract_cast_and_wait_with_guard(
-                                        ctx,
-                                        &fishing_vision,
-                                        Some(&stop_guard),
-                                        Some(&pre_emit_guard),
-                                        Duration::from_millis(runtime_cfg.rod.retract_timeout_ms),
-                                        runtime_cfg.rod.retract_retries,
-                                    )?;
-                                    require_idle_rod_recovery(
-                                        recovered,
-                                        "coastal bite escape/timeout retraction",
-                                        ctx,
-                                        &cur_frame,
-                                    )?;
-                                }
+                                // R2: `wait_for_bite` already ran full retraction retries; fail
+                                // closed immediately when `retracted == false` without issuing
+                                // another retraction press.
+                                require_idle_rod_recovery(
+                                    retracted,
+                                    "coastal bite escape/timeout retraction",
+                                    ctx,
+                                    &cur_frame,
+                                )?;
                                 ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                             }
                             BiteOutcome::CastCancelled => {
@@ -1572,7 +1616,7 @@ pub fn run_coastal_fishing_with_policy(
             if !trace.moved_pulses.is_empty() {
                 set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
                 ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
-                return_to_coastal_route(
+                if let Some(trigger) = return_to_coastal_route(
                     ctx,
                     &stamina_arc,
                     &stop_guard,
@@ -1585,7 +1629,9 @@ pub fn run_coastal_fishing_with_policy(
                     &trace,
                     &mut cur_frame,
                     &mut return_steps,
-                )?;
+                )? {
+                    break Some(trigger);
+                }
             }
 
             patrol.reset_transient_streaks();
@@ -1608,9 +1654,22 @@ pub fn run_coastal_fishing_with_policy(
                 yaw_dx,
                 pulse_ms,
             } => {
-                prev_patrol_720 = Some((**cur_720).clone());
+                // R4: Isolate camera yaw from walk translation measurement by capturing a causal
+                // post-yaw settled baseline frame before pressing walk keys.
                 if yaw_dx != 0 {
-                    let _ = emit_chunked_yaw(ctx, &cur_frame, yaw_dx, 0)?;
+                    let yaw_settled_at =
+                        emit_chunked_yaw(ctx, &cur_frame, yaw_dx, runtime_cfg.move_settle_ms)?;
+                    cur_frame = capture_fresh_settled_after(ctx, yaw_settled_at, frame_timeout)?;
+                    let post_yaw_view = FrameView::new(&cur_frame)
+                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &post_yaw_view)?;
+                    pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                    if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                        break Some(trigger);
+                    }
+                    prev_patrol_720 = Some((**post_yaw_view.frame_720()).clone());
+                } else {
+                    prev_patrol_720 = Some((**cur_720).clone());
                 }
                 let settled_at = execute_walk_pulse(
                     ctx,

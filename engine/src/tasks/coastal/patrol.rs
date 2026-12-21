@@ -369,6 +369,8 @@ pub struct CoastalContourPlan {
     pub preview_bearing_deg: f64,
     /// Signed lateral offset of nearest contour seed relative to player (`< 0` left, `> 0` right).
     pub signed_lateral_px: f64,
+    /// Full 2D vector `(dx, dy)` in `1280×720` px from player to nearest point on the contour band.
+    pub nearest_offset_xy: (f64, f64),
     /// Euclidean distance from player feet to nearest point on the standoff contour (720p px).
     pub dist_to_lane_px: f64,
     /// Euclidean distance from player feet to nearest ocean/blocked pixel (720p px).
@@ -415,6 +417,7 @@ impl CoastalContourPlan {
             bearing_deg: 0.0,
             preview_bearing_deg: 0.0,
             signed_lateral_px: 0.0,
+            nearest_offset_xy: (0.0, 0.0),
             dist_to_lane_px: f64::INFINITY,
             player_ocean_dist_px,
             reach_px: 0.0,
@@ -906,7 +909,8 @@ pub fn plan_coastal_contour_2d(
     let dist_to_lane_px = (dmin - band_half).max(0.0);
     let seed_x = (sx as f64) * scale;
     let seed_y = (sy as f64) * scale;
-    let signed_lateral_px = seed_x - opts.player_xy.0;
+    let nearest_offset_xy = (seed_x - opts.player_xy.0, seed_y - opts.player_xy.1);
+    let signed_lateral_px = nearest_offset_xy.0;
 
     let base_look = augment.lookahead_override_px.unwrap_or(opts.lookahead_px);
     let eff_look_px = (base_look - 0.35 * (dist_to_lane_px - 100.0).max(0.0)).max(95.0);
@@ -943,6 +947,7 @@ pub fn plan_coastal_contour_2d(
         bearing_deg,
         preview_bearing_deg,
         signed_lateral_px,
+        nearest_offset_xy,
         dist_to_lane_px,
         player_ocean_dist_px,
         reach_px,
