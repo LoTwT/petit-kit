@@ -1675,33 +1675,57 @@ impl PetitBridgeCore {
         }
     }
 
-    /// Snapshot a generation-bound stop target under a short `BridgeState` lock (R1.1 / R1.1a / R1.1b).
+    /// Snapshot a generation-bound stop target under a short `BridgeState` lock
+    /// (R1.1 / R1.1a / R1.1b / R1.1c).
+    ///
+    /// Ordering invariant (R1.1c): when a `pending_start` exists, `pending.stop.trigger(...)` MUST
+    /// execute BEFORE reading `guard.engine.current_phase_and_run_id()`.
+    /// - If `start_with_stop_signal()` has not yet published `RunHandle` under `lifecycle`, it is
+    ///   guaranteed to observe `handle.stop.is_stopped() == true` right after publishing and abort
+    ///   with zero side effects.
+    /// - If `start_with_stop_signal()` already published `RunHandle`, `current_phase_and_run_id()`
+    ///   is guaranteed to observe the new `run_id` and route through full Engine stop/drain/timeout.
     pub(crate) fn snapshot_stop_target(&self, timeout: Duration, is_sync_quit: bool) -> StopTarget {
+        self.snapshot_stop_target_with_post_trigger_hook(timeout, is_sync_quit, || {})
+    }
+
+    fn snapshot_stop_target_with_post_trigger_hook(
+        &self,
+        timeout: Duration,
+        is_sync_quit: bool,
+        after_pending_trigger: impl FnOnce(),
+    ) -> StopTarget {
         let deadline = Instant::now() + timeout;
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cur_engine_gen = guard.engine_gen;
-        let (phase, cur_run_id) = guard.engine.current_phase_and_run_id();
-        let (was_pending_start, target_run_id) = if let Some(ref pending) = guard.pending_start {
-            // R1: Immediately trigger pending launch's pre-created `StopSignal`.
+        let pending_snapshot = guard.pending_start.as_ref().map(|pending| {
+            // R1 / R1.1c: Trigger pending launch's `StopSignal` BEFORE snapshotting `lifecycle`.
             pending.stop.trigger(StopReason::UserRequested);
-            // R1.1 / R1.1b: Only target `Engine` if the pending launch has ALREADY installed a
-            // newer `RunHandle` (comparing `(engine_gen, run_id)` so a rebuilt Engine whose
-            // `run_id` restarts at `1` is still recognized as a new run, while an idle rebuilt
-            // Engine with `cur_run_id == None` or an unchanged historical run is never mis-targeted).
-            let is_new_run = cur_run_id.is_some()
-                && (cur_engine_gen, cur_run_id)
-                    != (
-                        pending.prev_engine_gen_at_reserve,
-                        pending.prev_run_id_at_reserve,
-                    );
-            let target = if is_new_run { cur_run_id } else { None };
-            (true, target)
-        } else {
-            (false, cur_run_id)
-        };
+            (
+                pending.prev_engine_gen_at_reserve,
+                pending.prev_run_id_at_reserve,
+            )
+        });
+        if pending_snapshot.is_some() {
+            after_pending_trigger();
+        }
+        let (phase, cur_run_id) = guard.engine.current_phase_and_run_id();
+        let (was_pending_start, target_run_id) =
+            if let Some((prev_engine_gen, prev_run_id)) = pending_snapshot {
+                // R1.1 / R1.1b: Only target `Engine` if the pending launch has ALREADY installed a
+                // newer `RunHandle` (comparing `(engine_gen, run_id)` so a rebuilt Engine whose
+                // `run_id` restarts at `1` is still recognized as a new run, while an idle rebuilt
+                // Engine with `cur_run_id == None` or an unchanged historical run is never mis-targeted).
+                let is_new_run = cur_run_id.is_some()
+                    && (cur_engine_gen, cur_run_id) != (prev_engine_gen, prev_run_id);
+                let target = if is_new_run { cur_run_id } else { None };
+                (true, target)
+            } else {
+                (false, cur_run_id)
+            };
         let active = was_pending_start || is_active_phase(&phase);
         StopTarget {
             deadline,
@@ -2921,6 +2945,131 @@ mod tests {
         drop(_held_guard);
         ctrl.unblock_syscall();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R1.1c: In `snapshot_stop_target`, `pending.stop.trigger(...)` MUST happen BEFORE reading
+    /// `engine.current_phase_and_run_id()`. Verifies both deterministic interleaving halves and
+    /// concurrent `SyscallDrainHold` races: a stop can NEVER return a false
+    /// `stopped=true, timed_out=false` while an active run is running or stuck in an input syscall.
+    #[test]
+    fn r1_1c_pending_stop_triggered_before_lifecycle_snapshot_never_misses_published_run() {
+        // Part 1: Deterministic hook placed strictly AFTER `pending.stop.trigger()` and BEFORE
+        // `current_phase_and_run_id()`. Launching `start_with_stop_signal` on the shared
+        // `StopSignal` during that exact window MUST abort with zero side effects (never arming
+        // input or entering the syscall).
+        let dir1 = temp_workspace("r1_1c_post_trigger");
+        let ctrl1 = MockControl::new(MockScenario::SyscallDrainHold);
+        let core1 = PetitBridgeCore::new_mock_for_test(
+            dir1.clone(),
+            dir1.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl1),
+        );
+        assert_eq!(
+            parse_json(&core1.save_config_json(&make_valid_cooking_config_json()))["ok"],
+            true
+        );
+
+        let reserved = core1.reserve_start_task("cooking", None).unwrap();
+        let start_engine = Arc::clone(&reserved.prev_engine);
+        let start_signal = Arc::clone(&reserved.stop_signal);
+        let start_task = reserved.task_kind.build_task_config(&reserved.current_config);
+        let mut start_outcome: Option<Result<u64, EngineError>> = None;
+
+        let target = core1.snapshot_stop_target_with_post_trigger_hook(
+            SYNC_STOP_TIMEOUT,
+            true,
+            || {
+                // `BridgeState` lock is held by `snapshot_stop_target`, while `Engine::start_with_stop_signal`
+                // only takes `Engine`'s own `lifecycle` lock — reproducing the exact race window!
+                start_outcome = Some(start_engine.start_with_stop_signal(start_task, start_signal));
+            },
+        );
+        let stop_res = parse_json(&core1.execute_stop_target(target));
+        drop(reserved);
+
+        assert!(
+            matches!(start_outcome, Some(Err(EngineError::Stopped(_)))),
+            "start_with_stop_signal invoked after pending.stop.trigger must abort with Stopped, got {start_outcome:?}"
+        );
+        assert!(
+            !ctrl1.input.is_armed(),
+            "aborted start must never arm MockInputController"
+        );
+        assert!(
+            !ctrl1.wait_syscall_entered(Duration::from_millis(20)),
+            "aborted start must never enter blocked input syscall"
+        );
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["stopped"], true);
+        assert_eq!(stop_res["data"]["timed_out"], false);
+        let _ = fs::remove_dir_all(&dir1);
+
+        // Part 2: Concurrent `SyscallDrainHold` race — run `execute_reserved_start` concurrently
+        // with bounded stop right after `reserve_start_task` across multiple iterations. Either
+        // start aborts with `stopped` (zero side effects), OR stop observes the published run and
+        // closes frames + disarms input + reports `timed_out=true, wedged=true` while syscall is held.
+        for iter in 0..8 {
+            let dir = temp_workspace(&format!("r1_1c_race_{iter}"));
+            let ctrl = MockControl::new(MockScenario::SyscallDrainHold);
+            let core = Arc::new(PetitBridgeCore::new_mock_for_test(
+                dir.clone(),
+                dir.join("petit-kit.json"),
+                AssetPathOverrides::default(),
+                LogRing::new(32),
+                Arc::clone(&ctrl),
+            ));
+            assert_eq!(
+                parse_json(&core.save_config_json(&make_valid_cooking_config_json()))["ok"],
+                true
+            );
+
+            let reserved = core.reserve_start_task("cooking", None).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b_start = Arc::clone(&barrier);
+            let start_thread = thread::spawn(move || {
+                b_start.wait();
+                parse_json(&PetitBridgeCore::execute_reserved_start(reserved))
+            });
+
+            barrier.wait();
+            // Small staggered spin on alternating iterations to hit both sides of RunHandle publish.
+            if iter % 2 == 1 {
+                thread::yield_now();
+            }
+            let stop_res = parse_json(&core.stop_with_budget_json(Duration::from_millis(25), true));
+            let start_res = start_thread.join().expect("start thread should not panic");
+
+            if start_res["ok"] == true {
+                // Start published `RunHandle` and spawned the `SyscallDrainHold` worker:
+                // stop MUST NOT have missed the published run!
+                assert!(
+                    ctrl.is_frame_source_closed(),
+                    "iter {iter}: when start succeeded, stop must have closed FrameSource; stop_res={stop_res}"
+                );
+                assert!(
+                    !ctrl.input.is_armed(),
+                    "iter {iter}: when start succeeded, stop must have disarmed input; stop_res={stop_res}"
+                );
+                if ctrl.wait_syscall_entered(Duration::from_millis(15)) {
+                    assert_eq!(
+                        stop_res["data"]["timed_out"], true,
+                        "iter {iter}: active SyscallDrainHold must never report false stopped=true/timed_out=false; stop_res={stop_res}"
+                    );
+                    assert_eq!(stop_res["data"]["wedged"], true);
+                }
+            } else {
+                assert_eq!(
+                    start_res["error"]["code"], "stopped",
+                    "iter {iter}: cancelled start must fail with stopped; start_res={start_res}"
+                );
+                assert!(!ctrl.input.is_armed());
+            }
+
+            ctrl.unblock_syscall();
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// R2.2 / R2.2a: Dropping `PetitBridgeCore` (and its `Engine`) after `stopSync()` timed out
