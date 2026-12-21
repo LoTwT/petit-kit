@@ -252,8 +252,14 @@ struct CoastalApproachTrace {
 }
 
 enum SidestepOutcome {
+    /// Forward probe visually confirmed walking progress past the obstacle.
     Cleared,
+    /// Confirmed obstruction (`MotionAssessment::Stalled` on forward probe or ocean coverage
+    /// dropped below guardrail) -> escalate to 180° turnaround.
     Blocked,
+    /// Bounded sidestep steps finished with low-texture `Unmeasurable` forward probe and no
+    /// confirmed stall or ocean-coverage failure -> resume patrol without blind 180° turnaround.
+    Unconfirmed,
     LimitReached(FishingStopTrigger),
 }
 
@@ -550,6 +556,7 @@ fn execute_coastal_sidestep(
     let min_ocean_ratio = patrol.config().sidestep_min_ocean_ratio;
     let min_shift_px = patrol.config().stall_min_shift_px;
     let ocean_side = patrol.ocean_side();
+    let mut last_probe_stalled = false;
 
     for _step in 0..steps_cap {
         if ctx.is_stopped() {
@@ -641,17 +648,29 @@ fn execute_coastal_sidestep(
         if let Some((dx, dy)) = fwd_shift {
             skip_zones.shift(dx, dy);
         }
-        if matches!(
-            evaluate_walk_progress(&fwd_keys, fwd_shift, min_shift_px),
-            MotionAssessment::Progressed { .. }
-        ) {
-            patrol.note_sidestep_result(true);
-            return Ok(SidestepOutcome::Cleared);
+        match evaluate_walk_progress(&fwd_keys, fwd_shift, min_shift_px) {
+            MotionAssessment::Progressed { .. } => {
+                patrol.note_sidestep_result(true);
+                return Ok(SidestepOutcome::Cleared);
+            }
+            MotionAssessment::Stalled { .. } => {
+                last_probe_stalled = true;
+            }
+            MotionAssessment::Unmeasurable => {
+                // Low-texture forward probe cannot confirm a physical obstruction; never equate
+                // `None` with confirmed `Stalled` to escalate into a blind 180° turnaround.
+                last_probe_stalled = false;
+            }
         }
     }
 
-    patrol.note_sidestep_result(false);
-    Ok(SidestepOutcome::Blocked)
+    if last_probe_stalled {
+        patrol.note_sidestep_result(false);
+        Ok(SidestepOutcome::Blocked)
+    } else {
+        patrol.note_sidestep_unconfirmed();
+        Ok(SidestepOutcome::Unconfirmed)
+    }
 }
 
 /// Execute a bounded, interruptible segmented 180° turnaround (`move_rel` only, last step clipped
@@ -1125,8 +1144,16 @@ pub fn run_coastal_fishing_with_policy(
         }
     }
 
-    pitch_to_top_down(ctx, &cur_frame, &runtime_cfg.pitch)?;
-    cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+    let mut pitch_moves_cfg = runtime_cfg.pitch;
+    let pitch_settle = Duration::from_millis(pitch_moves_cfg.settle_ms);
+    pitch_moves_cfg.settle_ms = 0;
+    pitch_to_top_down(ctx, &cur_frame, &pitch_moves_cfg)?;
+    let pitch_done_at = ctx.now();
+    let pitch_settled_at = pitch_done_at + pitch_settle;
+    if !pitch_settle.is_zero() {
+        ctx.sleep_interruptible(pitch_settle)?;
+    }
+    cur_frame = capture_fresh_settled_after(ctx, pitch_settled_at, frame_timeout)?;
 
     let mut tracker = AdaptiveFlickTracker::new(calibration_store);
     let mut patrol = CoastalPatrolController::new(runtime_cfg.patrol);
@@ -1869,6 +1896,11 @@ pub fn run_coastal_fishing_with_policy(
                     &mut cur_frame,
                 )? {
                     SidestepOutcome::Cleared => {}
+                    SidestepOutcome::Unconfirmed => {
+                        tracing::info!(
+                            "coastal sidestep forward probe was low-texture unmeasurable without confirmed stall; resuming patrol without turnaround"
+                        );
+                    }
                     SidestepOutcome::LimitReached(trigger) => break Some(trigger),
                     SidestepOutcome::Blocked => {
                         // Sidestep could not clear the obstacle -> escalate to 180° turnaround.
@@ -1942,6 +1974,23 @@ pub fn run_coastal_fishing_with_policy(
                     TurnaroundOutcome::NotLocked => {}
                     TurnaroundOutcome::LimitReached(trigger) => break Some(trigger),
                 }
+            }
+            CoastalPatrolCommand::SafetyStopUnmeasurable {
+                reframe_attempts,
+                unmeasurable_ticks,
+            } => {
+                release_all_held_best_effort(ctx, &cur_frame);
+                tracing::warn!(
+                    reframe_attempts,
+                    unmeasurable_ticks,
+                    "coastal patrol exhausted bounded low-texture unmeasurable recovery budget after unconfirmed sidestep; stopping safely"
+                );
+                return Err(RuntimeError::SafetyStop {
+                    code: "coastal_unmeasurable_recovery_exhausted".into(),
+                    message: format!(
+                        "coastal patrol remained visually unmeasurable for {unmeasurable_ticks} tick(s) across {reframe_attempts} reframe attempt(s) after an unconfirmed sidestep; stopping safely without blind turnaround"
+                    ),
+                });
             }
         }
 

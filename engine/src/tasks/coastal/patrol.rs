@@ -81,6 +81,12 @@ pub const COASTAL_MAX_CONSECUTIVE_PIVOTS: usize = 6;
 /// Maximum consecutive in-place non-walk recovery ticks (any mix of `Pivot` and `SearchSweep`
 /// without `Walk` / `Sidestep` / `Turnaround`) before escalating to bounded turnaround recovery.
 pub const COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS: usize = 8;
+/// Consecutive `Unmeasurable` walk ticks after an `Unconfirmed` sidestep before emitting a bounded
+/// camera reframe (`SearchSweep`) to seek textured ground landmarks.
+pub const COASTAL_POST_SIDESTEP_UNMEASURABLE_REFRAME_TICKS: usize = 4;
+/// Maximum bounded reframe attempts while remaining continuously `Unmeasurable` after an
+/// `Unconfirmed` sidestep before stopping fail-closed via `SafetyStop` (never blind turnaround).
+pub const COASTAL_MAX_UNMEASURABLE_REFRAME_ATTEMPTS: usize = 2;
 
 /// Sweep multiplier sequence when ocean or coastline contour temporarily leaves view.
 const COASTAL_SEARCH_SWEEP_STEPS: [i32; 8] = [1, 1, -3, -1, 4, 1, -5, -1];
@@ -1296,6 +1302,12 @@ pub struct CoastalPatrolConfig {
     /// Maximum consecutive in-place recovery ticks across ANY mix of `Pivot` and `SearchSweep`
     /// without walking progress before escalating to a bounded 180° turnaround.
     pub max_consecutive_no_walk_ticks: usize,
+    /// Consecutive `Unmeasurable` walk ticks after an `Unconfirmed` sidestep before emitting a
+    /// bounded camera reframe (`SearchSweep`) seeking textured ground.
+    pub post_sidestep_unmeasurable_reframe_ticks: usize,
+    /// Maximum bounded reframe attempts while remaining continuously `Unmeasurable` after an
+    /// `Unconfirmed` sidestep before failing closed via `SafetyStopUnmeasurable`.
+    pub max_unmeasurable_reframe_attempts: usize,
     /// Per-step yaw increment during bounded 180° turnaround (`move_rel` dx).
     pub turnaround_step_dx: i32,
     /// Minimum cumulative yaw before checking reverse coastline lock during turnaround.
@@ -1320,6 +1332,9 @@ impl Default for CoastalPatrolConfig {
             lost_coast_turnaround_ticks: 4,
             max_consecutive_pivots: COASTAL_MAX_CONSECUTIVE_PIVOTS,
             max_consecutive_no_walk_ticks: COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS,
+            post_sidestep_unmeasurable_reframe_ticks:
+                COASTAL_POST_SIDESTEP_UNMEASURABLE_REFRAME_TICKS,
+            max_unmeasurable_reframe_attempts: COASTAL_MAX_UNMEASURABLE_REFRAME_ATTEMPTS,
             turnaround_step_dx: COASTAL_TURNAROUND_STEP_DX,
             turnaround_min_dx: COASTAL_TURNAROUND_MIN_DX,
             turnaround_max_dx: COASTAL_TURNAROUND_MAX_DX,
@@ -1365,6 +1380,13 @@ pub enum CoastalPatrolCommand {
         yaw_dx: i32,
         settle_ms: u64,
     },
+    /// Bounded post-sidestep low-texture recovery budget exhausted without confirming progress or
+    /// a textured stall; caller must release inputs and return `RuntimeError::SafetyStop` instead
+    /// of looping infinitely or blindly triggering a 180° turnaround.
+    SafetyStopUnmeasurable {
+        reframe_attempts: usize,
+        unmeasurable_ticks: usize,
+    },
 }
 
 /// Stateful coastal shoreline patrol controller integrating `OceanSide` tracking, `contour_2d`
@@ -1381,6 +1403,9 @@ pub struct CoastalPatrolController {
     lost_coast_streak: usize,
     pivot_streak: usize,
     no_walk_recovery_ticks: usize,
+    post_sidestep_unmeasurable_watch: bool,
+    post_sidestep_unmeasurable_ticks: usize,
+    unmeasurable_reframe_attempts: usize,
     search_step_idx: usize,
     sidestep_count: u32,
     turnaround_count: u32,
@@ -1398,6 +1423,9 @@ impl CoastalPatrolController {
             lost_coast_streak: 0,
             pivot_streak: 0,
             no_walk_recovery_ticks: 0,
+            post_sidestep_unmeasurable_watch: false,
+            post_sidestep_unmeasurable_ticks: 0,
+            unmeasurable_reframe_attempts: 0,
             search_step_idx: 0,
             sidestep_count: 0,
             turnaround_count: 0,
@@ -1435,6 +1463,9 @@ impl CoastalPatrolController {
         self.lost_coast_streak = 0;
         self.pivot_streak = 0;
         self.no_walk_recovery_ticks = 0;
+        self.post_sidestep_unmeasurable_watch = false;
+        self.post_sidestep_unmeasurable_ticks = 0;
+        self.unmeasurable_reframe_attempts = 0;
         self.search_step_idx = 0;
         self.last_bearing_deg = 0.0;
     }
@@ -1442,7 +1473,9 @@ impl CoastalPatrolController {
     /// Update stall state using directional projection of `shift_px` onto `walk_keys`.
     ///
     /// Unmeasurable frames (`None`) break any consecutive stall streak and NEVER increment
-    /// `stall_streak`.
+    /// `stall_streak`. When watching a post-sidestep `Unconfirmed` low-texture state (R1-4),
+    /// consecutive unmeasurable walk ticks are counted against a bounded reframe/safety-stop
+    /// budget and cleared immediately once real `Progressed` or `Stalled` evidence returns.
     pub fn observe_walk_motion(
         &mut self,
         walk_keys: &[LogicalKey],
@@ -1455,24 +1488,50 @@ impl CoastalPatrolController {
                 self.sidestep_attempts = 0;
                 self.pivot_streak = 0;
                 self.no_walk_recovery_ticks = 0;
+                self.post_sidestep_unmeasurable_watch = false;
+                self.post_sidestep_unmeasurable_ticks = 0;
+                self.unmeasurable_reframe_attempts = 0;
             }
             MotionAssessment::Stalled { .. } => {
+                // R2-2: An isolated unconfirmed `Stalled` (`stall_streak < stall_confirm_ticks`)
+                // MUST NOT clear `post_sidestep_unmeasurable_watch` or its recovery budget; only
+                // real `Progressed` or formally entering stall recovery in `decide_command` clears
+                // the low-texture guard.
                 self.stall_streak = self.stall_streak.saturating_add(1);
             }
             MotionAssessment::Unmeasurable => {
                 self.stall_streak = 0;
+                if self.post_sidestep_unmeasurable_watch {
+                    self.post_sidestep_unmeasurable_ticks =
+                        self.post_sidestep_unmeasurable_ticks.saturating_add(1);
+                }
             }
         }
         assessment
     }
 
-    /// Record whether a rock sidestep maneuver successfully cleared the obstacle.
+    /// Record whether a rock sidestep maneuver definitely cleared or was blocked by the obstacle.
     pub fn note_sidestep_result(&mut self, cleared: bool) {
         self.sidestep_count = self.sidestep_count.saturating_add(1);
         self.stall_streak = 0;
+        self.post_sidestep_unmeasurable_watch = false;
+        self.post_sidestep_unmeasurable_ticks = 0;
+        self.unmeasurable_reframe_attempts = 0;
         if cleared {
             self.sidestep_attempts = 0;
         }
+    }
+
+    /// Record a bounded sidestep whose forward probes were purely low-texture `Unmeasurable`
+    /// without confirming either `Progressed` or `Stalled` (R1-4). Arms a bounded post-sidestep
+    /// unmeasurable recovery watch so genuine rock deadlocks on textureless sand cannot patrol
+    /// forever while avoiding blind 180° turnarounds.
+    pub fn note_sidestep_unconfirmed(&mut self) {
+        self.sidestep_count = self.sidestep_count.saturating_add(1);
+        self.stall_streak = 0;
+        self.post_sidestep_unmeasurable_watch = true;
+        self.post_sidestep_unmeasurable_ticks = 0;
+        self.unmeasurable_reframe_attempts = 0;
     }
 
     /// Detect initial [`OceanSide`] if unset, then plan `contour_2d` for the current frame.
@@ -1514,6 +1573,9 @@ impl CoastalPatrolController {
             self.stall_streak = 0;
             self.pivot_streak = 0;
             self.no_walk_recovery_ticks = 0;
+            self.post_sidestep_unmeasurable_watch = false;
+            self.post_sidestep_unmeasurable_ticks = 0;
+            self.unmeasurable_reframe_attempts = 0;
             let solid_land_deadend = plan.at_coast_end
                 || (plan.ahead_water_ratio < 0.15
                     && plan.player_ocean_dist_px.is_finite()
@@ -1560,6 +1622,35 @@ impl CoastalPatrolController {
         }
         self.lost_coast_streak = 0;
         self.search_step_idx = 0;
+
+        // 3b. Bounded recovery for persistent low-texture `Unmeasurable` patrol after an
+        //     `Unconfirmed` sidestep (R1-4): attempt a bounded number of camera reframes seeking
+        //     textured landmarks, then fail closed via `SafetyStopUnmeasurable` rather than
+        //     patrolling forever or blindly flipping 180° on low-texture evidence.
+        if self.post_sidestep_unmeasurable_watch {
+            let reframe_every = self.cfg.post_sidestep_unmeasurable_reframe_ticks.max(1);
+            if self.post_sidestep_unmeasurable_ticks >= reframe_every {
+                let max_reframes = self.cfg.max_unmeasurable_reframe_attempts;
+                if self.unmeasurable_reframe_attempts >= max_reframes {
+                    let total_unmeasurable = self
+                        .unmeasurable_reframe_attempts
+                        .saturating_mul(reframe_every)
+                        .saturating_add(self.post_sidestep_unmeasurable_ticks);
+                    let attempts = self.unmeasurable_reframe_attempts;
+                    self.post_sidestep_unmeasurable_watch = false;
+                    self.post_sidestep_unmeasurable_ticks = 0;
+                    self.unmeasurable_reframe_attempts = 0;
+                    return CoastalPatrolCommand::SafetyStopUnmeasurable {
+                        reframe_attempts: attempts,
+                        unmeasurable_ticks: total_unmeasurable,
+                    };
+                }
+                self.unmeasurable_reframe_attempts =
+                    self.unmeasurable_reframe_attempts.saturating_add(1);
+                self.post_sidestep_unmeasurable_ticks = 0;
+                return self.next_search_sweep(side.inland_sign());
+            }
+        }
 
         // 4. Deep ocean directly blocking forward corridor -> stop walking and pivot inland
         //    (bounded across both consecutive Pivots and interleaved Pivot/SearchSweep ticks).
@@ -1670,6 +1761,9 @@ impl CoastalPatrolController {
         self.lost_coast_streak = 0;
         self.pivot_streak = 0;
         self.no_walk_recovery_ticks = 0;
+        self.post_sidestep_unmeasurable_watch = false;
+        self.post_sidestep_unmeasurable_ticks = 0;
+        self.unmeasurable_reframe_attempts = 0;
         self.search_step_idx = 0;
         self.last_bearing_deg = 0.0;
         if confirmed {

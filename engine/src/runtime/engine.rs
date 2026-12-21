@@ -28,6 +28,7 @@ use crate::vision::onnx_pool::{
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -322,6 +323,13 @@ struct RunHandle {
     done_cv: Condvar,
     worker_tid: Mutex<Option<ThreadId>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Signals when the worker OS thread has truly exited (`JoinHandle::join()` completed,
+    /// AFTER all closure and OS `thread_local!` destructors have finished).
+    worker_joined: Arc<(Mutex<bool>, Condvar)>,
+    /// Set by `Engine::stop_with_timeout` when a wedged worker fails to exit within the bounded
+    /// stop grace window after `StopSignal` + `emergency_release_all()` + `frames.close()`, so
+    /// `Engine::drop()` will not block indefinitely waiting on an uninterruptible worker thread.
+    detached_on_timeout: AtomicBool,
 }
 
 impl RunHandle {
@@ -335,6 +343,8 @@ impl RunHandle {
             done_cv: Condvar::new(),
             worker_tid: Mutex::new(None),
             worker: Mutex::new(None),
+            worker_joined: Arc::new((Mutex::new(false), Condvar::new())),
+            detached_on_timeout: AtomicBool::new(false),
         }
     }
 
@@ -402,7 +412,7 @@ impl RunHandle {
         self.done_cv.notify_all();
     }
 
-    fn join_worker_if_present(&self) {
+    fn join_worker_blocking(&self) {
         let handle = self
             .worker
             .lock()
@@ -412,12 +422,108 @@ impl RunHandle {
             if h.thread().id() != thread::current().id() {
                 let _ = h.join();
             }
+            let (lock, cv) = &*self.worker_joined;
+            let mut joined = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *joined = true;
+            cv.notify_all();
+            return;
+        }
+        // If a bounded waiter already moved the `JoinHandle` into its OS-join helper thread,
+        // wait synchronously on `worker_joined` so `Engine::stop()` still guarantees full OS
+        // thread exit (including TLS destructors).
+        let has_worker = self
+            .worker_tid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !has_worker || self.is_current_thread_worker() {
+            return;
+        }
+        let (lock, cv) = &*self.worker_joined;
+        let mut joined = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*joined {
+            joined = cv
+                .wait(joined)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Wait until the worker OS thread has actually exited (`JoinHandle::join()` completed,
+    /// strictly AFTER all closure and OS `thread_local!` destructors finish), bounded by
+    /// `deadline`.
+    ///
+    /// Note: `JoinHandle::is_finished()` can flip `true` BEFORE OS-level TLS destructors run, so
+    /// bounded waits delegate the blocking OS `join()` to a single per-handle helper thread and
+    /// wait on `worker_joined` with `Condvar::wait_timeout`. Returns `false` if the worker is
+    /// still blocked past `deadline`.
+    fn join_worker_until(&self, deadline: Instant) -> bool {
+        if self.is_current_thread_worker() {
+            return true;
+        }
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let joined_state = Arc::clone(&self.worker_joined);
+            let spawn_res = thread::Builder::new()
+                .name(format!("petit-worker-join-{}", self.run_id))
+                .spawn(move || {
+                    let _ = h.join();
+                    let (lock, cv) = &*joined_state;
+                    let mut joined = lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *joined = true;
+                    cv.notify_all();
+                });
+            if spawn_res.is_err() {
+                return false;
+            }
+        } else {
+            let has_worker = self
+                .worker_tid
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+            if !has_worker {
+                return true;
+            }
+        }
+
+        let (lock, cv) = &*self.worker_joined;
+        let mut joined = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if *joined {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remain = deadline.saturating_duration_since(now);
+            let (next_guard, _) = cv
+                .wait_timeout(joined, remain)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            joined = next_guard;
         }
     }
 
     /// Wait strictly for THIS `RunHandle`'s completion, joining ONLY THIS `RunHandle`'s worker.
-    /// Returns `None` immediately if invoked from this run's own worker thread (no self-deadlock)
-    /// or if `timeout` elapses before completion.
+    ///
+    /// - When `timeout` is `None` (`Engine::stop()` / normal `Engine::drop()`), waits and joins
+    ///   strictly synchronously.
+    /// - When `timeout` is `Some(dur)` (`Engine::stop_with_timeout` / `Engine::wait_until_stopped`),
+    ///   the single deadline covers BOTH `done_reason` publication AND actual OS thread exit
+    ///   (including thread-local / closure destructors after `mark_done()`), returning `None` if
+    ///   the thread is still blocked when `deadline` elapses.
     fn wait_done(&self, timeout: Option<Duration>) -> Option<StopReason> {
         if self.is_current_thread_worker() {
             return None;
@@ -457,7 +563,14 @@ impl RunHandle {
                 }
             }
         };
-        self.join_worker_if_present();
+        match deadline {
+            None => self.join_worker_blocking(),
+            Some(dl) => {
+                if !self.join_worker_until(dl) {
+                    return None;
+                }
+            }
+        }
         Some(reason)
     }
 }
@@ -656,7 +769,9 @@ impl Engine {
             prev
         };
         if let Some(prev) = prev_handle {
-            prev.join_worker_if_present();
+            if !prev.detached_on_timeout.load(Ordering::Acquire) {
+                prev.join_worker_blocking();
+            }
         }
 
         let finalize_start_abort = |err: RuntimeError| -> EngineError {
@@ -997,22 +1112,14 @@ impl Engine {
         }
     }
 
-    /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
-    /// lock, release inputs, and wait strictly for THAT `RunHandle` to complete.
-    ///
-    /// If invoked from inside the active run's own worker thread (e.g., task runner calling
-    /// `engine.stop()`), triggers stop + emergency release and returns immediately without
-    /// self-waiting or self-joining.
-    pub fn stop(&self) {
+    fn initiate_stop(&self) -> Option<Arc<RunHandle>> {
         let (handle, input, frames) = {
             let mut lc = self
                 .state
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(cur) = lc.current.as_ref() else {
-                return;
-            };
+            let cur = lc.current.as_ref()?;
             let handle = Arc::clone(cur);
             // Trigger `StopSignal` INSIDE the lifecycle lock BEFORE updating `phase` so
             // `start()`'s `Preflight -> Running` transition can never observe an untriggered signal.
@@ -1032,11 +1139,51 @@ impl Engine {
         if let Some(src) = frames {
             src.close();
         }
+        Some(handle)
+    }
+
+    /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
+    /// lock, release inputs, and wait strictly for THAT `RunHandle` to complete.
+    ///
+    /// If invoked from inside the active run's own worker thread (e.g., task runner calling
+    /// `engine.stop()`), triggers stop + emergency release and returns immediately without
+    /// self-waiting or self-joining.
+    pub fn stop(&self) {
+        let Some(handle) = self.initiate_stop() else {
+            return;
+        };
         // Self-stop guard BEFORE waiting on `done_cv`: never block the worker thread on itself.
         if handle.is_current_thread_worker() {
             return;
         }
         let _ = handle.wait_done(None);
+    }
+
+    /// Trigger immediate stop + emergency input release + frame-source closure, then wait at most
+    /// `timeout` for the active worker thread to exit.
+    ///
+    /// Returns `Some(StopReason)` if the worker completed within `timeout`, or `None` if no run is
+    /// active, if invoked from the worker thread, or if the worker remained wedged past `timeout`.
+    /// When `timeout` elapses on a wedged worker, marks the `RunHandle` as `detached_on_timeout` so
+    /// subsequent `Engine::drop()` will not block indefinitely while keeping physical inputs
+    /// disarmed and `OwnedRunGuard` held on the worker thread.
+    pub fn stop_with_timeout(&self, timeout: Duration) -> Option<StopReason> {
+        let handle = self.initiate_stop()?;
+        if handle.is_current_thread_worker() {
+            return None;
+        }
+        match handle.wait_done(Some(timeout)) {
+            Some(reason) => Some(reason),
+            None => {
+                handle.detached_on_timeout.store(true, Ordering::Release);
+                tracing::warn!(
+                    run_id = handle.run_id,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "engine worker did not exit within bounded stop timeout; detaching wait while keeping inputs disarmed"
+                );
+                None
+            }
+        }
     }
 
     /// Narrow serde API #3: serializable engine status snapshot.
@@ -1112,7 +1259,15 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop();
+        let Some(handle) = self.initiate_stop() else {
+            return;
+        };
+        if handle.is_current_thread_worker()
+            || handle.detached_on_timeout.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _ = handle.wait_done(None);
     }
 }
 

@@ -485,6 +485,70 @@ fn reticle_cls_preprocess_replicate_crop_and_4class_softmax() {
         let sum: f32 = res.probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5);
     }
+
+    // 1D `[4]` shape is also explicitly supported.
+    let out_1d =
+        TensorOutput::from_raw("reticle_cls", vec![4], vec![-1.0, -1.0, 4.0, -1.0], Duration::ZERO)
+            .unwrap();
+    assert_eq!(decode_reticle_output(&out_1d).unwrap().label, ReticleClass::Solid);
+}
+
+#[test]
+fn reticle_cls_rejects_invalid_shapes_and_non_finite_logits() {
+    use crate::vision::VisionError;
+    // Reject wrong shapes instead of silently slicing the first 4 elements.
+    let bad_shapes: &[(&[i64], Vec<f32>)] = &[
+        (&[2, 4], vec![0.0; 8]),
+        (&[1, 5], vec![0.0; 5]),
+        (&[1, 3], vec![0.0; 3]),
+        (&[4, 1], vec![0.0; 4]),
+        (&[1, 4, 1], vec![0.0; 4]),
+        (&[], vec![0.0; 4]),
+    ];
+    for (shape, data) in bad_shapes {
+        let out = TensorOutput {
+            shape: shape.to_vec(),
+            data: data.clone(),
+            elapsed: Duration::ZERO,
+        };
+        let err = decode_reticle_output(&out).expect_err("invalid shape must be rejected");
+        assert!(
+            matches!(err, VisionError::Ort { model: "reticle_cls", .. }),
+            "expected VisionError::Ort for shape {shape:?}, got {err:?}"
+        );
+    }
+
+    // Reject mismatched data lengths even with valid shape metadata.
+    for bad_len in [3usize, 5usize] {
+        let out = TensorOutput {
+            shape: vec![1, 4],
+            data: vec![0.0; bad_len],
+            elapsed: Duration::ZERO,
+        };
+        assert!(matches!(
+            decode_reticle_output(&out),
+            Err(VisionError::Ort {
+                model: "reticle_cls",
+                ..
+            })
+        ));
+    }
+
+    // Reject NaN, +Inf, and -Inf logits.
+    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for pos in 0..4 {
+            let mut logits = vec![0.1_f32; 4];
+            logits[pos] = bad_val;
+            let out =
+                TensorOutput::from_raw("reticle_cls", vec![1, 4], logits, Duration::ZERO).unwrap();
+            let err = decode_reticle_output(&out)
+                .expect_err("non-finite reticle_cls logit must be rejected");
+            assert!(
+                matches!(err, VisionError::Ort { model: "reticle_cls", .. }),
+                "expected VisionError::Ort for bad_val={bad_val} at pos={pos}, got {err:?}"
+            );
+        }
+    }
 }
 
 // ===========================================================================

@@ -1585,11 +1585,24 @@ pub struct InlandPredictiveEscapeMonitor<'a> {
     vision: &'a FishingVision,
     active_seg: InlandSegResult,
     seg_scene: Option<HalfGrayScene>,
+    /// Explicitly tracks whether `active_seg` is aligned with the current camera viewpoint (R4-2).
+    /// Set to `false` whenever viewpoint-triggered re-segmentation fails or returns an invalid
+    /// mask, pausing mask-dependent escape counting while retaining retry capability.
+    seg_aligned: bool,
+    /// Set to `true` when a drastic viewpoint change lacked a reliable translation mapping (R4-1)
+    /// so stale pre-change `drop_xy` coordinates cannot accumulate false escape streaks or be
+    /// revived by subsequent relative translations until fresh absolute bobber localization occurs.
+    coords_unmapped: bool,
     escape_ctx: CastEscapeContext,
+    /// Sub-pixel continuous coordinates corresponding to `escape_ctx.drop_xy` so repeated small
+    /// translations never accumulate rounding drift across re-segmentation commits (R1-2).
+    drop_xy_f: (f64, f64),
     target_quality: TargetFishQuality,
     grace: Duration,
     missing_confirm_frames: usize,
     anchored_bobber: Option<RefPoint>,
+    /// Sub-pixel continuous coordinates corresponding to `anchored_bobber` (R1-2).
+    anchored_bobber_f: Option<(f64, f64)>,
     bobber_missing_streak: usize,
     fish_away_streak: usize,
     prev_nearest_dist_px: Option<f64>,
@@ -1598,6 +1611,18 @@ pub struct InlandPredictiveEscapeMonitor<'a> {
     landing_ring: bool,
     splash_seen: bool,
     last_fish_check_at: Option<Instant>,
+}
+
+fn clamp_f64_to_720(x: f64, y: f64) -> (f64, f64) {
+    (
+        x.clamp(0.0, f64::from(REF_WIDTH - 1)),
+        y.clamp(0.0, f64::from(REF_HEIGHT - 1)),
+    )
+}
+
+fn f64_to_ref_point_clamped((x, y): (f64, f64)) -> RefPoint {
+    let (cx, cy) = clamp_f64_to_720(x, y);
+    RefPoint::new(cx.round() as u32, cy.round() as u32)
 }
 
 impl<'a> InlandPredictiveEscapeMonitor<'a> {
@@ -1609,15 +1634,24 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         grace_ms: u64,
         missing_confirm_frames: usize,
     ) -> Self {
+        let seg_aligned = seg_has_valid_water_mask(seg);
+        let drop_xy_f = (
+            f64::from(escape_ctx.drop_xy.x),
+            f64::from(escape_ctx.drop_xy.y),
+        );
         Self {
             vision,
             active_seg: seg.clone(),
             seg_scene: None,
+            seg_aligned,
+            coords_unmapped: false,
             escape_ctx,
+            drop_xy_f,
             target_quality,
             grace: Duration::from_millis(grace_ms),
             missing_confirm_frames: missing_confirm_frames.max(1),
             anchored_bobber: None,
+            anchored_bobber_f: None,
             bobber_missing_streak: 0,
             fish_away_streak: 0,
             prev_nearest_dist_px: None,
@@ -1641,6 +1675,18 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         &self.active_seg
     }
 
+    pub fn seg_aligned(&self) -> bool {
+        self.seg_aligned
+    }
+
+    pub fn coords_unmapped(&self) -> bool {
+        self.coords_unmapped
+    }
+
+    pub fn drop_xy(&self) -> RefPoint {
+        self.escape_ctx.drop_xy
+    }
+
     pub fn anchored_bobber(&self) -> Option<RefPoint> {
         self.anchored_bobber
     }
@@ -1657,49 +1703,98 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         backend: &mut dyn PondAiBackend,
     ) -> bool {
         let elapsed = now.saturating_duration_since(started_at);
-        let drop = self.escape_ctx.drop_xy;
 
-        // RRR1: Keep WaitBite water evidence aligned with the current camera frame. When the
-        // initial mask is invalid or the viewpoint shifts/zooms relative to the segmentation
-        // reference scene, re-segment the live frame via `backend.segment_inland`.
+        // RRR1 + R4-1 + R4-2 + R1-1/R1-2/R1-3: Keep WaitBite water evidence and reference
+        // coordinates aligned with the current camera frame:
+        // - Estimate `(dx, dy)` before overwriting `seg_scene`.
+        // - Whenever re-segmentation commits a new `seg_scene` and coordinates are currently
+        //   mapped (`!coords_unmapped`), apply ANY reliable `detected_shift` (including small
+        //   `< 6 px` shifts) in sub-pixel precision so cumulative drift is never dropped (R1-2),
+        //   while preserving continuous escape streaks across valid transforms (R1-3).
+        // - Once `coords_unmapped` is true after an unmapped drastic viewpoint change, NEVER
+        //   revive stale pre-change coordinates with subsequent relative shifts (R1-1); keep
+        //   `coords_unmapped = true` until fresh absolute bobber localization re-establishes it.
         let cur_scene = HalfGrayScene::from_bgr_720(view.frame_720());
-        let mut excl_pts = vec![(f64::from(drop.x), f64::from(drop.y))];
-        if let Some(anc) = self.anchored_bobber {
-            excl_pts.push((f64::from(anc.x), f64::from(anc.y)));
+        let mut excl_pts = Vec::with_capacity(2);
+        if !self.coords_unmapped {
+            excl_pts.push(self.drop_xy_f);
+            if let Some(anc_f) = self.anchored_bobber_f {
+                excl_pts.push(anc_f);
+            }
         }
-        let need_resegment = if !seg_has_valid_water_mask(&self.active_seg) {
-            true
-        } else if let Some(ref ref_scene) = self.seg_scene {
-            let shift_hit =
-                estimate_scene_translation_px(ref_scene, &cur_scene, &excl_pts, false)
+        let (need_resegment, detected_shift, drastic_scene_change) =
+            if !self.seg_aligned || !seg_has_valid_water_mask(&self.active_seg) {
+                let shift = self.seg_scene.as_ref().and_then(|ref_scene| {
+                    estimate_scene_translation_px(ref_scene, &cur_scene, &excl_pts, false)
+                });
+                let changed = self.seg_scene.as_ref().is_some_and(|ref_scene| {
+                    scene_changed_outside_bobber(ref_scene, &cur_scene, &excl_pts)
+                        >= WAIT_BITE_RESEGMENT_CHANGE_RATIO
+                });
+                (true, shift, changed)
+            } else if let Some(ref ref_scene) = self.seg_scene {
+                let shift =
+                    estimate_scene_translation_px(ref_scene, &cur_scene, &excl_pts, false);
+                let shift_hit = shift
                     .is_some_and(|(sx, sy)| sx.hypot(sy) >= WAIT_BITE_RESEGMENT_SHIFT_PX);
-            shift_hit
-                || scene_changed_outside_bobber(ref_scene, &cur_scene, &excl_pts)
-                    >= WAIT_BITE_RESEGMENT_CHANGE_RATIO
-        } else {
-            self.seg_scene = Some(cur_scene.clone());
-            false
-        };
+                let changed = scene_changed_outside_bobber(ref_scene, &cur_scene, &excl_pts)
+                    >= WAIT_BITE_RESEGMENT_CHANGE_RATIO;
+                (shift_hit || changed, shift, changed)
+            } else {
+                self.seg_scene = Some(cur_scene.clone());
+                (false, None, false)
+            };
+
         if need_resegment {
-            if let Ok(fresh_seg) = backend.segment_inland(view.frame_720()) {
-                let expected_len = (fresh_seg.width as usize)
-                    .checked_mul(fresh_seg.height as usize)
-                    .unwrap_or(0);
-                if fresh_seg.width > 0
-                    && fresh_seg.height > 0
-                    && fresh_seg.water_mask.len() == expected_len
-                {
+            match backend.segment_inland(view.frame_720()) {
+                Ok(fresh_seg) if seg_has_valid_water_mask(&fresh_seg) => {
                     self.active_seg = fresh_seg;
                     self.seg_scene = Some(cur_scene);
+                    self.seg_aligned = true;
+                }
+                _ => {
+                    // R4-2: Re-segmentation failed or produced an invalid/empty water mask.
+                    // Keep `seg_scene` intact so subsequent frames keep retrying and preserve
+                    // translation reference, and pause mask-dependent escape counting.
+                    self.seg_aligned = false;
+                    return false;
+                }
+            }
+
+            // R1-1 / R1-2 / R1-3: Only propagate relative translation when existing coordinates
+            // are still validly mapped. Apply ANY reliable translation (including `< 6 px` shifts
+            // whenever `seg_scene` advances) without resetting continuous escape streaks.
+            if !self.coords_unmapped {
+                if let Some((sx, sy)) = detected_shift {
+                    self.drop_xy_f = clamp_f64_to_720(self.drop_xy_f.0 + sx, self.drop_xy_f.1 + sy);
+                    self.escape_ctx.drop_xy = f64_to_ref_point_clamped(self.drop_xy_f);
+                    if let Some((ax, ay)) = self.anchored_bobber_f {
+                        let next_anc = clamp_f64_to_720(ax + sx, ay + sy);
+                        self.anchored_bobber_f = Some(next_anc);
+                        self.anchored_bobber = Some(f64_to_ref_point_clamped(next_anc));
+                    }
+                } else if drastic_scene_change {
+                    self.anchored_bobber = None;
+                    self.anchored_bobber_f = None;
+                    self.coords_unmapped = true;
+                    self.bobber_missing_streak = 0;
+                    self.fish_away_streak = 0;
+                    self.prev_nearest_dist_px = None;
                 }
             }
         }
 
-        let has_water = seg_has_valid_water_mask(&self.active_seg);
+        if !self.seg_aligned {
+            return false;
+        }
 
-        // RR4: Distinguish "no bobber detected" from "candidate rejected by anchor/drop distance
-        // conflict" so a re-anchor conflict keeps the existing anchor and defers to fish evidence
-        // instead of counting toward bobber disappearance.
+        let has_water = seg_has_valid_water_mask(&self.active_seg);
+        let mut drop = self.escape_ctx.drop_xy;
+
+        // RR4 + R4-1 + R1-1: Distinguish "no bobber detected" from "candidate rejected by
+        // anchor/drop distance conflict". When `coords_unmapped` is true (drastic unmapped
+        // viewpoint shift), accept a freshly localized bobber directly as the new absolute anchor
+        // & drop reference rather than comparing against stale pre-shift coordinates.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum BobberObservation {
             NotDetected,
@@ -1714,18 +1809,22 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
             {
                 None => BobberObservation::NotDetected,
                 Some(pos) => {
-                    let dist_drop = (f64::from(pos.x) - f64::from(drop.x))
-                        .hypot(f64::from(pos.y) - f64::from(drop.y));
-                    let within_drop = dist_drop <= ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX;
-                    let within_reanchor = self.anchored_bobber.is_none_or(|prev| {
-                        (f64::from(pos.x) - f64::from(prev.x))
-                            .hypot(f64::from(pos.y) - f64::from(prev.y))
-                            <= ESCAPE_BOBBER_REANCHOR_MAX_JUMP_PX
-                    });
-                    if within_drop && within_reanchor {
+                    if self.coords_unmapped {
                         BobberObservation::Confirmed(pos)
                     } else {
-                        BobberObservation::ConflictRejected
+                        let dist_drop = (f64::from(pos.x) - f64::from(drop.x))
+                            .hypot(f64::from(pos.y) - f64::from(drop.y));
+                        let within_drop = dist_drop <= ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX;
+                        let within_reanchor = self.anchored_bobber.is_none_or(|prev| {
+                            (f64::from(pos.x) - f64::from(prev.x))
+                                .hypot(f64::from(pos.y) - f64::from(prev.y))
+                                <= ESCAPE_BOBBER_REANCHOR_MAX_JUMP_PX
+                        });
+                        if within_drop && within_reanchor {
+                            BobberObservation::Confirmed(pos)
+                        } else {
+                            BobberObservation::ConflictRejected
+                        }
                     }
                 }
             }
@@ -1734,7 +1833,14 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         };
         match bobber_obs {
             BobberObservation::Confirmed(pos) => {
+                if self.coords_unmapped {
+                    self.drop_xy_f = (f64::from(pos.x), f64::from(pos.y));
+                    self.escape_ctx.drop_xy = pos;
+                    drop = pos;
+                    self.coords_unmapped = false;
+                }
                 self.anchored_bobber = Some(pos);
+                self.anchored_bobber_f = Some((f64::from(pos.x), f64::from(pos.y)));
                 self.bobber_missing_streak = 0;
             }
             BobberObservation::ConflictRejected => {
@@ -1742,7 +1848,13 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
                 // preserving the original anchor and letting fish proximity evidence decide.
                 self.bobber_missing_streak = 0;
             }
-            BobberObservation::NotDetected => {}
+            BobberObservation::NotDetected => {
+                if self.coords_unmapped {
+                    // R4-1 + R1-1: Do not accumulate escape streaks using unmapped pre-shift
+                    // coordinates before fresh absolute localization is rebuilt on the new view.
+                    return false;
+                }
+            }
         }
 
         let anchor = self.anchored_bobber.unwrap_or(drop);

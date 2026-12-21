@@ -205,18 +205,12 @@ pub fn retract_cast_and_wait_with_guard(
         if ctx.is_stopped() {
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
-        let pre = current_or_fresh_frame(ctx, frame_timeout)?;
         if let Some(pre_hook) = effective_pre {
             if pre_hook.has_latched_stamina_alert() {
-                return Err(resolve_stamina_emit_block(
-                    ctx,
-                    guard,
-                    Some(pre_hook),
-                    &pre,
-                    RuntimeError::Other("latched stamina alert".into()),
-                ));
+                pre_hook.check_latched_stamina_optional(ctx, guard)?;
             }
         }
+        let pre = current_or_fresh_frame(ctx, frame_timeout)?;
         let pre_view =
             FrameView::new(&pre).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         // Check idle HUD on EVERY attempt (including attempt 0) to prevent accidentally casting
@@ -272,6 +266,9 @@ pub fn retract_cast_and_wait_with_guard(
                 .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
             if is_settled_idle_hud(vision, &view) {
                 if vision.is_tool_visible(&view) {
+                    if ctx.is_stopped() {
+                        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                    }
                     return Ok(true);
                 }
                 // Secondary settle verification while waiting for `Tab` badge to finish fading in:
@@ -295,6 +292,9 @@ pub fn retract_cast_and_wait_with_guard(
                     let step = rem.min(Duration::from_millis(80));
                     let sf =
                         sleep_and_capture_settled_after(ctx, settle_anchor, step, frame_timeout)?;
+                    if ctx.is_stopped() {
+                        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                    }
                     settle_anchor = sf.captured_at;
                     let sv = FrameView::new(&sf)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -304,10 +304,16 @@ pub fn retract_cast_and_wait_with_guard(
                         break;
                     }
                     if vision.is_tool_visible(&sv) {
+                        if ctx.is_stopped() {
+                            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                        }
                         return Ok(true);
                     }
                 }
                 if still_idle {
+                    if ctx.is_stopped() {
+                        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                    }
                     return Ok(true);
                 }
             }
@@ -343,19 +349,13 @@ pub fn reset_active_rod_with_guard(
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
     let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
-    let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
-    let cur = current_or_fresh_frame(ctx, frame_timeout)?;
     if let Some(pre_hook) = effective_pre {
         if pre_hook.has_latched_stamina_alert() {
-            return Err(resolve_stamina_emit_block(
-                ctx,
-                guard,
-                Some(pre_hook),
-                &cur,
-                RuntimeError::Other("latched stamina alert".into()),
-            ));
+            pre_hook.check_latched_stamina_optional(ctx, guard)?;
         }
     }
+    let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
+    let cur = current_or_fresh_frame(ctx, frame_timeout)?;
 
     // Step 1: Pure TTL-exempt release of all held inputs (cancels held LMB aiming if active).
     ctx.set_held_inputs(&HeldInputs::empty(), &cur)?;
@@ -451,19 +451,13 @@ fn ensure_fishing_rod_equipped_inner(
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
     let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
-    let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
-    let mut cur = current_or_fresh_frame(ctx, frame_timeout)?;
     if let Some(pre_hook) = effective_pre {
         if pre_hook.has_latched_stamina_alert() {
-            return Err(resolve_stamina_emit_block(
-                ctx,
-                guard,
-                Some(pre_hook),
-                &cur,
-                RuntimeError::Other("latched stamina alert".into()),
-            ));
+            pre_hook.check_latched_stamina_optional(ctx, guard)?;
         }
     }
+    let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
+    let mut cur = current_or_fresh_frame(ctx, frame_timeout)?;
     let cur_view =
         FrameView::new(&cur).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
 

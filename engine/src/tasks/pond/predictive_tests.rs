@@ -4468,3 +4468,760 @@ fn rrr2_reanchor_conflict_resets_missing_streak_on_alternating_sequence() {
         "3rd genuinely consecutive NotDetected must trigger early retraction"
     );
 }
+
+// ===========================================================================
+// Stage 2 Follow-up Hardening Regression Tests (PR-9: Astra R4-1 & R4-2)
+// ===========================================================================
+
+/// Deterministic aperiodic textured pond scene shifted by `(shift_x, shift_y)` in 720p pixels.
+/// Uses an integer coordinate hash rather than short-period modulo patterns so large camera
+/// translations (`>= 120 px`) have a unique, non-aliasing Hann phase-correlation peak.
+fn aperiodic_pond_scene(shift_x: i32, shift_y: i32) -> BgrImage {
+    let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [110, 125, 70]).unwrap();
+    for y in 0..REF_HEIGHT {
+        let wy = y as i32 - shift_y;
+        let ty = wy.div_euclid(12) as u32;
+        for x in 0..REF_WIDTH {
+            let wx = x as i32 - shift_x;
+            let tx = wx.div_euclid(12) as u32;
+            let mut h = tx.wrapping_mul(0x9E37_79B1) ^ ty.wrapping_mul(0x85EB_CA77);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2C1B_3C6D);
+            h ^= h >> 12;
+            let n0 = (h & 0x3F) as u8;
+            let n1 = ((h >> 8) & 0x3F) as u8;
+            let n2 = ((h >> 16) & 0x1F) as u8;
+            img.set_pixel(
+                x,
+                y,
+                [
+                    75u8.saturating_add(n0),
+                    90u8.saturating_add(n1),
+                    38u8.saturating_add(n2),
+                ],
+            );
+        }
+    }
+    img
+}
+
+/// PR-9 (Astra R4-1): When the WaitBite camera translates by `>= 120 px` (exceeding both the
+/// 65 px bobber re-anchor radius and 105 px fish escape radius) while the bobber and fish shift
+/// synchronously, `InlandPredictiveEscapeMonitor` MUST synchronize `drop_xy` and `anchored_bobber`
+/// using the estimated `(dx, dy)` translation without false retraction, and then cleanly retract
+/// once the fish genuinely swims away from the synchronized anchor.
+///
+/// Also verifies that a drastic viewpoint change without a reliable translation mapping clears
+/// the untrusted old anchor instead of accumulating false escape counts from stale coordinates.
+#[test]
+fn r4_1_wait_bite_large_translation_syncs_drop_and_anchor_then_detects_real_escape() {
+    let bundle = FishingVisionBundle::new().unwrap();
+
+    // Part A: Large +130 px camera translation (exceeds 65 px reanchor and 105 px fish radius).
+    // Keep bobber well clear of player sprite exclusion (`x in 607..679`, 78 px circle at (640, 450)):
+    // start at (330, 320), shift +130 px to (460, 320).
+    let mut water_before = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_before, 180, 160, 560, 560);
+    let seg_before = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_before);
+
+    let mut water_after = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_after, 310, 160, 1020, 560);
+
+    let mut img_before = aperiodic_pond_scene(0, 0);
+    draw_floating_bobber(&mut img_before, RefPoint::new(330, 320));
+
+    let shift_x = 130i32;
+    let shifted_bobber = RefPoint::new(330 + shift_x as u32, 320); // (460, 320)
+    let mut img_shifted = aperiodic_pond_scene(shift_x, 0);
+    draw_floating_bobber(&mut img_shifted, shifted_bobber);
+
+    struct SyncShiftBackend {
+        water_after: Vec<u8>,
+        fish_pos: (f64, f64),
+        reseg_calls: usize,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for SyncShiftBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            self.reseg_calls += 1;
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                self.water_after.clone(),
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(filter_fishes_by_water_mask(
+                vec![make_fish(self.fish_pos.0, self.fish_pos.1, false)],
+                opts,
+            ))
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut backend = SyncShiftBackend {
+        water_after,
+        fish_pos: (330.0, 320.0),
+        reseg_calls: 0,
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let started = Instant::now();
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg_before,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(330, 320),
+            predicted_target_xy: (330.0, 320.0),
+            last_fish_xy: (330.0, 320.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    )
+    .with_reference_scene(Some(HalfGrayScene::from_bgr_720(&img_before)));
+
+    // Step 1 (within grace): anchor initial bobber at (330, 320).
+    let t0 = started + Duration::from_millis(900);
+    let f0 = bgr_to_frame(&img_before, 1, t0);
+    let v0 = FrameView::new(&f0).unwrap();
+    assert!(!mon.check_escaped(&v0, t0, started, &mut backend));
+    assert!(
+        mon.anchored_bobber().is_some(),
+        "initial bobber must anchor before camera translation"
+    );
+
+    // Step 2 (past grace): camera, bobber, and fish translate synchronously by +130 px.
+    backend.fish_pos = (f64::from(shifted_bobber.x), f64::from(shifted_bobber.y));
+    for i in 0..6u64 {
+        let now = started + Duration::from_millis(2_800 + i * 400);
+        let f = bgr_to_frame(&img_shifted, 10 + i, now);
+        let v = FrameView::new(&f).unwrap();
+        assert!(
+            !mon.check_escaped(&v, now, started, &mut backend),
+            "R4-1: +130 px synchronous shift must NOT trigger false retract (frame {i})"
+        );
+    }
+    assert_eq!(backend.reseg_calls, 1, "should re-segment once on shift");
+    let synced_drop = mon.drop_xy();
+    assert!(
+        (f64::from(synced_drop.x) - f64::from(shifted_bobber.x)).abs() <= 10.0
+            && (f64::from(synced_drop.y) - f64::from(shifted_bobber.y)).abs() <= 10.0,
+        "R4-1: drop_xy must translate synchronously to ~{shifted_bobber:?}, got {synced_drop:?}"
+    );
+    let synced_anchor = mon
+        .anchored_bobber()
+        .expect("anchored_bobber must remain localized after +130 px translation");
+    assert!(
+        (f64::from(synced_anchor.x) - f64::from(shifted_bobber.x)).abs() <= 10.0
+            && (f64::from(synced_anchor.y) - f64::from(shifted_bobber.y)).abs() <= 10.0,
+        "R4-1: anchored_bobber must synchronize to ~{shifted_bobber:?}, got {synced_anchor:?}"
+    );
+
+    // Step 3: Fish genuinely swims away (> 105 px from new anchor (460, 320)) -> must early retract.
+    backend.fish_pos = (880.0, 320.0);
+    let mut escaped = false;
+    for i in 0..4u64 {
+        let now = started + Duration::from_millis(5_600 + i * 400);
+        let f = bgr_to_frame(&img_shifted, 30 + i, now);
+        let v = FrameView::new(&f).unwrap();
+        if mon.check_escaped(&v, now, started, &mut backend) {
+            escaped = true;
+            break;
+        }
+    }
+    assert!(
+        escaped,
+        "R4-1: after fish genuinely swims away from synchronized anchor, monitor must early-retract"
+    );
+
+    // Part B: Drastic viewpoint change without reliable translation mapping (solid color switch,
+    // no phase-correlation texture) clears untrusted old anchor and never false-retracts using
+    // stale coordinates before localization is rebuilt.
+    let mut water_full = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_full, 180, 180, 1080, 600);
+    let seg_full = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_full.clone());
+    let mut solid_a = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    draw_floating_bobber(&mut solid_a, RefPoint::new(460, 380));
+    let solid_b_no_bobber = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [40, 175, 190]).unwrap();
+    let mut backend_unmapped = SyncShiftBackend {
+        water_after: water_full,
+        fish_pos: (900.0, 380.0), // far from stale (460, 380)
+        reseg_calls: 0,
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+    let mut mon_unmapped = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg_full,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(460, 380),
+            predicted_target_xy: (460.0, 380.0),
+            last_fish_xy: (460.0, 380.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    )
+    .with_reference_scene(Some(HalfGrayScene::from_bgr_720(&solid_a)));
+
+    let f_a = bgr_to_frame(&solid_a, 1, started + Duration::from_millis(800));
+    assert!(!mon_unmapped.check_escaped(
+        &FrameView::new(&f_a).unwrap(),
+        started + Duration::from_millis(800),
+        started,
+        &mut backend_unmapped
+    ));
+    assert!(mon_unmapped.anchored_bobber().is_some());
+
+    for i in 0..4u64 {
+        let now = started + Duration::from_millis(2_800 + i * 400);
+        let f = bgr_to_frame(&solid_b_no_bobber, 10 + i, now);
+        assert!(
+            !mon_unmapped.check_escaped(
+                &FrameView::new(&f).unwrap(),
+                now,
+                started,
+                &mut backend_unmapped
+            ),
+            "R4-1: unmapped drastic viewpoint change must clear old anchor and NOT accumulate escape from stale coordinates (frame {i})"
+        );
+        assert!(
+            mon_unmapped.anchored_bobber().is_none(),
+            "R4-1: untrusted old anchor must be cleared on unmapped drastic change"
+        );
+    }
+}
+
+/// PR-9 (Astra R4-2): When `segment_inland()` fails 3 consecutive times after a WaitBite
+/// viewpoint shift, `InlandPredictiveEscapeMonitor` MUST set `seg_aligned = false`, pause
+/// mask-dependent escape counting (returning `false` without false retract), keep retrying on
+/// subsequent frames, and resume normal monitoring once frame 4 succeeds.
+#[test]
+fn r4_2_wait_bite_resegment_failure_pauses_escape_counting_until_recovery() {
+    let bundle = FishingVisionBundle::new().unwrap();
+
+    let mut water_before = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_before, 180, 160, 420, 560);
+    let seg_before = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_before);
+
+    let mut water_after = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_after, 310, 160, 1020, 560);
+
+    let mut img_before = aperiodic_pond_scene(0, 0);
+    draw_floating_bobber(&mut img_before, RefPoint::new(330, 320));
+
+    let shift_x = 130i32;
+    let shifted_bobber = RefPoint::new(330 + shift_x as u32, 320); // (460, 320)
+    let mut img_shifted = aperiodic_pond_scene(shift_x, 0);
+    draw_floating_bobber(&mut img_shifted, shifted_bobber);
+
+    struct FlakyResegBackend {
+        fail_remaining: usize,
+        reseg_attempts: usize,
+        water_after: Vec<u8>,
+        fish_pos: (f64, f64),
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for FlakyResegBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            self.reseg_attempts += 1;
+            if self.fail_remaining > 0 {
+                self.fail_remaining -= 1;
+                return Err(VisionError::Ort {
+                    model: "inland_seg",
+                    message: "simulated transient re-segmentation failure".into(),
+                });
+            }
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                self.water_after.clone(),
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(filter_fishes_by_water_mask(
+                vec![make_fish(self.fish_pos.0, self.fish_pos.1, false)],
+                opts,
+            ))
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut backend = FlakyResegBackend {
+        fail_remaining: 3,
+        reseg_attempts: 0,
+        water_after,
+        fish_pos: (330.0, 320.0),
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let started = Instant::now();
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg_before,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(330, 320),
+            predicted_target_xy: (330.0, 320.0),
+            last_fish_xy: (330.0, 320.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    )
+    .with_reference_scene(Some(HalfGrayScene::from_bgr_720(&img_before)));
+
+    // Anchor initial bobber before shift.
+    let t0 = started + Duration::from_millis(900);
+    let f0 = bgr_to_frame(&img_before, 1, t0);
+    assert!(!mon.check_escaped(&FrameView::new(&f0).unwrap(), t0, started, &mut backend));
+    assert!(mon.seg_aligned());
+    assert!(mon.anchored_bobber().is_some());
+
+    // Viewpoint shifts +130 px; frames 1..=3 all fail `segment_inland()`.
+    // Must pause escape counting (return false) and keep retrying without false retract!
+    backend.fish_pos = (f64::from(shifted_bobber.x), f64::from(shifted_bobber.y));
+    for fail_idx in 0..3u64 {
+        let now = started + Duration::from_millis(2_800 + fail_idx * 400);
+        let f = bgr_to_frame(&img_shifted, 10 + fail_idx, now);
+        assert!(
+            !mon.check_escaped(&FrameView::new(&f).unwrap(), now, started, &mut backend),
+            "R4-2: failed re-segmentation #{fail_idx} must pause escape counting and return false"
+        );
+        assert!(
+            !mon.seg_aligned(),
+            "R4-2: seg_aligned must be false while re-segmentation is failing"
+        );
+    }
+    assert_eq!(backend.reseg_attempts, 3);
+
+    // Frame 4: `segment_inland()` recovers -> alignment restored, coordinates synced, stays false
+    // while fish is still near the shifted bobber.
+    let t_recover = started + Duration::from_millis(4_000);
+    let f_recover = bgr_to_frame(&img_shifted, 20, t_recover);
+    assert!(
+        !mon.check_escaped(
+            &FrameView::new(&f_recover).unwrap(),
+            t_recover,
+            started,
+            &mut backend
+        ),
+        "R4-2: recovery frame with nearby fish must not false-retract"
+    );
+    assert_eq!(backend.reseg_attempts, 4);
+    assert!(mon.seg_aligned(), "R4-2: seg_aligned must recover to true on frame 4");
+    assert!(
+        (f64::from(mon.drop_xy().x) - f64::from(shifted_bobber.x)).abs() <= 10.0,
+        "R4-2: preserved seg_scene must still sync drop_xy upon frame 4 recovery, got {:?}",
+        mon.drop_xy()
+    );
+
+    // Normal monitoring resumed: once fish truly leaves, early retract triggers as expected.
+    backend.fish_pos = (920.0, 320.0);
+    let mut escaped = false;
+    for i in 0..4u64 {
+        let now = started + Duration::from_millis(4_500 + i * 400);
+        let f = bgr_to_frame(&img_shifted, 30 + i, now);
+        if mon.check_escaped(&FrameView::new(&f).unwrap(), now, started, &mut backend) {
+            escaped = true;
+            break;
+        }
+    }
+    assert!(
+        escaped,
+        "R4-2: after alignment recovers on frame 4, real fish departure must trigger early retract"
+    );
+}
+
+// ===========================================================================
+// PR-9 Astra Round 1 Regression Tests (R1-1, R1-2, R1-3)
+// ===========================================================================
+
+/// PR-9 (Astra R1-1): After an unmapped viewpoint switch (`coords_unmapped = true`) where view A's
+/// `drop_xy = (330, 320)` is invalidated and view B's real bobber at `(800, 320)` is temporarily
+/// hidden, a subsequent reliable relative shift (`+40 px`, view B -> C) MUST NOT apply `+40 px` to
+/// stale `(330, 320)` or clear `coords_unmapped`. When view C reveals the real bobber & fish at
+/// `(840, 320)`, the monitor must adopt `(840, 320)` as the new absolute anchor and NOT retract.
+#[test]
+fn pr9_r1_1_unmapped_viewpoint_ignores_relative_shift_until_absolute_bobber_relocalized() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water_full = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_full, 180, 160, 1080, 560);
+    let seg_full = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_full.clone());
+
+    struct SimpleBackend {
+        water: Vec<u8>,
+        fishes: Vec<FishDetection>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for SimpleBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                self.water.clone(),
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(filter_fishes_by_water_mask(self.fishes.clone(), opts))
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut backend = SimpleBackend {
+        water: water_full,
+        fishes: vec![make_fish(330.0, 320.0, false)],
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    // View A: solid scene with bobber at (330, 320).
+    let mut view_a = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    draw_floating_bobber(&mut view_a, RefPoint::new(330, 320));
+
+    // View B: drastic unmapped switch to aperiodic textured scene (estimate_scene_translation_px
+    // from solid View A -> textured View B returns None), real bobber temporarily hidden.
+    let view_b = aperiodic_pond_scene(0, 0);
+
+    // View C: reliable +40 px shift relative to View B, with real bobber & fish at (840, 320).
+    let mut view_c_hidden = aperiodic_pond_scene(40, 0);
+    let mut view_c_visible = aperiodic_pond_scene(40, 0);
+    draw_floating_bobber(&mut view_c_visible, RefPoint::new(840, 320));
+    // Keep view_c_hidden cleanly without bobber to verify relative shift alone does NOT clear
+    // `coords_unmapped` even before bobber reappears.
+    let _ = &mut view_c_hidden;
+
+    let started = Instant::now();
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg_full,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(330, 320),
+            predicted_target_xy: (330.0, 320.0),
+            last_fish_xy: (330.0, 320.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    )
+    .with_reference_scene(Some(HalfGrayScene::from_bgr_720(&view_a)));
+
+    // Step 1: Anchor in View A at (330, 320).
+    let t0 = started + Duration::from_millis(800);
+    let f0 = bgr_to_frame(&view_a, 1, t0);
+    assert!(!mon.check_escaped(&FrameView::new(&f0).unwrap(), t0, started, &mut backend));
+    assert!(!mon.coords_unmapped());
+    assert!(mon.anchored_bobber().is_some());
+
+    // Step 2: Drastic unmapped change to View B (no bobber visible yet) -> `coords_unmapped = true`.
+    backend.fishes = vec![make_fish(800.0, 320.0, false)];
+    let t1 = started + Duration::from_millis(2_800);
+    let f1 = bgr_to_frame(&view_b, 2, t1);
+    assert!(!mon.check_escaped(&FrameView::new(&f1).unwrap(), t1, started, &mut backend));
+    assert!(
+        mon.coords_unmapped(),
+        "R1-1: unmapped View A -> B switch must enter coords_unmapped state"
+    );
+    assert!(mon.anchored_bobber().is_none());
+
+    // Step 3: View B -> C reliable +40 px shift with bobber STILL hidden -> MUST stay unmapped,
+    // MUST NOT shift stale (330, 320) -> (370, 320), MUST NOT false-retract.
+    backend.fishes = vec![make_fish(840.0, 320.0, false)];
+    for i in 0..4u64 {
+        let now = started + Duration::from_millis(3_200 + i * 400);
+        let f = bgr_to_frame(&view_c_hidden, 10 + i, now);
+        assert!(
+            !mon.check_escaped(&FrameView::new(&f).unwrap(), now, started, &mut backend),
+            "R1-1: relative shift while unmapped must NOT false-retract (frame {i})"
+        );
+        assert!(
+            mon.coords_unmapped(),
+            "R1-1: relative shift without absolute bobber localization must keep coords_unmapped = true"
+        );
+        assert_eq!(
+            mon.drop_xy(),
+            RefPoint::new(330, 320),
+            "R1-1: stale pre-switch drop_xy must not be shifted to (370, 320)"
+        );
+    }
+
+    // Step 4: Real bobber becomes visible at (840, 320) in View C -> absolute re-localization
+    // adopts (840, 320) as both `drop_xy` and `anchored_bobber` and clears `coords_unmapped`!
+    for i in 0..4u64 {
+        let now = started + Duration::from_millis(5_000 + i * 400);
+        let f = bgr_to_frame(&view_c_visible, 20 + i, now);
+        assert!(
+            !mon.check_escaped(&FrameView::new(&f).unwrap(), now, started, &mut backend),
+            "R1-1: re-localized bobber and nearby fish at (840, 320) must NOT retract (frame {i})"
+        );
+    }
+    assert!(!mon.coords_unmapped());
+    assert!(
+        (f64::from(mon.drop_xy().x) - 840.0).abs() <= 4.0
+            && (f64::from(mon.drop_xy().y) - 320.0).abs() <= 4.0,
+        "R1-1: absolute re-localization must update drop_xy to (840, 320), got {:?}",
+        mon.drop_xy()
+    );
+    let anc = mon.anchored_bobber().expect("anchored bobber must be restored at (840, 320)");
+    assert!((f64::from(anc.x) - 840.0).abs() <= 4.0 && (f64::from(anc.y) - 320.0).abs() <= 4.0);
+}
+
+/// PR-9 (Astra R1-2): 30 consecutive small `+4 px` textured shifts (`< 6 px` per step, each
+/// triggering re-segmentation via `scene_changed >= 0.015`, total `+120 px`) MUST accumulate
+/// continuously into `drop_xy` and `anchored_bobber` without losing sub-6-px translations.
+#[test]
+fn pr9_r1_2_consecutive_small_4px_shifts_accumulate_without_coordinate_drift() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water_full = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_full, 180, 160, 1080, 560);
+    let seg_full = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_full.clone());
+
+    struct SmallShiftBackend {
+        water: Vec<u8>,
+        fish_x: f64,
+        reseg_calls: usize,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for SmallShiftBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            self.reseg_calls += 1;
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                self.water.clone(),
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(filter_fishes_by_water_mask(
+                vec![make_fish(self.fish_x, 320.0, false)],
+                opts,
+            ))
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let start_x = 320i32;
+    let mut img0 = aperiodic_pond_scene(0, 0);
+    draw_floating_bobber(&mut img0, RefPoint::new(start_x as u32, 320));
+
+    let mut backend = SmallShiftBackend {
+        water: water_full,
+        fish_x: f64::from(start_x),
+        reseg_calls: 0,
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let started = Instant::now();
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg_full,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(start_x as u32, 320),
+            predicted_target_xy: (f64::from(start_x), 320.0),
+            last_fish_xy: (f64::from(start_x), 320.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    )
+    .with_reference_scene(Some(HalfGrayScene::from_bgr_720(&img0)));
+
+    let t0 = started + Duration::from_millis(800);
+    let f0 = bgr_to_frame(&img0, 1, t0);
+    assert!(!mon.check_escaped(&FrameView::new(&f0).unwrap(), t0, started, &mut backend));
+
+    // 30 consecutive +4 px steps = +120 px total (exceeds both 65 px bobber offset and 105 px fish radius).
+    for step in 1..=30i32 {
+        let total_shift = step * 4;
+        let cur_x = (start_x + total_shift) as u32;
+        backend.fish_x = f64::from(cur_x);
+        let mut img = aperiodic_pond_scene(total_shift, 0);
+        draw_floating_bobber(&mut img, RefPoint::new(cur_x, 320));
+        let now = started + Duration::from_millis(2_800 + (step as u64) * 380);
+        let f = bgr_to_frame(&img, 10 + step as u64, now);
+        assert!(
+            !mon.check_escaped(&FrameView::new(&f).unwrap(), now, started, &mut backend),
+            "R1-2: cumulative +4 px step {step} (total +{total_shift} px) must not false-retract"
+        );
+    }
+
+    assert!(
+        backend.reseg_calls >= 10,
+        "test must exercise repeated small-shift re-segmentations, got {}",
+        backend.reseg_calls
+    );
+    let final_expected_x = f64::from(start_x + 120);
+    assert!(
+        (f64::from(mon.drop_xy().x) - final_expected_x).abs() <= 10.0,
+        "R1-2: drop_xy.x must track cumulative +120 px drift to ~{final_expected_x}, got {:?}",
+        mon.drop_xy()
+    );
+    let anc = mon.anchored_bobber().expect("anchored bobber must remain confirmed");
+    assert!(
+        (f64::from(anc.x) - final_expected_x).abs() <= 6.0,
+        "R1-2: anchored_bobber.x must track cumulative +120 px to ~{final_expected_x}, got {anc:?}"
+    );
+}
+
+/// PR-9 (Astra R1-3): Alternating reliable `±10 px` camera translations after grace while the
+/// bobber is genuinely absent and no fish remain MUST NOT reset `bobber_missing_streak` /
+/// `fish_away_streak`, allowing early escape detection to trigger promptly.
+#[test]
+fn pr9_r1_3_alternating_reliable_translations_preserve_real_escape_streaks() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water_full = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_full, 180, 160, 1080, 560);
+    let seg_full = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_full.clone());
+
+    struct EmptyFishBackend {
+        water: Vec<u8>,
+        reseg_calls: usize,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for EmptyFishBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            self.reseg_calls += 1;
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                self.water.clone(),
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(Vec::new())
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut img_init = aperiodic_pond_scene(0, 0);
+    draw_floating_bobber(&mut img_init, RefPoint::new(360, 320));
+    // Two alternating ±10 px scenes with NO bobber and NO fish.
+    let img_pos10 = aperiodic_pond_scene(10, 0);
+    let img_zero = aperiodic_pond_scene(0, 0);
+
+    let mut backend = EmptyFishBackend {
+        water: water_full,
+        reseg_calls: 0,
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let started = Instant::now();
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg_full,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(360, 320),
+            predicted_target_xy: (360.0, 320.0),
+            last_fish_xy: (360.0, 320.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3, // missing_confirm_frames = 3
+    )
+    .with_reference_scene(Some(HalfGrayScene::from_bgr_720(&img_init)));
+
+    // Anchor bobber during grace period.
+    let t0 = started + Duration::from_millis(800);
+    let f0 = bgr_to_frame(&img_init, 1, t0);
+    assert!(!mon.check_escaped(&FrameView::new(&f0).unwrap(), t0, started, &mut backend));
+    assert!(mon.anchored_bobber().is_some());
+
+    // After grace: alternate between shift=10 and shift=0 every frame (every frame has a reliable
+    // 10 px translation + re-segmentation) with bobber missing and zero fish.
+    let mut triggered_at: Option<u64> = None;
+    for i in 0..8u64 {
+        let img = if i % 2 == 0 { &img_pos10 } else { &img_zero };
+        let now = started + Duration::from_millis(2_800 + i * 400);
+        let f = bgr_to_frame(img, 10 + i, now);
+        if mon.check_escaped(&FrameView::new(&f).unwrap(), now, started, &mut backend) {
+            triggered_at = Some(i);
+            break;
+        }
+    }
+    assert_eq!(
+        triggered_at,
+        Some(2),
+        "R1-3: 3 consecutive bobber-missing/empty-fish frames across alternating ±10 px shifts must trigger early escape on frame index 2"
+    );
+    assert_eq!(
+        backend.reseg_calls, 3,
+        "each alternating ±10 px frame must have re-segmented and preserved escape streak"
+    );
+}

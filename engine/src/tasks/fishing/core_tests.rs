@@ -4525,3 +4525,371 @@ fn r11_round3_retract_secondary_settle_strict_timeout_31fps_and_error_propagatio
         );
     }
 }
+
+// ===========================================================================
+// Stage 2 Follow-up Hardening Regression Tests (PR-9)
+// ===========================================================================
+
+/// PR-9 (Group 2): Latched stamina alerts MUST be consumed BEFORE fetching a fresh frame across
+/// `dismiss_catch_dialogue_with_guard`, `retract_cast_and_wait_with_guard`,
+/// `reset_active_rod_with_guard`, and `ensure_fishing_rod_equipped_with_guard`, so a simultaneous
+/// `DeviceLost` capture error never masks an already-latched stamina `SafetyStop`.
+#[test]
+fn followup_latched_stamina_precedes_device_lost_on_guarded_entries() {
+    use crate::tasks::fishing::{dismiss_catch_dialogue_with_guard, reset_active_rod_with_guard};
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    struct AlwaysDeviceLostSource;
+    impl FrameSource for AlwaysDeviceLostSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            None
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Err(PlatformError::DeviceLost("simulated GPU device lost".into()))
+        }
+        fn capture_fresh_after(
+            &self,
+            _after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Err(PlatformError::DeviceLost("simulated GPU device lost".into()))
+        }
+    }
+
+    let make_latched_setup = || {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        // Latch a real stamina alert on a triggering toast frame.
+        let mut toast_img = base_water_scene();
+        draw_no_stamina_toast(&mut toast_img);
+        let toast_frame = frame_from_bgr(42, clock.now(), &toast_img);
+        let decision = pre_emit.evaluate(&toast_frame, &InputAction::KeyDown(LogicalKey::Interact));
+        assert!(matches!(decision, EmitGuardDecision::Abort(_)));
+        assert!(pre_emit.has_latched_stamina_alert());
+
+        let mut policy = FishingStopPolicy::default();
+        policy.save_safety_diagnostics = false;
+        let stop_guard = FishingStopGuard::new(policy, clock.now())
+            .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let ctx = TaskContext::new(
+            1,
+            Arc::new(AlwaysDeviceLostSource),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        (ctx, stop_guard, pre_emit)
+    };
+
+    // 1. dismiss_catch_dialogue_with_guard (with initial_frame = None -> would hit DeviceLost)
+    {
+        let (ctx, stop_guard, pre_emit) = make_latched_setup();
+        let err = dismiss_catch_dialogue_with_guard(
+            &ctx,
+            &vision,
+            &dialogue,
+            Some(&stop_guard),
+            Some(&pre_emit),
+            None,
+            &DialogueDismissConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "dismiss_catch_dialogue_with_guard must return SafetyStop over DeviceLost, got {err:?}"
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+    }
+
+    // 2. retract_cast_and_wait_with_guard
+    {
+        let (ctx, stop_guard, pre_emit) = make_latched_setup();
+        let err = retract_cast_and_wait_with_guard(
+            &ctx,
+            &vision,
+            Some(&stop_guard),
+            Some(&pre_emit),
+            Duration::from_millis(600),
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "retract_cast_and_wait_with_guard must return SafetyStop over DeviceLost, got {err:?}"
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+    }
+
+    // 3. reset_active_rod_with_guard
+    {
+        let (ctx, stop_guard, pre_emit) = make_latched_setup();
+        let err = reset_active_rod_with_guard(
+            &ctx,
+            &vision,
+            Some(&stop_guard),
+            Some(&pre_emit),
+            &RodEquipConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "reset_active_rod_with_guard must return SafetyStop over DeviceLost, got {err:?}"
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+    }
+
+    // 4. ensure_fishing_rod_equipped_with_guard
+    {
+        let (ctx, stop_guard, pre_emit) = make_latched_setup();
+        let err = ensure_fishing_rod_equipped_with_guard(
+            &ctx,
+            &vision,
+            Some(&stop_guard),
+            Some(&pre_emit),
+            &RodEquipConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_no_stamina_icon"),
+            "ensure_fishing_rod_equipped_with_guard must return SafetyStop over DeviceLost, got {err:?}"
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+    }
+}
+
+/// PR-9 (Group 2): If `StopSignal(Hotkey)` arrives simultaneously with the final secondary-settle
+/// frame that restores the `Tab` badge in `retract_cast_and_wait_with_guard`, the function MUST
+/// return `Err(RuntimeError::Stopped(Some(StopReason::Hotkey)))` instead of `Ok(true)`.
+#[test]
+fn followup_retract_secondary_settle_reports_stopped_on_final_tab_frame() {
+    let vision = FishingVision::new().unwrap();
+
+    struct TabAndHotkeyOnFinalSettleSource {
+        clock: Arc<MockClock>,
+        stop: Arc<StopSignal>,
+        seq: AtomicU64,
+        latest: Mutex<Option<Arc<Frame>>>,
+        fresh_captures: AtomicU64,
+    }
+    impl FrameSource for TabAndHotkeyOnFinalSettleSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            if let Some(f) = self.latest.lock().unwrap().clone() {
+                return Some(f);
+            }
+            let mut img = base_water_scene();
+            draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let f = Arc::new(frame_from_bgr(seq, self.clock.now(), &img));
+            *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+            Some(f)
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            self.capture_fresh_after(self.clock.now(), timeout)
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= after {
+                self.clock
+                    .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(16));
+            } else {
+                self.clock.advance(Duration::from_millis(16));
+            }
+            let idx = self.fresh_captures.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut img = base_water_scene();
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            if idx >= 2 {
+                // Final secondary-settle frame restores `Tab` AND fires `Hotkey` stop simultaneously!
+                draw_tool_tab(&mut img);
+                self.stop.trigger(StopReason::Hotkey);
+            }
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let f = Arc::new(frame_from_bgr(seq, self.clock.now(), &img));
+            *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = TimedMockInput::new(Arc::clone(&clock));
+    let source = Arc::new(TabAndHotkeyOnFinalSettleSource {
+        clock: Arc::clone(&clock),
+        stop: Arc::clone(&stop),
+        seq: AtomicU64::new(0),
+        latest: Mutex::new(None),
+        fresh_captures: AtomicU64::new(0),
+    });
+    let ctx = TaskContext::new(
+        1,
+        source,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        stop,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+
+    let err = retract_cast_and_wait_with_guard(
+        &ctx,
+        &vision,
+        None,
+        None,
+        Duration::from_millis(2400),
+        1,
+    )
+    .expect_err("Hotkey arriving with final Tab frame must return Stopped, not Ok(true)");
+    assert!(
+        matches!(err, RuntimeError::Stopped(Some(StopReason::Hotkey))),
+        "expected Stopped(Hotkey), got {err:?}"
+    );
+}
+
+/// PR-9 (Group 2): Initial unlocked red-line detection MUST respect custom `red_line_bounds`
+/// (both inside `run_reel_loop` and via `FishingVision::detect_red_line` with `RoundLineLock`),
+/// detecting a line inside custom bounds outside default `RED_LINE_ROI` while ignoring lines
+/// outside custom bounds.
+#[test]
+fn followup_unlocked_red_line_detection_respects_custom_red_line_bounds() {
+    use crate::tasks::fishing::vision::RoundLineLock;
+    let vision = FishingVision::new().unwrap();
+    let dialogue = DialogueDetector::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Custom bounds sitting ABOVE default `RED_LINE_ROI` (`y = 100..580`): `y = 10..96`.
+    let custom_top_bounds = RefRect::new(200, 10, 400, 86);
+    let mut top_red_img = base_water_scene();
+    draw_line(&mut top_red_img, 240, 50, 560, 50, [30, 35, 250], 1);
+
+    // Direct `detect_red_line` check: default `RED_LINE_ROI` misses the top line, while unlocked
+    // `RoundLineLock::new(custom_top_bounds)` detects it on the very first call.
+    let f_top = frame_from_bgr(1, Instant::now(), &top_red_img);
+    let v_top = FrameView::new(&f_top).unwrap();
+    assert!(
+        vision.detect_red_line(&v_top, None, None).is_none(),
+        "default RED_LINE_ROI must not cover y=50"
+    );
+    let mut custom_lock = RoundLineLock::new(custom_top_bounds);
+    assert!(
+        vision
+            .detect_red_line(&v_top, None, Some(&mut custom_lock))
+            .is_some(),
+        "unlocked detect_red_line must respect RoundLineLock custom bounds on first frame"
+    );
+
+    // Case A (`run_reel_loop`): red line at y=50 inside `custom_top_bounds` triggers Q5 fast release.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if seq == 2 || seq == 3 {
+                    draw_line(&mut img, 240, 50, 560, 50, [30, 35, 250], 1);
+                } else if seq >= 8 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let cfg = ReelConfig {
+            red_line_bounds: custom_top_bounds,
+            idle_confirm_grace_ms: 100,
+            idle_confirm_frames: 2,
+            poll_interval_ms: 20,
+            ..Default::default()
+        };
+        let out = run_reel_loop(&ctx, &vision, &dialogue, &stamina, &mut guard, None, &cfg)
+            .expect("reel loop should succeed");
+        assert_eq!(
+            out,
+            ReelOutcome::Caught {
+                is_new_dialogue: false,
+                red_releases: 1,
+                dialogue_steps: 0,
+            },
+            "run_reel_loop must detect red line inside custom red_line_bounds on unlocked frames"
+        );
+    }
+
+    // Case B (`run_reel_loop`): red line at y=300 (inside default RED_LINE_ROI, OUTSIDE
+    // `custom_top_bounds`) must NOT trigger a release when custom bounds exclude it.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if seq == 2 || seq == 3 {
+                    draw_line(&mut img, 300, 300, 620, 300, [30, 35, 250], 1);
+                } else if seq >= 6 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let cfg = ReelConfig {
+            red_line_bounds: custom_top_bounds,
+            idle_confirm_grace_ms: 80,
+            idle_confirm_frames: 2,
+            poll_interval_ms: 20,
+            ..Default::default()
+        };
+        let out = run_reel_loop(&ctx, &vision, &dialogue, &stamina, &mut guard, None, &cfg)
+            .expect("reel loop should succeed");
+        assert_eq!(
+            out,
+            ReelOutcome::Caught {
+                is_new_dialogue: false,
+                red_releases: 0,
+                dialogue_steps: 0,
+            },
+            "run_reel_loop must ignore red lines outside custom red_line_bounds even on unlocked frames"
+        );
+    }
+}

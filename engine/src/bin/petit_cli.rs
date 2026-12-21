@@ -119,15 +119,20 @@ fn install_graceful_ctrl_c_handler() {
 fn install_graceful_ctrl_c_handler() {}
 
 /// Background cancellation supervisor that forwards Ctrl+C (or an injected cancellation predicate)
-/// to `engine.stop()` immediately — including while `engine.start()` is blocked in foreground
-/// handover or ONNX model warmup, and while `replay` is executing.
+/// to `engine.stop()` (live runs) or `engine.stop_with_timeout(grace)` (offline replay)
+/// immediately — including while `engine.start()` is blocked in foreground handover or ONNX model
+/// warmup, and while `replay` is executing.
 struct CancelWatcher {
     done: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CancelWatcher {
-    fn spawn(engine: Arc<Engine>, is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+    fn spawn_with_stop_timeout(
+        engine: Arc<Engine>,
+        is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop_timeout: Option<Duration>,
+    ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let t_done = Arc::clone(&done);
         let handle = std::thread::Builder::new()
@@ -135,9 +140,32 @@ impl CancelWatcher {
             .spawn(move || {
                 while !t_done.load(Ordering::Acquire) {
                     if is_cancelled() {
-                        engine.stop();
-                        if matches!(engine.status_snapshot().phase, EnginePhase::Stopped { .. }) {
-                            break;
+                        match stop_timeout {
+                            None => {
+                                engine.stop();
+                                if matches!(
+                                    engine.status_snapshot().phase,
+                                    EnginePhase::Stopped { .. }
+                                ) {
+                                    break;
+                                }
+                            }
+                            Some(grace) => {
+                                let phase_before = engine.status_snapshot().phase;
+                                let _ = engine.stop_with_timeout(grace);
+                                // Once an active replay run has received bounded stop +
+                                // emergency release + frame closure (setting
+                                // `detached_on_timeout` if wedged), exit watcher cleanly so
+                                // `CancelWatcher::drop()` never deadlocks on a wedged worker.
+                                if !matches!(phase_before, EnginePhase::Idle)
+                                    || matches!(
+                                        engine.status_snapshot().phase,
+                                        EnginePhase::Stopped { .. }
+                                    )
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     std::thread::sleep(Duration::from_millis(15));
@@ -966,14 +994,28 @@ impl EngineBackend for ReplayBackend {
     }
 }
 
-/// Start and supervise an `Arc<Engine>` with a `CancelWatcher` active BEFORE `engine.start()`
-/// so Ctrl+C cancels foreground handover / model warmup as well as active task execution.
+/// Start and supervise an `Arc<Engine>` for live runs with a synchronous `CancelWatcher` active
+/// BEFORE `engine.start()` so Ctrl+C cancels foreground handover / model warmup as well as active
+/// task execution while preserving the strict synchronous `engine.stop()` contract.
 fn start_supervised_run(
     engine: Arc<Engine>,
     task_cfg: TaskConfig,
     is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> (Result<u64, EngineError>, CancelWatcher) {
-    let watcher = CancelWatcher::spawn(Arc::clone(&engine), Arc::clone(&is_cancelled));
+    start_supervised_with_stop_timeout(engine, task_cfg, is_cancelled, None)
+}
+
+fn start_supervised_with_stop_timeout(
+    engine: Arc<Engine>,
+    task_cfg: TaskConfig,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    stop_timeout: Option<Duration>,
+) -> (Result<u64, EngineError>, CancelWatcher) {
+    let watcher = CancelWatcher::spawn_with_stop_timeout(
+        Arc::clone(&engine),
+        Arc::clone(&is_cancelled),
+        stop_timeout,
+    );
     if is_cancelled() {
         return (
             Err(EngineError::Stopped(Some(StopReason::UserRequested))),
@@ -1297,6 +1339,53 @@ enum ReplayAnnotation {
     Fishing(FishingReplayAnnotation),
 }
 
+/// Default per-frame progress stall timeout during offline replay (refreshed after each frame
+/// completes so longer recordings with `--load-models` never time out while making progress).
+const DEFAULT_REPLAY_PROGRESS_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Polling granularity for checking offline replay frame progress against the stall timeout.
+const REPLAY_PROGRESS_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Bounded grace period to wait for a stalled replay worker to exit after triggering stop +
+/// emergency release + frame-source close (R1-5). Prevents permanently wedged workers (e.g.
+/// blocked ONNX inference on frame 0 or mid-stream) from hanging `engine.stop()` / `Engine::drop()`.
+const REPLAY_STALL_STOP_GRACE: Duration = Duration::from_millis(200);
+
+/// Wait for an offline replay `Engine` to stop, refreshing the stall deadline whenever
+/// `replayed_count` advances. If no frame completes for `stall_timeout`, triggers bounded stop
+/// (`stop_with_timeout`) and returns an explicit stall timeout error even if the worker is
+/// permanently wedged.
+fn wait_for_replay_with_progress(
+    engine: &Engine,
+    replayed_count: &AtomicU64,
+    stall_timeout: Duration,
+) -> Result<EngineStatus, String> {
+    let effective_timeout = stall_timeout.max(Duration::from_millis(1));
+    let poll_slice = REPLAY_PROGRESS_POLL_SLICE.min(effective_timeout);
+    let mut last_count = replayed_count.load(Ordering::SeqCst);
+    let mut last_progress_at = Instant::now();
+
+    loop {
+        let elapsed = last_progress_at.elapsed();
+        let remaining = effective_timeout.saturating_sub(elapsed);
+        let wait = remaining.min(poll_slice);
+        if let Some(status) = engine.wait_until_stopped(wait) {
+            return Ok(status);
+        }
+        let current = replayed_count.load(Ordering::SeqCst);
+        if current != last_count {
+            last_count = current;
+            last_progress_at = Instant::now();
+        } else if last_progress_at.elapsed() >= effective_timeout {
+            let _ = engine.stop_with_timeout(REPLAY_STALL_STOP_GRACE);
+            return Err(format!(
+                "timed out waiting for offline replay progress (stalled for {:?} after {current} frame(s))",
+                effective_timeout
+            ));
+        }
+    }
+}
+
 fn run_replay_with_cancel(
     dir: &Path,
     task: CliTask,
@@ -1315,6 +1404,7 @@ fn run_replay_with_cancel(
         cancel,
         per_frame_hook,
         true,
+        DEFAULT_REPLAY_PROGRESS_STALL_TIMEOUT,
     )
 }
 
@@ -1328,6 +1418,7 @@ fn run_replay_with_options(
     cancel: CancelFlag,
     per_frame_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     spawn_watcher: bool,
+    stall_timeout: Duration,
 ) -> Result<(u64, EngineStatus, Vec<LogEntry>, Vec<ReplayAnnotation>), String> {
     if cancel.is_cancelled() {
         return Err("replay cancelled before startup".to_string());
@@ -1654,8 +1745,12 @@ fn run_replay_with_options(
     };
 
     let (start_res, _cancel_watcher) = if spawn_watcher {
-        let (res, watcher) =
-            start_supervised_run(Arc::clone(&engine), task_cfg, Arc::clone(&is_cancelled));
+        let (res, watcher) = start_supervised_with_stop_timeout(
+            Arc::clone(&engine),
+            task_cfg,
+            Arc::clone(&is_cancelled),
+            Some(REPLAY_STALL_STOP_GRACE),
+        );
         (res, Some(watcher))
     } else {
         let res = if is_cancelled() {
@@ -1669,9 +1764,7 @@ fn run_replay_with_options(
         return Err(format!("engine start failed: {err}"));
     }
 
-    let status = engine
-        .wait_until_stopped(Duration::from_secs(30))
-        .ok_or_else(|| "timed out waiting for offline replay to complete".to_string())?;
+    let status = wait_for_replay_with_progress(&engine, &replayed_count, stall_timeout)?;
     let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
     let total = replayed_count.load(Ordering::SeqCst);
 
@@ -2204,6 +2297,7 @@ mod tests {
                 }
             })),
             false,
+            DEFAULT_REPLAY_PROGRESS_STALL_TIMEOUT,
         )
         .expect("cancelled replay without watcher must still complete cleanly");
 
@@ -2742,5 +2836,279 @@ mod tests {
             ),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn replay_progress_timeout_completes_long_running_multi_frame_playback() {
+        let tmp = make_temp_dir("replay_progress_ok");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        // Each frame sleeps 350 ms (~1.75 s+ total > 1.2 s stall_timeout), so a fixed total timeout
+        // of 1.2 s would fail while progress-based timeout refreshes after each frame and preserves
+        // all 5 JSONL annotations (margin keeps debug builds under parallel CPU load deterministic).
+        let stall_timeout = Duration::from_millis(1_200);
+        let started = Instant::now();
+        let (count, status, _, annotations) = run_replay_with_options(
+            &tmp.0,
+            CliTask::Pond,
+            false,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::new(AtomicBool::new(false))),
+            Some(Arc::new(|_processed| {
+                std::thread::sleep(Duration::from_millis(350));
+            })),
+            true,
+            stall_timeout,
+        )
+        .expect("multi-frame replay making steady progress must not time out");
+
+        assert!(
+            started.elapsed() >= stall_timeout,
+            "total replay duration ({:?}) should exceed single-frame stall timeout ({stall_timeout:?})",
+            started.elapsed()
+        );
+        assert_eq!(count, 5);
+        assert_eq!(annotations.len(), 5, "all 5 JSONL annotations must be preserved");
+        assert!(matches!(
+            status.phase,
+            EnginePhase::Stopped {
+                reason: StopReason::Completed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn replay_progress_timeout_aborts_when_frame_processing_truly_stalls() {
+        let tmp = make_temp_dir("replay_progress_stall");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=5u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        let frames_seen = Arc::new(AtomicU64::new(0));
+        let hook_seen = Arc::clone(&frames_seen);
+        let err = run_replay_with_options(
+            &tmp.0,
+            CliTask::Pond,
+            false,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::new(AtomicBool::new(false))),
+            Some(Arc::new(move |processed| {
+                hook_seen.store(processed, Ordering::SeqCst);
+                if processed == 2 {
+                    // Simulate a genuinely stalled frame exceeding the 900 ms stall timeout.
+                    std::thread::sleep(Duration::from_millis(1_300));
+                }
+            })),
+            true,
+            Duration::from_millis(900),
+        )
+        .expect_err("genuinely stalled replay must time out");
+
+        assert!(
+            err.contains("timed out") && err.contains("stalled"),
+            "expected progress stall timeout error, got: {err}"
+        );
+        assert_eq!(
+            frames_seen.load(Ordering::SeqCst),
+            2,
+            "engine.stop() on stall timeout must prevent processing subsequent frames"
+        );
+    }
+
+    /// PR-9 (Astra R1-5): Both a permanently blocked worker mid-stream (`per_frame_hook` waiting on
+    /// an unsignaled channel) AND a permanently blocked worker before frame 1 completes (0 frames
+    /// processed) MUST return a bounded stall timeout error AND drop `Engine` without deadlocking,
+    /// while disarming inputs cleanly.
+    #[test]
+    fn pr9_r1_5_permanent_replay_stall_returns_bounded_timeout_without_drop_deadlock() {
+        // Case A: Mid-stream permanent block inside `per_frame_hook` (never unblocked until AFTER
+        // `run_replay_with_options` + `Engine::drop()` have returned).
+        {
+            let tmp = make_temp_dir("replay_permanent_stall_mid");
+            let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+            for seq in 1..=4u64 {
+                let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+                recorder.record_frame(&f, seq * 100).unwrap();
+            }
+            recorder.finish().unwrap();
+
+            let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+            let rx = Arc::new(Mutex::new(unblock_rx));
+            let t0 = Instant::now();
+            let err = run_replay_with_options(
+                &tmp.0,
+                CliTask::Cooking,
+                false,
+                AppConfig::default(),
+                AssetPaths::default(),
+                CancelFlag::Owned(Arc::new(AtomicBool::new(false))),
+                Some(Arc::new(move |processed| {
+                    if processed == 1 {
+                        // Permanently block until the caller releases after bounded timeout returns.
+                        let _ = rx.lock().unwrap().recv();
+                    }
+                })),
+                true,
+                Duration::from_millis(600),
+            )
+            .expect_err("permanently wedged replay worker must return bounded stall timeout error");
+            let elapsed = t0.elapsed();
+
+            assert!(
+                err.contains("timed out") && err.contains("stalled"),
+                "expected stall timeout error, got: {err}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "permanent stall must return in bounded time (not hang in Engine::stop/drop), took {elapsed:?}"
+            );
+
+            // Release the blocked background test thread cleanly after verifying bounded return.
+            let _ = unblock_tx.send(());
+        }
+
+        // Case B: Permanent block BEFORE frame 1 completes (`replayed_count == 0`, e.g. wedged
+        // first-frame ONNX inference). Verify `wait_for_replay_with_progress` + `Engine::drop()`
+        // returns bounded timeout error and disarms inputs.
+        {
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+            let rx = Arc::new(Mutex::new(unblock_rx));
+
+            let clock = Arc::new(MockClock::new());
+            let f1 = make_synthetic_frame(1, 320, 180, [10, 20, 30], Some(1000));
+            let frames = Arc::new(ReplayFrameSource::from_frames(vec![f1]));
+            let input = Arc::new(MockInputController::with_window(WindowState {
+                hwnd: 1,
+                client_origin: [0, 0],
+                client_size: [320, 180],
+                is_foreground: true,
+                is_minimized: false,
+                geometry_epoch: 2,
+            }));
+            let backend = Arc::new(ReplayBackend {
+                clock,
+                frames,
+                input: Arc::clone(&input),
+                client_size: [320, 180],
+                load_models: false,
+            });
+            let replayed = Arc::new(AtomicU64::new(0));
+            let engine = Engine::with_backend(
+                AppConfig::default(),
+                AssetPaths::default(),
+                backend,
+                LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+                Arc::new(move |_, _, _| {
+                    let _ = entered_tx.send(());
+                    let _ = rx.lock().unwrap().recv();
+                    Ok(())
+                }),
+            );
+            engine
+                .start(TaskConfig::Cooking(CookingConfig {
+                    max_rounds: 1,
+                    auto_max_batch: false,
+                    ..Default::default()
+                }))
+                .expect("start wedged first-frame replay engine");
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker must enter permanently blocked first frame");
+
+            let t0 = Instant::now();
+            let err = wait_for_replay_with_progress(&engine, &replayed, Duration::from_millis(120))
+                .expect_err("wedged frame-0 worker must return stall timeout error");
+            drop(engine);
+            let elapsed = t0.elapsed();
+
+            assert!(
+                err.contains("after 0 frame(s)"),
+                "expected 0-frame stall timeout message, got: {err}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "frame-0 permanent stall + Engine::drop must stay bounded, took {elapsed:?}"
+            );
+            assert!(
+                !input.is_armed(),
+                "bounded timeout stop must still disarm input controller via emergency_release_all"
+            );
+
+            // Release the blocked background test thread cleanly after Engine::drop() returned.
+            let _ = unblock_tx.send(());
+        }
+    }
+
+    /// PR-9 (Astra R2-1): When a replay worker is permanently wedged AND Ctrl+C (`CancelFlag`)
+    /// fires before the stall timeout elapses, `CancelWatcher` MUST use bounded stop so
+    /// `CancelWatcher::drop()` (`join()`) and `Engine::drop()` never deadlock the main thread.
+    #[test]
+    fn pr9_r2_1_permanent_replay_stall_with_ctrl_c_does_not_deadlock_cancel_watcher() {
+        let tmp = make_temp_dir("replay_permanent_stall_ctrl_c");
+        let mut recorder = ReplayRecorder::new(tmp.0.clone()).unwrap();
+        for seq in 1..=4u64 {
+            let f = make_synthetic_frame(seq, 320, 180, [40, 80, 120], Some(seq as i64 * 1000));
+            recorder.record_frame(&f, seq * 100).unwrap();
+        }
+        recorder.finish().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(unblock_rx));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let bg_cancel = Arc::clone(&cancelled);
+
+        // Trigger Ctrl+C right after frame 1 enters its permanent block (well before stall_timeout).
+        let trigger = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("worker must enter permanently blocked hook");
+            bg_cancel.store(true, Ordering::SeqCst);
+        });
+
+        let t0 = Instant::now();
+        let err = run_replay_with_options(
+            &tmp.0,
+            CliTask::Cooking,
+            false,
+            AppConfig::default(),
+            AssetPaths::default(),
+            CancelFlag::Owned(Arc::clone(&cancelled)),
+            Some(Arc::new(move |processed| {
+                if processed == 1 {
+                    let _ = entered_tx.send(());
+                    let _ = rx.lock().unwrap().recv();
+                }
+            })),
+            true,
+            Duration::from_millis(500),
+        )
+        .expect_err("permanently wedged replay with Ctrl+C must still return bounded timeout error");
+        let elapsed = t0.elapsed();
+        trigger.join().unwrap();
+
+        assert!(
+            err.contains("timed out") && err.contains("stalled"),
+            "expected stall timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Ctrl+C during permanent replay stall must NOT deadlock CancelWatcher::drop, took {elapsed:?}"
+        );
+
+        // Release the blocked background test thread cleanly after verifying bounded return.
+        let _ = unblock_tx.send(());
     }
 }
