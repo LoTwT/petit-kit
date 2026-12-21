@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { cleanup, Clipboard, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { ESTOP_VK_PRESETS } from "../bridge";
 import type {
@@ -7,19 +7,28 @@ import type {
   ResolvedAssets,
 } from "../types";
 import { NumberField, SegmentedRadioField } from "./FormPrimitives";
+import { type ClipboardWriteFn, mapClipboardWriteFeedback } from "./LogPanel";
+
+export interface DiagnosticsErrorState {
+  message: string;
+  copyablePath: string | null;
+}
 
 export interface SettingsTabProps {
   config: () => AppConfig;
   configPath: () => string;
   resolvedAssets: () => ResolvedAssets | null;
   readiness: () => ReadinessReport | null;
+  readinessError: () => string | null;
   disabled: () => boolean;
   isDirty: () => boolean;
+  diagnosticsDirDirty: () => boolean;
   canSave: () => boolean;
   isEmptyField: (key: string) => boolean;
-  diagnosticsError: () => string | null;
+  diagnosticsError: () => DiagnosticsErrorState | null;
   saveFeedback: () => string | null;
   refreshingReadiness: () => boolean;
+  writeClipboardText?: ClipboardWriteFn;
   onEstopVkChange: (vk: number) => void;
   onFreezeThresholdChange: (value: number | null) => void;
   onDiagnosticMaxFilesChange: (value: number | null) => void;
@@ -67,6 +76,38 @@ function PathRow(props: PathRowProps) {
 }
 
 export function SettingsTab(props: SettingsTabProps) {
+  const pathCopyFeedback = signal<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  cleanup(() => {
+    disposed = true;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
+
+  const handleCopyPath = async (absPath: string) => {
+    const writer: ClipboardWriteFn =
+      props.writeClipboardText ?? ((s) => Clipboard.writeText(s));
+    try {
+      const outcome = await writer(absPath);
+      if (disposed) return;
+      pathCopyFeedback.set(mapClipboardWriteFeedback(outcome));
+    } catch {
+      if (disposed) return;
+      pathCopyFeedback.set("复制失败");
+    }
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+    }
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      if (!disposed) pathCopyFeedback.set(null);
+    }, 1500);
+  };
+
   const ortPathDisplay = () => {
     const r = props.readiness();
     if (r) {
@@ -141,7 +182,7 @@ export function SettingsTab(props: SettingsTabProps) {
           />
           <Button
             testID="open-diagnostics-btn"
-            disabled={props.disabled()}
+            disabled={props.disabled() || props.diagnosticsDirDirty()}
             onPress={props.onOpenDiagnosticsDir}
             class="px-3 py-2 rounded-[4px] bg-secondary border border-border hover:bg-secondary/80 disabled:opacity-50"
           >
@@ -150,13 +191,37 @@ export function SettingsTab(props: SettingsTabProps) {
             </Text>
           </Button>
         </View>
-        {props.diagnosticsError() !== null && (
+        {props.diagnosticsDirDirty() && (
           <Text
-            testID="diagnostics-dir-error"
-            class="text-[12px] text-destructive"
+            testID="diagnostics-dir-dirty-hint"
+            class="text-[12px] text-amber-700 dark:text-amber-300"
           >
-            {props.diagnosticsError()}
+            诊断目录尚未保存，请先保存配置后再打开
           </Text>
+        )}
+        {props.diagnosticsError() !== null && (
+          <View class="flex-row items-center justify-between gap-2 pt-1">
+            <Text
+              testID="diagnostics-dir-error"
+              class="flex-1 text-[12px] text-destructive"
+            >
+              {props.diagnosticsError()!.message}
+            </Text>
+            {props.diagnosticsError()!.copyablePath !== null && (
+              <Button
+                testID="copy-diagnostics-path-btn"
+                onPress={() => {
+                  const p = props.diagnosticsError()?.copyablePath;
+                  if (p) void handleCopyPath(p);
+                }}
+                class="px-2 py-1 rounded-[4px] bg-secondary border border-border hover:bg-secondary/80"
+              >
+                <Text class="text-[12px] font-medium text-secondary-foreground">
+                  {pathCopyFeedback() ?? "复制路径"}
+                </Text>
+              </Button>
+            )}
+          </View>
         )}
       </View>
 
@@ -218,6 +283,14 @@ export function SettingsTab(props: SettingsTabProps) {
         <Text class="text-[13px] font-semibold text-foreground">
           只读资源路径
         </Text>
+        {props.readinessError() !== null && (
+          <Text
+            testID="readiness-error"
+            class="text-[12px] font-medium text-destructive"
+          >
+            资源检测失败：{props.readinessError()}
+          </Text>
+        )}
         <PathRow
           label="petit-kit.json"
           testID="path-config"

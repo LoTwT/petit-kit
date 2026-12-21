@@ -1,11 +1,17 @@
-import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, Scroll, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { formatLogTimestamp, matchesLogFilter } from "../bridge";
 import type { LogEntry, LogLevelFilter } from "../types";
 
+export type ClipboardWriteFn = (
+  text: string,
+) => Promise<"written" | "failed" | "requested">;
+
 export interface LogPanelProps {
   entries: () => LogEntry[];
+  droppedCount: () => number;
   filter: () => LogLevelFilter;
+  writeClipboardText?: ClipboardWriteFn;
   onFilterChange: (next: LogLevelFilter) => void;
   onClearView: () => void;
 }
@@ -22,18 +28,50 @@ const FILTERS: ReadonlyArray<{
 
 function levelClass(level: string): string {
   const upper = level.toUpperCase();
-  if (upper === "ERROR") return "text-[12px] font-semibold text-destructive tabular-nums";
+  if (upper === "ERROR") {
+    return "text-[12px] font-semibold text-destructive tabular-nums";
+  }
   if (upper === "WARN" || upper === "WARNING") {
     return "text-[12px] font-semibold text-amber-700 dark:text-amber-300 tabular-nums";
   }
   return "text-[12px] font-medium text-muted-foreground tabular-nums";
 }
 
+export function mapClipboardWriteFeedback(
+  result: "written" | "failed" | "requested",
+): string {
+  if (result === "written") return "已复制";
+  if (result === "requested") return "已提交复制";
+  return "复制失败";
+}
+
 export function LogPanel(props: LogPanelProps) {
   const copyFeedback = signal<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  cleanup(() => {
+    disposed = true;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
 
   const visibleEntries = () =>
     props.entries().filter((entry) => matchesLogFilter(entry, props.filter()));
+
+  const scheduleFeedbackClear = () => {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+    }
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      if (!disposed) {
+        copyFeedback.set(null);
+      }
+    }, 1500);
+  };
 
   const handleCopy = async () => {
     const rows = visibleEntries();
@@ -43,15 +81,17 @@ export function LogPanel(props: LogPanelProps) {
           `[${formatLogTimestamp(entry.timestamp_ms)}] [${entry.level}] ${entry.message}`,
       )
       .join("\n");
+    const writer: ClipboardWriteFn =
+      props.writeClipboardText ?? ((s) => Clipboard.writeText(s));
     try {
-      await Clipboard.writeText(text);
-      copyFeedback.set("已复制");
+      const outcome = await writer(text);
+      if (disposed) return;
+      copyFeedback.set(mapClipboardWriteFeedback(outcome));
     } catch {
+      if (disposed) return;
       copyFeedback.set("复制失败");
     }
-    setTimeout(() => {
-      copyFeedback.set(null);
-    }, 1500);
+    scheduleFeedbackClear();
   };
 
   return (
@@ -113,7 +153,7 @@ export function LogPanel(props: LogPanelProps) {
 
           <Button
             testID="log-clear-btn"
-            disabled={props.entries().length === 0}
+            disabled={props.entries().length === 0 && props.droppedCount() === 0}
             onPress={props.onClearView}
             class="px-2 py-1 rounded-[4px] bg-secondary/70 hover:bg-secondary disabled:opacity-40"
           >
@@ -125,9 +165,20 @@ export function LogPanel(props: LogPanelProps) {
       </View>
 
       <Scroll testID="log-scroll" class="flex-1 px-4 py-2">
+        {props.droppedCount() > 0 && (
+          <View testID="log-overflow-notice" class="pb-1">
+            <Text class="text-[12px] font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+              已跳过 {props.droppedCount()} 条超出环形缓冲区的历史日志
+            </Text>
+          </View>
+        )}
+
         {visibleEntries().length === 0 ? (
           <View class="py-4">
-            <Text testID="log-empty-text" class="text-[12px] text-muted-foreground">
+            <Text
+              testID="log-empty-text"
+              class="text-[12px] text-muted-foreground"
+            >
               暂无日志
             </Text>
           </View>

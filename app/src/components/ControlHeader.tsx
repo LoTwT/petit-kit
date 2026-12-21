@@ -14,7 +14,8 @@ export interface ControlHeaderProps {
   selectedTask: () => TaskKind;
   nowMs: () => number;
   canStart: () => boolean;
-  actionPending: () => boolean;
+  startInFlight: () => boolean;
+  stopInFlight: () => boolean;
   onStart: () => void;
   onStop: () => void;
 }
@@ -22,7 +23,7 @@ export interface ControlHeaderProps {
 export function ControlHeader(props: ControlHeaderProps) {
   const isActive = () => {
     const s = props.status();
-    return isEngineActivePhase(s.phase, s.starting);
+    return props.startInFlight() || isEngineActivePhase(s.phase, s.starting);
   };
 
   const statusDotClass = () => {
@@ -30,7 +31,13 @@ export function ControlHeader(props: ControlHeaderProps) {
     if (s.wedged || s.config_load_error !== null) {
       return "w-2 h-2 rounded-full bg-destructive";
     }
-    if (s.starting || s.phase.kind === "preflight" || s.phase.kind === "stopping") {
+    if (
+      props.startInFlight() ||
+      props.stopInFlight() ||
+      s.starting ||
+      s.phase.kind === "preflight" ||
+      s.phase.kind === "stopping"
+    ) {
       return "w-2 h-2 rounded-full bg-amber-500";
     }
     if (s.phase.kind === "running") {
@@ -38,7 +45,12 @@ export function ControlHeader(props: ControlHeaderProps) {
     }
     if (s.phase.kind === "stopped") {
       const k = s.phase.reason.kind;
-      if (k === "completed" || k === "user_requested" || k === "hotkey" || k === "focus_lost") {
+      if (
+        k === "completed" ||
+        k === "user_requested" ||
+        k === "hotkey" ||
+        k === "focus_lost"
+      ) {
         return "w-2 h-2 rounded-full bg-muted-foreground/60";
       }
       return "w-2 h-2 rounded-full bg-destructive";
@@ -55,7 +67,9 @@ export function ControlHeader(props: ControlHeaderProps) {
   const primaryLabel = () => {
     const s = props.status();
     if (isActive()) {
-      return s.phase.kind === "stopping" ? "正在停止…" : "立即停止";
+      return s.phase.kind === "stopping" || props.stopInFlight()
+        ? "正在停止…"
+        : "立即停止";
     }
     return `开始 · ${formatTaskLabel(props.selectedTask())}`;
   };
@@ -64,9 +78,9 @@ export function ControlHeader(props: ControlHeaderProps) {
     const s = props.status();
     if (s.wedged) return true;
     if (isActive()) {
-      return s.phase.kind === "stopping" || props.actionPending();
+      return s.phase.kind === "stopping" || props.stopInFlight();
     }
-    return !props.canStart() || props.actionPending();
+    return !props.canStart();
   };
 
   return (
@@ -80,7 +94,7 @@ export function ControlHeader(props: ControlHeaderProps) {
           >
             {formatPhaseLabel(
               props.status().phase,
-              props.status().starting,
+              props.status().starting || props.startInFlight(),
               props.status().wedged,
             )}
           </Text>
@@ -119,7 +133,7 @@ export function ControlHeader(props: ControlHeaderProps) {
       <Button
         testID="primary-action-btn"
         disabled={primaryDisabled()}
-        busy={props.actionPending()}
+        busy={props.stopInFlight()}
         onPress={() => {
           if (isActive()) {
             props.onStop();

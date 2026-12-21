@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import process from "process";
 import { PetitBridge } from "petit-native";
+import { parseEnvelope } from "./src/bridge";
 import type { AppConfig, BridgeEnvelope } from "./src/types";
 
 const WIN_DEFAULT = { platform: "windows" as const, width: 760, height: 620 };
@@ -296,7 +297,11 @@ test("server validateTask blocker disables Start and displays blocker message (z
   expect(app.shows("validation-blockers")).toBe(true);
   const blockerText = app
     .texts()
-    .find((t) => t.includes("custom_rust_rule") && t.includes("Rust 引擎返回自定义阻断原因"));
+    .find(
+      (t) =>
+        t.includes("custom_rust_rule") &&
+        t.includes("Rust 引擎返回自定义阻断原因"),
+    );
   expect(blockerText).toBeDefined();
 });
 
@@ -328,7 +333,12 @@ test("SafetyStop and EngineError show dismissible Chinese banners with raw codes
   expect(app.shows("alert-banner")).toBe(false);
 
   // Normal stops (focus_lost, user_requested, completed, hotkey) -> NO error banner!
-  for (const kind of ["focus_lost", "user_requested", "completed", "hotkey"] as const) {
+  for (const kind of [
+    "focus_lost",
+    "user_requested",
+    "completed",
+    "hotkey",
+  ] as const) {
     await app.host.send("mock_cmd", {
       type: "set_stopped",
       reason: { kind },
@@ -365,7 +375,12 @@ test("wedged state shows non-dismissible restart banner and locks Start and Save
   expect(app.shows("wedged-banner")).toBe(true);
   expect(app.shows("dismiss-alert-btn")).toBe(false);
   expect(
-    app.texts().some((t) => t.includes("后台线程未在限定时间内退出") && t.includes("请重启应用")),
+    app
+      .texts()
+      .some(
+        (t) =>
+          t.includes("后台线程未在限定时间内退出") && t.includes("请重启应用"),
+      ),
   ).toBe(true);
   expect(app.enabled("primary-action-btn")).toBe(false);
 
@@ -401,89 +416,6 @@ test("corrupt petit-kit.json shows recovery banner and reset-corrupt-config-btn 
   expect(calls.some((c) => c.method === "resetConfig")).toBe(true);
 });
 
-test("open diagnostics directory calls ensureDiagnosticsDir -> openPath and surfaces inline errors", async () => {
-  const appOk = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
-  await appOk.wait(80);
-  await appOk.press("tab-settings");
-  await appOk.wait(60);
-  await appOk.press("open-diagnostics-btn");
-  await appOk.wait(60);
-
-  const okCalls = readMockCalls(appOk.storage());
-  expect(okCalls.some((c) => c.method === "ensureDiagnosticsDir")).toBe(true);
-  expect(okCalls.some((c) => c.method === "openPath" && c.args[0] === "/mock/diagnostics")).toBe(
-    true,
-  );
-  expect(appOk.shows("diagnostics-dir-error")).toBe(false);
-
-  const appErr = await open("./src/testing/MockBridgeHarness.tsx", {
-    ...WIN_DEFAULT,
-    host: { params: { openPathError: "ERR_ACCESS_DENIED: outside granted root" } },
-  });
-  await appErr.wait(80);
-  await appErr.press("tab-settings");
-  await appErr.wait(60);
-  await appErr.press("open-diagnostics-btn");
-  await appErr.wait(60);
-
-  expect(appErr.shows("diagnostics-dir-error")).toBe(true);
-  expect(appErr.texts().some((t) => t.includes("ERR_ACCESS_DENIED"))).toBe(true);
-});
-
-test("LogPanel filters ALL/WARN+/ERROR, copies to clipboard, and clears view without dropping newer seq logs", async () => {
-  const app = await open("./src/testing/MockBridgeHarness.tsx", {
-    ...WIN_DEFAULT,
-    host: {
-      params: {
-        initialLogs: [
-          { level: "INFO", message: "info-entry-1" },
-          { level: "WARN", message: "warn-entry-2" },
-          { level: "ERROR", message: "error-entry-3" },
-        ],
-      },
-    },
-  });
-  await app.wait(80);
-
-  expect(app.texts()).toContain("info-entry-1");
-  expect(app.texts()).toContain("warn-entry-2");
-  expect(app.texts()).toContain("error-entry-3");
-
-  // WARN+ filter
-  await app.press("log-filter-warn");
-  await app.wait(40);
-  expect(app.texts()).not.toContain("info-entry-1");
-  expect(app.texts()).toContain("warn-entry-2");
-  expect(app.texts()).toContain("error-entry-3");
-
-  // ERROR filter
-  await app.press("log-filter-error");
-  await app.wait(40);
-  expect(app.texts()).not.toContain("warn-entry-2");
-  expect(app.texts()).toContain("error-entry-3");
-
-  // Copy visible (ERROR) logs to clipboard
-  await app.press("log-copy-btn");
-  await app.wait(40);
-  expect(app.clipboard()).toContain("error-entry-3");
-
-  // Back to ALL and clear UI view -> old entries gone, newer higher-seq log still appears!
-  await app.press("log-filter-all");
-  await app.press("log-clear-btn");
-  await app.wait(40);
-  expect(app.shows("log-empty-text")).toBe(true);
-
-  await app.host.send("mock_cmd", {
-    type: "push_log",
-    level: "INFO",
-    message: "fresh-after-clear-4",
-  });
-  await app.wait(100);
-  expect(app.shows("log-empty-text")).toBe(false);
-  expect(app.texts()).toContain("fresh-after-clear-4");
-  expect(app.texts()).not.toContain("info-entry-1");
-});
-
 test("minimum window 640x520 renders cleanly with all core controls visible", async () => {
   const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_MIN);
   await app.wait(80);
@@ -504,4 +436,443 @@ test("minimum window 640x520 renders cleanly with all core controls visible", as
   expect((logPanel?.height ?? 0) > 0).toBe(true);
   expect((headerBtn?.x ?? 0) + (headerBtn?.width ?? 0) <= 640).toBe(true);
   expect((logPanel?.y ?? 0) + (logPanel?.height ?? 0) <= 520).toBe(true);
+});
+
+// ============================================================================
+// 3. Astra Round 1 Regression Tests (R1–R9)
+// ============================================================================
+
+test("R1: preflight_hold allows immediate stop preemption without error banner", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: { params: { preflightHold: true } },
+  });
+  await app.wait(80);
+
+  await app.press("primary-action-btn");
+  await app.wait(40);
+
+  // During preflight_hold, button immediately turns into enabled 立即停止.
+  expect(app.texts()).toContain("立即停止");
+  expect(app.enabled("primary-action-btn")).toBe(true);
+
+  await app.press("primary-action-btn");
+  await app.wait(100);
+
+  const calls = readMockCalls(app.storage());
+  expect(calls.some((c) => c.method === "stopTask")).toBe(true);
+  expect(app.texts()).toContain("开始 · 自动做菜");
+  expect(app.shows("alert-banner")).toBe(false);
+});
+
+test("R2: dirty start re-syncs savedConfig on both pre-persist and post-persist failures", async () => {
+  // Case A: Pre-persist failure (Rust did NOT save B).
+  const appPre = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        startError: {
+          code: "path_conflict",
+          message: "calibration path conflict",
+          persistBeforeFail: false,
+        },
+      },
+    },
+  });
+  await appPre.wait(80);
+  await appPre.press("tab-settings");
+  await appPre.press("settings-estop-f11");
+  await appPre.wait(50);
+  expect(appPre.shows("dirty-indicator")).toBe(true);
+
+  await appPre.press("primary-action-btn");
+  await appPre.wait(80);
+  // Pre-persist fail: savedConfig is still F10, draft kept as F11 -> still dirty.
+  expect(appPre.shows("dirty-indicator")).toBe(true);
+
+  // Revert draft back to F10 -> clean -> next start sends null.
+  await appPre.host.send("mock_cmd", { type: "set_start_error", startError: null });
+  await appPre.press("settings-estop-f10");
+  await appPre.wait(50);
+  expect(appPre.shows("dirty-indicator")).toBe(false);
+  await appPre.press("primary-action-btn");
+  await appPre.wait(80);
+  const preStarts = readMockCalls(appPre.storage()).filter(
+    (c) => c.method === "startTask",
+  );
+  expect(preStarts.length).toBe(2);
+  expect(preStarts[1].args[1]).toBeNull();
+
+  // Case B: Post-persist failure (Rust persisted F11 before hdr_unsupported).
+  const appPost = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        startError: {
+          code: "hdr_unsupported",
+          message: "HDR mode",
+          detail: { white_nits: 400 },
+          persistBeforeFail: true,
+        },
+      },
+    },
+  });
+  await appPost.wait(80);
+  await appPost.press("tab-settings");
+  await appPost.press("settings-estop-f11");
+  await appPost.wait(50);
+
+  await appPost.press("primary-action-btn");
+  await appPost.wait(80);
+  // Post-persist fail: savedConfig re-synced to F11 -> draft F11 matches savedConfig -> not dirty.
+  expect(appPost.shows("dirty-indicator")).toBe(false);
+
+  // Now change draft back to F10 -> MUST become dirty and send configJson with F10 on next start!
+  await appPost.host.send("mock_cmd", { type: "set_start_error", startError: null });
+  await appPost.press("settings-estop-f10");
+  await appPost.wait(50);
+  expect(appPost.shows("dirty-indicator")).toBe(true);
+
+  await appPost.press("primary-action-btn");
+  await appPost.wait(80);
+  const postStarts = readMockCalls(appPost.storage()).filter(
+    (c) => c.method === "startTask",
+  );
+  expect(postStarts.length).toBe(2);
+  expect(typeof postStarts[1].args[1]).toBe("string");
+  const sentCfg = JSON.parse(postStarts[1].args[1] as string) as AppConfig;
+  expect(sentCfg.estop_vk).toBe(0x79);
+});
+
+test("R3: unmount before first 250ms poll still calls stopSync and window close + cleanup is idempotent", async () => {
+  // Part A: Start in preflight_hold with huge pollIntervalMs (5000ms) -> unmount immediately before any poll.
+  const appUnmount = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: { params: { preflightHold: true, pollIntervalMs: 5000 } },
+  });
+  await appUnmount.wait(60);
+  await appUnmount.press("primary-action-btn");
+  await appUnmount.wait(20);
+  await appUnmount.host.send("mock_cmd", { type: "unmount" });
+  await appUnmount.wait(60);
+
+  const unmountStopCalls = readMockCalls(appUnmount.storage()).filter(
+    (c) => c.method === "stopSync",
+  );
+  expect(unmountStopCalls.length).toBe(1);
+
+  // Part B: Window close (onClosePress) + unmount cleanup while running -> stopSync called exactly once.
+  const appClose = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: { params: { pollIntervalMs: 5000 } },
+  });
+  await appClose.wait(60);
+  await appClose.press("primary-action-btn");
+  await appClose.wait(40);
+  await appClose.window("main").pressClose();
+  await appClose.host.send("mock_cmd", { type: "unmount" });
+  await appClose.wait(60);
+
+  const closeStopCalls = readMockCalls(appClose.storage()).filter(
+    (c) => c.method === "stopSync",
+  );
+  expect(closeStopCalls.length).toBe(1);
+});
+
+test("R4: startTask code=stopped suppresses normal stop reasons and formats safety_stop consistently", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
+  await app.wait(80);
+
+  for (const kind of ["hotkey", "user_requested", "focus_lost"] as const) {
+    await app.host.send("mock_cmd", {
+      type: "set_start_error",
+      startError: {
+        code: "stopped",
+        message: `startup cancelled (${kind})`,
+        detail: { kind },
+      },
+    });
+    await app.press("primary-action-btn");
+    await app.wait(60);
+    expect(app.shows("alert-banner")).toBe(false);
+  }
+
+  // Structured safety_stop detail in code="stopped" -> structured SafetyStop warning banner.
+  await app.host.send("mock_cmd", {
+    type: "set_start_error",
+    startError: {
+      code: "stopped",
+      message: "startup cancelled (safety_stop)",
+      detail: {
+        kind: "safety_stop",
+        detail: { code: "backpack_full", message: "背包已满安全停机" },
+      },
+    },
+  });
+  await app.press("primary-action-btn");
+  await app.wait(60);
+  expect(app.shows("alert-banner")).toBe(true);
+  expect(app.texts().some((t) => t.includes("安全停机 (backpack_full)"))).toBe(
+    true,
+  );
+  expect(app.texts().some((t) => t.includes("背包已满安全停机"))).toBe(true);
+  expect(app.texts().some((t) => t.includes("启动已取消"))).toBe(false);
+});
+
+test("R5: rebuilt Engine reusing run_id=1 still surfaces second SafetyStop without re-popping on polls", async () => {
+  const safetyReason = {
+    kind: "safety_stop" as const,
+    detail: { code: "backpack_full", message: "第 N 次背包满" },
+  };
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        resetRunIdOnSave: true,
+        immediateStopOnStart: safetyReason,
+      },
+    },
+  });
+  await app.wait(80);
+
+  // First run (run_id = 1) -> SafetyStop banner shown.
+  await app.press("primary-action-btn");
+  await app.wait(80);
+  expect(app.shows("alert-banner")).toBe(true);
+
+  // Dismiss and verify subsequent polls do NOT re-open banner.
+  await app.press("dismiss-alert-btn");
+  await app.wait(120);
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Save config -> Engine rebuilt -> run_id resets to 1.
+  await app.press("tab-settings");
+  await app.press("settings-estop-f11");
+  await app.press("save-config-btn");
+  await app.wait(80);
+
+  // Second run (run_id = 1 again!) -> SafetyStop banner MUST appear again!
+  await app.press("primary-action-btn");
+  await app.wait(80);
+  expect(app.shows("alert-banner")).toBe(true);
+
+  // Dismiss again -> subsequent polls must NOT re-open it.
+  await app.press("dismiss-alert-btn");
+  await app.wait(120);
+  expect(app.shows("alert-banner")).toBe(false);
+});
+
+test("R6: parseEnvelope rejects missing data, loadConfig failure locks Start with retry, readiness & poll errors surface and recover", async () => {
+  // 1. parseEnvelope('{"ok":true}') missing data field -> invalid_json error.
+  const malformed = parseEnvelope<unknown>('{"ok":true}');
+  expect(malformed.ok).toBe(false);
+  if (!malformed.ok) {
+    expect(malformed.error.code).toBe("invalid_json");
+  }
+
+  // 2. Startup loadConfig failure (non config_load_error) -> config-unavailable-banner + disabled Start/Save + retry recovery.
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        loadConfigError: { code: "io_error", message: "transient read lock" },
+        readinessError: { code: "io_error", message: "probe permission denied" },
+      },
+    },
+  });
+  await app.wait(90);
+
+  expect(app.shows("config-unavailable-banner")).toBe(true);
+  expect(app.shows("retry-load-config-btn")).toBe(true);
+  expect(app.enabled("primary-action-btn")).toBe(false);
+  expect(app.shows("readiness-error")).toBe(true);
+  expect(app.texts().some((t) => t.includes("probe permission denied"))).toBe(
+    true,
+  );
+
+  // Recover loadConfig + readiness and retry.
+  await app.host.send("mock_cmd", {
+    type: "set_load_config_error",
+    loadConfigError: null,
+  });
+  await app.host.send("mock_cmd", {
+    type: "set_readiness_error",
+    readinessError: null,
+  });
+  await app.press("retry-load-config-btn");
+  await app.wait(90);
+
+  expect(app.shows("config-unavailable-banner")).toBe(false);
+  expect(app.shows("readiness-error")).toBe(false);
+  expect(app.enabled("primary-action-btn")).toBe(true);
+
+  // 3. Transient polling failure shows poll-error-banner and clears automatically on recovery.
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: { code: "internal", message: "bridge timeout" },
+    logsError: null,
+  });
+  await app.wait(100);
+  expect(app.shows("poll-error-banner")).toBe(true);
+  expect(app.texts().some((t) => t.includes("bridge timeout"))).toBe(true);
+
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: null,
+    logsError: null,
+  });
+  await app.wait(100);
+  expect(app.shows("poll-error-banner")).toBe(false);
+});
+
+test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn and openPath error offers copy-path recovery", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        openPathError: "ERR_ACCESS_DENIED: outside granted root",
+      },
+    },
+  });
+  await app.wait(80);
+  await app.press("tab-settings");
+  await app.wait(60);
+
+  // Edit diagnostics_dir without saving -> button disabled + dirty hint shown, ensureDiagnosticsDir NOT called.
+  await app.clear("settings-diagnostics-dir");
+  await app.type("settings-diagnostics-dir", "custom_diag");
+  await app.wait(60);
+  expect(app.enabled("open-diagnostics-btn")).toBe(false);
+  expect(app.shows("diagnostics-dir-dirty-hint")).toBe(true);
+  expect(app.texts()).toContain("诊断目录尚未保存，请先保存配置后再打开");
+  expect(
+    readMockCalls(app.storage()).some(
+      (c) => c.method === "ensureDiagnosticsDir",
+    ),
+  ).toBe(false);
+
+  // Save config -> button enabled -> clicking triggers ensureDiagnosticsDir + openPath -> ERR_ACCESS_DENIED -> copy path recovery!
+  await app.press("save-config-btn");
+  await app.wait(80);
+  expect(app.enabled("open-diagnostics-btn")).toBe(true);
+
+  await app.press("open-diagnostics-btn");
+  await app.wait(80);
+  expect(app.shows("diagnostics-dir-error")).toBe(true);
+  expect(app.texts().some((t) => t.includes("/mock/custom_diag"))).toBe(true);
+  expect(app.shows("copy-diagnostics-path-btn")).toBe(true);
+
+  await app.press("copy-diagnostics-path-btn");
+  await app.wait(50);
+  expect(app.clipboard()).toBe("/mock/custom_diag");
+});
+
+test("R8: single-poll 250-log burst loses zero entries, UI caps at 500, and seq gap displays overflow notice", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        initialLogs: [{ level: "INFO", message: "seed-1" }],
+      },
+    },
+  });
+  await app.wait(80);
+
+  // Burst 250 logs (seq 2..251, with seq 2 as ERROR) in one poll interval.
+  await app.host.send("mock_cmd", {
+    type: "push_log_burst",
+    count: 250,
+    startSeq: 2,
+  });
+  await app.wait(100);
+  expect(app.shows("log-overflow-notice")).toBe(false);
+  expect(app.texts()).toContain("burst-msg-2");
+  expect(app.texts()).toContain("burst-msg-251");
+
+  // Push another 300 logs (seq 252..551) -> total 551 > 500 UI cap -> capped at 500.
+  await app.host.send("mock_cmd", {
+    type: "push_log_burst",
+    count: 300,
+    startSeq: 252,
+  });
+  await app.wait(100);
+  expect(app.texts()).toContain("500");
+  expect(app.texts()).toContain("burst-msg-551");
+  expect(app.texts()).not.toContain("seed-1");
+
+  // Simulate ring-buffer overflow gap (seq jumps from 551 to 600 -> 48 skipped).
+  await app.host.send("mock_cmd", {
+    type: "push_log",
+    level: "WARN",
+    message: "after-gap-600",
+    startSeq: 600,
+  });
+  await app.wait(100);
+  expect(app.shows("log-overflow-notice")).toBe(true);
+  expect(
+    app.texts().some((t) => t.includes("已跳过 48 条超出环形缓冲区的历史日志")),
+  ).toBe(true);
+
+  // Clearing UI view resets overflow notice and keeps receiving newer logs.
+  await app.press("log-clear-btn");
+  await app.wait(50);
+  expect(app.shows("log-overflow-notice")).toBe(false);
+  expect(app.shows("log-empty-text")).toBe(true);
+  await app.host.send("mock_cmd", {
+    type: "push_log",
+    level: "INFO",
+    message: "fresh-after-clear-601",
+  });
+  await app.wait(100);
+  expect(app.texts()).toContain("fresh-after-clear-601");
+});
+
+test("R9: LogPanel shows failure feedback when Clipboard.writeText returns failed and copies only filtered ERROR entries", async () => {
+  // Part A: Clipboard returns "failed" -> displays 复制失败 (never 已复制).
+  const appFail = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        clipboardResult: "failed",
+        initialLogs: [{ level: "ERROR", message: "clip-fail-entry" }],
+      },
+    },
+  });
+  await appFail.wait(80);
+  await appFail.press("log-copy-btn");
+  await appFail.wait(50);
+  expect(appFail.texts()).toContain("复制失败");
+  expect(appFail.texts()).not.toContain("已复制");
+
+  // Part B: Filtering to ERROR copies ONLY ERROR entries (excludes INFO and WARN).
+  const appFilter = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        initialLogs: [
+          { level: "INFO", message: "info-only-1" },
+          { level: "WARN", message: "warn-only-2" },
+          { level: "ERROR", message: "error-only-3" },
+        ],
+      },
+    },
+  });
+  await appFilter.wait(80);
+
+  await appFilter.press("log-filter-warn");
+  await appFilter.wait(40);
+  expect(appFilter.texts()).not.toContain("info-only-1");
+  expect(appFilter.texts()).toContain("warn-only-2");
+
+  await appFilter.press("log-filter-error");
+  await appFilter.wait(40);
+  expect(appFilter.texts()).not.toContain("warn-only-2");
+  expect(appFilter.texts()).toContain("error-only-3");
+
+  await appFilter.press("log-copy-btn");
+  await appFilter.wait(50);
+  const copied = appFilter.clipboard() ?? "";
+  expect(copied).toContain("error-only-3");
+  expect(copied).not.toContain("info-only-1");
+  expect(copied).not.toContain("warn-only-2");
 });

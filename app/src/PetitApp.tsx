@@ -11,16 +11,21 @@ import {
   isEngineActivePhase,
   isNormalStopReason,
   NativeBridgeClient,
+  parseStopReasonDetail,
 } from "./bridge";
 import { AlertBanner, type DismissibleAlert } from "./components/AlertBanner";
 import { CoastalTab } from "./components/CoastalTab";
 import { ControlHeader } from "./components/ControlHeader";
 import { CookingTab } from "./components/CookingTab";
-import { LogPanel } from "./components/LogPanel";
+import { type ClipboardWriteFn, LogPanel } from "./components/LogPanel";
 import { PondTab } from "./components/PondTab";
-import { SettingsTab } from "./components/SettingsTab";
+import {
+  type DiagnosticsErrorState,
+  SettingsTab,
+} from "./components/SettingsTab";
 import type {
   AppConfig,
+  BridgeError,
   CookMaxQuality,
   EngineStatusSnapshot,
   LogEntry,
@@ -30,6 +35,7 @@ import type {
   PondRouteMode,
   ReadinessReport,
   ResolvedAssets,
+  StopReason,
   TabId,
   TargetFishQuality,
   TaskKind,
@@ -37,12 +43,13 @@ import type {
 } from "./types";
 
 const MAX_UI_LOGS = 500;
-const LOG_POLL_LIMIT = 200;
+const LOG_POLL_LIMIT = 512;
 const DEFAULT_POLL_INTERVAL_MS = 250;
 
 export interface PetitAppProps {
   bridge?: BridgeClient;
   openPathFn?: (path: string) => Promise<void>;
+  writeClipboardText?: ClipboardWriteFn;
   pollIntervalMs?: number;
 }
 
@@ -69,6 +76,21 @@ const TAB_ITEMS: ReadonlyArray<{
   { id: "settings", label: "设置", testID: "tab-settings" },
 ];
 
+function formatErrorSummary(err: BridgeError): string {
+  const formatted = formatEngineError(err);
+  return formatted.detail
+    ? `${formatted.title}：${formatted.detail}`
+    : formatted.title;
+}
+
+function makeStopKey(
+  epoch: number,
+  runId: number,
+  reason: StopReason,
+): string {
+  return `${epoch}:${runId}:${JSON.stringify(reason)}`;
+}
+
 export function PetitApp(props: PetitAppProps) {
   const ownsBridge = !props.bridge;
   const bridge: BridgeClient = props.bridge ?? new NativeBridgeClient();
@@ -78,10 +100,7 @@ export function PetitApp(props: PetitAppProps) {
   const initialStatusRes = bridge.statusSnapshot();
   const initialStatus: EngineStatusSnapshot = initialStatusRes.ok
     ? initialStatusRes.data
-    : {
-        ...FALLBACK_STATUS,
-        config_load_error: initialStatusRes.error.message,
-      };
+    : { ...FALLBACK_STATUS };
 
   const initialConfigRes = bridge.loadConfig();
   const initialSavedConfig: AppConfig | null = initialConfigRes.ok
@@ -96,6 +115,10 @@ export function PetitApp(props: PetitAppProps) {
   const initialConfigPath = initialConfigRes.ok
     ? initialConfigRes.data.config_path
     : initialStatus.config_path;
+  const initialConfigUnavailableError: string | null =
+    !initialConfigRes.ok && initialStatus.config_load_error === null
+      ? formatErrorSummary(initialConfigRes.error)
+      : null;
 
   const initialLogsRes = bridge.logsAfter(0, LOG_POLL_LIMIT);
   const initialLogEntries: LogEntry[] = initialLogsRes.ok
@@ -103,6 +126,14 @@ export function PetitApp(props: PetitAppProps) {
     : [];
   let lastFetchedSeq = initialLogsRes.ok ? initialLogsRes.data.latest_seq : 0;
   let clearedBeforeSeq = 0;
+
+  const initialPollErrors: string[] = [];
+  if (!initialStatusRes.ok) {
+    initialPollErrors.push(formatErrorSummary(initialStatusRes.error));
+  }
+  if (!initialLogsRes.ok) {
+    initialPollErrors.push(formatErrorSummary(initialLogsRes.error));
+  }
 
   const status = signal<EngineStatusSnapshot>(initialStatus);
   const nowMs = signal<number>(Date.now());
@@ -113,33 +144,55 @@ export function PetitApp(props: PetitAppProps) {
   const draftConfig = signal<AppConfig>(initialDraftConfig);
   const resolvedAssets = signal<ResolvedAssets | null>(initialResolvedAssets);
   const configPath = signal<string>(initialConfigPath);
+  const configUnavailableError = signal<string | null>(
+    initialConfigUnavailableError,
+  );
   const emptyFields = signal<Record<string, boolean>>({});
 
   const readiness = signal<ReadinessReport | null>(null);
+  const readinessError = signal<string | null>(null);
   const refreshingReadiness = signal<boolean>(true);
   const validation = signal<ValidationReport | null>(null);
   const validationLoading = signal<boolean>(true);
 
-  const actionPending = signal<boolean>(false);
+  const startInFlight = signal<boolean>(false);
+  const stopInFlight = signal<boolean>(false);
   const alert = signal<DismissibleAlert | null>(null);
-  const diagnosticsError = signal<string | null>(null);
+  const pollError = signal<string | null>(
+    initialPollErrors.length > 0 ? initialPollErrors.join("；") : null,
+  );
+  const diagnosticsError = signal<DiagnosticsErrorState | null>(null);
   const saveFeedback = signal<string | null>(null);
 
   const logs = signal<LogEntry[]>(initialLogEntries);
+  const droppedLogCount = signal<number>(0);
   const logFilter = signal<LogLevelFilter>("ALL");
 
   let readinessReqId = 0;
   let validateReqId = 0;
-  let actionReqId = 0;
+  let activeStartGen = 0;
+  let preemptedStartGen = 0;
+  let uiEpoch = 0;
+  let prevPhaseKind = initialStatus.phase.kind;
+  let handledStopKey: string | null =
+    initialStatus.phase.kind === "stopped"
+      ? makeStopKey(0, initialStatus.phase.run_id, initialStatus.phase.reason)
+      : null;
+  let exitStopDone = false;
   let disposed = false;
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastObservedStoppedRunId: number | null =
-    initialStatus.phase.kind === "stopped" ? initialStatus.phase.run_id : null;
+  let lastStatusJson = JSON.stringify(initialStatus);
 
   const isDirty = () => {
     const saved = savedConfig();
     if (!saved) return false;
     return !configsEqual(saved, draftConfig());
+  };
+
+  const isDiagnosticsDirDirty = () => {
+    const saved = savedConfig();
+    if (!saved) return false;
+    return saved.diagnostics_dir !== draftConfig().diagnostics_dir;
   };
 
   const hasEmptyFields = () =>
@@ -160,19 +213,26 @@ export function PetitApp(props: PetitAppProps) {
     });
   };
 
+  const isConfigBlocked = () =>
+    status().config_load_error !== null ||
+    configUnavailableError() !== null ||
+    savedConfig() === null;
+
   const isEditingDisabled = () => {
     const s = status();
     return (
       s.wedged ||
-      s.config_load_error !== null ||
-      isEngineActivePhase(s.phase, s.starting) ||
-      actionPending()
+      isConfigBlocked() ||
+      startInFlight() ||
+      stopInFlight() ||
+      isEngineActivePhase(s.phase, s.starting)
     );
   };
 
   const canStart = () => {
     const s = status();
-    if (s.wedged || s.config_load_error !== null) return false;
+    if (s.wedged || isConfigBlocked()) return false;
+    if (startInFlight() || stopInFlight()) return false;
     if (isEngineActivePhase(s.phase, s.starting)) return false;
     if (hasEmptyFields()) return false;
     if (validationLoading()) return false;
@@ -182,7 +242,8 @@ export function PetitApp(props: PetitAppProps) {
 
   const canSave = () => {
     const s = status();
-    if (s.wedged || s.config_load_error !== null) return false;
+    if (s.wedged || isConfigBlocked()) return false;
+    if (startInFlight() || stopInFlight()) return false;
     if (isEngineActivePhase(s.phase, s.starting)) return false;
     if (hasEmptyFields()) return false;
     return true;
@@ -199,10 +260,18 @@ export function PetitApp(props: PetitAppProps) {
     }, 2000);
   };
 
-  const showBridgeErrorBanner = (
-    err: { code: string; message: string; detail: unknown },
-    idPrefix: string,
-  ) => {
+  const showStopReasonBanner = (reason: StopReason, idSuffix: string) => {
+    if (isNormalStopReason(reason)) return;
+    const formatted = formatStopReason(reason);
+    alert.set({
+      id: `stop-${idSuffix}`,
+      tone: reason.kind === "safety_stop" ? "warning" : "error",
+      title: formatted.title,
+      detail: formatted.detail,
+    });
+  };
+
+  const showBridgeErrorBanner = (err: BridgeError, idPrefix: string) => {
     if (err.code === "engine_wedged") {
       return;
     }
@@ -224,7 +293,19 @@ export function PetitApp(props: PetitAppProps) {
     draftConfig.set(cloneAppConfig(data.config));
     resolvedAssets.set(data.resolved_assets);
     configPath.set(data.config_path);
+    configUnavailableError.set(null);
     emptyFields.set({});
+  };
+
+  const applySavedBaselineOnly = (data: {
+    config: AppConfig;
+    config_path: string;
+    resolved_assets: ResolvedAssets;
+  }) => {
+    savedConfig.set(cloneAppConfig(data.config));
+    resolvedAssets.set(data.resolved_assets);
+    configPath.set(data.config_path);
+    configUnavailableError.set(null);
   };
 
   const triggerValidation = (taskKind: TaskKind, cfg: AppConfig) => {
@@ -234,8 +315,8 @@ export function PetitApp(props: PetitAppProps) {
       return;
     }
     validationLoading.set(true);
-    const hasCorruptConfig = status().config_load_error !== null;
-    const payload = hasCorruptConfig ? null : JSON.stringify(cfg);
+    const useNullOverride = isConfigBlocked();
+    const payload = useNullOverride ? null : JSON.stringify(cfg);
 
     void bridge.validateTask(taskKind, payload).then((res) => {
       if (disposed || reqId !== validateReqId) return;
@@ -259,18 +340,21 @@ export function PetitApp(props: PetitAppProps) {
       if (disposed || reqId !== readinessReqId) return;
       refreshingReadiness.set(false);
       if (res.ok) {
+        readinessError.set(null);
         readiness.set(res.data);
         if (revalidate) {
           triggerValidation(selectedTask(), draftConfig());
         }
+      } else {
+        readinessError.set(formatErrorSummary(res.error));
       }
     });
   };
 
-  let lastStatusJson = JSON.stringify(initialStatus);
-
   const syncStatusAndLogs = () => {
     if (disposed) return;
+
+    const errors: string[] = [];
 
     const snapRes = bridge.statusSnapshot();
     if (snapRes.ok) {
@@ -290,26 +374,36 @@ export function PetitApp(props: PetitAppProps) {
         }
       }
 
+      if (
+        (prevPhaseKind === "preflight" ||
+          prevPhaseKind === "running" ||
+          prevPhaseKind === "stopping") &&
+        next.phase.kind === "stopped"
+      ) {
+        uiEpoch += 1;
+        handledStopKey = null;
+      }
+      prevPhaseKind = next.phase.kind;
+
       if (next.phase.kind === "stopped") {
-        if (lastObservedStoppedRunId !== next.phase.run_id) {
-          lastObservedStoppedRunId = next.phase.run_id;
-          if (!isNormalStopReason(next.phase.reason)) {
-            const formatted = formatStopReason(next.phase.reason);
-            alert.set({
-              id: `stop-${next.phase.run_id}`,
-              tone:
-                next.phase.reason.kind === "safety_stop" ? "warning" : "error",
-              title: formatted.title,
-              detail: formatted.detail,
-            });
-          }
+        const stopKey = makeStopKey(uiEpoch, next.phase.run_id, next.phase.reason);
+        if (handledStopKey !== stopKey) {
+          handledStopKey = stopKey;
+          showStopReasonBanner(next.phase.reason, `${uiEpoch}-${next.phase.run_id}`);
         }
       }
+    } else {
+      errors.push(formatErrorSummary(snapRes.error));
     }
 
-    const logRes = bridge.logsAfter(lastFetchedSeq, LOG_POLL_LIMIT);
+    const prevSeq = lastFetchedSeq;
+    const logRes = bridge.logsAfter(prevSeq, LOG_POLL_LIMIT);
     if (logRes.ok) {
       const { entries, latest_seq } = logRes.data;
+      if (prevSeq > 0 && entries.length > 0 && entries[0].seq > prevSeq + 1) {
+        const gap = entries[0].seq - (prevSeq + 1);
+        droppedLogCount.update((n) => n + gap);
+      }
       if (latest_seq > lastFetchedSeq) {
         lastFetchedSeq = latest_seq;
       }
@@ -327,6 +421,13 @@ export function PetitApp(props: PetitAppProps) {
           });
         }
       }
+    } else {
+      errors.push(formatErrorSummary(logRes.error));
+    }
+
+    const nextPollError = errors.length > 0 ? errors.join("；") : null;
+    if (pollError() !== nextPollError) {
+      pollError.set(nextPollError);
     }
   };
 
@@ -368,10 +469,54 @@ export function PetitApp(props: PetitAppProps) {
     }
   };
 
+  const handleStartFailureError = (
+    err: BridgeError,
+    wasPreempted: boolean,
+  ) => {
+    if (err.code === "engine_wedged") {
+      return;
+    }
+    if (err.code === "stopped") {
+      const reason = parseStopReasonDetail(err.detail);
+      if (reason !== null) {
+        if (isNormalStopReason(reason)) {
+          return;
+        }
+        // Only show if syncStatusAndLogs did not already show this exact stop reason.
+        const currentPhase = status().phase;
+        const alreadyShown =
+          currentPhase.kind === "stopped" &&
+          handledStopKey === makeStopKey(uiEpoch, currentPhase.run_id, currentPhase.reason);
+        if (!alreadyShown) {
+          showStopReasonBanner(reason, `start-${uiEpoch}`);
+        }
+        return;
+      }
+      if (wasPreempted) {
+        return;
+      }
+      const currentPhase = status().phase;
+      if (
+        currentPhase.kind === "stopped" &&
+        isNormalStopReason(currentPhase.reason)
+      ) {
+        return;
+      }
+    }
+    if (wasPreempted) {
+      return;
+    }
+    showBridgeErrorBanner(err, "start");
+  };
+
   const handleStart = async () => {
-    if (!canStart() || actionPending()) return;
-    const reqId = ++actionReqId;
-    actionPending.set(true);
+    if (!canStart() || startInFlight() || stopInFlight()) return;
+    const gen = ++activeStartGen;
+    exitStopDone = false;
+    uiEpoch += 1;
+    handledStopKey = null;
+
+    startInFlight.set(true);
     alert.set(null);
 
     const dirty = isDirty();
@@ -381,40 +526,48 @@ export function PetitApp(props: PetitAppProps) {
     const res = await bridge.startTask(taskKind, payload);
     if (disposed) return;
 
-    syncStatusAndLogs();
-    if (res.ok) {
-      if (dirty) {
-        const reloadRes = bridge.loadConfig();
-        if (reloadRes.ok) {
+    // R2: Whenever configJson was submitted, ALWAYS re-sync authoritative savedConfig via
+    // loadConfig() regardless of startTask success or failure (never guess saved state).
+    if (payload !== null) {
+      const reloadRes = bridge.loadConfig();
+      if (reloadRes.ok) {
+        if (res.ok) {
           applyLoadedConfig(reloadRes.data);
         } else {
-          savedConfig.set(cloneAppConfig(draftConfig()));
+          applySavedBaselineOnly(reloadRes.data);
+        }
+      } else {
+        savedConfig.set(null);
+        if (status().config_load_error === null) {
+          configUnavailableError.set(formatErrorSummary(reloadRes.error));
         }
       }
-    } else {
-      showBridgeErrorBanner(res.error, "start");
     }
 
-    if (reqId === actionReqId) {
-      actionPending.set(false);
+    if (gen === activeStartGen) {
+      startInFlight.set(false);
+    }
+
+    syncStatusAndLogs();
+
+    if (!res.ok) {
+      handleStartFailureError(res.error, preemptedStartGen >= gen);
     }
   };
 
   const handleStop = async () => {
-    if (status().wedged || actionPending()) return;
-    const reqId = ++actionReqId;
-    actionPending.set(true);
+    if (status().wedged || stopInFlight()) return;
+    // R1: Allow immediate stop to preempt an in-flight startTask (e.g. preflight_hold).
+    preemptedStartGen = activeStartGen;
+    stopInFlight.set(true);
 
     const res = await bridge.stopTask();
     if (disposed) return;
 
+    stopInFlight.set(false);
     syncStatusAndLogs();
     if (!res.ok) {
       showBridgeErrorBanner(res.error, "stop");
-    }
-
-    if (reqId === actionReqId) {
-      actionPending.set(false);
     }
   };
 
@@ -436,7 +589,12 @@ export function PetitApp(props: PetitAppProps) {
 
   const handleResetConfig = () => {
     const s = status();
-    if (s.wedged || isEngineActivePhase(s.phase, s.starting) || actionPending()) {
+    if (
+      s.wedged ||
+      startInFlight() ||
+      stopInFlight() ||
+      isEngineActivePhase(s.phase, s.starting)
+    ) {
       return;
     }
     diagnosticsError.set(null);
@@ -453,34 +611,78 @@ export function PetitApp(props: PetitAppProps) {
     }
   };
 
+  const handleRetryLoadConfig = () => {
+    const s = status();
+    if (
+      s.wedged ||
+      startInFlight() ||
+      stopInFlight() ||
+      isEngineActivePhase(s.phase, s.starting)
+    ) {
+      return;
+    }
+    syncStatusAndLogs();
+    const res = bridge.loadConfig();
+    if (res.ok) {
+      applyLoadedConfig(res.data);
+      triggerReadiness(false);
+      triggerValidation(selectedTask(), res.data.config);
+    } else if (status().config_load_error === null) {
+      configUnavailableError.set(formatErrorSummary(res.error));
+    }
+  };
+
   const handleOpenDiagnosticsDir = async () => {
+    if (isDiagnosticsDirDirty()) {
+      return;
+    }
     diagnosticsError.set(null);
     const dirRes = bridge.ensureDiagnosticsDir();
     if (!dirRes.ok) {
-      const formatted = formatEngineError(dirRes.error);
-      diagnosticsError.set(
-        formatted.detail
-          ? `${formatted.title}：${formatted.detail}`
-          : formatted.title,
-      );
+      diagnosticsError.set({
+        message: formatErrorSummary(dirRes.error),
+        copyablePath: null,
+      });
       return;
     }
+    const absPath = dirRes.data.path;
     try {
-      await openDirPath(dirRes.data.path);
+      await openDirPath(absPath);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      diagnosticsError.set(`无法打开目录 (${dirRes.data.path})：${reason}`);
+      diagnosticsError.set({
+        message: `无法自动打开目录（${absPath}）：${reason}`,
+        copyablePath: absPath,
+      });
     }
   };
 
   const handleClearLogView = () => {
     clearedBeforeSeq = Math.max(clearedBeforeSeq, lastFetchedSeq);
     logs.set([]);
+    droppedLogCount.set(0);
   };
 
-  const stopIfActiveSync = () => {
-    const s = status();
-    if (isEngineActivePhase(s.phase, s.starting)) {
+  // R3: Unified, idempotent exit emergency-stop entry point that never relies solely on stale
+  // 250ms polled `status()` and runs before listener teardown or `bridge.dispose()`.
+  const ensureStoppedOnExit = () => {
+    if (exitStopDone) return;
+    let needsStop =
+      startInFlight() ||
+      stopInFlight() ||
+      isEngineActivePhase(status().phase, status().starting);
+    if (!needsStop) {
+      const liveSnap = bridge.statusSnapshot();
+      if (!liveSnap.ok) {
+        needsStop = true;
+      } else if (
+        isEngineActivePhase(liveSnap.data.phase, liveSnap.data.starting)
+      ) {
+        needsStop = true;
+      }
+    }
+    exitStopDone = true;
+    if (needsStop) {
       bridge.stopSync();
     }
   };
@@ -493,7 +695,7 @@ export function PetitApp(props: PetitAppProps) {
     triggerValidation(selectedTask(), draftConfig());
   });
 
-  // 250 ms polling for EngineStatusSnapshot + incremental logsAfter.
+  // 250 ms polling for EngineStatusSnapshot + incremental logsAfter (limit 512).
   const pollTimer = setInterval(syncStatusAndLogs, pollMs);
 
   // Desktop application lifecycle hooks (H1 singleInstance focus, C3 bounded stop on quit).
@@ -517,7 +719,7 @@ export function PetitApp(props: PetitAppProps) {
   try {
     unsubHooks.push(
       Application.on("quit", () => {
-        bridge.stopSync();
+        ensureStoppedOnExit();
       }),
     );
   } catch {
@@ -529,7 +731,10 @@ export function PetitApp(props: PetitAppProps) {
     unsubHooks.push(
       Application.on("quitRequest", async () => {
         try {
-          await bridge.stopTask();
+          const res = await bridge.stopTask();
+          if (res.ok && res.data.stopped) {
+            exitStopDone = true;
+          }
         } finally {
           Application.quit();
         }
@@ -546,6 +751,8 @@ export function PetitApp(props: PetitAppProps) {
       clearTimeout(feedbackTimer);
       feedbackTimer = null;
     }
+    // R3: Guarantee emergency stop BEFORE detaching listeners or disposing the native bridge.
+    ensureStoppedOnExit();
     for (const off of unsubHooks) {
       try {
         off();
@@ -553,7 +760,6 @@ export function PetitApp(props: PetitAppProps) {
         // Ignore teardown errors.
       }
     }
-    stopIfActiveSync();
     if (ownsBridge) {
       bridge.dispose();
     }
@@ -567,7 +773,7 @@ export function PetitApp(props: PetitAppProps) {
       minSize={{ width: 640, height: 520 }}
       closeOnPress={true}
       onClosePress={() => {
-        bridge.stopSync();
+        ensureStoppedOnExit();
       }}
     >
       <View class="flex-1 bg-background">
@@ -576,7 +782,8 @@ export function PetitApp(props: PetitAppProps) {
           selectedTask={selectedTask}
           nowMs={nowMs}
           canStart={canStart}
-          actionPending={actionPending}
+          startInFlight={startInFlight}
+          stopInFlight={stopInFlight}
           onStart={() => {
             void handleStart();
           }}
@@ -588,13 +795,17 @@ export function PetitApp(props: PetitAppProps) {
         <AlertBanner
           wedged={() => status().wedged}
           configLoadError={() => status().config_load_error}
+          configUnavailableError={configUnavailableError}
+          pollError={pollError}
           alert={alert}
           resetDisabled={() =>
             status().wedged ||
-            isEngineActivePhase(status().phase, status().starting) ||
-            actionPending()
+            startInFlight() ||
+            stopInFlight() ||
+            isEngineActivePhase(status().phase, status().starting)
           }
           onResetCorruptConfig={handleResetConfig}
+          onRetryLoadConfig={handleRetryLoadConfig}
           onDismissAlert={() => alert.set(null)}
         />
 
@@ -633,6 +844,7 @@ export function PetitApp(props: PetitAppProps) {
               disabled={isEditingDisabled}
               isEmptyField={isEmptyField}
               readiness={readiness}
+              readinessError={readinessError}
               validation={validation}
               validationLoading={validationLoading}
               onNumberChange={(field, value) => {
@@ -667,6 +879,7 @@ export function PetitApp(props: PetitAppProps) {
               disabled={isEditingDisabled}
               isEmptyField={isEmptyField}
               readiness={readiness}
+              readinessError={readinessError}
               validation={validation}
               validationLoading={validationLoading}
               onNumberChange={(field, value) => {
@@ -713,6 +926,7 @@ export function PetitApp(props: PetitAppProps) {
               disabled={isEditingDisabled}
               isEmptyField={isEmptyField}
               readiness={readiness}
+              readinessError={readinessError}
               validation={validation}
               validationLoading={validationLoading}
               onNumberChange={(field, value) => {
@@ -747,13 +961,16 @@ export function PetitApp(props: PetitAppProps) {
               configPath={configPath}
               resolvedAssets={resolvedAssets}
               readiness={readiness}
+              readinessError={readinessError}
               disabled={isEditingDisabled}
               isDirty={isDirty}
+              diagnosticsDirDirty={isDiagnosticsDirDirty}
               canSave={canSave}
               isEmptyField={isEmptyField}
               diagnosticsError={diagnosticsError}
               saveFeedback={saveFeedback}
               refreshingReadiness={refreshingReadiness}
+              writeClipboardText={props.writeClipboardText}
               onEstopVkChange={(vk: number) => {
                 updateDraft((cfg) => {
                   cfg.estop_vk = vk;
@@ -793,7 +1010,7 @@ export function PetitApp(props: PetitAppProps) {
                 void handleOpenDiagnosticsDir();
               }}
               onSaveConfig={handleSaveConfig}
-              onRefreshReadiness={triggerReadiness}
+              onRefreshReadiness={() => triggerReadiness(true)}
               onResetConfig={handleResetConfig}
             />
           )}
@@ -801,7 +1018,9 @@ export function PetitApp(props: PetitAppProps) {
 
         <LogPanel
           entries={logs}
+          droppedCount={droppedLogCount}
           filter={logFilter}
+          writeClipboardText={props.writeClipboardText}
           onFilterChange={(next) => logFilter.set(next)}
           onClearView={handleClearLogView}
         />

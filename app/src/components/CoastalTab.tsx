@@ -18,6 +18,7 @@ export interface CoastalTabProps {
   disabled: () => boolean;
   isEmptyField: (key: string) => boolean;
   readiness: () => ReadinessReport | null;
+  readinessError: () => string | null;
   validation: () => ValidationReport | null;
   validationLoading: () => boolean;
   onNumberChange: (
@@ -120,12 +121,21 @@ export function CoastalTab(props: CoastalTabProps) {
       />
 
       <View class="pt-3 border-t border-border gap-2">
-        <Text
-          testID="coastal-readiness-summary"
-          class="text-[12px] text-muted-foreground tabular-nums"
-        >
-          {readinessSummary()}
-        </Text>
+        {props.readinessError() !== null ? (
+          <Text
+            testID="readiness-error"
+            class="text-[12px] font-medium text-destructive"
+          >
+            资源检测失败：{props.readinessError()}
+          </Text>
+        ) : (
+          <Text
+            testID="coastal-readiness-summary"
+            class="text-[12px] text-muted-foreground tabular-nums"
+          >
+            {readinessSummary()}
+          </Text>
+        )}
         <ValidationIssuesList
           validation={props.validation}
           loading={props.validationLoading}

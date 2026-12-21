@@ -55,6 +55,16 @@ export function parseEnvelope<T>(raw: string): BridgeEnvelope<T> {
         error?: Partial<BridgeError>;
       };
       if (obj.ok) {
+        if (!("data" in obj) || obj.data === undefined) {
+          return {
+            ok: false,
+            error: {
+              code: "invalid_json",
+              message: "桥接成功响应缺少 data 字段",
+              detail: null,
+            },
+          };
+        }
         return { ok: true, data: obj.data as T };
       }
       const err = obj.error;
@@ -248,6 +258,46 @@ export function isNormalStopReason(reason: StopReason): boolean {
     reason.kind === "hotkey" ||
     reason.kind === "focus_lost"
   );
+}
+
+export function parseStopReasonDetail(detail: unknown): StopReason | null {
+  if (!detail || typeof detail !== "object") return null;
+  const obj = detail as { kind?: unknown; detail?: unknown };
+  if (typeof obj.kind !== "string") return null;
+  switch (obj.kind) {
+    case "hotkey":
+    case "focus_lost":
+    case "frozen":
+    case "geometry_changed":
+    case "window_closed":
+    case "device_lost":
+    case "user_requested":
+    case "completed":
+      return { kind: obj.kind };
+    case "safety_stop": {
+      if (obj.detail && typeof obj.detail === "object") {
+        const inner = obj.detail as { code?: unknown; message?: unknown };
+        if (
+          typeof inner.code === "string" &&
+          typeof inner.message === "string"
+        ) {
+          return {
+            kind: "safety_stop",
+            detail: { code: inner.code, message: inner.message },
+          };
+        }
+      }
+      return null;
+    }
+    case "task_error":
+    case "panic":
+      if (typeof obj.detail === "string") {
+        return { kind: obj.kind, detail: obj.detail };
+      }
+      return null;
+    default:
+      return null;
+  }
 }
 
 export interface FormattedStopReason {

@@ -17,6 +17,7 @@ export interface CookingTabProps {
   disabled: () => boolean;
   isEmptyField: (key: string) => boolean;
   readiness: () => ReadinessReport | null;
+  readinessError: () => string | null;
   validation: () => ValidationReport | null;
   validationLoading: () => boolean;
   onNumberChange: (field: "max_rounds", value: number | null) => void;
@@ -83,12 +84,21 @@ export function CookingTab(props: CookingTabProps) {
       />
 
       <View class="pt-3 border-t border-border gap-2">
-        <Text
-          testID="cooking-readiness-summary"
-          class="text-[12px] text-muted-foreground tabular-nums"
-        >
-          {readinessSummary()}
-        </Text>
+        {props.readinessError() !== null ? (
+          <Text
+            testID="readiness-error"
+            class="text-[12px] font-medium text-destructive"
+          >
+            资源检测失败：{props.readinessError()}
+          </Text>
+        ) : (
+          <Text
+            testID="cooking-readiness-summary"
+            class="text-[12px] text-muted-foreground tabular-nums"
+          >
+            {readinessSummary()}
+          </Text>
+        )}
         <ValidationIssuesList
           validation={props.validation}
           loading={props.validationLoading}

@@ -11,9 +11,12 @@ export interface DismissibleAlert {
 export interface AlertBannerProps {
   wedged: () => boolean;
   configLoadError: () => string | null;
+  configUnavailableError: () => string | null;
+  pollError: () => string | null;
   alert: () => DismissibleAlert | null;
   resetDisabled: () => boolean;
   onResetCorruptConfig: () => void;
+  onRetryLoadConfig: () => void;
   onDismissAlert: () => void;
 }
 
@@ -21,6 +24,8 @@ export function AlertBanner(props: AlertBannerProps) {
   const hasAny = () =>
     props.wedged() ||
     props.configLoadError() !== null ||
+    props.configUnavailableError() !== null ||
+    props.pollError() !== null ||
     props.alert() !== null;
 
   return (
@@ -61,6 +66,44 @@ export function AlertBanner(props: AlertBannerProps) {
                   重置为默认配置
                 </Text>
               </Button>
+            </View>
+          )}
+
+          {props.configLoadError() === null &&
+            props.configUnavailableError() !== null && (
+              <View
+                testID="config-unavailable-banner"
+                class="flex-row items-center justify-between px-4 py-3 bg-destructive/10 gap-3"
+              >
+                <View class="flex-1 gap-1">
+                  <Text class="text-[13px] font-semibold text-destructive">
+                    配置未就绪（已锁定启动与保存）
+                  </Text>
+                  <Text class="text-[12px] text-foreground">
+                    {props.configUnavailableError()}
+                  </Text>
+                </View>
+                <Button
+                  testID="retry-load-config-btn"
+                  disabled={props.resetDisabled()}
+                  onPress={props.onRetryLoadConfig}
+                  class="px-3 py-2 rounded-[4px] bg-secondary border border-border hover:bg-secondary/80 disabled:opacity-50"
+                >
+                  <Text class="text-[12px] font-medium text-secondary-foreground">
+                    重试加载
+                  </Text>
+                </Button>
+              </View>
+            )}
+
+          {props.pollError() !== null && (
+            <View
+              testID="poll-error-banner"
+              class="px-4 py-2 bg-amber-500/12 gap-1"
+            >
+              <Text class="text-[12px] font-semibold text-amber-800 dark:text-amber-200">
+                状态同步通信异常（恢复后自动清除）：{props.pollError()}
+              </Text>
             </View>
           )}
 

@@ -58,7 +58,7 @@ git diff --check
   - Release 构建（未开启 `mock` feature）完全剔除 `src/mock.rs`，永不进入 Mock 模式。
 - **配置路径覆盖**：可通过 `PETIT_CONFIG_PATH=/abs/or/rel/petit-kit.json` 指定自定义配置文件与基准目录；详细解析顺序见 [stage3-bridge.md](specs/stage3-bridge.md)。
 - **无头 UI 测试套件（`app/App.test.tsx`）**：
-  - 在 Windows 视口（`760×620` 与最小窗口 `640×520`）下运行真实原生桥接端到端检查（分别在默认 `live` 与 `PETIT_BRIDGE_MOCK=1` 模式下断言后端标识、4 页签与真实启停/日志流转）及可注入 `BridgeClient` 的确定性状态机全覆盖（配置脏状态、保存与脏启动、Rust `validateTask` 阻断、`SafetyStop`/异常横幅 vs 正常停机无弹窗、`wedged` 锁定、损坏配置重置、诊断目录打开/错误提示及日志过滤/复制/清空视图）。
+  - 在 Windows 视口（`760×620` 与最小窗口 `640×520`）下分层覆盖：默认 `live` 模式执行初始化状态、后端标识（`live`）、4 页签渲染与只读原生契约检查（`statusSnapshot` / `validateTask` / `refreshReadiness` / 空闲 `stopSync`）；`PETIT_BRIDGE_MOCK=1` 模式额外执行真实 `PetitBridge` 启停闭环（运行中锁控件、增量 `LogRing`、正常停机不弹错误横幅）；可注入 `BridgeClient` 用例覆盖配置脏状态、保存与脏启动重同步、预检急停抢占、退出幂等 `stopSync`、Rust `validateTask` 阻断、`SafetyStop`/异常横幅 vs 正常停机无弹窗、`wedged` 锁定、损坏/不可用配置恢复、诊断目录脏路径防护与路径复制恢复、512 批量日志/溢出提示与剪贴板返回态。
   - 所有无头测试用例保持零仓库落盘残留（不产生 `petit-kit.json` 或 `diagnostics/`）。
 
 ---

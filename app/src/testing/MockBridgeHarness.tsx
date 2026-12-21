@@ -1,4 +1,4 @@
-import { host, mount, Storage } from "nsh";
+import { host, mount, signal, Storage, View } from "nsh";
 import {
   type BridgeClient,
   cloneAppConfig,
@@ -27,12 +27,23 @@ export interface MockScenarioParams {
   backend?: "live" | "mock";
   wedged?: boolean;
   configLoadError?: string | null;
+  loadConfigError?: { code: string; message: string } | null;
+  readinessError?: { code: string; message: string } | null;
   validationBlockers?: ValidationIssue[];
   validationWarnings?: ValidationIssue[];
-  startError?: { code: string; message: string; detail?: unknown } | null;
+  startError?: {
+    code: string;
+    message: string;
+    detail?: unknown;
+    persistBeforeFail?: boolean;
+  } | null;
+  preflightHold?: boolean;
+  immediateStopOnStart?: StopReason | null;
+  resetRunIdOnSave?: boolean;
   initialLogs?: Array<{ level: string; message: string; timestamp_ms?: number }>;
   openPathError?: string | null;
   ensureDirError?: { code: string; message: string } | null;
+  clipboardResult?: "written" | "failed" | "requested" | "throw";
   pollIntervalMs?: number;
 }
 
@@ -99,10 +110,16 @@ function makeDefaultReadiness(cfg: AppConfig): ReadinessReport {
 
 function MockBridgeHarness() {
   const params = (host.params ?? {}) as MockScenarioParams;
+  const mounted = signal<boolean>(true);
 
   let config: AppConfig = createFallbackConfig();
   let configLoadError: string | null = params.configLoadError ?? null;
+  let loadConfigError = params.loadConfigError ?? null;
+  let readinessError = params.readinessError ?? null;
+  let statusError: { code: string; message: string } | null = null;
+  let logsError: { code: string; message: string } | null = null;
   let wedged = Boolean(params.wedged);
+  let starting = false;
   let phase: EnginePhase = { kind: "idle" };
   let runSeq = 0;
   let nextLogSeq = 0;
@@ -111,20 +128,34 @@ function MockBridgeHarness() {
   let validationBlockers: ValidationIssue[] = params.validationBlockers ?? [];
   let validationWarnings: ValidationIssue[] = params.validationWarnings ?? [];
   let startError = params.startError ?? null;
+  let preflightHold = Boolean(params.preflightHold);
+  let immediateStopOnStart: StopReason | null =
+    params.immediateStopOnStart ?? null;
+  let pendingStartResolve: ((res: BridgeEnvelope<StartTaskData>) => void) | null =
+    null;
 
   const record = (method: string, ...args: unknown[]) => {
     calls.push({ method, args });
     void Storage.setItem("mock_calls", JSON.stringify(calls));
   };
 
-  const pushLog = (level: string, message: string, timestampMs?: number) => {
-    nextLogSeq += 1;
+  const pushLog = (
+    level: string,
+    message: string,
+    timestampMs?: number,
+    explicitSeq?: number,
+  ) => {
+    nextLogSeq = explicitSeq !== undefined ? explicitSeq : nextLogSeq + 1;
     logEntries.push({
       seq: nextLogSeq,
       timestamp_ms: timestampMs ?? 1766329000000 + nextLogSeq * 1000,
       level,
       message,
     });
+    // Simulate native 512-entry bounded LogRing.
+    if (logEntries.length > 512) {
+      logEntries.splice(0, logEntries.length - 512);
+    }
   };
 
   for (const item of params.initialLogs ?? []) {
@@ -148,7 +179,7 @@ function MockBridgeHarness() {
     phase,
     estop_vk: config.estop_vk,
     freeze_threshold_ms: config.freeze_threshold_ms,
-    starting: false,
+    starting,
     wedged,
     backend: params.backend ?? "mock",
     config_path: "/mock/petit-kit.json",
@@ -162,27 +193,63 @@ function MockBridgeHarness() {
     reason?: StopReason;
     level?: string;
     message?: string;
+    count?: number;
+    startSeq?: number;
     wedged?: boolean;
     blockers?: ValidationIssue[];
-    startError?: { code: string; message: string; detail?: unknown } | null;
+    startError?: MockScenarioParams["startError"];
+    loadConfigError?: { code: string; message: string } | null;
+    readinessError?: { code: string; message: string } | null;
+    statusError?: { code: string; message: string } | null;
+    logsError?: { code: string; message: string } | null;
+    immediateStopOnStart?: StopReason | null;
   }>("mock_cmd", (cmd) => {
     if (!cmd) return;
     if (cmd.type === "set_stopped" && cmd.reason) {
       runSeq += 1;
+      starting = false;
       phase = { kind: "stopped", run_id: runSeq, reason: cmd.reason };
     } else if (cmd.type === "push_log" && cmd.level && cmd.message) {
-      pushLog(cmd.level, cmd.message);
+      pushLog(cmd.level, cmd.message, undefined, cmd.startSeq);
+    } else if (cmd.type === "push_log_burst" && cmd.count) {
+      const baseSeq = cmd.startSeq ?? nextLogSeq + 1;
+      for (let i = 0; i < cmd.count; i += 1) {
+        const seq = baseSeq + i;
+        const lvl = i === 0 ? "ERROR" : "INFO";
+        pushLog(lvl, `burst-msg-${seq}`, undefined, seq);
+      }
     } else if (cmd.type === "set_wedged") {
       wedged = Boolean(cmd.wedged);
     } else if (cmd.type === "set_blockers" && cmd.blockers) {
       validationBlockers = cmd.blockers;
     } else if (cmd.type === "set_start_error") {
       startError = cmd.startError ?? null;
+    } else if (cmd.type === "set_load_config_error") {
+      loadConfigError = cmd.loadConfigError ?? null;
+    } else if (cmd.type === "set_readiness_error") {
+      readinessError = cmd.readinessError ?? null;
+    } else if (cmd.type === "set_poll_errors") {
+      statusError = cmd.statusError ?? null;
+      logsError = cmd.logsError ?? null;
+    } else if (cmd.type === "set_immediate_stop") {
+      immediateStopOnStart = cmd.immediateStopOnStart ?? null;
+    } else if (cmd.type === "unmount") {
+      mounted.set(false);
     }
   });
 
   const bridge: BridgeClient = {
     statusSnapshot(): BridgeEnvelope<EngineStatusSnapshot> {
+      if (statusError) {
+        return {
+          ok: false,
+          error: {
+            code: statusError.code,
+            message: statusError.message,
+            detail: null,
+          },
+        };
+      }
       return { ok: true, data: makeSnapshot() };
     },
 
@@ -194,6 +261,16 @@ function MockBridgeHarness() {
             code: "config_io",
             message: configLoadError,
             detail: { recoverable_with_reset: true },
+          },
+        };
+      }
+      if (loadConfigError !== null) {
+        return {
+          ok: false,
+          error: {
+            code: loadConfigError.code,
+            message: loadConfigError.message,
+            detail: null,
           },
         };
       }
@@ -215,6 +292,11 @@ function MockBridgeHarness() {
       try {
         config = JSON.parse(configJson) as AppConfig;
         configLoadError = null;
+        loadConfigError = null;
+        if (params.resetRunIdOnSave) {
+          runSeq = 0;
+          phase = { kind: "idle" };
+        }
         return { ok: true, data: makeLoadConfigData() };
       } catch (err) {
         return {
@@ -242,11 +324,26 @@ function MockBridgeHarness() {
       }
       config = createFallbackConfig();
       configLoadError = null;
+      loadConfigError = null;
       validationBlockers = [];
+      if (params.resetRunIdOnSave) {
+        runSeq = 0;
+        phase = { kind: "idle" };
+      }
       return { ok: true, data: makeLoadConfigData() };
     },
 
     logsAfter(afterSeq: number, limit: number): BridgeEnvelope<LogsAfterData> {
+      if (logsError) {
+        return {
+          ok: false,
+          error: {
+            code: logsError.code,
+            message: logsError.message,
+            detail: null,
+          },
+        };
+      }
       const matched = logEntries.filter((e) => e.seq > afterSeq);
       const sliced = matched.length > limit ? matched.slice(-limit) : matched;
       return {
@@ -276,7 +373,24 @@ function MockBridgeHarness() {
 
     stopSync(): BridgeEnvelope<StopTaskData> {
       record("stopSync");
-      if (phase.kind === "running" || phase.kind === "preflight") {
+      starting = false;
+      if (pendingStartResolve) {
+        const resolve = pendingStartResolve;
+        pendingStartResolve = null;
+        phase = {
+          kind: "stopped",
+          run_id: Math.max(1, runSeq),
+          reason: { kind: "user_requested" },
+        };
+        resolve({
+          ok: false,
+          error: {
+            code: "stopped",
+            message: "startup cancelled (Some(UserRequested))",
+            detail: { kind: "user_requested" },
+          },
+        });
+      } else if (phase.kind === "running" || phase.kind === "preflight") {
         phase = {
           kind: "stopped",
           run_id: Math.max(1, runSeq),
@@ -310,7 +424,18 @@ function MockBridgeHarness() {
           },
         };
       }
+      if (preflightHold) {
+        starting = true;
+        phase = { kind: "preflight" };
+        return new Promise<BridgeEnvelope<StartTaskData>>((resolve) => {
+          pendingStartResolve = resolve;
+        });
+      }
       if (startError) {
+        if (configJson && startError.persistBeforeFail) {
+          config = JSON.parse(configJson) as AppConfig;
+          configLoadError = null;
+        }
         return {
           ok: false,
           error: {
@@ -325,6 +450,14 @@ function MockBridgeHarness() {
         configLoadError = null;
       }
       runSeq += 1;
+      if (immediateStopOnStart) {
+        phase = {
+          kind: "stopped",
+          run_id: runSeq,
+          reason: immediateStopOnStart,
+        };
+        return { ok: true, data: { run_id: runSeq } };
+      }
       phase = {
         kind: "running",
         run_id: runSeq,
@@ -338,11 +471,27 @@ function MockBridgeHarness() {
 
     async stopTask(): Promise<BridgeEnvelope<StopTaskData>> {
       record("stopTask");
+      starting = false;
       phase = {
         kind: "stopped",
         run_id: Math.max(1, runSeq),
         reason: { kind: "user_requested" },
       };
+      if (pendingStartResolve) {
+        const resolve = pendingStartResolve;
+        pendingStartResolve = null;
+        // Resolve delayed startTask slightly after stopTask so R1 stale-response handling is exercised.
+        setTimeout(() => {
+          resolve({
+            ok: false,
+            error: {
+              code: "stopped",
+              message: "startup cancelled (Some(UserRequested))",
+              detail: { kind: "user_requested" },
+            },
+          });
+        }, 10);
+      }
       pushLog("INFO", `stopped mock run #${Math.max(1, runSeq)}`);
       return {
         ok: true,
@@ -358,6 +507,16 @@ function MockBridgeHarness() {
 
     async refreshReadiness(): Promise<BridgeEnvelope<ReadinessReport>> {
       record("refreshReadiness");
+      if (readinessError) {
+        return {
+          ok: false,
+          error: {
+            code: readinessError.code,
+            message: readinessError.message,
+            detail: null,
+          },
+        };
+      }
       return { ok: true, data: makeDefaultReadiness(config) };
     },
 
@@ -388,7 +547,7 @@ function MockBridgeHarness() {
     },
 
     dispose(): void {
-      // No native resources in mock bridge.
+      record("dispose");
     },
   };
 
@@ -399,12 +558,27 @@ function MockBridgeHarness() {
     }
   };
 
+  const writeClipboardText = params.clipboardResult
+    ? async (text: string): Promise<"written" | "failed" | "requested"> => {
+        record("clipboardWrite", text);
+        if (params.clipboardResult === "throw") {
+          throw new Error("clipboard unavailable");
+        }
+        return params.clipboardResult!;
+      }
+    : undefined;
+
   return (
-    <PetitApp
-      bridge={bridge}
-      openPathFn={openPathFn}
-      pollIntervalMs={params.pollIntervalMs ?? 50}
-    />
+    <View class="flex-1">
+      {mounted() && (
+        <PetitApp
+          bridge={bridge}
+          openPathFn={openPathFn}
+          writeClipboardText={writeClipboardText}
+          pollIntervalMs={params.pollIntervalMs ?? 50}
+        />
+      )}
+    </View>
   );
 }
 
