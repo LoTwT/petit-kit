@@ -84,6 +84,13 @@ pub const ESCAPE_STALE_RADIUS_PX: f64 = 75.0;
 pub const ESCAPE_APPROACHING_MAX_RADIUS_PX: f64 = 165.0;
 pub const ESCAPE_APPROACHING_MIN_STEP_PX: f64 = 12.0;
 const ESCAPE_BOBBER_REANCHOR_MAX_JUMP_PX: f64 = 45.0;
+/// Minimum camera translation (720p px) during WaitBite that triggers fresh water segmentation (RRR1).
+const WAIT_BITE_RESEGMENT_SHIFT_PX: f64 = 6.0;
+/// Minimum changed-pixel ratio (outside bobber/HUD/player exclusions) triggering WaitBite
+/// re-segmentation when zoom or shoreline shift lacks pure translational texture (RRR1).
+const WAIT_BITE_RESEGMENT_CHANGE_RATIO: f64 = 0.015;
+/// Per-pixel grayscale delta threshold for WaitBite viewpoint-change detection (RRR1).
+const WAIT_BITE_RESEGMENT_PIXEL_DIFF: u8 = 18;
 
 /// Tuning parameters for [`PredictiveFlickAimStrategy`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -152,6 +159,8 @@ pub struct PredictiveFlickAimStrategy {
     cfg: PredictiveFlickConfig,
     patrol_tracker: PondPatrolTracker,
     last_escape_ctx: Option<CastEscapeContext>,
+    last_release_seg: Option<InlandSegResult>,
+    last_release_scene: Option<HalfGrayScene>,
     last_summary: Option<LastPredictiveAimSummary>,
 }
 
@@ -170,6 +179,8 @@ impl PredictiveFlickAimStrategy {
             ),
             cfg,
             last_escape_ctx: None,
+            last_release_seg: None,
+            last_release_scene: None,
             last_summary: None,
         }
     }
@@ -197,6 +208,16 @@ impl PredictiveFlickAimStrategy {
     pub fn last_summary(&self) -> Option<&LastPredictiveAimSummary> {
         self.last_summary.as_ref()
     }
+
+    /// Decision-frame water segmentation from the most recent released cast (RRR1).
+    pub fn last_release_seg(&self) -> Option<&InlandSegResult> {
+        self.last_release_seg.as_ref()
+    }
+
+    /// Half-resolution grayscale scene from the most recent released cast (RRR1).
+    pub fn last_release_scene(&self) -> Option<&HalfGrayScene> {
+        self.last_release_scene.as_ref()
+    }
 }
 
 enum InternalPredictiveExit {
@@ -208,6 +229,8 @@ enum InternalPredictiveExit {
         raw_lead_px: (f64, f64),
         safe_lead_px: (f64, f64),
         handoff: Option<PatrolHandoff>,
+        release_seg: Option<InlandSegResult>,
+        release_scene: Option<HalfGrayScene>,
         steps: usize,
         quick_released: bool,
     },
@@ -497,6 +520,8 @@ impl PredictiveFlickAimStrategy {
             tracker.discard_attempt();
             guard.note_cancelled();
             self.last_escape_ctx = None;
+            self.last_release_seg = None;
+            self.last_release_scene = None;
             self.last_summary = Some(LastPredictiveAimSummary {
                 handoff: None,
                 predicted_target_xy: (target.cx, target.cy),
@@ -1048,6 +1073,8 @@ impl PredictiveFlickAimStrategy {
                                     raw_lead_px,
                                     safe_lead_px,
                                     handoff: handoff_record,
+                                    release_seg: live_seg_owned,
+                                    release_scene: prev_aim_scene.clone(),
                                     steps,
                                     quick_released: true,
                                 });
@@ -1117,6 +1144,8 @@ impl PredictiveFlickAimStrategy {
                                         raw_lead_px,
                                         safe_lead_px,
                                         handoff: handoff_record,
+                                        release_seg: live_seg_owned,
+                                        release_scene: prev_aim_scene.clone(),
                                         steps,
                                         quick_released: dist_pred <= quick_tol,
                                     });
@@ -1254,12 +1283,16 @@ impl PredictiveFlickAimStrategy {
                 raw_lead_px,
                 safe_lead_px,
                 handoff,
+                release_seg,
+                release_scene,
                 steps,
                 quick_released,
             }) => {
                 if ctx.is_stopped() {
                     tracker.discard_attempt();
                     self.last_escape_ctx = None;
+                    self.last_release_seg = None;
+                    self.last_release_scene = None;
                     return Err(RuntimeError::Stopped(ctx.stop_reason()));
                 }
                 let calibration_saved = tracker.commit()?;
@@ -1273,6 +1306,8 @@ impl PredictiveFlickAimStrategy {
                     target_is_gold: target.is_gold,
                     resume_after_ripple: true,
                 });
+                self.last_release_seg = release_seg;
+                self.last_release_scene = release_scene;
                 self.last_summary = Some(LastPredictiveAimSummary {
                     handoff,
                     predicted_target_xy,
@@ -1298,6 +1333,8 @@ impl PredictiveFlickAimStrategy {
                 tracker.discard_attempt();
                 guard.note_cancelled();
                 self.last_escape_ctx = None;
+                self.last_release_seg = None;
+                self.last_release_scene = None;
                 self.last_summary = Some(LastPredictiveAimSummary {
                     handoff,
                     predicted_target_xy,
@@ -1373,6 +1410,8 @@ impl PredictiveFlickAimStrategy {
             Err(err) => {
                 tracker.discard_attempt();
                 self.last_escape_ctx = None;
+                self.last_release_seg = None;
+                self.last_release_scene = None;
                 Err(resolve_stamina_emit_block(
                     ctx,
                     Some(guard),
@@ -1463,6 +1502,69 @@ impl PondAimStrategy for PredictiveFlickAimStrategy {
     fn last_cast_escape_context(&self) -> Option<CastEscapeContext> {
         self.last_escape_ctx.clone()
     }
+
+    fn last_cast_release_seg(&self) -> Option<&InlandSegResult> {
+        self.last_release_seg.as_ref()
+    }
+
+    fn last_cast_release_scene(&self) -> Option<&HalfGrayScene> {
+        self.last_release_scene.as_ref()
+    }
+}
+
+/// Compute the fraction of half-resolution pixels that changed by at least
+/// `WAIT_BITE_RESEGMENT_PIXEL_DIFF` outside player sprite, bottom-right HUD, and local bobber
+/// neighborhoods (`56 px` in 720p space). Used to detect WaitBite camera zoom/shoreline shifts
+/// even when synthetic or low-texture frames cannot yield a translation estimate (RRR1).
+fn scene_changed_outside_bobber(
+    a: &HalfGrayScene,
+    b: &HalfGrayScene,
+    exclude_pts_720: &[(f64, f64)],
+) -> f64 {
+    if a.width != b.width || a.height != b.height || a.data.len() != b.data.len() {
+        return 1.0;
+    }
+    let w = a.width as usize;
+    let h = a.height as usize;
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let excl_half: Vec<(f64, f64)> = exclude_pts_720
+        .iter()
+        .map(|&(x, y)| (x * 0.5, y * 0.5))
+        .collect();
+    let r_sq = 28.0_f64 * 28.0_f64; // 56 px in 720p space
+    let mut valid = 0usize;
+    let mut changed = 0usize;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            // Exclude player sprite + rod region and bottom-right action HUD.
+            if (257..383).contains(&x) && (110..272).contains(&y) {
+                continue;
+            }
+            if x >= 500 && y >= 265 {
+                continue;
+            }
+            let xf = x as f64;
+            let yf = y as f64;
+            if excl_half
+                .iter()
+                .any(|&(ex, ey)| (xf - ex).powi(2) + (yf - ey).powi(2) <= r_sq)
+            {
+                continue;
+            }
+            valid += 1;
+            if a.data[row + x].abs_diff(b.data[row + x]) >= WAIT_BITE_RESEGMENT_PIXEL_DIFF {
+                changed += 1;
+            }
+        }
+    }
+    if valid == 0 {
+        0.0
+    } else {
+        (changed as f64) / (valid as f64)
+    }
 }
 
 // ===========================================================================
@@ -1477,9 +1579,12 @@ impl PondAimStrategy for PredictiveFlickAimStrategy {
 /// - Protects active fish-contact ripples while visible before the stale window (`7.5 s`).
 /// - Resumes fish/bobber escape checks once the ripple fades or after `7.5 s`, enabling prompt
 ///   early retraction when a swimming fish leaves the cast area.
+/// - Maintains a WaitBite-aligned water mask (seeded from the Aim release decision frame and
+///   re-segmented via `backend.segment_inland` whenever camera viewpoint/zoom changes).
 pub struct InlandPredictiveEscapeMonitor<'a> {
     vision: &'a FishingVision,
-    seg: &'a InlandSegResult,
+    active_seg: InlandSegResult,
+    seg_scene: Option<HalfGrayScene>,
     escape_ctx: CastEscapeContext,
     target_quality: TargetFishQuality,
     grace: Duration,
@@ -1506,7 +1611,8 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
     ) -> Self {
         Self {
             vision,
-            seg,
+            active_seg: seg.clone(),
+            seg_scene: None,
             escape_ctx,
             target_quality,
             grace: Duration::from_millis(grace_ms),
@@ -1521,6 +1627,18 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
             splash_seen: false,
             last_fish_check_at: None,
         }
+    }
+
+    /// Attach the reference half-resolution scene corresponding to `seg` (typically the Aim
+    /// release decision frame) so any subsequent cast-release zoom-out or camera shift during
+    /// `WaitBite` triggers immediate re-segmentation (RRR1).
+    pub fn with_reference_scene(mut self, scene: Option<HalfGrayScene>) -> Self {
+        self.seg_scene = scene;
+        self
+    }
+
+    pub fn active_seg(&self) -> &InlandSegResult {
+        &self.active_seg
     }
 
     pub fn anchored_bobber(&self) -> Option<RefPoint> {
@@ -1539,8 +1657,45 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         backend: &mut dyn PondAiBackend,
     ) -> bool {
         let elapsed = now.saturating_duration_since(started_at);
-        let has_water = seg_has_valid_water_mask(self.seg);
         let drop = self.escape_ctx.drop_xy;
+
+        // RRR1: Keep WaitBite water evidence aligned with the current camera frame. When the
+        // initial mask is invalid or the viewpoint shifts/zooms relative to the segmentation
+        // reference scene, re-segment the live frame via `backend.segment_inland`.
+        let cur_scene = HalfGrayScene::from_bgr_720(view.frame_720());
+        let mut excl_pts = vec![(f64::from(drop.x), f64::from(drop.y))];
+        if let Some(anc) = self.anchored_bobber {
+            excl_pts.push((f64::from(anc.x), f64::from(anc.y)));
+        }
+        let need_resegment = if !seg_has_valid_water_mask(&self.active_seg) {
+            true
+        } else if let Some(ref ref_scene) = self.seg_scene {
+            let shift_hit =
+                estimate_scene_translation_px(ref_scene, &cur_scene, &excl_pts, false)
+                    .is_some_and(|(sx, sy)| sx.hypot(sy) >= WAIT_BITE_RESEGMENT_SHIFT_PX);
+            shift_hit
+                || scene_changed_outside_bobber(ref_scene, &cur_scene, &excl_pts)
+                    >= WAIT_BITE_RESEGMENT_CHANGE_RATIO
+        } else {
+            self.seg_scene = Some(cur_scene.clone());
+            false
+        };
+        if need_resegment {
+            if let Ok(fresh_seg) = backend.segment_inland(view.frame_720()) {
+                let expected_len = (fresh_seg.width as usize)
+                    .checked_mul(fresh_seg.height as usize)
+                    .unwrap_or(0);
+                if fresh_seg.width > 0
+                    && fresh_seg.height > 0
+                    && fresh_seg.water_mask.len() == expected_len
+                {
+                    self.active_seg = fresh_seg;
+                    self.seg_scene = Some(cur_scene);
+                }
+            }
+        }
+
+        let has_water = seg_has_valid_water_mask(&self.active_seg);
 
         // RR4: Distinguish "no bobber detected" from "candidate rejected by anchor/drop distance
         // conflict" so a re-anchor conflict keeps the existing anchor and defers to fish evidence
@@ -1555,7 +1710,7 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         let bobber_obs = if has_water {
             match self
                 .vision
-                .detect_inland_bobber(view, &self.seg.water_mask)
+                .detect_inland_bobber(view, &self.active_seg.water_mask)
             {
                 None => BobberObservation::NotDetected,
                 Some(pos) => {
@@ -1577,15 +1732,23 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         } else {
             BobberObservation::NotDetected
         };
-        if let BobberObservation::Confirmed(pos) = bobber_obs {
-            self.anchored_bobber = Some(pos);
-            self.bobber_missing_streak = 0;
+        match bobber_obs {
+            BobberObservation::Confirmed(pos) => {
+                self.anchored_bobber = Some(pos);
+                self.bobber_missing_streak = 0;
+            }
+            BobberObservation::ConflictRejected => {
+                // RRR2: Re-anchor conflict interrupts consecutive missing-bobber counting while
+                // preserving the original anchor and letting fish proximity evidence decide.
+                self.bobber_missing_streak = 0;
+            }
+            BobberObservation::NotDetected => {}
         }
 
         let anchor = self.anchored_bobber.unwrap_or(drop);
         let mut ring = if has_water {
             self.vision
-                .detect_inland_bobber_ripple(view, &self.seg.water_mask, anchor)
+                .detect_inland_bobber_ripple(view, &self.active_seg.water_mask, anchor)
         } else {
             false
         };
@@ -1596,7 +1759,7 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
             {
                 ring = self
                     .vision
-                    .detect_inland_bobber_ripple(view, &self.seg.water_mask, drop);
+                    .detect_inland_bobber_ripple(view, &self.active_seg.water_mask, drop);
             }
         }
 
@@ -1652,7 +1815,7 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         });
         if due_for_fish_check {
             self.last_fish_check_at = Some(now);
-            if let Ok(fishes) = detect_aim_fishes(backend, view.frame_720(), self.seg) {
+            if let Ok(fishes) = detect_aim_fishes(backend, view.frame_720(), &self.active_seg) {
                 let nearest_dist = fishes
                     .iter()
                     .filter(|f| {

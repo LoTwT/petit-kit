@@ -3936,3 +3936,535 @@ fn rr4_bobber_reanchor_conflict_preserves_anchor_and_defers_to_fish_evidence() {
         "RR4: fish swimming away during bobber re-anchor conflict must trigger fish-evidence escape"
     );
 }
+
+// ===========================================================================
+// 9. Round 3 Regression Tests (RRR1–RRR2)
+// ===========================================================================
+
+/// Helper mirroring `run_fish_det_with_lighting_norm`'s water proximity filter (`max_water_dist_px`)
+/// so RRR1 tests genuinely filter out fish whose distance to `opts.water_mask` exceeds the limit.
+fn filter_fishes_by_water_mask(fishes: Vec<FishDetection>, opts: &FishDetOptions<'_>) -> Vec<FishDetection> {
+    let (Some(mask), Some(max_dist)) = (opts.water_mask, opts.max_water_dist_px) else {
+        return fishes;
+    };
+    let w = REF_WIDTH as usize;
+    let h = REF_HEIGHT as usize;
+    if mask.len() != w * h {
+        return fishes;
+    }
+    let max_dist_f64 = f64::from(max_dist);
+    let r = max_dist_f64.ceil() as i32;
+    let r2 = max_dist_f64 * max_dist_f64;
+    fishes
+        .into_iter()
+        .filter(|f| {
+            let cx = f.cx.round() as i32;
+            let cy = f.cy.round() as i32;
+            let y0 = (cy - r).max(0);
+            let y1 = (cy + r).min(h as i32 - 1);
+            let x0 = (cx - r).max(0);
+            let x1 = (cx + r).min(w as i32 - 1);
+            for y in y0..=y1 {
+                let dy = f64::from(y) - f.cy;
+                let row = (y as usize) * w;
+                for x in x0..=x1 {
+                    if mask[row + (x as usize)] > 0 {
+                        let dx = f64::from(x) - f.cx;
+                        if dx * dx + dy * dy <= r2 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+#[test]
+fn rrr1_wait_bite_syncs_expanded_release_water_and_resegments_on_view_shift() {
+    // Part A (Astra exact RRR1 counterexample via full `run_pond_fishing_with_backend`):
+    // 1. Pre-aim Patrol water is `x < 490`, fish initially at `(470, 380)` (inside reach & water).
+    // 2. After LMB hold (Aim), water expands outward to `x < 550`; live fish & reticle sit at
+    //    `(530, 380)` (40 px outside pre-aim water, > 28 px `max_water_dist_px`, safely inside
+    //    new `x < 550` water) -> Aim succeeds and releases at `(530, 380)`.
+    // 3. During WaitBite, shoreline stays at `x < 550`, fish stays at `(530, 380)`, and bite does
+    //    NOT appear until 4.5 s (well past 2.6 s grace + > 5 fish checks at 350 ms interval).
+    //    Because WaitBite receives Aim's release-frame water mask (`x < 550`), fish detection keeps
+    //    seeing the fish at `(530, 380)` and bobber stays inside water -> NO false early retract,
+    //    bite succeeds, catch completes cleanly!
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Rrr1Stage {
+        Patrol,
+        Aiming,
+        WaitBite,
+        Reeling,
+        CatchDialogue,
+        Done,
+    }
+
+    struct Rrr1World {
+        clock: Arc<MockClock>,
+        seq: u64,
+        stage: Rrr1Stage,
+        lmb_held: bool,
+        wait_bite_started_at: Option<Instant>,
+        reel_frames: u32,
+        last_frame: Option<Arc<Frame>>,
+        wait_bite_checks_past_grace: u32,
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::new());
+    input.arm(1).unwrap();
+    let world = Arc::new(Mutex::new(Rrr1World {
+        clock: Arc::clone(&clock),
+        seq: 0,
+        stage: Rrr1Stage::Patrol,
+        lmb_held: false,
+        wait_bite_started_at: None,
+        reel_frames: 0,
+        last_frame: None,
+        wait_bite_checks_past_grace: 0,
+    }));
+
+    struct Rrr1Frames {
+        world: Arc<Mutex<Rrr1World>>,
+        input: Arc<MockInputController>,
+        seen_inputs: Mutex<usize>,
+    }
+
+    impl Rrr1Frames {
+        fn process_inputs(&self) {
+            let rec = self.input.recorded();
+            let mut seen = self.seen_inputs.lock().unwrap();
+            let mut w = self.world.lock().unwrap();
+            for item in &rec[*seen..] {
+                match item {
+                    RecordedInput::SetHeldDiff { left_change, .. } => {
+                        if let Some(pressed) = left_change {
+                            let prev_lmb = w.lmb_held;
+                            w.lmb_held = *pressed;
+                            if *pressed && w.stage == Rrr1Stage::Patrol {
+                                w.stage = Rrr1Stage::Aiming;
+                            } else if !*pressed && prev_lmb && w.stage == Rrr1Stage::Aiming {
+                                w.stage = Rrr1Stage::WaitBite;
+                                w.wait_bite_started_at = Some(w.clock.now());
+                            } else if *pressed && w.stage == Rrr1Stage::WaitBite {
+                                w.stage = Rrr1Stage::Reeling;
+                                w.reel_frames = 0;
+                            }
+                        }
+                    }
+                    RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact)) => {
+                        if w.stage == Rrr1Stage::CatchDialogue {
+                            w.stage = Rrr1Stage::Done;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            *seen = rec.len();
+        }
+
+        fn next_frame(&self) -> Arc<Frame> {
+            self.process_inputs();
+            let mut w = self.world.lock().unwrap();
+            w.seq += 1;
+            let now = w.clock.now();
+            let mut img = textured_pond_scene(0, 0);
+            match w.stage {
+                Rrr1Stage::Patrol => {
+                    draw_idle_hud(&mut img);
+                }
+                Rrr1Stage::Aiming => {
+                    draw_active_rod_hud(&mut img);
+                    draw_cast_reticle(&mut img, RefPoint::new(530, 380));
+                }
+                Rrr1Stage::WaitBite => {
+                    draw_active_rod_hud(&mut img);
+                    draw_floating_bobber(&mut img, RefPoint::new(530, 380));
+                    let waited = w
+                        .wait_bite_started_at
+                        .map(|t0| now.saturating_duration_since(t0))
+                        .unwrap_or_default();
+                    if waited >= Duration::from_millis(2_600) {
+                        w.wait_bite_checks_past_grace += 1;
+                    }
+                    // Delay bite until 4.6 s so WaitBite runs well past grace + multiple 350 ms
+                    // fish-proximity checks (which would falsely retract if stale `x < 490` mask
+                    // were still in use).
+                    if waited >= Duration::from_millis(4_600) {
+                        draw_bite_icon(&mut img, 610, 260);
+                    }
+                }
+                Rrr1Stage::Reeling => {
+                    w.reel_frames += 1;
+                    draw_active_rod_hud(&mut img);
+                    if w.reel_frames >= 3 {
+                        w.stage = Rrr1Stage::CatchDialogue;
+                        draw_catch_dialogue(&mut img);
+                    }
+                }
+                Rrr1Stage::CatchDialogue => {
+                    draw_active_rod_hud(&mut img);
+                    draw_catch_dialogue(&mut img);
+                }
+                Rrr1Stage::Done => {
+                    draw_idle_hud(&mut img);
+                }
+            }
+            let f = bgr_to_frame(&img, w.seq, now);
+            w.last_frame = Some(Arc::clone(&f));
+            f
+        }
+    }
+
+    impl FrameSource for Rrr1Frames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.world.lock().unwrap().last_frame.clone()
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            self.world
+                .lock()
+                .unwrap()
+                .clock
+                .advance(Duration::from_millis(120));
+            Ok(self.next_frame())
+        }
+        fn capture_fresh_after(
+            &self,
+            min_captured_at: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            let now = self.world.lock().unwrap().clock.now();
+            if now <= min_captured_at {
+                self.world.lock().unwrap().clock.advance(
+                    min_captured_at.saturating_duration_since(now) + Duration::from_millis(20),
+                );
+            }
+            Ok(self.next_frame())
+        }
+        fn close(&self) {}
+    }
+
+    struct Rrr1Backend {
+        world: Arc<Mutex<Rrr1World>>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+
+    impl PondAiBackend for Rrr1Backend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let stage = self.world.lock().unwrap().stage;
+            let mut line = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(&mut line, 636, 150, 644, 600);
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if stage == Rrr1Stage::Patrol {
+                // Pre-aim shoreline: `x < 490`.
+                fill_mask_rect(&mut water, 200, 200, 490, 620);
+            } else {
+                // Aim & WaitBite expanded shoreline: `x < 550`.
+                fill_mask_rect(&mut water, 200, 200, 550, 620);
+            }
+            Ok(make_seg(line, water))
+        }
+
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            let stage = self.world.lock().unwrap().stage;
+            let raw = match stage {
+                Rrr1Stage::Patrol => vec![make_fish(470.0, 380.0, false)],
+                Rrr1Stage::Aiming | Rrr1Stage::WaitBite => vec![make_fish(530.0, 380.0, false)],
+                _ => Vec::new(),
+            };
+            // Enforce real `opts.water_mask` + `max_water_dist_px` filtering!
+            Ok(filter_fishes_by_water_mask(raw, opts))
+        }
+
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let frames: Arc<dyn FrameSource> = Arc::new(Rrr1Frames {
+        world: Arc::clone(&world),
+        input: Arc::clone(&input),
+        seen_inputs: Mutex::new(0),
+    });
+
+    let (ctx, _tmp_diag) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "rrr1_e2e");
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..Default::default()
+    };
+    let mut rt = PondRuntimeConfig::from_pond_config(&cfg);
+    rt.pitch.steps = 0;
+    rt.pitch.settle_ms = 0;
+    rt.cast.initial_appear_wait_ms = 40;
+    rt.cast.step_settle_ms = 40;
+    rt.cast.timeout_ms = 2_000;
+    rt.wait_bite.timeout_ms = 12_000;
+    rt.wait_bite.poll_interval_ms = 200;
+    rt.bobber_escape_grace_ms = 2_600;
+    rt.bobber_escape_missing_frames = 3;
+    rt.reel.timeout_ms = 2_000;
+    rt.reel.poll_interval_ms = 25;
+    rt.reel.dialogue.timeout_ms = 1_500;
+    rt.reel.dialogue.advance_settle_ms = 20;
+    rt.reel.dialogue.clear_confirm_ms = 20;
+    rt.save_safety_diagnostics = false;
+
+    let mut backend = Rrr1Backend {
+        world: Arc::clone(&world),
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.96,
+                probs: [0.01, 0.01, 0.96, 0.02],
+            })
+        }),
+    };
+
+    let tmp_cal = make_temp_dir("rrr1_ro_cal");
+    let ro_cal_path = tmp_cal.0.join("fishing_calibration.json");
+    let cal_store = CalibrationStore::read_only(Some(ro_cal_path.clone()));
+    let mut strategy = PredictiveFlickAimStrategy::default();
+
+    let summary =
+        run_pond_fishing_with_backend(&cfg, &ctx, &mut backend, &mut strategy, cal_store, &rt)
+            .expect("RRR1 E2E must complete catch without false early retract");
+    assert_eq!(summary.core.stats.catches, 1);
+    assert_eq!(
+        summary.skip_zones_recorded, 0,
+        "RRR1: WaitBite with expanded Aim water mask must NOT falsely retract and record skip zone"
+    );
+    assert!(
+        world.lock().unwrap().wait_bite_checks_past_grace >= 6,
+        "test must exercise multiple post-grace WaitBite checks before bite"
+    );
+    assert!(
+        !ro_cal_path.exists(),
+        "ReadOnly calibration store must perform zero disk writes"
+    );
+    assert_strict_walk_only_zero_move_abs_zero_right_click(&input.recorded());
+
+    // Part B (WaitBite viewpoint-change re-segmentation):
+    // Seed `InlandPredictiveEscapeMonitor` with release-frame mask `x < 550` and reference scene,
+    // then shift the WaitBite camera view by +60 px so the live water expands to `x < 610` and
+    // fish sits at `(590, 380)` (40 px outside old `x < 550`). Monitor must detect the viewpoint
+    // shift, call `backend.segment_inland` to refresh `active_seg`, keep seeing the fish under
+    // `max_water_dist_px = 28`, and NOT false-retract.
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut old_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut old_water, 200, 200, 550, 620);
+    let old_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], old_water);
+
+    let mut new_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut new_water, 200, 200, 610, 620);
+
+    let release_img = textured_pond_scene(0, 0);
+    let release_scene = HalfGrayScene::from_bgr_720(&release_img);
+    let mut shifted_img = textured_pond_scene(60, 0);
+    draw_floating_bobber(&mut shifted_img, RefPoint::new(590, 380));
+
+    struct ShiftWaitBiteBackend {
+        new_water: Vec<u8>,
+        reseg_calls: usize,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for ShiftWaitBiteBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            self.reseg_calls += 1;
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                self.new_water.clone(),
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(filter_fishes_by_water_mask(
+                vec![make_fish(590.0, 380.0, false)],
+                opts,
+            ))
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut shift_backend = ShiftWaitBiteBackend {
+        new_water: new_water.clone(),
+        reseg_calls: 0,
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let started = Instant::now();
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &old_seg,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(560, 380),
+            predicted_target_xy: (560.0, 380.0),
+            last_fish_xy: (560.0, 380.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3,
+    )
+    .with_reference_scene(Some(release_scene));
+
+    for i in 0..6u64 {
+        let now = started + Duration::from_millis(2_800 + i * 400);
+        let f = bgr_to_frame(&shifted_img, i + 1, now);
+        let v = FrameView::new(&f).unwrap();
+        assert!(
+            !mon.check_escaped(&v, now, started, &mut shift_backend),
+            "RRR1: viewpoint shift during WaitBite must refresh water mask and NOT false-retract (frame {i})"
+        );
+    }
+    assert_eq!(
+        shift_backend.reseg_calls, 1,
+        "RRR1: WaitBite monitor should re-segment once upon viewpoint shift and stay cached afterward"
+    );
+    assert_eq!(
+        mon.active_seg().water_mask[(380 * REF_WIDTH + 590) as usize],
+        255,
+        "RRR1: active_seg must now mark expanded (590, 380) as water"
+    );
+}
+
+#[test]
+fn rrr2_reanchor_conflict_resets_missing_streak_on_alternating_sequence() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 200, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+    let started = Instant::now();
+
+    struct NearbyFishBackend {
+        water: Vec<u8>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for NearbyFishBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(vec![make_fish(500.0, 380.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut backend = NearbyFishBackend {
+        water,
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg,
+        CastEscapeContext {
+            drop_xy: RefPoint::new(500, 380),
+            predicted_target_xy: (500.0, 380.0),
+            last_fish_xy: (500.0, 380.0),
+            fish_velocity: None,
+            target_is_gold: false,
+            resume_after_ripple: true,
+        },
+        TargetFishQuality::All,
+        2_600,
+        3, // missing_confirm_frames = 3
+    );
+
+    // Anchor bobber at (475, 380).
+    let mut img_init = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    draw_floating_bobber(&mut img_init, RefPoint::new(475, 380));
+    let t0 = started + Duration::from_millis(1_000);
+    let f0 = bgr_to_frame(&img_init, 1, t0);
+    let v0 = FrameView::new(&f0).unwrap();
+    assert!(!mon.check_escaped(&v0, t0, started, &mut backend));
+    let initial_anchor = mon
+        .anchored_bobber()
+        .expect("bobber at (475, 380) must be anchored");
+
+    let img_missing = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    let mut img_conflict = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
+    draw_floating_bobber(&mut img_conflict, RefPoint::new(530, 380)); // 55 px > 45 px reanchor jump
+
+    // Astra RRR2 counterexample:
+    // NotDetected (1) -> NotDetected (2) -> ConflictRejected (resets streak to 0, keeps anchor)
+    // -> NotDetected (1) -> NotDetected (2) -> ConflictRejected (resets streak to 0) -> NotDetected (1).
+    // Longest consecutive NotDetected run is only 2 (< 3), so MUST NOT retract!
+    let sequence = [
+        (&img_missing, "NotDetected #1"),
+        (&img_missing, "NotDetected #2"),
+        (&img_conflict, "ConflictRejected #1 (resets streak)"),
+        (&img_missing, "NotDetected #3 (post-conflict, streak=1)"),
+        (&img_missing, "NotDetected #4 (post-conflict, streak=2)"),
+        (&img_conflict, "ConflictRejected #2 (resets streak)"),
+        (&img_missing, "NotDetected #5 (post-conflict, streak=1)"),
+    ];
+    for (idx, (img, label)) in sequence.iter().enumerate() {
+        let now = started + Duration::from_millis(2_800 + (idx as u64) * 350);
+        let f = bgr_to_frame(img, 10 + idx as u64, now);
+        let v = FrameView::new(&f).unwrap();
+        assert!(
+            !mon.check_escaped(&v, now, started, &mut backend),
+            "RRR2: alternating missing/conflict sequence must NOT false-retract at step {idx} ({label})"
+        );
+        assert_eq!(
+            mon.anchored_bobber(),
+            Some(initial_anchor),
+            "RRR2: original bobber anchor must remain preserved at step {idx} ({label})"
+        );
+    }
+
+    // Two more consecutive NotDetected frames after step 6 (which had streak=1) reach 3 consecutive
+    // NotDetected frames and SHOULD cleanly retract!
+    let t_miss2 = started + Duration::from_millis(2_800 + 7 * 350);
+    let f_miss2 = bgr_to_frame(&img_missing, 30, t_miss2);
+    let v_miss2 = FrameView::new(&f_miss2).unwrap();
+    assert!(
+        !mon.check_escaped(&v_miss2, t_miss2, started, &mut backend),
+        "2nd consecutive NotDetected must not retract yet"
+    );
+
+    let t_miss3 = started + Duration::from_millis(2_800 + 8 * 350);
+    let f_miss3 = bgr_to_frame(&img_missing, 31, t_miss3);
+    let v_miss3 = FrameView::new(&f_miss3).unwrap();
+    assert!(
+        mon.check_escaped(&v_miss3, t_miss3, started, &mut backend),
+        "3rd genuinely consecutive NotDetected must trigger early retraction"
+    );
+}

@@ -47,6 +47,7 @@ use crate::tasks::pond::patrol::{
 use crate::tasks::pond::predictive::{
     CastEscapeContext, InlandPredictiveEscapeMonitor, PredictiveFlickAimStrategy,
 };
+use crate::tasks::pond::tracker::HalfGrayScene;
 use crate::tasks::pond::target::{
     choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes_for_aim,
     is_ready_to_cast_pond_for_aim, SkipZoneReason, SkipZoneTracker, SHORE_ALREADY_AT_EDGE_PX,
@@ -206,6 +207,16 @@ pub trait PondAimStrategy {
 
     /// Optional post-cast handoff metadata synced to `WaitBite` bobber/ripple escape monitoring.
     fn last_cast_escape_context(&self) -> Option<CastEscapeContext> {
+        None
+    }
+
+    /// Optional release-frame water segmentation synced to `WaitBite` escape monitoring (RRR1).
+    fn last_cast_release_seg(&self) -> Option<&InlandSegResult> {
+        None
+    }
+
+    /// Optional half-resolution release scene used to detect `WaitBite` viewpoint shifts (RRR1).
+    fn last_cast_release_scene(&self) -> Option<&HalfGrayScene> {
         None
     }
 }
@@ -1423,14 +1434,21 @@ pub fn run_pond_fishing_with_backend(
                         let bite_outcome = if let Some(escape_ctx) =
                             aim_strategy.last_cast_escape_context()
                         {
+                            // RRR1: Seed WaitBite escape monitoring with the Aim release-frame
+                            // water segmentation & reference scene (falling back to `active_seg`
+                            // only if the strategy does not supply one).
+                            let wait_bite_seg = aim_strategy
+                                .last_cast_release_seg()
+                                .unwrap_or(&active_seg);
                             let mut pred_escape_mon = InlandPredictiveEscapeMonitor::new(
                                 &fishing_vision,
-                                &active_seg,
+                                wait_bite_seg,
                                 escape_ctx,
                                 cfg.target_quality,
                                 runtime_cfg.bobber_escape_grace_ms,
                                 runtime_cfg.bobber_escape_missing_frames,
-                            );
+                            )
+                            .with_reference_scene(aim_strategy.last_cast_release_scene().cloned());
                             wait_for_bite(
                                 ctx,
                                 &fishing_vision,
