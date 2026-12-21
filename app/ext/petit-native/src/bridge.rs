@@ -3103,7 +3103,7 @@ mod tests {
                     "iter {iter}: when start succeeded, input must be disarmed after stop; stop_res={stop_res}"
                 );
                 let entered_syscall = ctrl.wait_syscall_entered(Duration::from_millis(15));
-                if entered_syscall || stop_res["data"]["timed_out"] == true {
+                if entered_syscall {
                     assert!(
                         ctrl.is_frame_source_closed(),
                         "iter {iter}: active SyscallDrainHold must have FrameSource closed by stop; stop_res={stop_res}"
@@ -3115,6 +3115,14 @@ mod tests {
                     assert_eq!(
                         stop_res["data"]["timed_out"], true,
                         "iter {iter}: active SyscallDrainHold must never report false timed_out=false; stop_res={stop_res}"
+                    );
+                    assert_eq!(stop_res["data"]["wedged"], true);
+                } else if stop_res["data"]["timed_out"] == true {
+                    // Worker exited before entering syscall, but OS thread teardown exceeded the
+                    // short 25 ms stop budget (`mark_done()` may have already released `frames`).
+                    assert_eq!(
+                        stop_res["data"]["stopped"], false,
+                        "iter {iter}: timed-out stop must report stopped=false; stop_res={stop_res}"
                     );
                     assert_eq!(stop_res["data"]["wedged"], true);
                 } else {
