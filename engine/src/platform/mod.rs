@@ -418,6 +418,10 @@ pub(crate) enum DrainOutcome {
 pub struct BoundedThreadHandle {
     exited: Arc<(Mutex<bool>, Condvar)>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    /// Set once a bounded join times out and detaches the thread, so subsequent `join_bounded()`
+    /// calls (e.g. `WgcFrameSource::drop()` after `WgcFrameSource::shutdown()`) return immediately
+    /// instead of sleeping another full timeout window (R2.1).
+    detached: AtomicBool,
 }
 
 /// RAII signal dropped at thread exit (including on panic) to wake bounded joiners.
@@ -454,13 +458,23 @@ impl BoundedThreadHandle {
         Ok(Self {
             exited,
             handle: Mutex::new(Some(handle)),
+            detached: AtomicBool::new(false),
         })
     }
 
     /// Wait up to `timeout` for the thread to finish; if it exits in time, joins cleanly and
     /// returns `true`. If it remains blocked past `timeout`, detaches without blocking and
-    /// returns `false`.
+    /// returns `false`. Idempotent: once detached, subsequent calls return immediately without
+    /// waiting another `timeout` window.
     pub fn join_bounded(&self, timeout: Duration) -> bool {
+        if self.detached.load(Ordering::Acquire) {
+            return *self
+                .exited
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+
         let deadline = Instant::now() + timeout;
         let finished = {
             let mut done = self
@@ -498,7 +512,8 @@ impl BoundedThreadHandle {
             }
             true
         } else {
-            // Detach blocked thread so `stop()` / `Drop` never hangs permanently.
+            // Detach blocked thread so `stop()` / `Drop` never hangs permanently or waits twice.
+            self.detached.store(true, Ordering::Release);
             drop(handle);
             false
         }

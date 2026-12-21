@@ -4425,4 +4425,156 @@ mod tests {
             ReclaimWorkerOutcome::TimedOutDetached { run_id }
         );
     }
+
+    #[test]
+    fn r2_1_bounded_thread_handle_detached_second_join_returns_immediately() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(tx);
+        let handle = crate::platform::BoundedThreadHandle::spawn("petit-r2-1-test", move || {
+            let _ = rx.recv();
+        })
+        .expect("spawn bounded thread");
+
+        assert!(!handle.join_bounded(Duration::from_millis(40)));
+        let t0 = Instant::now();
+        assert!(!handle.join_bounded(Duration::from_millis(500)));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "second join_bounded on already-detached handle must return immediately, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn r2_1_mark_done_drops_slow_frame_source_outside_frames_mutex_without_blocking_stop() {
+        struct SlowDropFrameSource {
+            inner: ReplayFrameSource,
+            drop_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            drop_unblock: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl FrameSource for SlowDropFrameSource {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                self.inner.latest_frame()
+            }
+            fn wait_frame_after_seq(
+                &self,
+                after_seq: u64,
+                timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.inner.wait_frame_after_seq(after_seq, timeout)
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.inner.capture_fresh_after(after, timeout)
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+        }
+        impl Drop for SlowDropFrameSource {
+            fn drop(&mut self) {
+                if let Some(tx) = self.drop_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.drop_unblock.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        struct SlowDropBackend {
+            clock: Arc<MockClock>,
+            frames_slot: Mutex<Option<Arc<dyn FrameSource>>>,
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for SlowDropBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                let frames = self.frames_slot.lock().unwrap().take().unwrap();
+                Ok(PreparedRun {
+                    frames,
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
+                Ok(crate::vision::onnx_pool::TaskModels::None)
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(unblock_tx);
+
+        let slow_frames: Arc<dyn FrameSource> = Arc::new(SlowDropFrameSource {
+            inner: ReplayFrameSource::from_frames(Vec::new()),
+            drop_entered: Mutex::new(Some(entered_tx)),
+            drop_unblock: Mutex::new(Some(unblock_rx)),
+        });
+        let backend = Arc::new(SlowDropBackend {
+            clock: Arc::new(MockClock::new()),
+            frames_slot: Mutex::new(Some(slow_frames)),
+            input: Arc::new(MockInputController::new()),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(16),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        let run_id = engine.start(dummy_cooking_task()).expect("start");
+        // Worker drops ctx, enters mark_done(), takes frames out of Mutex, and now blocks inside
+        // SlowDropFrameSource::drop()!
+        recv_bounded(&entered_rx, "worker entering SlowDropFrameSource::drop inside mark_done");
+
+        // Concurrent bounded stop MUST NOT block on `frames` Mutex; it must return within budget.
+        let t0 = Instant::now();
+        let outcome = engine.stop_with_outcome(Duration::from_millis(60));
+        let elapsed = t0.elapsed();
+        assert_eq!(outcome, EngineStopOutcome::TimedOut { run_id });
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "stop_with_outcome must not block on frames Mutex during slow FrameSource drop, took {elapsed:?}"
+        );
+    }
 }

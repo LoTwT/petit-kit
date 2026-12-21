@@ -219,6 +219,14 @@ pub trait EngineBackend: Send + Sync {
         Ok(())
     }
 
+    /// Whether `Engine::start_with_stop_signal` should install process-wide panic/Ctrl+C hooks
+    /// and register this run's `InputController` in the global emergency-release registry.
+    /// Production backends return `true`; isolated offline mock backends return `false` so
+    /// process-wide emergency hooks never touch mock controllers (R4.1).
+    fn register_process_emergency_hook(&self) -> bool {
+        true
+    }
+
     /// Load & warm up ONNX models for the given task (`TaskModels::None` for `Cooking` or mock
     /// backends; `TaskModels::Pond` for `PondFishing`; `TaskModels::Coastal` for `CoastalFishing`).
     fn load_models_for_task(
@@ -426,14 +434,20 @@ impl RunHandle {
     }
 
     fn mark_done(&self, reason: StopReason) {
-        *self
+        // R2.1: Only `take()` inside the `input` and `frames` mutexes and drop outside the locks
+        // so a slow `FrameSource` / `InputController` destructor can never block `take_io_clones()`.
+        let old_input = self
             .input
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let old_frames = self
             .frames
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(old_input);
+        drop(old_frames);
         let mut guard = self
             .done_reason
             .lock()
@@ -930,9 +944,12 @@ impl Engine {
             )));
         }
 
-        // Install process-level lock-free panic & Ctrl+C emergency release hooks (idempotent).
-        install_panic_emergency_hook();
-        install_console_ctrl_emergency_handler();
+        // Install process-level lock-free panic & Ctrl+C emergency release hooks (idempotent)
+        // for live/production backends only (R4.1).
+        if self.backend.register_process_emergency_hook() {
+            install_panic_emergency_hook();
+            install_console_ctrl_emergency_handler();
+        }
 
         // Always release any residual stuck keys before preflight; fail fast if release fails.
         if let Err(err) = self.backend.release_residual_inputs() {
@@ -979,14 +996,19 @@ impl Engine {
             Err(e) => return Err(finalize_start_abort(e)),
         };
 
-        // Attach active input & frame source to this `RunHandle` and register process-level panic/Ctrl+C callback.
+        // Attach active input & frame source to this `RunHandle` and optionally register the
+        // process-level panic/Ctrl+C callback (skipped for isolated mock backends, R4.1).
         handle.set_io(Arc::clone(&prepared.input), Arc::clone(&prepared.frames));
-        let reg_input = Arc::downgrade(&prepared.input);
-        let emergency_reg = register_emergency_release(Arc::new(move || {
-            if let Some(inp) = reg_input.upgrade() {
-                inp.emergency_release_all();
-            }
-        }));
+        let emergency_reg = if self.backend.register_process_emergency_hook() {
+            let reg_input = Arc::downgrade(&prepared.input);
+            Some(register_emergency_release(Arc::new(move || {
+                if let Some(inp) = reg_input.upgrade() {
+                    inp.emergency_release_all();
+                }
+            })))
+        } else {
+            None
+        };
 
         if handle.stop.is_stopped() {
             prepared.input.emergency_release_all();
@@ -1178,7 +1200,11 @@ impl Engine {
         }
     }
 
-    fn initiate_stop_bounded(&self, deadline: Option<Instant>) -> Option<(Arc<RunHandle>, bool)> {
+    fn initiate_stop_bounded(
+        &self,
+        expected_run_id: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Option<(Arc<RunHandle>, bool)> {
         let (handle, input, frames) = {
             let mut lc = self
                 .state
@@ -1186,6 +1212,11 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let cur = lc.current.as_ref()?;
+            if let Some(expected) = expected_run_id {
+                if cur.run_id != expected {
+                    return None;
+                }
+            }
             let handle = Arc::clone(cur);
             // Trigger `StopSignal` INSIDE the lifecycle lock BEFORE updating `phase` so
             // `start()`'s `Preflight -> Running` transition can never observe an untriggered signal.
@@ -1235,7 +1266,18 @@ impl Engine {
     }
 
     fn initiate_stop(&self) -> Option<Arc<RunHandle>> {
-        self.initiate_stop_bounded(None).map(|(h, _)| h)
+        self.initiate_stop_bounded(None, None).map(|(h, _)| h)
+    }
+
+    /// Return the latest registered `run_id` on this `Engine` (`None` while still `Idle`).
+    pub fn current_run_id(&self) -> Option<u64> {
+        self.state
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current
+            .as_ref()
+            .map(|h| h.run_id)
     }
 
     /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
@@ -1258,7 +1300,27 @@ impl Engine {
     /// Bounded stop returning an explicit [`EngineStopOutcome`] bounded by a single `deadline`
     /// covering input drain, worker completion, and OS thread (TLS destructor) exit.
     pub fn stop_with_outcome_until(&self, deadline: Instant) -> EngineStopOutcome {
-        let Some((handle, input_drained)) = self.initiate_stop_bounded(Some(deadline)) else {
+        self.stop_matching_with_outcome_until(None, deadline)
+    }
+
+    /// Generation-bound stop (R1.1): stops ONLY if `lc.current.run_id == expected_run_id`; if the
+    /// target run already finished and was replaced by a newer run, returns `NoRun` without
+    /// touching the newer generation.
+    pub fn stop_run_with_outcome_until(
+        &self,
+        expected_run_id: u64,
+        deadline: Instant,
+    ) -> EngineStopOutcome {
+        self.stop_matching_with_outcome_until(Some(expected_run_id), deadline)
+    }
+
+    fn stop_matching_with_outcome_until(
+        &self,
+        expected_run_id: Option<u64>,
+        deadline: Instant,
+    ) -> EngineStopOutcome {
+        let Some((handle, input_drained)) = self.initiate_stop_bounded(expected_run_id, Some(deadline))
+        else {
             return EngineStopOutcome::NoRun;
         };
         if handle.is_current_thread_worker() {
@@ -1420,6 +1482,25 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // R2.2: Check `detached_on_timeout` BEFORE calling `initiate_stop()` so a timed-out
+        // engine whose background drain/cleanup is already in flight never re-enters unbounded
+        // `emergency_release_all()` during `Drop`.
+        let cur = {
+            let lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lc.current.clone()
+        };
+        let Some(cur_handle) = cur else {
+            return;
+        };
+        if cur_handle.detached_on_timeout.load(Ordering::Acquire)
+            || cur_handle.is_current_thread_worker()
+        {
+            return;
+        }
         let Some(handle) = self.initiate_stop() else {
             return;
         };

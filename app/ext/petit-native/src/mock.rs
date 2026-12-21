@@ -145,6 +145,10 @@ pub struct MockControl {
     #[cfg(test)]
     syscall_unblock: Arc<(Mutex<bool>, Condvar)>,
     #[cfg(test)]
+    hold_after_syscall: AtomicBool,
+    #[cfg(test)]
+    post_syscall_unblock: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(test)]
     tls_drop_entered: Arc<(Mutex<bool>, Condvar)>,
     #[cfg(test)]
     tls_drop_unblock: Arc<(Mutex<bool>, Condvar)>,
@@ -171,6 +175,10 @@ impl MockControl {
             syscall_entered: Arc::new((Mutex::new(false), Condvar::new())),
             #[cfg(test)]
             syscall_unblock: Arc::new((Mutex::new(false), Condvar::new())),
+            #[cfg(test)]
+            hold_after_syscall: AtomicBool::new(false),
+            #[cfg(test)]
+            post_syscall_unblock: Arc::new((Mutex::new(false), Condvar::new())),
             #[cfg(test)]
             tls_drop_entered: Arc::new((Mutex::new(false), Condvar::new())),
             #[cfg(test)]
@@ -205,6 +213,8 @@ impl MockControl {
         reset_flag(&self.wedged_unblock);
         reset_flag(&self.syscall_entered);
         reset_flag(&self.syscall_unblock);
+        self.hold_after_syscall.store(false, Ordering::SeqCst);
+        reset_flag(&self.post_syscall_unblock);
         reset_flag(&self.tls_drop_entered);
         reset_flag(&self.tls_drop_unblock);
         self.input.set_during_syscall_hook(None);
@@ -246,6 +256,16 @@ impl MockControl {
     #[cfg(test)]
     pub fn unblock_syscall(&self) {
         signal_flag(&self.syscall_unblock);
+    }
+
+    #[cfg(test)]
+    pub fn set_hold_after_syscall(&self, hold: bool) {
+        self.hold_after_syscall.store(hold, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn unblock_post_syscall(&self) {
+        signal_flag(&self.post_syscall_unblock);
     }
 
     #[cfg(test)]
@@ -398,6 +418,12 @@ impl EngineBackend for MockEngineBackend {
         Ok(())
     }
 
+    /// R4.1: Mock backend NEVER registers in the global process-wide emergency registry or
+    /// installs OS panic/Ctrl+C physical release hooks.
+    fn register_process_emergency_hook(&self) -> bool {
+        false
+    }
+
     fn load_models_for_task(
         &self,
         _task: &TaskConfig,
@@ -456,6 +482,9 @@ pub fn build_mock_runner(control: Arc<MockControl>) -> TaskRunnerFn {
                 };
                 let _ = control.input.execute_intent(&intent);
                 control.input.set_during_syscall_hook(None);
+                if control.hold_after_syscall.load(Ordering::Acquire) {
+                    let _ = wait_flag(&control.post_syscall_unblock, max_hold);
+                }
                 Err(RuntimeError::Stopped(
                     ctx.stop_reason().or(Some(StopReason::UserRequested)),
                 ))

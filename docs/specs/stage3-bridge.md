@@ -49,7 +49,7 @@
 | `invalid_json` | 桥接层 | 传入的 `configJson` 无法反序列化为 `AppConfig`（含顶层未知字段 `deny_unknown_fields`、废弃字段、空/纯空白串 `""`/`"   "` 或空 `diagnostics_dir`）或 `taskKind` 非法。 |
 | `engine_busy` | 桥接层 | `starting == true`、配置更新进行中或 `phase` 不在 `{idle, stopped}` 时调用 `startTask` / `saveConfig` / `resetConfig`。 |
 | `engine_wedged` | 桥接层 | 活跃任务在 `stopTask` / `stopSync` 超时未退出（含发布 `Stopped` 后 OS 线程/TLS 析构卡死或在途输入排空超时），或配置重建前 `try_reclaim_exited_worker` 超时，已标记 `wedged = true`；拒绝后续启动与配置修改，需重启应用。 |
-| `config_io` | 桥接层 | 已有 `petit-kit.json` 启动加载失败（fail-closed，`loadConfig` 与不传配置的 `startTask(kind, null)` 均返回此码，需显式 `saveConfig` 或 `resetConfig` 恢复），或 `AppConfig::save()` 原子写盘失败（原有 `petit-kit.json` 保持完整）。 |
+| `config_io` | 桥接层 | 已有 `petit-kit.json` 启动加载失败（fail-closed，`loadConfig` 与无论是否传参的 `startTask` 均返回此码，仅显式 `saveConfig` 或 `resetConfig` 可恢复），或 `AppConfig::save()` 原子写盘失败（原有 `petit-kit.json` 保持完整）。 |
 | `path_conflict` | 桥接层 | `config_path` 与同级 `fishing_calibration.json` 实时解析为同一文件（含大小写与符号链接冲突），或 `diagnostics_dir` 为空/纯空白、包含符号链接 / Windows Reparse Point 或非目录路径段。 |
 | `io_error` | 桥接层 | `ensureDiagnosticsDir()` 创建目录失败等文件系统 I/O 错误。 |
 | `internal` | 桥接层 / `EngineError` | 阻塞任务线程 panic/取消或其他未归类内部错误。 |
@@ -234,7 +234,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 2. **相对路径不反向污染磁盘与安全校验（C4 / R7 / R8 / R10）**：
    - `AssetPaths`（`templates_dir` / `models_dir` / `ort_dylib`）与传给 `Engine` 的 `diagnostics_dir` 均按 `base_dir` 解析为绝对路径；所有启动、校验、保存与就绪探测均**实时**校验 `config_path` 与同级 `fishing_calibration.json` 冲突（R8，零过期缓存），冲突返回 `path_conflict`。
    - `diagnostics_dir` 统一拒绝空/纯空白字符串及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）与 `ensureDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接。
-   - 已有 `petit-kit.json` 读取或解析失败时（含废弃字段或未知顶层字段），启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与 `startTask(kind, null)` 均返回 `config_io`），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7）。
+   - 已有 `petit-kit.json` 读取或解析失败时（含废弃字段或未知顶层字段），启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与无论是否传参的 `startTask` 均返回 `config_io`，`validateTask` 同步报 `config_load_error` blocker），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7 / R7.1）。
    - 写回 `petit-kit.json` 始终保存用户原始 `AppConfig`（例如 `"diagnostics_dir": "diagnostics"`），绝不把展开后的绝对路径反向写回配置文件。
    - `AppConfig::save()` 采用与 `fishing_calibration.json` 一致的原子写盘协议：同目录 `create_new(true)` 独占临时文件 → 写入完整 JSON → `sync_all()` → 关闭句柄 → `fs::rename`（Windows 对瞬态 `PermissionDenied` 至多重试 5 次 × 15 ms），失败时 Drop 清理临时文件且保持原文件完好。
 

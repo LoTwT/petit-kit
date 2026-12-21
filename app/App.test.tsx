@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import process from "process";
 import { PetitBridge } from "petit-native";
 
 interface BridgeEnvelope<T> {
@@ -20,12 +21,19 @@ test("renders Stage 0 DesktopTwin probe and handles taps", async () => {
   expect(app.texts()).toContain("Interactive taps: 0");
 });
 
-test("loads petit-native bridge on Windows viewport and validates mode-specific live vs mock behavior", async () => {
+test("loads petit-native bridge on Windows viewport and independently verifies live vs mock env mode", async () => {
+  // T1: Derive expected backend independently from host process.env (granted via nsh.json
+  // capabilities.process.env) so a broken PETIT_BRIDGE_MOCK passthrough fails this test instead
+  // of silently falling back to live assertions.
+  const rawMockEnv = (process.env.PETIT_BRIDGE_MOCK ?? "").trim().toLowerCase();
+  const expectMock = rawMockEnv === "1" || rawMockEnv === "true";
+  const expectedBackend: "live" | "mock" = expectMock ? "mock" : "live";
+
   const app = await open("./App.tsx", { platform: "windows", width: 760 });
   const texts = app.texts();
 
   const statusLine = texts.find((t) => t.startsWith("Native Bridge: "));
-  expect(statusLine).toBeDefined();
+  expect(statusLine).toBe(`Native Bridge: idle (${expectedBackend})`);
 
   const configLine = texts.find((t) => t.startsWith("Bridge Config: "));
   expect(configLine).toBeDefined();
@@ -46,13 +54,10 @@ test("loads petit-native bridge on Windows viewport and validates mode-specific 
   }>;
   expect(snap.ok).toBe(true);
   expect(snap.data?.phase.kind).toBe("idle");
+  expect(snap.data?.backend).toBe(expectedBackend);
   expect(snap.data?.starting).toBe(false);
   expect(snap.data?.wedged).toBe(false);
   expect(snap.data?.config_load_error).toBeNull();
-
-  // Rendered UI line must strictly match the active native backend mode (no permissive OR).
-  const expectedStatusLine = `Native Bridge: idle (${snap.data?.backend})`;
-  expect(statusLine).toBe(expectedStatusLine);
 
   // Strict JSON validation (R9) & readiness (H5) across both modes.
   const blankVal = JSON.parse(
@@ -65,16 +70,32 @@ test("loads petit-native bridge on Windows viewport and validates mode-specific 
     await bridge.refreshReadiness(),
   ) as BridgeEnvelope<{
     templates: { embedded_core_count: number };
-    ort_dylib: { status: string; ready: boolean };
+    ort_dylib: { status: string; path: string | null; ready: boolean };
   }>;
   expect(readiness.ok).toBe(true);
   expect(readiness.data?.templates.embedded_core_count).toBe(10);
-  expect(readiness.data?.ort_dylib.status).toBe("system_default");
-  expect(readiness.data?.ort_dylib.ready).toBe(true);
 
-  if (snap.data?.backend === "mock") {
-    // PETIT_BRIDGE_MOCK=1 mode: verify full async startTask -> Running -> logsAfter -> stopTask
-    // lifecycle using `pond` with `null` config override (zero disk writes in repo workspace).
+  // T1: Match ort_dylib expectation against host PETIT_ORT_DYLIB / ORT_DYLIB_PATH instead of
+  // hard-coding system_default when the host has an override configured.
+  const customOrtDylib = (
+    process.env.PETIT_ORT_DYLIB ??
+    process.env.ORT_DYLIB_PATH ??
+    ""
+  ).trim();
+  if (customOrtDylib === "") {
+    expect(readiness.data?.ort_dylib.status).toBe("system_default");
+    expect(readiness.data?.ort_dylib.ready).toBe(true);
+  } else {
+    expect(
+      readiness.data?.ort_dylib.status === "custom_ready" ||
+        readiness.data?.ort_dylib.status === "custom_missing",
+    ).toBe(true);
+    expect(readiness.data?.ort_dylib.path).not.toBeNull();
+  }
+
+  if (expectMock) {
+    // PETIT_BRIDGE_MOCK=1 mode: verify full async startTask -> Running -> stopTask lifecycle
+    // using `pond` with `null` config override (zero disk writes in repo workspace).
     const startRes = JSON.parse(
       await bridge.startTask("pond", null),
     ) as BridgeEnvelope<{ run_id: number }>;
@@ -98,7 +119,6 @@ test("loads petit-native bridge on Windows viewport and validates mode-specific 
     expect(stopRes.data?.wedged).toBe(false);
   } else {
     // Default live mode: verify stopSync is safe on idle and logsAfter returns structured envelope.
-    expect(snap.data?.backend).toBe("live");
     const logs = JSON.parse(bridge.logsAfter(0, 20)) as BridgeEnvelope<{
       entries: unknown[];
       latest_seq: number;

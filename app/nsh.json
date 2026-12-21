@@ -4,6 +4,14 @@
   "version": "0.1.0",
   "build": 1,
   "singleInstance": true,
+  "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "windows": {},
+    "process": {
+      "env": ["PETIT_BRIDGE_MOCK", "PETIT_ORT_DYLIB", "ORT_DYLIB_PATH"]
+    }
+  },
   "dependencies": {
     "petit-native": {
       "path": "ext/petit-native"
