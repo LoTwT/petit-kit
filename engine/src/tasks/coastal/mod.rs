@@ -1,18 +1,24 @@
 //! Stage 2: Coastal automatic fishing (`coastal_fishing`) configuration, `contour_2d` shoreline
-//! Pure Pursuit patrol, rock sidestep, cliff/beach-end 180° turnaround, target filtering
-//! (excluding `wooden_pier`), direct PR-6 `flick_cast` aiming, and synchronous state machine.
+//! Pure Pursuit patrol, unified `contour_2d` wooden-pier distance-field bypass (PR-8b),
+//! rock sidestep, cliff/beach-end 180° turnaround, target filtering (excluding `wooden_pier`),
+//! direct PR-6 `flick_cast` aiming, and synchronous state machine.
 //!
-//! - Walk-Only patrol, sidestep, approach, and return (`WASD` only; strictly ZERO `LShift` /
-//!   sprint, User Decision Q6).
+//! - Walk-Only patrol, pier bypass, sidestep, approach, and return (`WASD` only; strictly ZERO
+//!   `LShift` / sprint, User Decision Q6).
 //! - Strictly ZERO `MoveAbs` across 3D pointer-lock phases.
-//! - Direct PR-6 `flick_cast` aiming (NO `predictive_flick`, NO SIFT).
-//! - Pluggable [`CoastalContourObstaclePolicy`] seam (default [`NoOpPierBypassPolicy`]) reserved
-//!   for PR-8b unified wooden-pier bypass without rewriting PR-8a.
+//! - Direct PR-6 `flick_cast` aiming (NO `predictive_flick`, NO 3-DOF SIFT).
+//! - Pluggable [`CoastalContourObstaclePolicy`] seam defaulting to [`UnifiedPierBypassPolicy`]
+//!   (2-frame anti-flicker debounce + `pier_bottom_y` gating/hysteresis + dilated `wooden_pier`
+//!   distance-field merge), while preserving [`NoOpPierBypassPolicy`] and
+//!   [`run_coastal_fishing_with_policy`] for A/B comparison tests.
 
 pub mod patrol;
+pub mod pier;
 pub mod runner;
 pub mod target;
 
+#[cfg(test)]
+mod pier_tests;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +38,15 @@ pub use patrol::{
     COASTAL_CONTOUR_STANDOFF_PX, COASTAL_DEFAULT_STALL_SHIFT_PX, COASTAL_MIN_ACTIVE_OCEAN_RATIO,
     COASTAL_MIN_FORWARD_REACH_PX, COASTAL_MIN_OCEAN_COVERAGE, COASTAL_TURNAROUND_MAX_DX,
     COASTAL_TURNAROUND_MIN_DX, COASTAL_TURNAROUND_STEP_DX,
+};
+pub use pier::{
+    UnifiedPierBypassConfig, UnifiedPierBypassPolicy, DEFAULT_PIER_ACTIVE_AHEAD_MIN_PX,
+    DEFAULT_PIER_ACTIVE_MIN_BOTTOM_Y, DEFAULT_PIER_ACTIVE_SIDE_FRONT_MIN_PX,
+    DEFAULT_PIER_AHEAD_MIN_PX, DEFAULT_PIER_BESIDE_MIN_BOTTOM_Y,
+    DEFAULT_PIER_BYPASS_LOOKAHEAD_PX, DEFAULT_PIER_CLEAR_FOOT_MARGIN_PX,
+    DEFAULT_PIER_ENTER_CONFIRM_FRAMES, DEFAULT_PIER_ENTER_MAX_TOP_Y,
+    DEFAULT_PIER_ENTER_MIN_BOTTOM_Y, DEFAULT_PIER_EXIT_CONFIRM_FRAMES, DEFAULT_PIER_EXTRA_PAD_PX,
+    DEFAULT_PIER_MIN_COMPONENT_SMALL_CELLS,
 };
 pub use runner::{
     run_coastal_fishing, run_coastal_fishing_with_backend, run_coastal_fishing_with_policy,
@@ -91,6 +106,8 @@ pub struct CoastalFishingConfig {
     pub no_catch_timeout_min: u32,
     /// Target fish quality filter (`all` by default).
     pub target_quality: TargetFishQuality,
+    /// Enable unified `contour_2d` wooden-pier distance-field bypass (`true` by default).
+    pub pier_bypass_enabled: bool,
 }
 
 impl Default for CoastalFishingConfig {
@@ -103,6 +120,7 @@ impl Default for CoastalFishingConfig {
             max_duration_min: 0,
             no_catch_timeout_min: 5,
             target_quality: TargetFishQuality::All,
+            pier_bypass_enabled: true,
         }
     }
 }

@@ -1,0 +1,518 @@
+//! Unified `contour_2d` wooden-pier obstacle bypass policy (Stage 2 PR-8b).
+//!
+//! Implements [`CoastalContourObstaclePolicy`] without 3-DOF SIFT pose estimation or any external
+//! vision libraries (User Decision Q1): merges `coastal_seg` class 2 (`wooden_pier`) directly into
+//! the quarter-resolution blocked mask before `distance_transform_l2_5x5` so the equidistant
+//! shoreline contour smoothly curves inland around the pier and returns to the shore afterward.
+//!
+//! ## Core Safeguards
+//! - **2-Frame Anti-Flicker Debounce**:
+//!   - Entry requires `>= 2` consecutive frames satisfying both `analyze_pier_obstacle`'s bypass
+//!     trigger (`triggers_bypass`) and `pier_bottom_y` / `pier_top_y` approach-band gating.
+//!   - Exit requires `>= 2` consecutive frames where the pier is absent, out of the hysteresis
+//!     depth band, or has passed completely behind the player. During a 1-frame segmentation
+//!     dropout while active, the last quarter-resolution pier mask is held so the contour never
+//!     snaps back into the pier.
+//! - **`pier_bottom_y` Gating & Hysteresis**:
+//!   - Distant piers near the top horizon (`pier_bottom_y < enter_min_bottom_y`) and piers already
+//!     behind the player (`pier_top_y > enter_max_top_y`) never trigger needless inland detours.
+//!   - Active bypass uses a lower `active_min_bottom_y` hysteresis threshold and tracks side-front
+//!     clearance (`side_front_px` / `pier_top_y < player_feet_y + clear_foot_margin_px`) so the
+//!     player stays clear until the pier has fully passed behind.
+//! - **Fail-Safe Mask Merging**:
+//!   - Validates full-res and quarter-res mask dimensions before indexing (zero panic / OOB risk),
+//!     removes tiny noise specks via `connected_components_8`, and applies lightweight elliptical
+//!     safety dilation (`pier_pad_px`) for piling/railing clearance before OR-merging into
+//!     `blocked_small`.
+
+use crate::game::{REF_HEIGHT, REF_WIDTH};
+use crate::tasks::coastal::patrol::{
+    CoastalContourObstaclePolicy, CoastalObstacleAugment, OceanSide,
+};
+use crate::tasks::fishing::ai::{
+    analyze_pier_obstacle, CoastalSegResult, PierObstacle, DEFAULT_PLAYER_XY,
+};
+use crate::vision::ops::{
+    connected_components_8, dilate_u8, morph_ellipse_kernel, resize_mask_nearest,
+};
+
+/// Default minimum forward pier pixels passed to [`analyze_pier_obstacle`] (matches `coastal_ai.py`).
+pub const DEFAULT_PIER_AHEAD_MIN_PX: usize = 16_000;
+/// Default consecutive frames required to activate wooden-pier bypass.
+pub const DEFAULT_PIER_ENTER_CONFIRM_FRAMES: usize = 2;
+/// Default consecutive non-obstructing frames required to exit wooden-pier bypass.
+pub const DEFAULT_PIER_EXIT_CONFIRM_FRAMES: usize = 2;
+/// Minimum 720p `pier_bottom_y` required to ENTER bypass (rejects distant piers at top horizon).
+pub const DEFAULT_PIER_ENTER_MIN_BOTTOM_Y: f64 = 200.0;
+/// Lower 720p `pier_bottom_y` hysteresis floor while bypass is already active.
+pub const DEFAULT_PIER_ACTIVE_MIN_BOTTOM_Y: f64 = 170.0;
+/// Maximum 720p `pier_top_y` allowed to ENTER bypass (rejects piers already behind player feet).
+pub const DEFAULT_PIER_ENTER_MAX_TOP_Y: f64 = 430.0;
+/// Minimum 720p `pier_bottom_y` marking the pier as beside/near the player during active bypass.
+pub const DEFAULT_PIER_BESIDE_MIN_BOTTOM_Y: f64 = 260.0;
+/// Vertical margin below player feet (`DEFAULT_PLAYER_XY.1 + 40.0 = 460.0`) within which a
+/// visible side-front pier still holds active bypass (mirrors `coastal_fishing.py`).
+pub const DEFAULT_PIER_CLEAR_FOOT_MARGIN_PX: f64 = 40.0;
+/// Minimum forward pier pixels keeping an already-active bypass engaged.
+pub const DEFAULT_PIER_ACTIVE_AHEAD_MIN_PX: usize = 4_000;
+/// Minimum side-front (`y < 0.64 * h`) pier pixels keeping an already-active bypass engaged.
+pub const DEFAULT_PIER_ACTIVE_SIDE_FRONT_MIN_PX: usize = 2_000;
+/// Lightweight safety dilation padding (720p px) around `wooden_pier` for railing/piling clearance.
+pub const DEFAULT_PIER_EXTRA_PAD_PX: f64 = 24.0;
+/// Tighter Pure Pursuit lookahead (720p px) while actively curving around a wooden pier.
+pub const DEFAULT_PIER_BYPASS_LOOKAHEAD_PX: f64 = 135.0;
+/// Minimum connected-component area in quarter-res cells (`320×180`) to keep as real pier body.
+pub const DEFAULT_PIER_MIN_COMPONENT_SMALL_CELLS: u32 = 12;
+
+/// Tuning parameters for [`UnifiedPierBypassPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnifiedPierBypassConfig {
+    /// Forward pier pixel threshold forwarded to [`analyze_pier_obstacle`].
+    pub ahead_min_px: usize,
+    /// Consecutive qualifying frames required to activate bypass (`>= 1`, default `2`).
+    pub enter_confirm_frames: usize,
+    /// Consecutive cleared/non-obstructing frames required to deactivate bypass (`>= 1`, default `2`).
+    pub exit_confirm_frames: usize,
+    /// Minimum 720p `pier_bottom_y` to enter bypass (ignores far-top piers).
+    pub enter_min_bottom_y: f64,
+    /// Lower 720p `pier_bottom_y` hysteresis threshold to stay active once entered.
+    pub active_min_bottom_y: f64,
+    /// Maximum 720p `pier_top_y` to enter bypass (ignores piers already behind feet).
+    pub enter_max_top_y: f64,
+    /// Minimum 720p `pier_bottom_y` reporting `pier_beside_player = true` while active.
+    pub beside_min_bottom_y: f64,
+    /// Margin past `player_feet_y` (`420 + 40 = 460`) above which a pier is still side-front.
+    pub clear_foot_margin_px: f64,
+    /// Player feet Y coordinate in canonical 720p coordinates.
+    pub player_feet_y: f64,
+    /// Minimum `ahead_px` keeping an active bypass engaged while passing beside the pier.
+    pub active_ahead_min_px: usize,
+    /// Minimum `side_front_px` keeping an active bypass engaged when `pier_top_y` is not past feet.
+    pub active_side_front_min_px: usize,
+    /// Safety dilation padding (720p px) applied to the quarter-res pier mask before OR-merging.
+    pub pier_pad_px: f64,
+    /// Optional Pure Pursuit lookahead override (720p px) while actively bypassing a pier.
+    pub lookahead_override_px: Option<f64>,
+    /// Minimum quarter-res connected-component area kept when denoising the pier mask.
+    pub min_component_small_cells: u32,
+}
+
+impl Default for UnifiedPierBypassConfig {
+    fn default() -> Self {
+        Self {
+            ahead_min_px: DEFAULT_PIER_AHEAD_MIN_PX,
+            enter_confirm_frames: DEFAULT_PIER_ENTER_CONFIRM_FRAMES,
+            exit_confirm_frames: DEFAULT_PIER_EXIT_CONFIRM_FRAMES,
+            enter_min_bottom_y: DEFAULT_PIER_ENTER_MIN_BOTTOM_Y,
+            active_min_bottom_y: DEFAULT_PIER_ACTIVE_MIN_BOTTOM_Y,
+            enter_max_top_y: DEFAULT_PIER_ENTER_MAX_TOP_Y,
+            beside_min_bottom_y: DEFAULT_PIER_BESIDE_MIN_BOTTOM_Y,
+            clear_foot_margin_px: DEFAULT_PIER_CLEAR_FOOT_MARGIN_PX,
+            player_feet_y: DEFAULT_PLAYER_XY.1,
+            active_ahead_min_px: DEFAULT_PIER_ACTIVE_AHEAD_MIN_PX,
+            active_side_front_min_px: DEFAULT_PIER_ACTIVE_SIDE_FRONT_MIN_PX,
+            pier_pad_px: DEFAULT_PIER_EXTRA_PAD_PX,
+            lookahead_override_px: Some(DEFAULT_PIER_BYPASS_LOOKAHEAD_PX),
+            min_component_small_cells: DEFAULT_PIER_MIN_COMPONENT_SMALL_CELLS,
+        }
+    }
+}
+
+/// Stateful Stage 2 PR-8b wooden-pier bypass policy implementing [`CoastalContourObstaclePolicy`].
+///
+/// Merges `coastal_seg` class 2 (`wooden_pier`) into `contour_2d`'s quarter-resolution blocked
+/// mask with 2-frame enter/exit debounce and `pier_bottom_y` gating/hysteresis.
+#[derive(Debug, Clone)]
+pub struct UnifiedPierBypassPolicy {
+    cfg: UnifiedPierBypassConfig,
+    active: bool,
+    enter_streak: usize,
+    clear_streak: usize,
+    last_pier_small: Option<Vec<u8>>,
+    last_small_dims: (u32, u32),
+    last_pier_bottom_y: Option<f64>,
+    last_pier_top_y: Option<f64>,
+    last_pier_beside: bool,
+}
+
+impl Default for UnifiedPierBypassPolicy {
+    fn default() -> Self {
+        Self::new(UnifiedPierBypassConfig::default())
+    }
+}
+
+impl UnifiedPierBypassPolicy {
+    pub fn new(cfg: UnifiedPierBypassConfig) -> Self {
+        Self {
+            cfg,
+            active: false,
+            enter_streak: 0,
+            clear_streak: 0,
+            last_pier_small: None,
+            last_small_dims: (0, 0),
+            last_pier_bottom_y: None,
+            last_pier_top_y: None,
+            last_pier_beside: false,
+        }
+    }
+
+    pub const fn config(&self) -> &UnifiedPierBypassConfig {
+        &self.cfg
+    }
+
+    /// Returns `true` when unified wooden-pier bypass is actively engaged.
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Current consecutive enter-debounce frame count (`0` when idle or active).
+    pub const fn enter_streak(&self) -> usize {
+        self.enter_streak
+    }
+
+    /// Current consecutive clear-debounce frame count while active (`0` when not clearing).
+    pub const fn clear_streak(&self) -> usize {
+        self.clear_streak
+    }
+
+    /// Last observed 720p `pier_bottom_y` (if any pier was detected or held).
+    pub const fn last_pier_bottom_y(&self) -> Option<f64> {
+        self.last_pier_bottom_y
+    }
+
+    /// Evaluate whether a `PierObstacle` observation qualifies to ENTER bypass on the current frame.
+    fn qualifies_for_entry(&self, obstacle: &PierObstacle, y_scale_to_720: f64) -> bool {
+        match *obstacle {
+            PierObstacle::Absent { .. } => false,
+            PierObstacle::Detected {
+                pier_top_y,
+                pier_bottom_y,
+                triggers_bypass,
+                ..
+            } => {
+                if !triggers_bypass || !pier_top_y.is_finite() || !pier_bottom_y.is_finite() {
+                    return false;
+                }
+                let top_y = pier_top_y * y_scale_to_720;
+                let bottom_y = pier_bottom_y * y_scale_to_720;
+                bottom_y >= self.cfg.enter_min_bottom_y && top_y <= self.cfg.enter_max_top_y
+            }
+        }
+    }
+
+    /// Evaluate whether a `PierObstacle` observation still obstructs or sits beside the player
+    /// while bypass is already active (applies `pier_bottom_y` hysteresis and side-front clearance).
+    fn still_obstructing_while_active(&self, obstacle: &PierObstacle, y_scale_to_720: f64) -> bool {
+        match *obstacle {
+            PierObstacle::Absent { .. } => false,
+            PierObstacle::Detected {
+                ahead_px,
+                pier_top_y,
+                pier_bottom_y,
+                side_front_px,
+                blocking_center,
+                triggers_bypass,
+                ..
+            } => {
+                if !pier_top_y.is_finite() || !pier_bottom_y.is_finite() {
+                    return false;
+                }
+                let top_y = pier_top_y * y_scale_to_720;
+                let bottom_y = pier_bottom_y * y_scale_to_720;
+                let active_min_bottom = self
+                    .cfg
+                    .active_min_bottom_y
+                    .min(self.cfg.enter_min_bottom_y);
+                if bottom_y < active_min_bottom {
+                    return false;
+                }
+                let foot_clear_y = self.cfg.player_feet_y + self.cfg.clear_foot_margin_px;
+                if triggers_bypass && top_y <= self.cfg.enter_max_top_y {
+                    return true;
+                }
+                if blocking_center && top_y < foot_clear_y {
+                    return true;
+                }
+                if ahead_px >= self.cfg.active_ahead_min_px && top_y < foot_clear_y {
+                    return true;
+                }
+                side_front_px >= self.cfg.active_side_front_min_px && top_y < foot_clear_y
+            }
+        }
+    }
+
+    fn is_pier_beside_player(&self, obstacle: &PierObstacle, y_scale_to_720: f64) -> bool {
+        match *obstacle {
+            PierObstacle::Absent { .. } => false,
+            PierObstacle::Detected {
+                pier_top_y,
+                pier_bottom_y,
+                near_feet_px,
+                ..
+            } => {
+                if !pier_top_y.is_finite() || !pier_bottom_y.is_finite() {
+                    return false;
+                }
+                let top_y = pier_top_y * y_scale_to_720;
+                let bottom_y = pier_bottom_y * y_scale_to_720;
+                let foot_clear_y = self.cfg.player_feet_y + self.cfg.clear_foot_margin_px;
+                bottom_y >= self.cfg.beside_min_bottom_y
+                    && (top_y < foot_clear_y || near_feet_px > 0)
+            }
+        }
+    }
+
+    /// Downsample `seg.pier_mask` to `small_w × small_h`, denoise tiny specks, and apply
+    /// elliptical safety dilation (`pier_pad_px`) for piling/railing clearance.
+    fn build_dilated_pier_small(
+        &self,
+        pier_mask: &[u8],
+        src_w: u32,
+        src_h: u32,
+        small_w: u32,
+        small_h: u32,
+    ) -> Option<(Vec<u8>, usize)> {
+        let expected_src = (src_w as usize).checked_mul(src_h as usize)?;
+        let expected_small = (small_w as usize).checked_mul(small_h as usize)?;
+        if src_w == 0
+            || src_h == 0
+            || small_w == 0
+            || small_h == 0
+            || pier_mask.len() != expected_src
+        {
+            return None;
+        }
+        let raw_s = resize_mask_nearest(pier_mask, src_w, src_h, small_w, small_h).ok()?;
+        let bin_s: Vec<u8> = raw_s.into_iter().map(|v| if v > 0 { 255 } else { 0 }).collect();
+        let raw_nonzero = bin_s.iter().filter(|&&v| v > 0).count();
+        if raw_nonzero == 0 {
+            return None;
+        }
+
+        // Remove isolated low-res noise specks while preserving real pier bodies.
+        let mut clean_s = vec![0u8; expected_small];
+        let mut clean_nonzero = 0usize;
+        if let Ok(cc) = connected_components_8(&bin_s, small_w, small_h) {
+            let sw_u = small_w as usize;
+            let min_cells = self.cfg.min_component_small_cells.max(1);
+            for st in &cc.stats {
+                if st.area < min_cells {
+                    continue;
+                }
+                for y in (st.top as usize)..((st.top + st.height) as usize) {
+                    let row = y * sw_u;
+                    for x in (st.left as usize)..((st.left + st.width) as usize) {
+                        if cc.labels[row + x] == st.label {
+                            clean_s[row + x] = 255;
+                            clean_nonzero += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if clean_nonzero == 0 {
+            // Fallback to raw binarized mask if a fragmented pier had no component >= min_cells.
+            clean_s = bin_s;
+        }
+
+        let pad_px = if self.cfg.pier_pad_px.is_finite() && self.cfg.pier_pad_px > 0.0 {
+            self.cfg.pier_pad_px
+        } else {
+            0.0
+        };
+        let final_s = if pad_px > 0.0 {
+            let scale_to_small = f64::from(small_w) / f64::from(REF_WIDTH);
+            let pad_r = ((pad_px * scale_to_small).round() as u32).max(1);
+            let k_sz = pad_r.saturating_mul(2).saturating_add(1).min(31);
+            if let Ok(kernel) = morph_ellipse_kernel(k_sz, k_sz) {
+                dilate_u8(&clean_s, small_w, small_h, &kernel).unwrap_or(clean_s)
+            } else {
+                clean_s
+            }
+        } else {
+            clean_s
+        };
+
+        let merged_cells = final_s.iter().filter(|&&v| v > 0).count();
+        if merged_cells == 0 {
+            None
+        } else {
+            Some((final_s, merged_cells))
+        }
+    }
+
+    fn effective_lookahead_override(&self) -> Option<f64> {
+        self.cfg
+            .lookahead_override_px
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+}
+
+impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
+    fn augment_blocked_mask(
+        &mut self,
+        seg: &CoastalSegResult,
+        _ocean_side: OceanSide,
+        blocked_small: &mut [u8],
+        small_w: u32,
+        small_h: u32,
+    ) -> CoastalObstacleAugment {
+        let Some(expected_small) = (small_w as usize).checked_mul(small_h as usize) else {
+            return CoastalObstacleAugment::default();
+        };
+        if small_w == 0 || small_h == 0 || blocked_small.len() != expected_small {
+            return CoastalObstacleAugment::default();
+        }
+        if self.last_small_dims != (small_w, small_h) {
+            self.last_pier_small = None;
+            self.last_small_dims = (small_w, small_h);
+        }
+
+        let valid_pier_plane = seg.width > 0
+            && seg.height > 0
+            && (seg.width as usize)
+                .checked_mul(seg.height as usize)
+                .is_some_and(|n| seg.pier_mask.len() == n);
+
+        let y_scale_to_720 = if valid_pier_plane {
+            f64::from(REF_HEIGHT) / f64::from(seg.height)
+        } else {
+            1.0
+        };
+
+        let obstacle = if valid_pier_plane {
+            analyze_pier_obstacle(&seg.pier_mask, seg.width, seg.height, self.cfg.ahead_min_px)
+        } else {
+            PierObstacle::Absent { total_px: 0 }
+        };
+
+        let (obs_top_y, obs_bottom_y) = match obstacle {
+            PierObstacle::Detected {
+                pier_top_y,
+                pier_bottom_y,
+                ..
+            } if pier_top_y.is_finite() && pier_bottom_y.is_finite() => {
+                (Some(pier_top_y * y_scale_to_720), Some(pier_bottom_y * y_scale_to_720))
+            }
+            _ => (None, None),
+        };
+
+        let enter_req = self.cfg.enter_confirm_frames.max(1);
+        let exit_req = self.cfg.exit_confirm_frames.max(1);
+
+        // 1. Update 2-frame anti-flicker debounce state machine.
+        if !self.active {
+            if self.qualifies_for_entry(&obstacle, y_scale_to_720) {
+                self.enter_streak = self.enter_streak.saturating_add(1);
+                if self.enter_streak >= enter_req {
+                    self.active = true;
+                    self.enter_streak = 0;
+                    self.clear_streak = 0;
+                }
+            } else {
+                self.enter_streak = 0;
+            }
+        } else if self.still_obstructing_while_active(&obstacle, y_scale_to_720) {
+            self.clear_streak = 0;
+        } else {
+            self.clear_streak = self.clear_streak.saturating_add(1);
+            if self.clear_streak >= exit_req {
+                self.reset();
+                return CoastalObstacleAugment {
+                    obstacle_active: false,
+                    allow_without_ocean: false,
+                    lookahead_override_px: None,
+                    standoff_bonus_px: 0.0,
+                    pier_beside_player: false,
+                    merged_pier_cells: 0,
+                    pier_bottom_y: obs_bottom_y,
+                    pier_top_y: obs_top_y,
+                    enter_debounce_frames: 0,
+                    clear_debounce_frames: 0,
+                };
+            }
+        }
+
+        if !self.active {
+            self.last_pier_bottom_y = obs_bottom_y;
+            self.last_pier_top_y = obs_top_y;
+            self.last_pier_beside = false;
+            return CoastalObstacleAugment {
+                obstacle_active: false,
+                allow_without_ocean: false,
+                lookahead_override_px: None,
+                standoff_bonus_px: 0.0,
+                pier_beside_player: false,
+                merged_pier_cells: 0,
+                pier_bottom_y: obs_bottom_y,
+                pier_top_y: obs_top_y,
+                enter_debounce_frames: self.enter_streak,
+                clear_debounce_frames: 0,
+            };
+        }
+
+        // 2. Active bypass: build quarter-res dilated pier mask from a confirmed `PierDetected`
+        //    body, or hold cached quarter-res pier mask during a 1-frame dropout / sub-threshold
+        //    speckle flicker so the contour never snaps back into the pier.
+        let current_pier = if valid_pier_plane
+            && matches!(obstacle, PierObstacle::Detected { .. })
+        {
+            self.build_dilated_pier_small(&seg.pier_mask, seg.width, seg.height, small_w, small_h)
+        } else {
+            None
+        };
+
+        let merged_pier_cells = if let Some((pier_s, cells)) = current_pier {
+            for (dst, &src) in blocked_small.iter_mut().zip(pier_s.iter()) {
+                if src > 0 {
+                    *dst = 255;
+                }
+            }
+            self.last_pier_small = Some(pier_s);
+            self.last_small_dims = (small_w, small_h);
+            self.last_pier_bottom_y = obs_bottom_y;
+            self.last_pier_top_y = obs_top_y;
+            self.last_pier_beside = self.is_pier_beside_player(&obstacle, y_scale_to_720);
+            cells
+        } else if let Some(ref cached) = self.last_pier_small {
+            if cached.len() == expected_small {
+                let mut cells = 0usize;
+                for (dst, &src) in blocked_small.iter_mut().zip(cached.iter()) {
+                    if src > 0 {
+                        *dst = 255;
+                        cells += 1;
+                    }
+                }
+                cells
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        CoastalObstacleAugment {
+            obstacle_active: true,
+            allow_without_ocean: merged_pier_cells > 0,
+            lookahead_override_px: self.effective_lookahead_override(),
+            standoff_bonus_px: 0.0,
+            pier_beside_player: self.last_pier_beside,
+            merged_pier_cells,
+            pier_bottom_y: obs_bottom_y.or(self.last_pier_bottom_y),
+            pier_top_y: obs_top_y.or(self.last_pier_top_y),
+            enter_debounce_frames: 0,
+            clear_debounce_frames: self.clear_streak,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.enter_streak = 0;
+        self.clear_streak = 0;
+        self.last_pier_small = None;
+        self.last_small_dims = (0, 0);
+        self.last_pier_bottom_y = None;
+        self.last_pier_top_y = None;
+        self.last_pier_beside = false;
+    }
+}

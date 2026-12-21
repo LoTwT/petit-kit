@@ -275,14 +275,14 @@ pub fn detect_ocean_side(seg: &CoastalSegResult) -> Option<OceanSide> {
 
 /// Per-frame augmentation emitted by [`CoastalContourObstaclePolicy::augment_blocked_mask`].
 ///
-/// PR-8a's [`NoOpPierBypassPolicy`] returns `CoastalObstacleAugment::default()`, keeping the
-/// distance field purely ocean-driven. PR-8b will implement unified `wooden_pier` merging,
-/// 2-frame debounce, and `pier_bottom_y` gating behind this exact interface without rewriting
-/// PR-8a's `contour_2d` planner or patrol runner.
+/// [`NoOpPierBypassPolicy`] returns `CoastalObstacleAugment::default()`, keeping the distance
+/// field purely ocean-driven. PR-8b's [`UnifiedPierBypassPolicy`](crate::tasks::coastal::UnifiedPierBypassPolicy)
+/// merges `coastal_seg` class 2 (`wooden_pier`) with 2-frame debounce and `pier_bottom_y`
+/// gating/hysteresis behind this interface.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CoastalObstacleAugment {
     /// `true` when additional obstacle geometry (e.g. dilated wooden pier) was merged into the
-    /// quarter-resolution blocked mask.
+    /// quarter-resolution blocked mask and pier bypass is actively engaged.
     pub obstacle_active: bool,
     /// Allow `contour_2d` planning even if ocean coverage alone drops below threshold while
     /// actively rounding an obstacle (PR-8b pier bypass).
@@ -291,8 +291,31 @@ pub struct CoastalObstacleAugment {
     pub lookahead_override_px: Option<f64>,
     /// Additional standoff padding (720p px) added to `desired_offset_px`.
     pub standoff_bonus_px: f64,
-    /// Optional `pier_bottom_y` gating flag for PR-8b (always `false` in PR-8a).
+    /// `true` when an active wooden pier is currently beside/near the player (`pier_bottom_y` gate).
     pub pier_beside_player: bool,
+    /// Quarter-resolution (`320×180`) pier obstacle cells merged into `blocked_small` (`0` when inactive).
+    pub merged_pier_cells: usize,
+    /// Observed 98th-percentile pier bottom Y in 720p coordinates (`None` when absent).
+    pub pier_bottom_y: Option<f64>,
+    /// Observed 2nd-percentile pier top Y in 720p coordinates (`None` when absent).
+    pub pier_top_y: Option<f64>,
+    /// Current consecutive enter-debounce frame count (`0` when idle or active).
+    pub enter_debounce_frames: usize,
+    /// Current consecutive clear-debounce frame count while active (`0` when not clearing).
+    pub clear_debounce_frames: usize,
+}
+
+impl CoastalObstacleAugment {
+    /// Returns `true` when wooden-pier bypass is actively engaged for this frame.
+    pub const fn is_pier_bypass_active(&self) -> bool {
+        self.obstacle_active
+    }
+
+    /// Equivalent 720p area of `merged_pier_cells` (`merged_pier_cells * 16`).
+    pub const fn merged_pier_px_720(&self) -> usize {
+        self.merged_pier_cells
+            .saturating_mul((COASTAL_PLAN_DOWNSCALE * COASTAL_PLAN_DOWNSCALE) as usize)
+    }
 }
 
 /// Pluggable contour-obstacle policy seam reserved for PR-8b wooden-pier bypass.
@@ -933,11 +956,15 @@ pub fn plan_coastal_contour_2d(
 
     let bearing_deg = screen_bearing_deg(near_xy.0, near_xy.1, opts.player_xy);
     let preview_bearing_deg = screen_bearing_deg(far_xy.0, far_xy.1, opts.player_xy);
+    let pier_inland_detour_open = augment.obstacle_active
+        && reach_px >= COASTAL_MIN_FORWARD_REACH_PX
+        && inland_ocean_ratio < COASTAL_TURNAROUND_MAX_INLAND_OCEAN_RATIO;
     let hairpin_dead_end = ahead_water_ratio >= 0.45
+        && !(pier_inland_detour_open && reach_px >= 95.0)
         && (bearing_deg.abs() >= 120.0
             || (preview_bearing_deg.abs() >= 130.0 && inland_ocean_ratio >= 0.25));
     let at_coast_end = reach_px < COASTAL_MIN_FORWARD_REACH_PX
-        || (ahead_water_ratio >= 0.48 && reach_px < 95.0)
+        || (ahead_water_ratio >= 0.48 && reach_px < 95.0 && !pier_inland_detour_open)
         || hairpin_dead_end;
 
     CoastalContourPlan {
