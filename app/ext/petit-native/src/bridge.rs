@@ -2953,8 +2953,9 @@ mod tests {
     /// `stopped=true, timed_out=false` while an active run is running or stuck in an input syscall.
     #[test]
     fn r1_1c_pending_stop_triggered_before_lifecycle_snapshot_never_misses_published_run() {
-        // Part 1: Deterministic hook placed strictly AFTER `pending.stop.trigger()` and BEFORE
-        // `current_phase_and_run_id()`. Launching `start_with_stop_signal` on the shared
+        // Part 1a: Deterministic hook placed strictly AFTER `pending.stop.trigger()` and BEFORE
+        // `current_phase_and_run_id()`. Verifies `start_signal.is_stopped()` is ALREADY `true`
+        // before lifecycle snapshot runs, and launching `start_with_stop_signal` on the shared
         // `StopSignal` during that exact window MUST abort with zero side effects (never arming
         // input or entering the syscall).
         let dir1 = temp_workspace("r1_1c_post_trigger");
@@ -2975,12 +2976,15 @@ mod tests {
         let start_engine = Arc::clone(&reserved.prev_engine);
         let start_signal = Arc::clone(&reserved.stop_signal);
         let start_task = reserved.task_kind.build_task_config(&reserved.current_config);
+        let mut signal_stopped_before_snapshot = false;
         let mut start_outcome: Option<Result<u64, EngineError>> = None;
 
         let target = core1.snapshot_stop_target_with_post_trigger_hook(
             SYNC_STOP_TIMEOUT,
             true,
             || {
+                // Verify `pending.stop.trigger(...)` ALREADY fired before `current_phase_and_run_id()`.
+                signal_stopped_before_snapshot = start_signal.is_stopped();
                 // `BridgeState` lock is held by `snapshot_stop_target`, while `Engine::start_with_stop_signal`
                 // only takes `Engine`'s own `lifecycle` lock — reproducing the exact race window!
                 start_outcome = Some(start_engine.start_with_stop_signal(start_task, start_signal));
@@ -2989,6 +2993,10 @@ mod tests {
         let stop_res = parse_json(&core1.execute_stop_target(target));
         drop(reserved);
 
+        assert!(
+            signal_stopped_before_snapshot,
+            "pending.stop must already be triggered before current_phase_and_run_id() executes"
+        );
         assert!(
             matches!(start_outcome, Some(Err(EngineError::Stopped(_)))),
             "start_with_stop_signal invoked after pending.stop.trigger must abort with Stopped, got {start_outcome:?}"
@@ -3006,10 +3014,58 @@ mod tests {
         assert_eq!(stop_res["data"]["timed_out"], false);
         let _ = fs::remove_dir_all(&dir1);
 
+        // Part 1b: Deterministic pre-snapshot publication — when a pending start ALREADY published
+        // `RunHandle` and entered `SyscallDrainHold` before `snapshot_stop_target` runs (while
+        // `pending_start` is still active), the snapshot MUST observe `target_run_id == Some(run_id)`
+        // and execute full Engine stop/close/disarm/timeout (NEVER false `stopped=true, timed_out=false`).
+        let dir1b = temp_workspace("r1_1c_pre_snapshot_published");
+        let ctrl1b = MockControl::new(MockScenario::SyscallDrainHold);
+        let core1b = PetitBridgeCore::new_mock_for_test(
+            dir1b.clone(),
+            dir1b.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl1b),
+        );
+        assert_eq!(
+            parse_json(&core1b.save_config_json(&make_valid_cooking_config_json()))["ok"],
+            true
+        );
+
+        let reserved_pub = core1b.reserve_start_task("cooking", None).unwrap();
+        let (pub_start_raw, _held_guard) =
+            PetitBridgeCore::execute_reserved_start_inner(reserved_pub);
+        let pub_start = parse_json(&pub_start_raw);
+        assert_eq!(pub_start["ok"], true);
+        let pub_run_id = pub_start["data"]["run_id"].as_u64().unwrap();
+        assert!(ctrl1b.wait_syscall_entered(Duration::from_secs(2)));
+
+        let pub_target = core1b.snapshot_stop_target(SYNC_STOP_TIMEOUT, true);
+        assert!(pub_target.was_pending_start);
+        assert_eq!(
+            pub_target.target_run_id,
+            Some(pub_run_id),
+            "snapshot must observe published run_id rather than None while pending_start is still active"
+        );
+        let pub_stop_res = parse_json(&core1b.execute_stop_target(pub_target));
+        assert_eq!(pub_stop_res["ok"], true);
+        assert_eq!(pub_stop_res["data"]["stopped"], false);
+        assert_eq!(pub_stop_res["data"]["timed_out"], true);
+        assert_eq!(pub_stop_res["data"]["wedged"], true);
+        assert!(ctrl1b.is_frame_source_closed());
+        assert!(!ctrl1b.input.is_armed());
+
+        drop(_held_guard);
+        ctrl1b.unblock_syscall();
+        let _ = fs::remove_dir_all(&dir1b);
+
         // Part 2: Concurrent `SyscallDrainHold` race — run `execute_reserved_start` concurrently
-        // with bounded stop right after `reserve_start_task` across multiple iterations. Either
-        // start aborts with `stopped` (zero side effects), OR stop observes the published run and
-        // closes frames + disarms input + reports `timed_out=true, wedged=true` while syscall is held.
+        // with bounded stop right after `reserve_start_task` across multiple iterations. Either:
+        // - start aborts with `stopped` (zero side effects);
+        // - start publishes `RunHandle` and worker observes cancellation early & finishes normal
+        //   teardown (`stopped=true, timed_out=false, !is_armed, phase=stopped`); OR
+        // - worker enters the blocked syscall and stop closes frames + disarms input + reports
+        //   `stopped=false, timed_out=true, wedged=true`.
         for iter in 0..8 {
             let dir = temp_workspace(&format!("r1_1c_race_{iter}"));
             let ctrl = MockControl::new(MockScenario::SyscallDrainHold);
@@ -3042,22 +3098,37 @@ mod tests {
             let start_res = start_thread.join().expect("start thread should not panic");
 
             if start_res["ok"] == true {
-                // Start published `RunHandle` and spawned the `SyscallDrainHold` worker:
-                // stop MUST NOT have missed the published run!
-                assert!(
-                    ctrl.is_frame_source_closed(),
-                    "iter {iter}: when start succeeded, stop must have closed FrameSource; stop_res={stop_res}"
-                );
                 assert!(
                     !ctrl.input.is_armed(),
-                    "iter {iter}: when start succeeded, stop must have disarmed input; stop_res={stop_res}"
+                    "iter {iter}: when start succeeded, input must be disarmed after stop; stop_res={stop_res}"
                 );
-                if ctrl.wait_syscall_entered(Duration::from_millis(15)) {
+                let entered_syscall = ctrl.wait_syscall_entered(Duration::from_millis(15));
+                if entered_syscall || stop_res["data"]["timed_out"] == true {
+                    assert!(
+                        ctrl.is_frame_source_closed(),
+                        "iter {iter}: active SyscallDrainHold must have FrameSource closed by stop; stop_res={stop_res}"
+                    );
+                    assert_eq!(
+                        stop_res["data"]["stopped"], false,
+                        "iter {iter}: active SyscallDrainHold must not report stopped=true; stop_res={stop_res}"
+                    );
                     assert_eq!(
                         stop_res["data"]["timed_out"], true,
-                        "iter {iter}: active SyscallDrainHold must never report false stopped=true/timed_out=false; stop_res={stop_res}"
+                        "iter {iter}: active SyscallDrainHold must never report false timed_out=false; stop_res={stop_res}"
                     );
                     assert_eq!(stop_res["data"]["wedged"], true);
+                } else {
+                    // Worker observed cancellation before entering syscall and completed clean
+                    // teardown (`mark_done()` legitimately released `frames` before stop took I/O).
+                    assert_eq!(
+                        stop_res["data"]["stopped"], true,
+                        "iter {iter}: early-exit worker must complete stop cleanly; stop_res={stop_res}"
+                    );
+                    assert_eq!(stop_res["data"]["timed_out"], false);
+                    assert_eq!(
+                        stop_res["data"]["phase"]["kind"], "stopped",
+                        "iter {iter}: early-exit worker must reach stopped phase; stop_res={stop_res}"
+                    );
                 }
             } else {
                 assert_eq!(
