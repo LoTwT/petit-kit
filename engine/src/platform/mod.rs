@@ -347,8 +347,20 @@ impl LinearizedGate {
     /// release (i.e., caller is NOT a same-thread panic hook currently inside the syscall window).
     /// Returns `false` ONLY if the current thread itself is inside the syscall window.
     pub(crate) fn drain_in_flight_other_thread(&self) -> bool {
+        matches!(
+            self.drain_in_flight_other_thread_opt(None),
+            DrainOutcome::Drained
+        )
+    }
+
+    /// Bounded variant of `drain_in_flight_other_thread` waiting at most until `deadline`.
+    pub(crate) fn drain_in_flight_other_thread_until(&self, deadline: Instant) -> DrainOutcome {
+        self.drain_in_flight_other_thread_opt(Some(deadline))
+    }
+
+    fn drain_in_flight_other_thread_opt(&self, deadline: Option<Instant>) -> DrainOutcome {
         if IN_SYSCALL_THIS_THREAD.with(|depth| depth.get() > 0) {
-            return false;
+            return DrainOutcome::SameThread;
         }
         if (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
             self.drain_waiters.fetch_add(1, Ordering::SeqCst);
@@ -356,17 +368,49 @@ impl LinearizedGate {
                 .drain_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut timed_out = false;
             while (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
-                guard = self
-                    .drain_cv
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match deadline {
+                    None => {
+                        guard = self
+                            .drain_cv
+                            .wait(guard)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            timed_out = true;
+                            break;
+                        }
+                        let remain = dl.saturating_duration_since(now);
+                        let (next_guard, _) = self
+                            .drain_cv
+                            .wait_timeout(guard, remain)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard = next_guard;
+                    }
+                }
             }
             drop(guard);
             self.drain_waiters.fetch_sub(1, Ordering::SeqCst);
+            if timed_out && (self.state.load(Ordering::SeqCst) & IN_FLIGHT_MASK) != 0 {
+                return DrainOutcome::TimedOut;
+            }
         }
-        true
+        DrainOutcome::Drained
     }
+}
+
+/// Outcome of draining cross-thread in-flight OS input syscalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainOutcome {
+    /// All other threads have exited the syscall window; trailing whitelist release is required.
+    Drained,
+    /// Current thread itself is inside the syscall window; skip self-wait.
+    SameThread,
+    /// Deadline elapsed while another thread remained inside the syscall window.
+    TimedOut,
 }
 
 /// Thread handle supporting bounded-timeout join so a thread blocked inside an OS/GPU call
@@ -374,6 +418,10 @@ impl LinearizedGate {
 pub struct BoundedThreadHandle {
     exited: Arc<(Mutex<bool>, Condvar)>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    /// Set once a bounded join times out and detaches the thread, so subsequent `join_bounded()`
+    /// calls (e.g. `WgcFrameSource::drop()` after `WgcFrameSource::shutdown()`) return immediately
+    /// instead of sleeping another full timeout window (R2.1).
+    detached: AtomicBool,
 }
 
 /// RAII signal dropped at thread exit (including on panic) to wake bounded joiners.
@@ -410,13 +458,23 @@ impl BoundedThreadHandle {
         Ok(Self {
             exited,
             handle: Mutex::new(Some(handle)),
+            detached: AtomicBool::new(false),
         })
     }
 
     /// Wait up to `timeout` for the thread to finish; if it exits in time, joins cleanly and
     /// returns `true`. If it remains blocked past `timeout`, detaches without blocking and
-    /// returns `false`.
+    /// returns `false`. Idempotent: once detached, subsequent calls return immediately without
+    /// waiting another `timeout` window.
     pub fn join_bounded(&self, timeout: Duration) -> bool {
+        if self.detached.load(Ordering::Acquire) {
+            return *self
+                .exited
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+
         let deadline = Instant::now() + timeout;
         let finished = {
             let mut done = self
@@ -454,7 +512,8 @@ impl BoundedThreadHandle {
             }
             true
         } else {
-            // Detach blocked thread so `stop()` / `Drop` never hangs permanently.
+            // Detach blocked thread so `stop()` / `Drop` never hangs permanently or waits twice.
+            self.detached.store(true, Ordering::Release);
             drop(handle);
             false
         }
@@ -1308,6 +1367,20 @@ pub trait InputController: Send + Sync {
     /// 3. `try_lock` `io_lock` (never block) -> clear authoritative held state and emit one more release.
     fn emergency_release_all(&self);
 
+    /// Bounded variant of `emergency_release_all`: immediately disarms the gate and executes the
+    /// ownership-checked first whitelist release, then waits at most until `deadline` for any
+    /// other thread's in-flight OS syscall to drain before issuing the unconditional trailing
+    /// whitelist release.
+    ///
+    /// Returns `true` if draining and trailing release completed (or caller is in-syscall / stale),
+    /// or `false` if `deadline` elapsed while another thread remained inside the syscall window.
+    /// When `false` is returned, the caller MUST finish `emergency_release_all()` on a background
+    /// thread so Invariant 1's trailing whitelist release still runs once the syscall exits.
+    fn emergency_release_until(&self, _deadline: Instant) -> bool {
+        self.emergency_release_all();
+        true
+    }
+
     /// Execute `emergency_release_all` and return elapsed wall time.
     fn emergency_release_all_timed(&self) -> Duration {
         let t0 = Instant::now();
@@ -1350,6 +1423,7 @@ pub struct MockInputController {
     window: Mutex<WindowState>,
     log: Mutex<Vec<RecordedInput>>,
     emergency_release_count: AtomicU64,
+    release_thread_names: Mutex<Vec<String>>,
     before_syscall_hook: Mutex<Option<MockSendHook>>,
     during_syscall_hook: Mutex<Option<MockSendHook>>,
     after_syscall_hook: Mutex<Option<MockSendHook>>,
@@ -1389,6 +1463,7 @@ impl MockInputController {
             window: Mutex::new(window),
             log: Mutex::new(Vec::new()),
             emergency_release_count: AtomicU64::new(0),
+            release_thread_names: Mutex::new(Vec::new()),
             before_syscall_hook: Mutex::new(None),
             during_syscall_hook: Mutex::new(None),
             after_syscall_hook: Mutex::new(None),
@@ -1493,6 +1568,14 @@ impl MockInputController {
         self.emergency_release_count.load(Ordering::SeqCst)
     }
 
+    /// Return the thread names that have emitted an emergency whitelist release on this controller.
+    pub fn emergency_release_thread_names(&self) -> Vec<String> {
+        self.release_thread_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Test helper: acquire `io_lock` and run `f` while holding it (e.g. to verify
     /// `emergency_release_all()` never deadlocks when `io_lock` is already held).
     pub fn with_io_lock_held<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -1513,6 +1596,13 @@ impl MockInputController {
                 ));
             }
             self.emergency_release_count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut names) = self.release_thread_names.try_lock() {
+                let name = std::thread::current()
+                    .name()
+                    .unwrap_or("<unnamed>")
+                    .to_string();
+                names.push(name);
+            }
             if let Some(ref shared) = self.shared_release_counter {
                 shared.fetch_add(1, Ordering::SeqCst);
             }
@@ -1924,6 +2014,16 @@ impl InputController for MockInputController {
     }
 
     fn emergency_release_all(&self) {
+        let _ = self.emergency_release_inner(None);
+    }
+
+    fn emergency_release_until(&self, deadline: Instant) -> bool {
+        self.emergency_release_inner(Some(deadline))
+    }
+}
+
+impl MockInputController {
+    fn emergency_release_inner(&self, deadline: Option<Instant>) -> bool {
         // Step 1: Atomically disarm gate so NO new sender can pass `try_enter_syscall`.
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
@@ -1937,7 +2037,7 @@ impl InputController for MockInputController {
                 guard.held.clear();
                 self.gate.mark_released_cleanly();
             }
-            return;
+            return true;
         }
 
         if let Ok(hook_guard) = self.before_drain_hook.try_lock() {
@@ -1947,19 +2047,29 @@ impl InputController for MockInputController {
             }
         }
 
-        // Wait on Condvar (zero timeout truncation) for any other thread already inside the OS
-        // syscall window before Step 1, then UNCONDITIONALLY emit an ownership-checked trailing
+        // Wait on Condvar (unbounded or until `deadline`) for any other thread already inside the
+        // OS syscall window before Step 1, then UNCONDITIONALLY emit an ownership-checked trailing
         // whitelist release. Only mark cleanly released if confirmed succeeded (or ownership moved).
-        let release_confirmed = if self.gate.drain_in_flight_other_thread() {
-            match self.emit_whitelist_release_if_owner() {
+        let drain_outcome = match deadline {
+            None => {
+                if self.gate.drain_in_flight_other_thread() {
+                    DrainOutcome::Drained
+                } else {
+                    DrainOutcome::SameThread
+                }
+            }
+            Some(dl) => self.gate.drain_in_flight_other_thread_until(dl),
+        };
+        let release_confirmed = match drain_outcome {
+            DrainOutcome::TimedOut => return false,
+            DrainOutcome::SameThread => false,
+            DrainOutcome::Drained => match self.emit_whitelist_release_if_owner() {
                 ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
                     self.gate.mark_released_cleanly();
                     true
                 }
                 ReleaseAttempt::Failed(_) => false,
-            }
-        } else {
-            false
+            },
         };
 
         // Step 3: Non-blocking `try_lock` on `io_lock`; clear authoritative held state ONLY when
@@ -1980,6 +2090,7 @@ impl InputController for MockInputController {
                 Err(TryLockError::WouldBlock) => {}
             }
         }
+        true
     }
 }
 

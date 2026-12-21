@@ -1,6 +1,46 @@
 import { cleanup, mount, signal, Text, View } from "nsh";
+import { Application } from "nsh/desktop";
+import { PetitBridge } from "petit-native";
+
+interface BridgeEnvelope<T> {
+  ok: boolean;
+  data?: T;
+  error?: { code: string; message: string; detail: unknown };
+}
+
+interface StatusSnapshotData {
+  phase: { kind: string };
+  estop_vk: number;
+  freeze_threshold_ms: number;
+  starting: boolean;
+  wedged: boolean;
+  backend: "live" | "mock";
+  config_path: string;
+  base_dir: string;
+  config_load_error: string | null;
+}
+
+interface LoadConfigData {
+  config: { estop_vk: number; freeze_threshold_ms: number };
+  config_path: string;
+  base_dir: string;
+}
+
+interface LogsData {
+  entries: Array<{ seq: number; level: string; message: string }>;
+  latest_seq: number;
+}
+
+function parseEnvelope<T>(raw: string): BridgeEnvelope<T> {
+  return JSON.parse(raw) as BridgeEnvelope<T>;
+}
 
 function App() {
+  const bridge = new PetitBridge();
+  const initialStatus = parseEnvelope<StatusSnapshotData>(bridge.statusSnapshot());
+  const initialConfig = parseEnvelope<LoadConfigData>(bridge.loadConfig());
+  const initialLogs = parseEnvelope<LogsData>(bridge.logsAfter(0, 20));
+
   const ticks = signal(0);
   const taps = signal(0);
   const highContrast = signal(false);
@@ -8,7 +48,25 @@ function App() {
   const timer = setInterval(() => {
     ticks.update((n) => n + 1);
   }, 250);
-  cleanup(() => clearInterval(timer));
+  const offQuit = Application.on("quit", () => {
+    bridge.stopSync();
+  });
+  cleanup(() => {
+    clearInterval(timer);
+    offQuit();
+  });
+
+  const bridgeStatusText = initialStatus.ok && initialStatus.data
+    ? `Native Bridge: ${initialStatus.data.phase.kind} (${initialStatus.data.backend})`
+    : `Native Bridge: error (${initialStatus.error?.code ?? "unknown"})`;
+
+  const configSummaryText = initialConfig.ok && initialConfig.data
+    ? `Bridge Config: ok · estop_vk=0x${initialConfig.data.config.estop_vk.toString(16).toUpperCase()}`
+    : `Bridge Config: error (${initialConfig.error?.code ?? "unknown"})${initialStatus.data?.config_load_error ? " · reset required" : ""}`;
+
+  const logsSummaryText = initialLogs.ok && initialLogs.data
+    ? `Bridge Logs: ${initialLogs.data.entries.length} entries (latest_seq=${initialLogs.data.latest_seq})`
+    : `Bridge Logs: error (${initialLogs.error?.code ?? "unknown"})`;
 
   return (
     <View class="flex-1 bg-background p-6 gap-4">
@@ -45,6 +103,36 @@ function App() {
           }
         >
           Interactive taps: {taps()}
+        </Text>
+        <Text
+          testID="bridge-status"
+          class={
+            highContrast()
+              ? "text-xs text-primary-foreground"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {bridgeStatusText}
+        </Text>
+        <Text
+          testID="bridge-config"
+          class={
+            highContrast()
+              ? "text-xs text-primary-foreground"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {configSummaryText}
+        </Text>
+        <Text
+          testID="bridge-logs"
+          class={
+            highContrast()
+              ? "text-xs text-primary-foreground"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {logsSummaryText}
         </Text>
       </View>
 

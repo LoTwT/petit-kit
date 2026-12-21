@@ -1,0 +1,21 @@
+[package]
+name = "petit-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+# Explicit opt-in mock backend for offline/headless testing even in release builds.
+# In debug/test builds the mock backend is also compiled and activated ONLY via PETIT_BRIDGE_MOCK=1.
+mock = []
+
+[dependencies]
+nsh-core = "0.10.0"
+petit-engine = { path = "../../../engine" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "env-filter", "fmt"] }

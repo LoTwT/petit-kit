@@ -6,7 +6,9 @@
 
 | 文档 | 查阅时机 |
 |---|---|
-| [architecture.md](architecture.md) | 了解仓库结构、5 模块依赖边界、线程与并发模型、6 条硬不变量代码落点、`Engine` 窄接口契约与 Stage 0 锁定参数时查阅。 |
+| [architecture.md](architecture.md) | 了解仓库结构、5 模块依赖边界、线程与并发模型、6 条硬不变量代码落点、`Engine` 窄接口契约、Stage 3 原生桥接架构与 Stage 0 锁定参数时查阅。 |
+| [development.md](development.md) | 本地开发、构建、测试、Windows 交叉检查以及 NSH 无头验证门禁时查阅。 |
+| [specs/stage3-bridge.md](specs/stage3-bridge.md) | 对接或维护 `app/ext/petit-native`（NSH 0.10.0 桥接层）、JSON Envelope、错误码、同步/异步调用契约、200 ms 退出预算、路径解析与 Mock 隔离策略时查阅。 |
 | [stage0-probes.md](stage0-probes.md) | 在 Windows + DesktopTwin 复现 Stage 0 物理探针或核对实机基线测量结论时查阅。 |
 
 ## 目录约定

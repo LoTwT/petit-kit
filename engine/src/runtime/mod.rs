@@ -42,7 +42,7 @@ pub use diagnostics::{
 pub use engine::{
     default_task_runner, load_task_models, validate_task_model_kind, validate_task_models_match,
     ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
-    PreflightResult, PreparedRun, TaskRunnerFn,
+    EngineStopOutcome, PreflightResult, PreparedRun, ReclaimWorkerOutcome, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -339,7 +339,6 @@ impl LogRing {
     }
 
     pub fn push(&self, level: &str, message: impl Into<String>) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -348,6 +347,7 @@ impl LogRing {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if guard.len() >= self.cap {
             guard.pop_front();
         }
@@ -366,6 +366,47 @@ impl LogRing {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let n = limit.min(guard.len());
         guard.iter().skip(guard.len() - n).cloned().collect()
+    }
+
+    /// Return entries with `seq > after_seq` in ascending chronological (`seq`) order, capped at
+    /// `limit`. When more than `limit` entries match, returns the **latest** `limit` matching
+    /// entries (preserving ascending `seq` order) so tailing consumers stay caught up without
+    /// unbounded lag. Returns an empty `Vec` when `limit == 0` or no newer entries exist.
+    pub fn since(&self, after_seq: u64, limit: usize) -> Vec<LogEntry> {
+        self.since_with_latest(after_seq, limit).0
+    }
+
+    /// Atomically return `(entries_since(after_seq, limit), latest_seq)` under a single lock
+    /// acquisition so incremental pollers never miss entries published between reading entries
+    /// and reading `latest_seq`.
+    pub fn since_with_latest(&self, after_seq: u64, limit: usize) -> (Vec<LogEntry>, u64) {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let latest = guard.back().map(|e| e.seq).unwrap_or(0);
+        if limit == 0 {
+            return (Vec::new(), latest);
+        }
+        let matching_count = guard.iter().filter(|e| e.seq > after_seq).count();
+        let skip = matching_count.saturating_sub(limit);
+        let entries = guard
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .skip(skip)
+            .cloned()
+            .collect();
+        (entries, latest)
+    }
+
+    /// Return the highest `seq` currently committed to this ring (`0` if no entry has been pushed).
+    pub fn latest_seq(&self) -> u64 {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .back()
+            .map(|e| e.seq)
+            .unwrap_or(0)
     }
 }
 
@@ -4153,6 +4194,387 @@ mod tests {
         assert!(
             !input.is_armed(),
             "inputs must be disarmed even when worker is stuck in TLS Drop"
+        );
+    }
+
+    #[test]
+    fn engine_new_with_log_ring_shares_process_run_lock_and_continuous_log_seq() {
+        let _global_guard = crate::platform::emergency::lock_global_hook_tests();
+
+        let shared_ring = LogRing::new(32);
+        let prod_a = Engine::new_with_log_ring(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&shared_ring),
+        );
+        let prod_b = Engine::new_with_log_ring(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&shared_ring),
+        );
+        assert!(
+            Arc::ptr_eq(prod_a.run_lock_ref(), prod_b.run_lock_ref()),
+            "Engine::new_with_log_ring instances must share process_run_lock()"
+        );
+        assert!(
+            Arc::ptr_eq(&prod_a.log_ring(), &shared_ring)
+                && Arc::ptr_eq(&prod_b.log_ring(), &shared_ring),
+            "Engine::new_with_log_ring must retain the caller-supplied Arc<LogRing>"
+        );
+
+        // Hold process_run_lock() via a running generation-A engine and verify generation-B
+        // constructed via Engine::new_with_log_ring rejects start() with TaskAlreadyRunning.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(release_tx);
+        let rx_slot = Arc::new(Mutex::new(Some(release_rx)));
+        let tx_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let ring_a = Arc::clone(&shared_ring);
+        let backend_a = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::new(MockInputController::new()),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let gen_a = Engine::with_backend_and_run_lock(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend_a,
+            Arc::clone(&shared_ring),
+            Arc::new(move |_, _, _| {
+                ring_a.push("INFO", "gen_a_running");
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                let rx = rx_slot.lock().unwrap().take().unwrap();
+                let _ = tx.send(());
+                let _ = rx.recv();
+                Ok(())
+            }),
+            crate::runtime::engine::process_run_lock(),
+        );
+
+        let run_a = gen_a.start(dummy_cooking_task()).expect("gen_a starts");
+        recv_bounded(&entered_rx, "gen_a worker running");
+
+        let err = prod_b.start(dummy_cooking_task()).unwrap_err();
+        assert_eq!(
+            err,
+            EngineError::TaskAlreadyRunning,
+            "generation B built via Engine::new_with_log_ring must observe generation A's active process_run_lock"
+        );
+
+        drop(_unblock);
+        let stopped_a = gen_a
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("gen_a stops cleanly");
+        assert!(matches!(
+            stopped_a.phase,
+            EnginePhase::Stopped {
+                run_id,
+                reason: StopReason::Completed
+            } if run_id == run_a
+        ));
+        drop(gen_a);
+
+        // Generation B shares the exact same Arc<LogRing> and continues seq without resetting.
+        let seq_after_a = prod_b.log_ring().latest_seq();
+        assert!(seq_after_a >= 1);
+        prod_b.log_ring().push("INFO", "gen_b_followup");
+        let seq_after_b = prod_b.log_ring().latest_seq();
+        assert_eq!(seq_after_b, seq_after_a + 1);
+        let delta = prod_b.log_ring().since(seq_after_a, 10);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].seq, seq_after_b);
+        assert_eq!(delta[0].message, "gen_b_followup");
+    }
+
+    #[test]
+    fn log_ring_since_and_latest_seq_handle_boundaries() {
+        let ring = LogRing::new(4);
+        assert_eq!(ring.latest_seq(), 0);
+        assert!(ring.since(0, 10).is_empty());
+        assert_eq!(ring.since_with_latest(0, 10), (Vec::new(), 0));
+
+        for i in 1..=6 {
+            ring.push("INFO", format!("msg-{i}"));
+        }
+        // Capacity 4 retains seq 3, 4, 5, 6.
+        assert_eq!(ring.latest_seq(), 6);
+
+        // after_seq = 0 returns all retained entries in ascending seq order when limit >= len.
+        let all = ring.since(0, 10);
+        let seqs: Vec<u64> = all.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5, 6]);
+
+        // limit truncation takes the latest `limit` matching entries in ascending seq order.
+        let tail2 = ring.since(0, 2);
+        let tail2_seqs: Vec<u64> = tail2.iter().map(|e| e.seq).collect();
+        assert_eq!(tail2_seqs, vec![5, 6]);
+
+        // Incremental cursor returns strictly greater seq entries.
+        let inc = ring.since(4, 10);
+        let inc_seqs: Vec<u64> = inc.iter().map(|e| e.seq).collect();
+        assert_eq!(inc_seqs, vec![5, 6]);
+
+        // Cursor at or beyond latest_seq returns empty without lowering latest_seq.
+        let (none_at, latest_at) = ring.since_with_latest(6, 10);
+        assert!(none_at.is_empty());
+        assert_eq!(latest_at, 6);
+        assert!(ring.since(99, 10).is_empty());
+
+        // limit == 0 returns empty while preserving latest_seq.
+        let (zero_entries, latest_zero) = ring.since_with_latest(0, 0);
+        assert!(zero_entries.is_empty());
+        assert_eq!(latest_zero, 6);
+    }
+
+    #[test]
+    fn start_with_pretriggered_stop_signal_aborts_before_backend_or_run_lock() {
+        let input = Arc::new(MockInputController::new());
+        let residual = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::clone(&input),
+            residual_releases: Arc::clone(&residual),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(16),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        let stop = Arc::new(StopSignal::new());
+        stop.trigger(StopReason::UserRequested);
+        let err = engine
+            .start_with_stop_signal(dummy_cooking_task(), stop)
+            .unwrap_err();
+        assert_eq!(err, EngineError::Stopped(Some(StopReason::UserRequested)));
+        assert_eq!(residual.load(Ordering::SeqCst), 0);
+        assert!(!input.is_armed());
+        assert_eq!(engine.status_snapshot().phase, EnginePhase::Idle);
+    }
+
+    #[test]
+    fn stop_with_outcome_and_reclaim_detect_tls_destructor_hang_after_stopped() {
+        use std::cell::RefCell;
+
+        struct BlockingTls {
+            entered: std::sync::mpsc::Sender<()>,
+            unblock: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingTls {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.unblock.recv();
+            }
+        }
+        thread_local! {
+            static R3_TLS: RefCell<Option<BlockingTls>> = const { RefCell::new(None) };
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(unblock_tx);
+        let tx_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let rx_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+
+        let backend = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::new(MockInputController::new()),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(16),
+            Arc::new(move |_, _, _| {
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                let rx = rx_slot.lock().unwrap().take().unwrap();
+                R3_TLS.with(|cell| {
+                    *cell.borrow_mut() = Some(BlockingTls {
+                        entered: tx,
+                        unblock: rx,
+                    });
+                });
+                Ok(())
+            }),
+        );
+
+        let run_id = engine.start(dummy_cooking_task()).expect("start");
+        recv_bounded(&entered_rx, "worker entering R3/R6 blocked TLS Drop");
+        assert!(matches!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped { run_id: id, .. } if id == run_id
+        ));
+
+        // Both stop_with_outcome and try_reclaim_exited_worker MUST detect timeout!
+        assert_eq!(
+            engine.stop_with_outcome(Duration::from_millis(60)),
+            EngineStopOutcome::TimedOut { run_id }
+        );
+        assert_eq!(
+            engine.try_reclaim_exited_worker(Duration::from_millis(20)),
+            ReclaimWorkerOutcome::TimedOutDetached { run_id }
+        );
+    }
+
+    #[test]
+    fn r2_1_bounded_thread_handle_detached_second_join_returns_immediately() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(tx);
+        let handle = crate::platform::BoundedThreadHandle::spawn("petit-r2-1-test", move || {
+            let _ = rx.recv();
+        })
+        .expect("spawn bounded thread");
+
+        assert!(!handle.join_bounded(Duration::from_millis(40)));
+        let t0 = Instant::now();
+        assert!(!handle.join_bounded(Duration::from_millis(500)));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "second join_bounded on already-detached handle must return immediately, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn r2_1_mark_done_drops_slow_frame_source_outside_frames_mutex_without_blocking_stop() {
+        struct SlowDropFrameSource {
+            inner: ReplayFrameSource,
+            drop_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            drop_unblock: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl FrameSource for SlowDropFrameSource {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                self.inner.latest_frame()
+            }
+            fn wait_frame_after_seq(
+                &self,
+                after_seq: u64,
+                timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.inner.wait_frame_after_seq(after_seq, timeout)
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.inner.capture_fresh_after(after, timeout)
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+        }
+        impl Drop for SlowDropFrameSource {
+            fn drop(&mut self) {
+                if let Some(tx) = self.drop_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.drop_unblock.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        struct SlowDropBackend {
+            clock: Arc<MockClock>,
+            frames_slot: Mutex<Option<Arc<dyn FrameSource>>>,
+            input: Arc<MockInputController>,
+        }
+        impl EngineBackend for SlowDropBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                let frames = self.frames_slot.lock().unwrap().take().unwrap();
+                Ok(PreparedRun {
+                    frames,
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: None,
+                })
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
+                Ok(crate::vision::onnx_pool::TaskModels::None)
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(unblock_tx);
+
+        let slow_frames: Arc<dyn FrameSource> = Arc::new(SlowDropFrameSource {
+            inner: ReplayFrameSource::from_frames(Vec::new()),
+            drop_entered: Mutex::new(Some(entered_tx)),
+            drop_unblock: Mutex::new(Some(unblock_rx)),
+        });
+        let backend = Arc::new(SlowDropBackend {
+            clock: Arc::new(MockClock::new()),
+            frames_slot: Mutex::new(Some(slow_frames)),
+            input: Arc::new(MockInputController::new()),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(16),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        let run_id = engine.start(dummy_cooking_task()).expect("start");
+        // Worker drops ctx, enters mark_done(), takes frames out of Mutex, and now blocks inside
+        // SlowDropFrameSource::drop()!
+        recv_bounded(&entered_rx, "worker entering SlowDropFrameSource::drop inside mark_done");
+
+        // Concurrent bounded stop MUST NOT block on `frames` Mutex; it must return within budget.
+        let t0 = Instant::now();
+        let outcome = engine.stop_with_outcome(Duration::from_millis(60));
+        let elapsed = t0.elapsed();
+        assert_eq!(outcome, EngineStopOutcome::TimedOut { run_id });
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "stop_with_outcome must not block on frames Mutex during slow FrameSource drop, took {elapsed:?}"
         );
     }
 }

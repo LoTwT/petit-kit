@@ -25,6 +25,7 @@ use crate::platform::{
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Instant;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -539,6 +540,18 @@ impl InputController for WinInputController {
     }
 
     fn emergency_release_all(&self) {
+        let _ = self.emergency_release_inner(None);
+    }
+
+    fn emergency_release_until(&self, deadline: Instant) -> bool {
+        self.emergency_release_inner(Some(deadline))
+    }
+}
+
+impl WinInputController {
+    fn emergency_release_inner(&self, deadline: Option<Instant>) -> bool {
+        use crate::platform::DrainOutcome;
+
         // Step 1: Atomically disarm gate so NO new sender can enter the syscall window.
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
@@ -552,22 +565,33 @@ impl InputController for WinInputController {
                 guard.held.clear();
                 self.gate.mark_released_cleanly();
             }
-            return;
+            return true;
         }
 
         // Drain any other thread already inside the short `SendInput` syscall via Condvar
-        // (zero timeout truncation), then UNCONDITIONALLY emit an ownership-checked trailing
-        // whitelist release. Only mark cleanly released if full release succeeded (or ownership moved).
-        let release_confirmed = if self.gate.drain_in_flight_other_thread() {
-            match self.emit_whitelist_release_if_owner() {
+        // (unbounded or bounded by `deadline`), then UNCONDITIONALLY emit an ownership-checked
+        // trailing whitelist release. Only mark cleanly released if full release succeeded (or
+        // ownership moved).
+        let drain_outcome = match deadline {
+            None => {
+                if self.gate.drain_in_flight_other_thread() {
+                    DrainOutcome::Drained
+                } else {
+                    DrainOutcome::SameThread
+                }
+            }
+            Some(dl) => self.gate.drain_in_flight_other_thread_until(dl),
+        };
+        let release_confirmed = match drain_outcome {
+            DrainOutcome::TimedOut => return false,
+            DrainOutcome::SameThread => false,
+            DrainOutcome::Drained => match self.emit_whitelist_release_if_owner() {
                 ReleaseAttempt::Released | ReleaseAttempt::StaleOwner => {
                     self.gate.mark_released_cleanly();
                     true
                 }
                 ReleaseAttempt::Failed(_) => false,
-            }
-        } else {
-            false
+            },
         };
 
         // Step 3: Non-blocking `try_lock` on `io_lock`; clear authoritative held state ONLY when
@@ -588,6 +612,7 @@ impl InputController for WinInputController {
                 Err(TryLockError::WouldBlock) => {}
             }
         }
+        true
     }
 }
 
