@@ -3531,3 +3531,125 @@ fn followup_sidestep_low_texture_unmeasurable_forward_probe_avoids_blind_turnaro
     );
     assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
 }
+
+/// PR-9 (Astra R1-4): Under a valid unbounded-time config (`max_catches: 1, max_duration_min: 0,
+/// no_catch_timeout_min: 0`, NO artificial `max_patrol_ticks` cap), entering sidestep via 2
+/// confirmed textured stalls and then being permanently blocked on low-texture frames (`Unmeasurable`)
+/// with valid straight coast segmentation and empty fishes MUST terminate within a bounded recovery
+/// budget via `RuntimeError::SafetyStop` (never looping infinitely and never blindly executing a
+/// 180° turnaround).
+#[test]
+fn pr9_r1_4_persistent_low_texture_after_unconfirmed_sidestep_exits_within_bounded_budget() {
+    let tmp = make_temp_dir("pr9_r1_4_unmeasurable_budget");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let inp_f = Arc::clone(&input);
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |_seq| {
+            let rec = inp_f.recorded();
+            let entered_sidestep = rec.iter().any(|r| match r {
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::MoveRight)) => true,
+                RecordedInput::SetHeldDiff { keys_down, .. } => {
+                    keys_down.contains(&LogicalKey::MoveRight)
+                }
+                _ => false,
+            });
+            let mut img = if entered_sidestep {
+                // Permanently blocked on uniform low-texture sand after sidestep begins.
+                BgrImage::filled(REF_WIDTH, REF_HEIGHT, [135, 145, 155]).unwrap()
+            } else {
+                textured_coastal_scene(0, 0)
+            };
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let seg_calls = Arc::new(AtomicU64::new(0));
+    let seg_calls_c = Arc::clone(&seg_calls);
+    let seg_left = make_straight_ocean_seg(OceanSide::Left);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            seg_calls_c.fetch_add(1, Ordering::SeqCst);
+            seg_left.clone()
+        }),
+        fish_fn: Box::new(|_, _| Vec::new()),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.9,
+            probs: [0.9, 0.04, 0.03, 0.03],
+        }),
+    };
+
+    // Exact Astra R1-4 counterexample config: only `max_catches: 1` active, NO time limit,
+    // NO artificial `max_patrol_ticks` cap.
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        max_duration_min: 0,
+        no_catch_timeout_min: 0,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.patrol.stall_confirm_ticks = 2;
+    rt_cfg.patrol.sidestep_max_steps = 2;
+    rt_cfg.patrol.sidestep_pulse_ms = 80;
+    rt_cfg.patrol.walk_pulse_ms = 80;
+    rt_cfg.patrol.pivot_settle_ms = 20;
+    rt_cfg.patrol.post_sidestep_unmeasurable_reframe_ticks = 3;
+    rt_cfg.patrol.max_unmeasurable_reframe_attempts = 2;
+    rt_cfg.move_settle_ms = 20;
+    rt_cfg.max_patrol_ticks = None;
+    rt_cfg.save_safety_diagnostics = false;
+
+    let err = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect_err("persistent low-texture deadlock after unconfirmed sidestep must exit via SafetyStop");
+
+    assert!(
+        matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "coastal_unmeasurable_recovery_exhausted"),
+        "expected SafetyStop(coastal_unmeasurable_recovery_exhausted), got {err:?}"
+    );
+    let total_segs = seg_calls.load(Ordering::SeqCst);
+    assert!(
+        total_segs <= 30,
+        "bounded recovery must terminate promptly instead of patrolling infinitely (seg_calls={total_segs})"
+    );
+    let recorded = input.recorded();
+    let total_yaw_abs: i32 = recorded
+        .iter()
+        .filter_map(|r| match r {
+            RecordedInput::Action(InputAction::MoveRel3d { dx, .. }) if *dx != 0 => Some(dx.abs()),
+            _ => None,
+        })
+        .sum();
+    // Bounded reframes emit small SearchSweep nudges (2 reframes × <= 260 dx = <= 520 dx),
+    // strictly below the 900 dx minimum of a 180° turnaround!
+    assert!(
+        total_yaw_abs > 0 && total_yaw_abs < crate::tasks::coastal::patrol::COASTAL_TURNAROUND_MIN_DX,
+        "must execute bounded reframe yaw nudges without triggering a 180° turnaround (total_yaw_abs={total_yaw_abs})"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&recorded);
+}

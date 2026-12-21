@@ -664,10 +664,11 @@ fn execute_coastal_sidestep(
         }
     }
 
-    patrol.note_sidestep_result(false);
     if last_probe_stalled {
+        patrol.note_sidestep_result(false);
         Ok(SidestepOutcome::Blocked)
     } else {
+        patrol.note_sidestep_unconfirmed();
         Ok(SidestepOutcome::Unconfirmed)
     }
 }
@@ -1973,6 +1974,23 @@ pub fn run_coastal_fishing_with_policy(
                     TurnaroundOutcome::NotLocked => {}
                     TurnaroundOutcome::LimitReached(trigger) => break Some(trigger),
                 }
+            }
+            CoastalPatrolCommand::SafetyStopUnmeasurable {
+                reframe_attempts,
+                unmeasurable_ticks,
+            } => {
+                release_all_held_best_effort(ctx, &cur_frame);
+                tracing::warn!(
+                    reframe_attempts,
+                    unmeasurable_ticks,
+                    "coastal patrol exhausted bounded low-texture unmeasurable recovery budget after unconfirmed sidestep; stopping safely"
+                );
+                return Err(RuntimeError::SafetyStop {
+                    code: "coastal_unmeasurable_recovery_exhausted".into(),
+                    message: format!(
+                        "coastal patrol remained visually unmeasurable for {unmeasurable_ticks} tick(s) across {reframe_attempts} reframe attempt(s) after an unconfirmed sidestep; stopping safely without blind turnaround"
+                    ),
+                });
             }
         }
 

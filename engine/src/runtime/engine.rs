@@ -28,6 +28,7 @@ use crate::vision::onnx_pool::{
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -322,6 +323,10 @@ struct RunHandle {
     done_cv: Condvar,
     worker_tid: Mutex<Option<ThreadId>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Set by `Engine::stop_with_timeout` when a wedged worker fails to exit within the bounded
+    /// stop grace window after `StopSignal` + `emergency_release_all()` + `frames.close()`, so
+    /// `Engine::drop()` will not block indefinitely waiting on an uninterruptible worker thread.
+    detached_on_timeout: AtomicBool,
 }
 
 impl RunHandle {
@@ -335,6 +340,7 @@ impl RunHandle {
             done_cv: Condvar::new(),
             worker_tid: Mutex::new(None),
             worker: Mutex::new(None),
+            detached_on_timeout: AtomicBool::new(false),
         }
     }
 
@@ -997,22 +1003,14 @@ impl Engine {
         }
     }
 
-    /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
-    /// lock, release inputs, and wait strictly for THAT `RunHandle` to complete.
-    ///
-    /// If invoked from inside the active run's own worker thread (e.g., task runner calling
-    /// `engine.stop()`), triggers stop + emergency release and returns immediately without
-    /// self-waiting or self-joining.
-    pub fn stop(&self) {
+    fn initiate_stop(&self) -> Option<Arc<RunHandle>> {
         let (handle, input, frames) = {
             let mut lc = self
                 .state
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(cur) = lc.current.as_ref() else {
-                return;
-            };
+            let cur = lc.current.as_ref()?;
             let handle = Arc::clone(cur);
             // Trigger `StopSignal` INSIDE the lifecycle lock BEFORE updating `phase` so
             // `start()`'s `Preflight -> Running` transition can never observe an untriggered signal.
@@ -1032,11 +1030,51 @@ impl Engine {
         if let Some(src) = frames {
             src.close();
         }
+        Some(handle)
+    }
+
+    /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
+    /// lock, release inputs, and wait strictly for THAT `RunHandle` to complete.
+    ///
+    /// If invoked from inside the active run's own worker thread (e.g., task runner calling
+    /// `engine.stop()`), triggers stop + emergency release and returns immediately without
+    /// self-waiting or self-joining.
+    pub fn stop(&self) {
+        let Some(handle) = self.initiate_stop() else {
+            return;
+        };
         // Self-stop guard BEFORE waiting on `done_cv`: never block the worker thread on itself.
         if handle.is_current_thread_worker() {
             return;
         }
         let _ = handle.wait_done(None);
+    }
+
+    /// Trigger immediate stop + emergency input release + frame-source closure, then wait at most
+    /// `timeout` for the active worker thread to exit.
+    ///
+    /// Returns `Some(StopReason)` if the worker completed within `timeout`, or `None` if no run is
+    /// active, if invoked from the worker thread, or if the worker remained wedged past `timeout`.
+    /// When `timeout` elapses on a wedged worker, marks the `RunHandle` as `detached_on_timeout` so
+    /// subsequent `Engine::drop()` will not block indefinitely while keeping physical inputs
+    /// disarmed and `OwnedRunGuard` held on the worker thread.
+    pub fn stop_with_timeout(&self, timeout: Duration) -> Option<StopReason> {
+        let handle = self.initiate_stop()?;
+        if handle.is_current_thread_worker() {
+            return None;
+        }
+        match handle.wait_done(Some(timeout)) {
+            Some(reason) => Some(reason),
+            None => {
+                handle.detached_on_timeout.store(true, Ordering::Release);
+                tracing::warn!(
+                    run_id = handle.run_id,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "engine worker did not exit within bounded stop timeout; detaching wait while keeping inputs disarmed"
+                );
+                None
+            }
+        }
     }
 
     /// Narrow serde API #3: serializable engine status snapshot.
@@ -1112,7 +1150,15 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop();
+        let Some(handle) = self.initiate_stop() else {
+            return;
+        };
+        if handle.is_current_thread_worker()
+            || handle.detached_on_timeout.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _ = handle.wait_done(None);
     }
 }
 
