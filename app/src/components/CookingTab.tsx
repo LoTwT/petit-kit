@@ -1,0 +1,99 @@
+import { Text, View } from "nsh";
+import type {
+  CookMaxQuality,
+  CookingConfig,
+  ReadinessReport,
+  ValidationReport,
+} from "../types";
+import {
+  NumberField,
+  SegmentedRadioField,
+  SwitchField,
+  ValidationIssuesList,
+} from "./FormPrimitives";
+
+export interface CookingTabProps {
+  config: () => CookingConfig;
+  disabled: () => boolean;
+  isEmptyField: (key: string) => boolean;
+  readiness: () => ReadinessReport | null;
+  validation: () => ValidationReport | null;
+  validationLoading: () => boolean;
+  onNumberChange: (field: "max_rounds", value: number | null) => void;
+  onQualityChange: (quality: CookMaxQuality) => void;
+  onAutoMaxBatchChange: (enabled: boolean) => void;
+}
+
+const QUALITY_OPTIONS: ReadonlyArray<{
+  value: CookMaxQuality;
+  label: string;
+  testID: string;
+}> = [
+  { value: "white", label: "白", testID: "cooking-quality-white" },
+  { value: "blue", label: "蓝", testID: "cooking-quality-blue" },
+  { value: "purple", label: "紫", testID: "cooking-quality-purple" },
+  { value: "gold", label: "金", testID: "cooking-quality-gold" },
+];
+
+export function CookingTab(props: CookingTabProps) {
+  const readinessSummary = () => {
+    const r = props.readiness();
+    if (!r) return "资源就绪状态检测中…";
+    const tplCount = r.templates.embedded_core_count;
+    const bagStatus = r.templates.bag_full_present
+      ? "cook_bag_full.png 已就绪"
+      : "cook_bag_full.png 未提供";
+    return `内置 ${tplCount} 模板 · ${bagStatus}`;
+  };
+
+  return (
+    <View testID="panel-cooking" class="gap-4">
+      <View class="flex-row gap-4">
+        <NumberField
+          label="最大轮数"
+          hint="0 = 不限轮数"
+          testID="cooking-max-rounds"
+          value={() =>
+            props.isEmptyField("cooking.max_rounds")
+              ? null
+              : props.config().max_rounds
+          }
+          min={0}
+          step={1}
+          disabled={props.disabled}
+          invalid={() => props.isEmptyField("cooking.max_rounds")}
+          onChange={(v) => props.onNumberChange("max_rounds", v)}
+        />
+      </View>
+
+      <SegmentedRadioField
+        label="最高允许食材品质"
+        options={QUALITY_OPTIONS}
+        value={() => props.config().max_quality}
+        disabled={props.disabled}
+        onChange={props.onQualityChange}
+      />
+
+      <SwitchField
+        label="每轮自动拉满数量"
+        testID="cooking-auto-max-batch"
+        checked={() => props.config().auto_max_batch}
+        disabled={props.disabled}
+        onChange={props.onAutoMaxBatchChange}
+      />
+
+      <View class="pt-3 border-t border-border gap-2">
+        <Text
+          testID="cooking-readiness-summary"
+          class="text-[12px] text-muted-foreground tabular-nums"
+        >
+          {readinessSummary()}
+        </Text>
+        <ValidationIssuesList
+          validation={props.validation}
+          loading={props.validationLoading}
+        />
+      </View>
+    </View>
+  );
+}
