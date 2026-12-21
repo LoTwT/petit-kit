@@ -28,7 +28,7 @@ use crate::tasks::fishing::cast::{
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingCoreOutcome, FishingPreEmitGuard, FishingStopGuard,
-    FishingStopPolicy, FishingStopTrigger,
+    FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
 };
 use crate::tasks::fishing::reel::{
     dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
@@ -44,11 +44,15 @@ use crate::tasks::pond::patrol::{
     ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PatrolPlan, PondPatrolController,
     DEFAULT_STALL_SHIFT_PX,
 };
-use crate::tasks::pond::target::{
-    choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes,
-    is_ready_to_cast_pond, SkipZoneReason, SkipZoneTracker, SHORE_ALREADY_AT_EDGE_PX,
+use crate::tasks::pond::predictive::{
+    CastEscapeContext, InlandPredictiveEscapeMonitor, PredictiveFlickAimStrategy,
 };
-use crate::tasks::pond::{PondFishingConfig, PondPhase};
+use crate::tasks::pond::tracker::HalfGrayScene;
+use crate::tasks::pond::target::{
+    choose_shore_approach_keys, effective_shore_distance_px, filter_castable_pond_fishes_for_aim,
+    is_ready_to_cast_pond_for_aim, SkipZoneReason, SkipZoneTracker, SHORE_ALREADY_AT_EDGE_PX,
+};
+use crate::tasks::pond::{PondAimMode, PondFishingConfig, PondPhase};
 use crate::vision::cv::{BgrImage, FrameView};
 use crate::vision::onnx_pool::{LoadedModel, PondModelPool};
 use crate::vision::VisionError;
@@ -130,11 +134,31 @@ impl PondAiBackend for OnnxPondAiBackend<'_> {
 
 /// Pluggable aiming & casting strategy seam for Stage 2 pond fishing.
 ///
-/// - **PR-7a default**: [`DirectFlickAimStrategy`], delegating directly to PR-6's [`flick_cast`].
-/// - **PR-7b extension**: `predictive_flick` can implement this trait (with fish velocity
-///   tracking, `PondResponse` gain/latency model, and 40 px fast release) without rewriting
-///   [`run_pond_fishing_with_backend`].
+/// - **PR-7b default**: [`PredictiveFlickAimStrategy`], tracking patrol fish velocity, session
+///   response latency/gain curve, 16:9 dual-bank perspective reach, and 40 px quick release.
+/// - **PR-7a fallback**: [`DirectFlickAimStrategy`], delegating directly to PR-6's [`flick_cast`].
 pub trait PondAimStrategy {
+    /// Whether this strategy uses PR-7b 16:9 dual-bank perspective reach gating during target
+    /// selection and shore approach. Defaults to `false` (`DirectFlickAimStrategy`).
+    fn uses_predictive_reach(&self) -> bool {
+        false
+    }
+
+    /// Feed a patrol or shore-approach frame with raw fish detections so predictive strategies
+    /// can maintain background-compensated fish velocity tracks prior to aiming.
+    fn observe_patrol_frame(
+        &mut self,
+        _bgr_720: &BgrImage,
+        _fishes: &[FishDetection],
+        _now: Instant,
+        _settled: bool,
+    ) {
+    }
+
+    /// Clear transient patrol tracks (e.g. after catch settlement or unexpected dialogue) while
+    /// retaining session-level response calibration.
+    fn reset_patrol_tracking(&mut self) {}
+
     #[allow(clippy::too_many_arguments)]
     fn aim_and_cast(
         &mut self,
@@ -148,6 +172,53 @@ pub trait PondAimStrategy {
         seg: &InlandSegResult,
         cast_cfg: &FlickCastConfig,
     ) -> Result<FlickCastOutcome, RuntimeError>;
+
+    /// Full PR-7b aiming entry point with access to [`PondAiBackend`] (enabling live fish
+    /// re-detection and Patrol -> Aim velocity handoff) and `target_quality`.
+    ///
+    /// Default implementation delegates to [`Self::aim_and_cast`].
+    #[allow(clippy::too_many_arguments)]
+    fn aim_and_cast_with_backend(
+        &mut self,
+        ctx: &TaskContext,
+        vision: &FishingVision,
+        stamina: &StaminaVision,
+        guard: &mut FishingStopGuard,
+        backend: &mut dyn PondAiBackend,
+        tracker: &mut AdaptiveFlickTracker,
+        target: &FishDetection,
+        seg: &InlandSegResult,
+        cast_cfg: &FlickCastConfig,
+        _target_quality: TargetFishQuality,
+        _pre_aim_frame: &BgrImage,
+    ) -> Result<FlickCastOutcome, RuntimeError> {
+        self.aim_and_cast(
+            ctx,
+            vision,
+            stamina,
+            guard,
+            backend.reticle_classifier(),
+            tracker,
+            target,
+            seg,
+            cast_cfg,
+        )
+    }
+
+    /// Optional post-cast handoff metadata synced to `WaitBite` bobber/ripple escape monitoring.
+    fn last_cast_escape_context(&self) -> Option<CastEscapeContext> {
+        None
+    }
+
+    /// Optional release-frame water segmentation synced to `WaitBite` escape monitoring (RRR1).
+    fn last_cast_release_seg(&self) -> Option<&InlandSegResult> {
+        None
+    }
+
+    /// Optional half-resolution release scene used to detect `WaitBite` viewpoint shifts (RRR1).
+    fn last_cast_release_scene(&self) -> Option<&HalfGrayScene> {
+        None
+    }
 }
 
 /// PR-7a default aiming strategy delegating directly to PR-6's [`flick_cast`].
@@ -818,16 +889,31 @@ pub fn run_pond_fishing(
         None => CalibrationStore::memory_only(),
     };
     let mut backend = OnnxPondAiBackend::new(pool);
-    let mut strategy = DirectFlickAimStrategy;
     let runtime_cfg = PondRuntimeConfig::from_pond_config(cfg);
-    let summary = run_pond_fishing_with_backend(
-        cfg,
-        ctx,
-        &mut backend,
-        &mut strategy,
-        store,
-        &runtime_cfg,
-    )?;
+    let summary = match cfg.aim_mode {
+        PondAimMode::PredictiveFlick => {
+            let mut strategy = PredictiveFlickAimStrategy::default();
+            run_pond_fishing_with_backend(
+                cfg,
+                ctx,
+                &mut backend,
+                &mut strategy,
+                store,
+                &runtime_cfg,
+            )?
+        }
+        PondAimMode::DirectFlick => {
+            let mut strategy = DirectFlickAimStrategy;
+            run_pond_fishing_with_backend(
+                cfg,
+                ctx,
+                &mut backend,
+                &mut strategy,
+                store,
+                &runtime_cfg,
+            )?
+        }
+    };
     tracing::info!(
         catches = summary.core.stats.catches,
         casts = summary.core.stats.casts,
@@ -835,6 +921,7 @@ pub fn run_pond_fishing(
         escaped = summary.core.stats.escaped,
         patrol_ticks = summary.patrol_ticks,
         mode = ?summary.active_patrol_mode,
+        aim_mode = ?cfg.aim_mode,
         stop_trigger = ?summary.core.stop_trigger,
         "pond_fishing completed cleanly"
     );
@@ -932,6 +1019,7 @@ pub fn run_pond_fishing_with_backend(
     let mut tracker = AdaptiveFlickTracker::new(calibration_store);
     let mut patrol = PondPatrolController::new(runtime_cfg.patrol);
     let mut skip_zones = SkipZoneTracker::new();
+    let predictive_reach = aim_strategy.uses_predictive_reach();
 
     let mut patrol_ticks = 0u32;
     let mut approach_attempts = 0u32;
@@ -975,6 +1063,7 @@ pub fn run_pond_fishing_with_backend(
             cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             prev_patrol_720 = None;
             last_step_walked = false;
+            aim_strategy.reset_patrol_tracking();
             continue;
         }
 
@@ -998,9 +1087,13 @@ pub fn run_pond_fishing_with_backend(
         let now = ctx.now();
         skip_zones.prune_expired(now);
 
-        // Scan for castable fish shadows (with `bank_aware` land-barrier & Skip Zone filtering).
+        // Scan for castable fish shadows (with `bank_aware` land-barrier, optional PR-7b
+        // dual-bank perspective reach, and Skip Zone filtering).
+        // R4: Feed `cur_frame.captured_at` (capture timestamp base) so inference latency jitter
+        // never distorts velocity estimates.
         let raw_fishes = detect_pond_fishes(backend, cur_720, &seg)?;
-        let candidates = filter_castable_pond_fishes(
+        aim_strategy.observe_patrol_frame(cur_720, &raw_fishes, cur_frame.captured_at, false);
+        let candidates = filter_castable_pond_fishes_for_aim(
             &raw_fishes,
             cfg.target_quality,
             &skip_zones,
@@ -1013,6 +1106,7 @@ pub fn run_pond_fishing_with_backend(
             seg.width,
             seg.height,
             true,
+            predictive_reach,
         );
 
         if let Some(initial_target) = candidates.into_iter().next() {
@@ -1044,14 +1138,18 @@ pub fn run_pond_fishing_with_backend(
                     active_seg.width,
                     active_seg.height,
                 );
-                let ready_now = is_ready_to_cast_pond(
+                let at_shore_init = shore_dist.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX);
+                let ready_now = is_ready_to_cast_pond_for_aim(
                     tgt,
                     water_opt,
                     active_seg.width,
                     active_seg.height,
-                    shore_dist.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX),
+                    false,
+                    at_shore_init,
                     plan.preview_bearing_deg,
                     true,
+                    predictive_reach,
+                    false,
                 );
                 let needs_approach = runtime_cfg.max_approach_pulses > 0
                     && (!ready_now || shore_dist.is_some_and(|d| d > SHORE_ALREADY_AT_EDGE_PX));
@@ -1107,14 +1205,17 @@ pub fn run_pond_fishing_with_backend(
                             active_seg.height,
                         );
                         if dist_before.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX)
-                            && is_ready_to_cast_pond(
+                            && is_ready_to_cast_pond_for_aim(
                                 cur_tgt,
                                 w_opt,
                                 active_seg.width,
                                 active_seg.height,
+                                false,
                                 true,
                                 0.0,
                                 true,
+                                predictive_reach,
+                                false,
                             )
                         {
                             break;
@@ -1202,7 +1303,14 @@ pub fn run_pond_fishing_with_backend(
                             })?;
                         let updated_raw =
                             detect_pond_fishes(backend, next_view.frame_720(), &active_seg)?;
-                        let updated_castable = filter_castable_pond_fishes(
+                        // R4: Unified capture timestamp base across Patrol, Approach, and Aim.
+                        aim_strategy.observe_patrol_frame(
+                            next_view.frame_720(),
+                            &updated_raw,
+                            cur_frame.captured_at,
+                            false,
+                        );
+                        let updated_castable = filter_castable_pond_fishes_for_aim(
                             &updated_raw,
                             cfg.target_quality,
                             &skip_zones,
@@ -1215,6 +1323,7 @@ pub fn run_pond_fishing_with_backend(
                             active_seg.width,
                             active_seg.height,
                             true,
+                            predictive_reach,
                         );
                         active_target = match_nearby_fish(
                             &updated_castable,
@@ -1274,14 +1383,17 @@ pub fn run_pond_fishing_with_backend(
                     );
                     let at_shore_now = trace.hit_airwall
                         || shore_dist_now.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX);
-                    is_ready_to_cast_pond(
+                    is_ready_to_cast_pond_for_aim(
                         tgt,
                         w_opt,
                         active_seg.width,
                         active_seg.height,
+                        false,
                         at_shore_now,
                         approach_preview_deg,
                         true,
+                        predictive_reach,
+                        false,
                     )
                 })
                 .cloned();
@@ -1296,46 +1408,81 @@ pub fn run_pond_fishing_with_backend(
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                 stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
 
-                // Phase: Aim & Cast (pluggable `PondAimStrategy`, PR-7a uses `DirectFlickAimStrategy`)
+                // Phase: Aim & Cast (pluggable `PondAimStrategy`: PR-7b `PredictiveFlickAimStrategy`
+                // default or PR-7a `DirectFlickAimStrategy`)
                 set_phase(ctx, PondPhase::Aim, &mut phases_visited);
-                let cast_outcome = aim_strategy.aim_and_cast(
+                let cast_outcome = aim_strategy.aim_and_cast_with_backend(
                     ctx,
                     &fishing_vision,
                     &stamina_arc,
                     &mut stop_guard,
-                    backend.reticle_classifier(),
+                    backend,
                     &mut tracker,
                     &target,
                     &active_seg,
                     &runtime_cfg.cast,
+                    cfg.target_quality,
+                    pre_cast_view.frame_720(),
                 )?;
                 cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
 
                 match cast_outcome {
                     FlickCastOutcome::CastReleased { .. } => {
-                        // Phase: WaitBite (with `InlandBobberEscapeMonitor`)
+                        // Phase: WaitBite (PR-7b `InlandPredictiveEscapeMonitor` when escape context
+                        // is synced, else PR-7a `InlandBobberEscapeMonitor`)
                         set_phase(ctx, PondPhase::WaitBite, &mut phases_visited);
-                        let mut escape_mon = InlandBobberEscapeMonitor::new(
-                            &fishing_vision,
-                            &active_seg.water_mask,
-                            runtime_cfg.bobber_escape_grace_ms,
-                            runtime_cfg.bobber_escape_missing_frames,
-                        );
-                        let bite_outcome = wait_for_bite(
-                            ctx,
-                            &fishing_vision,
-                            &dialogue_arc,
-                            &stamina_arc,
-                            &mut stop_guard,
-                            &runtime_cfg.wait_bite,
-                            if active_seg.water_px > 0 {
+                        let bite_outcome = if let Some(escape_ctx) =
+                            aim_strategy.last_cast_escape_context()
+                        {
+                            // RRR1: Seed WaitBite escape monitoring with the Aim release-frame
+                            // water segmentation & reference scene (falling back to `active_seg`
+                            // only if the strategy does not supply one).
+                            let wait_bite_seg = aim_strategy
+                                .last_cast_release_seg()
+                                .unwrap_or(&active_seg);
+                            let mut pred_escape_mon = InlandPredictiveEscapeMonitor::new(
+                                &fishing_vision,
+                                wait_bite_seg,
+                                escape_ctx,
+                                cfg.target_quality,
+                                runtime_cfg.bobber_escape_grace_ms,
+                                runtime_cfg.bobber_escape_missing_frames,
+                            )
+                            .with_reference_scene(aim_strategy.last_cast_release_scene().cloned());
+                            wait_for_bite(
+                                ctx,
+                                &fishing_vision,
+                                &dialogue_arc,
+                                &stamina_arc,
+                                &mut stop_guard,
+                                &runtime_cfg.wait_bite,
                                 Some(|v: &FrameView<'_>, now, started| {
-                                    escape_mon.check_escaped(v, now, started)
-                                })
-                            } else {
-                                None
-                            },
-                        )?;
+                                    pred_escape_mon.check_escaped(v, now, started, backend)
+                                }),
+                            )?
+                        } else {
+                            let mut escape_mon = InlandBobberEscapeMonitor::new(
+                                &fishing_vision,
+                                &active_seg.water_mask,
+                                runtime_cfg.bobber_escape_grace_ms,
+                                runtime_cfg.bobber_escape_missing_frames,
+                            );
+                            wait_for_bite(
+                                ctx,
+                                &fishing_vision,
+                                &dialogue_arc,
+                                &stamina_arc,
+                                &mut stop_guard,
+                                &runtime_cfg.wait_bite,
+                                if active_seg.water_px > 0 {
+                                    Some(|v: &FrameView<'_>, now, started| {
+                                        escape_mon.check_escaped(v, now, started)
+                                    })
+                                } else {
+                                    None
+                                },
+                            )?
+                        };
                         cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
 
                         match bite_outcome {
@@ -1565,6 +1712,7 @@ pub fn run_pond_fishing_with_backend(
             }
 
             patrol.reset_transient_streaks();
+            aim_strategy.reset_patrol_tracking();
             cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             continue;
         }
@@ -1581,6 +1729,9 @@ pub fn run_pond_fishing_with_backend(
             } => {
                 prev_patrol_720 = Some((**cur_720).clone());
                 if yaw_dx != 0 {
+                    // R6: Camera yaw rotation breaks pure-translation assumptions; clear transient
+                    // patrol tracks while preserving the session response model.
+                    aim_strategy.reset_patrol_tracking();
                     emit_chunked_yaw(ctx, &cur_frame, yaw_dx, 0)?;
                 }
                 let settled_at = execute_walk_pulse(
@@ -1599,6 +1750,9 @@ pub fn run_pond_fishing_with_backend(
             | PatrolCommand::SearchSweep { yaw_dx, settle_ms } => {
                 release_all_held_best_effort(ctx, &cur_frame);
                 prev_patrol_720 = None;
+                // R6: Clear transient patrol tracks across non-translational camera turns while
+                // retaining the session response model.
+                aim_strategy.reset_patrol_tracking();
                 emit_chunked_yaw(ctx, &cur_frame, yaw_dx, settle_ms)?;
             }
             PatrolCommand::Turnaround {
@@ -1609,6 +1763,9 @@ pub fn run_pond_fishing_with_backend(
                 settle_ms,
             } => {
                 prev_patrol_720 = None;
+                // R6: Clear transient patrol tracks across 180° turnaround sweeps while retaining
+                // the session response model.
+                aim_strategy.reset_patrol_tracking();
                 if let Some(trigger) = execute_turnaround(
                     ctx,
                     &stamina_arc,

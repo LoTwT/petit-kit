@@ -1,8 +1,8 @@
-//! Inland pond fish selection, `bank_aware` land-barrier rejection, shore-distance
-//! measurement, and TTL-expiring Skip Zone suppression.
+//! Inland pond fish selection, 16:9 dual-bank perspective cast reach (`within_pond_cast_reach`),
+//! `bank_aware` land-barrier rejection, shore-distance measurement, and TTL-expiring Skip Zone
+//! suppression.
 //!
-//! Pure geometry / state module (zero ONNX inference, zero OS input). Deliberately excludes
-//! PR-7b's `within_pond_cast_reach` predictive arc and cross-frame velocity tracking.
+//! Pure geometry / state module (zero ONNX inference, zero OS input).
 
 use crate::game::{LogicalKey, REF_HEIGHT, REF_WIDTH};
 use crate::tasks::fishing::ai::{
@@ -33,6 +33,22 @@ pub const INLAND_CORNER_TURN_MIN_DEG: f64 = 22.0;
 pub const INLAND_CORNER_READY_MIN_Y: f64 = 175.0;
 pub const INLAND_CORNER_READY_MAX_DIST_PX: f64 = 465.0;
 pub const INLAND_CORNER_READY_MIN_SIDE_PX: f64 = 90.0;
+/// Minimum 720p Y where `predictive_flick` + shore approach accepts wide side targets directly
+/// without deferring upper-side targets outside `within_pond_cast_reach`.
+pub const INLAND_DIRECT_SIDE_READY_MIN_Y: f64 = 360.0;
+
+/// 16:9 dual-bank perspective cast-reach arc parameters (1280×720 canonical coordinates,
+/// ported from `inland_fishing_vision.py::within_pond_cast_reach`).
+///
+/// Both recorded bank heights (`origin_y = 476.0` and `536.0`) share the same perspective
+/// denominator (`1541.0`) and base semi-axes (`rx = 585.0`, `ry = 417.0`).
+pub const POND_CAST_REACH_ORIGIN_YS: [f64; 2] = [476.0, 536.0];
+pub const POND_CAST_REACH_RX: f64 = 585.0;
+pub const POND_CAST_REACH_RY: f64 = 417.0;
+pub const POND_CAST_REACH_PERSPECTIVE_Y: f64 = 1541.0;
+
+/// Minimum water safety margin (1280×720 px) required around every sample of a predictive lead ray.
+pub const SAFE_LEAD_WATER_MARGIN_PX: f64 = 10.0;
 
 /// Conservative reach envelope margins used to prune unreachable distant fish early.
 pub const INLAND_REACH_MARGIN_DIST_PX: f64 = 40.0;
@@ -202,6 +218,171 @@ pub fn fish_has_pond_water(
         }
     }
     false
+}
+
+/// Returns `true` when `(cx, cy)` in canonical 16:9 `1280×720` coordinates lies inside both
+/// recorded bank-height perspective reach arcs (`origin_y = 476.0` and `536.0`).
+///
+/// Rejects non-finite and out-of-frame coordinates fail-closed.
+pub fn within_pond_cast_reach(cx: f64, cy: f64) -> bool {
+    within_pond_cast_reach_with_scale(cx, cy, (1.0, 1.0))
+}
+
+/// Aspect-compensated variant of [`within_pond_cast_reach`] for optional non-16:9 `view_scale`.
+///
+/// Rejects non-finite coordinates, non-positive scales, and out-of-frame points fail-closed.
+pub fn within_pond_cast_reach_with_scale(cx: f64, cy: f64, view_scale: (f64, f64)) -> bool {
+    let (sx, sy) = view_scale;
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !sx.is_finite()
+        || !sy.is_finite()
+        || sx <= 0.0
+        || sy <= 0.0
+    {
+        return false;
+    }
+    if !(0.0..f64::from(REF_WIDTH)).contains(&cx) || !(0.0..f64::from(REF_HEIGHT)).contains(&cy) {
+        return false;
+    }
+    let ux = 640.0 + (cx - 640.0) / sx;
+    let uy = 360.0 + (cy - 360.0) / sy;
+    if !ux.is_finite() || !uy.is_finite() {
+        return false;
+    }
+    let dx = (ux - DEFAULT_PLAYER_XY.0) / POND_CAST_REACH_RX;
+    for origin_y in POND_CAST_REACH_ORIGIN_YS {
+        let dy = uy - origin_y;
+        let scale = 1.0 + dy / POND_CAST_REACH_PERSPECTIVE_Y;
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        if dx.hypot(dy / POND_CAST_REACH_RY) > scale {
+            return false;
+        }
+    }
+    true
+}
+
+/// Convenience wrapper testing whether a [`FishDetection`] center lies inside [`within_pond_cast_reach`].
+pub fn fish_within_pond_cast_reach(fish: &FishDetection) -> bool {
+    within_pond_cast_reach(fish.cx, fish.cy)
+}
+
+/// Clamp a predicted landing point `target_xy` along the segment from `origin_xy` so the returned
+/// coordinate lies strictly inside [`within_pond_cast_reach`] (preventing predicted leads from
+/// drifting outside the 16:9 dual-bank perspective envelope).
+pub fn clamp_point_to_pond_cast_reach(origin_xy: (f64, f64), target_xy: (f64, f64)) -> (f64, f64) {
+    let safe_origin = if origin_xy.0.is_finite() && origin_xy.1.is_finite() {
+        origin_xy
+    } else {
+        DEFAULT_PLAYER_XY
+    };
+    if !target_xy.0.is_finite() || !target_xy.1.is_finite() {
+        return if within_pond_cast_reach(safe_origin.0, safe_origin.1) {
+            safe_origin
+        } else {
+            DEFAULT_PLAYER_XY
+        };
+    }
+    if within_pond_cast_reach(target_xy.0, target_xy.1) {
+        return target_xy;
+    }
+
+    let anchor = if within_pond_cast_reach(safe_origin.0, safe_origin.1) {
+        safe_origin
+    } else {
+        DEFAULT_PLAYER_XY
+    };
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        let px = anchor.0 + (target_xy.0 - anchor.0) * mid;
+        let py = anchor.1 + (target_xy.1 - anchor.1) * mid;
+        if within_pond_cast_reach(px, py) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (
+        anchor.0 + (target_xy.0 - anchor.0) * lo,
+        anchor.1 + (target_xy.1 - anchor.1) * lo,
+    )
+}
+
+/// Verify that a short predictive lead vector `(dx, dy)` starting at `(x_ref, y_ref)` stays
+/// inside observed pond water with a `10 px` safety margin (`SAFE_LEAD_WATER_MARGIN_PX`),
+/// clamping back along the ray to the farthest safe step when approaching a bank.
+///
+/// Returns `(0.0, 0.0)` when `ahead` is non-finite, `water_mask` is invalid, or even the first
+/// step would touch dry land or frame borders.
+pub fn safe_lead_in_water(
+    water_mask: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    x_ref: f64,
+    y_ref: f64,
+    ahead: (f64, f64),
+) -> (f64, f64) {
+    let (dx, dy) = ahead;
+    if !x_ref.is_finite() || !y_ref.is_finite() || !dx.is_finite() || !dy.is_finite() {
+        return (0.0, 0.0);
+    }
+    if dx.hypot(dy) < 1e-6 {
+        return (0.0, 0.0);
+    }
+    let Some(wm) = water_mask else {
+        return (0.0, 0.0);
+    };
+    let w = width as usize;
+    let h = height as usize;
+    if wm.len() != w * h || w == 0 || h == 0 {
+        return (0.0, 0.0);
+    }
+
+    let mx = ((SAFE_LEAD_WATER_MARGIN_PX * (w as f64) / f64::from(REF_WIDTH)).round() as isize)
+        .max(1);
+    let my = ((SAFE_LEAD_WATER_MARGIN_PX * (h as f64) / f64::from(REF_HEIGHT)).round() as isize)
+        .max(1);
+
+    let sample_is_wet = |sx_ref: f64, sy_ref: f64| -> bool {
+        if !within_pond_cast_reach(sx_ref, sy_ref) {
+            return false;
+        }
+        let cx = (sx_ref * (w as f64) / f64::from(REF_WIDTH)).round() as isize;
+        let cy = (sy_ref * (h as f64) / f64::from(REF_HEIGHT)).round() as isize;
+        if cx < mx || cy < my || cx >= (w as isize) - mx || cy >= (h as isize) - my {
+            return false;
+        }
+        let x0 = (cx - mx) as usize;
+        let x1 = (cx + mx + 1) as usize;
+        let y0 = (cy - my) as usize;
+        let y1 = (cy + my + 1) as usize;
+        for y in y0..y1 {
+            let row = &wm[y * w..(y + 1) * w];
+            if row[x0..x1].iter().any(|&v| v == 0) {
+                return false;
+            }
+        }
+        true
+    };
+
+    const STEPS: usize = 8;
+    let mut best_step = 0usize;
+    for i in 0..=STEPS {
+        let t = (i as f64) / (STEPS as f64);
+        if !sample_is_wet(x_ref + dx * t, y_ref + dy * t) {
+            break;
+        }
+        best_step = i;
+    }
+    if best_step == 0 {
+        return (0.0, 0.0);
+    }
+    let scale = (best_step as f64) / (STEPS as f64);
+    (dx * scale, dy * scale)
 }
 
 /// Conservative outer reach envelope around standard PR-7a inland cast bands.
@@ -472,13 +653,7 @@ pub fn is_fish_separated_by_land_barrier(
     land_span_px > INLAND_LAND_BARRIER_MAX_SPAN_PX
 }
 
-/// Filter and rank candidate inland pond fish detections using:
-/// - `TargetFishQuality` (`All` / `GoldOnly` / `NormalOnly`),
-/// - player sprite exclusion & outer reach envelope,
-/// - water support check,
-/// - `bank_aware` land-barrier rejection,
-/// - active [`SkipZoneTracker`] suppression,
-/// - bottom-first priority ordering (`dist_to_player - cy * 1.5`).
+/// Filter and rank candidate inland pond fish detections using PR-7a direct reach bands.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_castable_pond_fishes(
     fishes: &[FishDetection],
@@ -490,6 +665,40 @@ pub fn filter_castable_pond_fishes(
     height: u32,
     bank_aware: bool,
 ) -> Vec<FishDetection> {
+    filter_castable_pond_fishes_for_aim(
+        fishes,
+        target_quality,
+        skip_zones,
+        now,
+        water_mask,
+        width,
+        height,
+        bank_aware,
+        false,
+    )
+}
+
+/// Filter and rank candidate inland pond fish detections with optional PR-7b
+/// [`within_pond_cast_reach`] predictive reach envelope:
+/// - `TargetFishQuality` (`All` / `GoldOnly` / `NormalOnly`),
+/// - player sprite exclusion & outer reach envelope (expanded to 16:9 dual-bank perspective arc
+///   and wide mid-lower sides when `predictive_reach == true`),
+/// - water support check,
+/// - `bank_aware` land-barrier rejection,
+/// - active [`SkipZoneTracker`] suppression,
+/// - bottom-first priority ordering (`dist_to_player - cy * 1.5`).
+#[allow(clippy::too_many_arguments)]
+pub fn filter_castable_pond_fishes_for_aim(
+    fishes: &[FishDetection],
+    target_quality: TargetFishQuality,
+    skip_zones: &SkipZoneTracker,
+    now: Instant,
+    water_mask: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    bank_aware: bool,
+    predictive_reach: bool,
+) -> Vec<FishDetection> {
     let player_feet = (
         f64::from(PLAYER_TILE_CENTER_XY.0),
         f64::from(PLAYER_TILE_CENTER_XY.1),
@@ -497,17 +706,27 @@ pub fn filter_castable_pond_fishes(
     let mut out: Vec<FishDetection> = fishes
         .iter()
         .filter(|fish| {
+            if !fish.cx.is_finite() || !fish.cy.is_finite() || !fish.dist_to_player.is_finite() {
+                return false;
+            }
             if !target_quality.matches_detection(fish) {
                 return false;
             }
-            if fish.cy < INLAND_FISH_MIN_Y || fish.dist_to_player > INLAND_FISH_MAX_DIST_PX {
+            if fish.cy < INLAND_FISH_MIN_Y {
                 return false;
             }
             if is_inside_player_exclusion(fish.cx, fish.cy, DEFAULT_PLAYER_XY) {
                 return false;
             }
-            if !fish_in_inland_reach_envelope(fish) {
-                return false;
+            let in_direct_reach = predictive_reach
+                && (fish.cy >= INLAND_SIDE_READY_MIN_Y || within_pond_cast_reach(fish.cx, fish.cy));
+            if !in_direct_reach {
+                if fish.dist_to_player > INLAND_FISH_MAX_DIST_PX {
+                    return false;
+                }
+                if !fish_in_inland_reach_envelope(fish) {
+                    return false;
+                }
             }
             if !fish_has_pond_water(fish, water_mask, width, height) {
                 return false;
@@ -551,6 +770,39 @@ pub fn is_ready_to_cast_pond(
     corner_turn_deg: f64,
     bank_aware: bool,
 ) -> bool {
+    is_ready_to_cast_pond_for_aim(
+        fish,
+        water_mask,
+        width,
+        height,
+        false,
+        at_shore,
+        corner_turn_deg,
+        bank_aware,
+        false,
+        false,
+    )
+}
+
+/// Returns `true` when `fish` sits inside the cast-ready band for either `DirectFlick`
+/// (`predictive_reach == false`) or `PredictiveFlick` (`predictive_reach == true`, gated by
+/// 16:9 dual-bank perspective [`within_pond_cast_reach`]).
+#[allow(clippy::too_many_arguments)]
+pub fn is_ready_to_cast_pond_for_aim(
+    fish: &FishDetection,
+    water_mask: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    approach_shore: bool,
+    at_shore: bool,
+    corner_turn_deg: f64,
+    bank_aware: bool,
+    predictive_reach: bool,
+    defer_far_upper_side: bool,
+) -> bool {
+    if !fish.cx.is_finite() || !fish.cy.is_finite() || !fish.dist_to_player.is_finite() {
+        return false;
+    }
     let player_feet = (
         f64::from(PLAYER_TILE_CENTER_XY.0),
         f64::from(PLAYER_TILE_CENTER_XY.1),
@@ -558,31 +810,56 @@ pub fn is_ready_to_cast_pond(
     if is_fish_separated_by_land_barrier(fish, water_mask, width, height, player_feet, bank_aware) {
         return false;
     }
-    if fish.cy >= INLAND_READY_MIN_Y && fish.dist_to_player <= INLAND_READY_MAX_DIST_PX {
-        return true;
-    }
-    if fish.cy >= INLAND_SIDE_READY_MIN_Y && fish.dist_to_player <= INLAND_SIDE_READY_MAX_DIST_PX {
-        return true;
-    }
-    if fish.cy >= INLAND_LOWER_READY_MIN_Y && fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX
-    {
-        return true;
-    }
-    if at_shore
-        && fish.cy >= INLAND_AT_SHORE_READY_MIN_Y
-        && fish.dist_to_player <= INLAND_AT_SHORE_READY_MAX_DIST_PX
-    {
-        return true;
+    if predictive_reach {
+        if at_shore {
+            if within_pond_cast_reach(fish.cx, fish.cy) {
+                return true;
+            }
+        } else if approach_shore && fish.cy >= INLAND_SIDE_READY_MIN_Y {
+            if !defer_far_upper_side
+                || fish.cy >= INLAND_DIRECT_SIDE_READY_MIN_Y
+                || within_pond_cast_reach(fish.cx, fish.cy)
+            {
+                return true;
+            }
+        } else if fish.cy >= INLAND_READY_MIN_Y && within_pond_cast_reach(fish.cx, fish.cy) {
+            return true;
+        }
+    } else {
+        if fish.cy >= INLAND_READY_MIN_Y && fish.dist_to_player <= INLAND_READY_MAX_DIST_PX {
+            return true;
+        }
+        if fish.cy >= INLAND_SIDE_READY_MIN_Y
+            && fish.dist_to_player <= INLAND_SIDE_READY_MAX_DIST_PX
+        {
+            return true;
+        }
+        if fish.cy >= INLAND_LOWER_READY_MIN_Y
+            && fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX
+        {
+            return true;
+        }
+        if at_shore
+            && fish.cy >= INLAND_AT_SHORE_READY_MIN_Y
+            && fish.dist_to_player <= INLAND_AT_SHORE_READY_MAX_DIST_PX
+        {
+            return true;
+        }
     }
     if water_mask.is_some()
         && corner_turn_deg.abs() >= INLAND_CORNER_TURN_MIN_DEG
         && fish.cy >= INLAND_CORNER_READY_MIN_Y
-        && fish.dist_to_player <= INLAND_CORNER_READY_MAX_DIST_PX
     {
         let dx = fish.cx - DEFAULT_PLAYER_XY.0;
         let turning_away = dx.abs() >= INLAND_CORNER_READY_MIN_SIDE_PX
             && dx * corner_turn_deg < 0.0;
-        if turning_away {
+        if turning_away
+            && (fish.dist_to_player <= INLAND_CORNER_READY_MAX_DIST_PX
+                || (predictive_reach
+                    && approach_shore
+                    && defer_far_upper_side
+                    && fish.cy >= INLAND_SIDE_READY_MIN_Y))
+        {
             return true;
         }
     }

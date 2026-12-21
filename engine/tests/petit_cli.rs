@@ -646,12 +646,14 @@ fn petit_cli_run_pond_validates_flags_and_fails_closed_on_unbounded_config() {
         "expected unbounded prestart rejection before OS/model errors, got:\n{stderr_unbounded}"
     );
 
-    // 2. Pond-only flags (`--patrol-mode`, `--route-mode`) MUST be rejected on `cooking` and `coastal`.
+    // 2. Pond-only flags (`--patrol-mode`, `--route-mode`, `--aim-mode`) MUST be rejected on `cooking` and `coastal`.
     for (task, extra) in [
         ("cooking", vec!["--patrol-mode", "auto"]),
         ("cooking", vec!["--max-catches", "5"]),
+        ("cooking", vec!["--aim-mode", "direct"]),
         ("coastal", vec!["--patrol-mode", "water-edge"]),
         ("coastal", vec!["--route-mode", "turnaround"]),
+        ("coastal", vec!["--aim-mode", "predictive"]),
     ] {
         let mut args = vec!["run", task];
         args.extend(extra.iter().copied());
@@ -666,39 +668,44 @@ fn petit_cli_run_pond_validates_flags_and_fails_closed_on_unbounded_config() {
         );
     }
 
-    // 3. Valid pond flags parse cleanly and must NEVER leak `fishing_calibration.json` into cwd.
-    let tmp = make_temp_dir("pond_prestart_no_leak");
-    let out_valid = Command::new(bin)
-        .current_dir(&tmp.0)
-        .args([
-            "--config",
-            "petit-kit.json",
-            "--models-dir",
-            "/nonexistent/petit/models",
-            "run",
-            "pond",
-            "--max-catches",
-            "3",
-            "--patrol-mode",
-            "auto",
-            "--route-mode",
-            "loop",
-            "--target-quality",
-            "all",
-        ])
-        .output()
-        .expect("spawn petit-cli run pond with valid flags");
-    // Expected to fail on missing models (Windows) or unsupported OS (macOS), never flag parsing.
-    assert!(!out_valid.status.success());
-    let stderr_valid = String::from_utf8_lossy(&out_valid.stderr);
-    assert!(
-        !stderr_valid.contains("invalid run arguments"),
-        "valid pond flags must parse cleanly, got:\n{stderr_valid}"
-    );
-    assert!(
-        !tmp.0.join("fishing_calibration.json").exists(),
-        "failed prestart must never create fishing_calibration.json"
-    );
+    // 3. Valid pond flags (including `--aim-mode predictive|direct`) parse cleanly and must NEVER
+    //    leak `fishing_calibration.json` into cwd.
+    for aim_mode in ["predictive", "direct"] {
+        let tmp = make_temp_dir(&format!("pond_prestart_no_leak_{aim_mode}"));
+        let out_valid = Command::new(bin)
+            .current_dir(&tmp.0)
+            .args([
+                "--config",
+                "petit-kit.json",
+                "--models-dir",
+                "/nonexistent/petit/models",
+                "run",
+                "pond",
+                "--max-catches",
+                "3",
+                "--patrol-mode",
+                "auto",
+                "--route-mode",
+                "loop",
+                "--target-quality",
+                "all",
+                "--aim-mode",
+                aim_mode,
+            ])
+            .output()
+            .expect("spawn petit-cli run pond with valid flags");
+        // Expected to fail on missing models (Windows) or unsupported OS (macOS), never flag parsing.
+        assert!(!out_valid.status.success());
+        let stderr_valid = String::from_utf8_lossy(&out_valid.stderr);
+        assert!(
+            !stderr_valid.contains("invalid run arguments"),
+            "valid pond flags (--aim-mode {aim_mode}) must parse cleanly, got:\n{stderr_valid}"
+        );
+        assert!(
+            !tmp.0.join("fishing_calibration.json").exists(),
+            "failed prestart must never create fishing_calibration.json"
+        );
+    }
 }
 
 #[test]
