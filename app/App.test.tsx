@@ -876,3 +876,235 @@ test("R9: LogPanel shows failure feedback when Clipboard.writeText returns faile
   expect(copied).not.toContain("info-only-1");
   expect(copied).not.toContain("warn-only-2");
 });
+
+// ============================================================================
+// 4. Astra Round 2 Regression Tests (RR1–RR5)
+// ============================================================================
+
+test("RR1: quitRequest engages synchronous quit lock blocking Start during delayed stopTask and never skips stopSync on concurrent preflight start", async () => {
+  // Part A: Idle state + delayed stopTask -> quitRequest immediately locks Start so clicking Start is rejected.
+  const appIdle = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: { params: { stopTaskDelayMs: 180 } },
+  });
+  await appIdle.wait(80);
+  expect(appIdle.enabled("primary-action-btn")).toBe(true);
+
+  const quitPromise = appIdle.quitRequest();
+  await appIdle.wait(30);
+  expect(appIdle.enabled("primary-action-btn")).toBe(false);
+  await expect(appIdle.press("primary-action-btn")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_DISABLED",
+  });
+
+  await quitPromise;
+  const idleCalls = readMockCalls(appIdle.storage());
+  expect(idleCalls.some((c) => c.method === "startTask")).toBe(false);
+  expect(idleCalls.some((c) => c.method === "stopTask")).toBe(true);
+
+  // Part B: Concurrent in-flight preflight start when stopTask returns stale stopped=true ->
+  // quitRequest must NOT set exitStopDone=true, so quit/cleanup still invokes stopSync().
+  const appPreflight = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        preflightHold: true,
+        stopTaskDelayMs: 40,
+        stopTaskIgnoresPendingStart: true,
+      },
+    },
+  });
+  await appPreflight.wait(80);
+  await appPreflight.press("primary-action-btn");
+  await appPreflight.wait(20);
+  await appPreflight.quitRequest();
+  await appPreflight.host.send("mock_cmd", { type: "unmount" });
+  await appPreflight.wait(60);
+
+  const preflightCalls = readMockCalls(appPreflight.storage());
+  expect(preflightCalls.some((c) => c.method === "stopTask")).toBe(true);
+  expect(preflightCalls.some((c) => c.method === "stopSync")).toBe(true);
+});
+
+test("RR2: statusPollError locks Start/Save when idle, and keeps Stop clickable after confirmed startTask ok", async () => {
+  // Part A: Idle + statusSnapshot error -> Start and Save are disabled (true run state unknown).
+  const appIdleErr = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
+  await appIdleErr.wait(80);
+  expect(appIdleErr.enabled("primary-action-btn")).toBe(true);
+
+  await appIdleErr.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: { code: "internal", message: "snapshot timeout" },
+    logsError: null,
+  });
+  await appIdleErr.wait(90);
+  expect(appIdleErr.shows("poll-error-banner")).toBe(true);
+  expect(appIdleErr.enabled("primary-action-btn")).toBe(false);
+
+  await appIdleErr.press("tab-settings");
+  await appIdleErr.wait(40);
+  expect(appIdleErr.enabled("save-config-btn")).toBe(false);
+  expect(appIdleErr.enabled("reset-config-btn")).toBe(false);
+
+  // Part B: startTask succeeds, then statusSnapshot fails continuously -> primary button stays clickable 立即停止!
+  const appRunErr = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        statusFailAfterStart: {
+          code: "internal",
+          message: "status channel broken",
+        },
+      },
+    },
+  });
+  await appRunErr.wait(80);
+  await appRunErr.press("primary-action-btn");
+  await appRunErr.wait(100);
+
+  expect(appRunErr.shows("poll-error-banner")).toBe(true);
+  expect(appRunErr.texts()).toContain("立即停止");
+  expect(appRunErr.enabled("primary-action-btn")).toBe(true);
+
+  // Clicking 立即停止 truly invokes stopTask() even while statusSnapshot is failing!
+  await appRunErr.press("primary-action-btn");
+  await appRunErr.wait(80);
+  const runErrCalls = readMockCalls(appRunErr.storage());
+  expect(runErrCalls.some((c) => c.method === "stopTask")).toBe(true);
+});
+
+test("RR3: dismissed historical SafetyStop never re-pops during starting=true pre-publish or pre-publish start failure", async () => {
+  const safetyReason = {
+    kind: "safety_stop" as const,
+    detail: { code: "backpack_full", message: "历史背包已满" },
+  };
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        immediateStopOnStart: safetyReason,
+      },
+    },
+  });
+  await app.wait(80);
+
+  // First run triggers SafetyStop -> user dismisses banner.
+  await app.press("primary-action-btn");
+  await app.wait(80);
+  expect(app.shows("alert-banner")).toBe(true);
+  await app.press("dismiss-alert-btn");
+  await app.wait(60);
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Next launch stays in pre-publish (`starting = true` while snapshot still reports historical Stopped).
+  await app.host.send("mock_cmd", {
+    type: "set_prepublish_hold",
+    startPrePublishHold: true,
+  });
+  await app.press("primary-action-btn");
+  await app.wait(150);
+  // Historical SafetyStop MUST NOT re-pop during pre-publish polls!
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Pre-publish start is cancelled before publishing a new RunHandle -> historical SafetyStop still MUST NOT re-pop!
+  await app.host.send("mock_cmd", {
+    type: "resolve_prepublish",
+    resolvePrePublish: {
+      ok: false,
+      error: {
+        code: "stopped",
+        message: "startup cancelled",
+        detail: { kind: "user_requested" },
+      },
+    },
+  });
+  await app.wait(120);
+  expect(app.shows("alert-banner")).toBe(false);
+});
+
+test("RR4: retrying failed loadConfig after dirty start preserves user draft and keeps isDirty accurate", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        startError: {
+          code: "path_conflict",
+          message: "calibration path conflict",
+          persistBeforeFail: false,
+        },
+      },
+    },
+  });
+  await app.wait(80);
+
+  // Change estop F10 -> F11 (dirty draft).
+  await app.press("tab-settings");
+  await app.press("settings-estop-f11");
+  await app.wait(50);
+  expect(app.shows("dirty-indicator")).toBe(true);
+
+  // Inject transient loadConfig failure so post-dirty-start baseline reload fails too.
+  await app.host.send("mock_cmd", {
+    type: "set_load_config_error",
+    loadConfigError: { code: "io_error", message: "transient reload lock" },
+  });
+  await app.press("primary-action-btn");
+  await app.wait(80);
+  expect(app.shows("config-unavailable-banner")).toBe(true);
+  expect(app.enabled("primary-action-btn")).toBe(false);
+
+  // Clear both errors and click 重试加载 -> savedConfig reloads F10 while draft F11 is preserved!
+  await app.host.send("mock_cmd", {
+    type: "set_load_config_error",
+    loadConfigError: null,
+  });
+  await app.host.send("mock_cmd", {
+    type: "set_start_error",
+    startError: null,
+  });
+  await app.press("retry-load-config-btn");
+  await app.wait(90);
+
+  expect(app.shows("config-unavailable-banner")).toBe(false);
+  expect(app.shows("dirty-indicator")).toBe(true);
+  expect(app.enabled("primary-action-btn")).toBe(true);
+
+  // Starting now must send configJson containing the preserved F11 draft (0x7A)!
+  await app.press("primary-action-btn");
+  await app.wait(80);
+  const startCalls = readMockCalls(app.storage()).filter(
+    (c) => c.method === "startTask",
+  );
+  expect(startCalls.length).toBe(2);
+  expect(typeof startCalls[1].args[1]).toBe("string");
+  const sentCfg = JSON.parse(startCalls[1].args[1] as string) as AppConfig;
+  expect(sentCfg.estop_vk).toBe(0x7a);
+});
+
+test("RR5: first ring-buffer overflow starting from empty logs (latest_seq=0) displays exact skipped count", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        initialLogs: [],
+      },
+    },
+  });
+  await app.wait(80);
+  expect(app.shows("log-empty-text")).toBe(true);
+  expect(app.shows("log-overflow-notice")).toBe(false);
+
+  // Burst 600 logs from seq 1..600 -> 512-entry native ring keeps seq 89..600 -> 88 skipped!
+  await app.host.send("mock_cmd", {
+    type: "push_log_burst",
+    count: 600,
+    startSeq: 1,
+  });
+  await app.wait(100);
+
+  expect(app.shows("log-overflow-notice")).toBe(true);
+  expect(
+    app.texts().some((t) => t.includes("已跳过 88 条超出环形缓冲区的历史日志")),
+  ).toBe(true);
+  expect(app.texts()).toContain("burst-msg-600");
+});

@@ -38,6 +38,10 @@ export interface MockScenarioParams {
     persistBeforeFail?: boolean;
   } | null;
   preflightHold?: boolean;
+  startPrePublishHold?: boolean;
+  stopTaskDelayMs?: number;
+  stopTaskIgnoresPendingStart?: boolean;
+  statusFailAfterStart?: { code: string; message: string } | null;
   immediateStopOnStart?: StopReason | null;
   resetRunIdOnSave?: boolean;
   initialLogs?: Array<{ level: string; message: string; timestamp_ms?: number }>;
@@ -129,6 +133,9 @@ function MockBridgeHarness() {
   let validationWarnings: ValidationIssue[] = params.validationWarnings ?? [];
   let startError = params.startError ?? null;
   let preflightHold = Boolean(params.preflightHold);
+  let startPrePublishHold = Boolean(params.startPrePublishHold);
+  let stopTaskDelayMs = params.stopTaskDelayMs ?? 0;
+  let statusFailAfterStart = params.statusFailAfterStart ?? null;
   let immediateStopOnStart: StopReason | null =
     params.immediateStopOnStart ?? null;
   let pendingStartResolve: ((res: BridgeEnvelope<StartTaskData>) => void) | null =
@@ -203,6 +210,8 @@ function MockBridgeHarness() {
     statusError?: { code: string; message: string } | null;
     logsError?: { code: string; message: string } | null;
     immediateStopOnStart?: StopReason | null;
+    startPrePublishHold?: boolean;
+    resolvePrePublish?: BridgeEnvelope<StartTaskData>;
   }>("mock_cmd", (cmd) => {
     if (!cmd) return;
     if (cmd.type === "set_stopped" && cmd.reason) {
@@ -233,6 +242,15 @@ function MockBridgeHarness() {
       logsError = cmd.logsError ?? null;
     } else if (cmd.type === "set_immediate_stop") {
       immediateStopOnStart = cmd.immediateStopOnStart ?? null;
+    } else if (cmd.type === "set_prepublish_hold") {
+      startPrePublishHold = Boolean(cmd.startPrePublishHold);
+    } else if (cmd.type === "resolve_prepublish" && cmd.resolvePrePublish) {
+      starting = false;
+      const resolve = pendingStartResolve;
+      pendingStartResolve = null;
+      if (resolve) {
+        resolve(cmd.resolvePrePublish);
+      }
     } else if (cmd.type === "unmount") {
       mounted.set(false);
     }
@@ -424,6 +442,13 @@ function MockBridgeHarness() {
           },
         };
       }
+      if (startPrePublishHold) {
+        // Keep historical `phase` intact (e.g. previous Stopped) while setting `starting = true`.
+        starting = true;
+        return new Promise<BridgeEnvelope<StartTaskData>>((resolve) => {
+          pendingStartResolve = resolve;
+        });
+      }
       if (preflightHold) {
         starting = true;
         phase = { kind: "preflight" };
@@ -465,12 +490,34 @@ function MockBridgeHarness() {
         phase_label: "patrol",
         started_ms: Date.now(),
       };
+      if (statusFailAfterStart) {
+        statusError = statusFailAfterStart;
+      }
       pushLog("INFO", `started mock task ${taskKind} run #${runSeq}`);
       return { ok: true, data: { run_id: runSeq } };
     },
 
     async stopTask(): Promise<BridgeEnvelope<StopTaskData>> {
       record("stopTask");
+      if (stopTaskDelayMs > 0) {
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, stopTaskDelayMs),
+        );
+      }
+      if (params.stopTaskIgnoresPendingStart) {
+        // Simulate an older/empty stopTask target returning stopped=true while a concurrent
+        // startTask is still in flight in preflight_hold.
+        return {
+          ok: true,
+          data: {
+            stopped: true,
+            timed_out: false,
+            wedged,
+            reason: null,
+            phase: { kind: "idle" },
+          },
+        };
+      }
       starting = false;
       phase = {
         kind: "stopped",

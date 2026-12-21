@@ -125,15 +125,9 @@ export function PetitApp(props: PetitAppProps) {
     ? initialLogsRes.data.entries.slice(-MAX_UI_LOGS)
     : [];
   let lastFetchedSeq = initialLogsRes.ok ? initialLogsRes.data.latest_seq : 0;
+  // RR5: Track whether the log cursor has been established (even when initial latest_seq === 0).
+  let logCursorInitialized = initialLogsRes.ok;
   let clearedBeforeSeq = 0;
-
-  const initialPollErrors: string[] = [];
-  if (!initialStatusRes.ok) {
-    initialPollErrors.push(formatErrorSummary(initialStatusRes.error));
-  }
-  if (!initialLogsRes.ok) {
-    initialPollErrors.push(formatErrorSummary(initialLogsRes.error));
-  }
 
   const status = signal<EngineStatusSnapshot>(initialStatus);
   const nowMs = signal<number>(Date.now());
@@ -157,10 +151,20 @@ export function PetitApp(props: PetitAppProps) {
 
   const startInFlight = signal<boolean>(false);
   const stopInFlight = signal<boolean>(false);
-  const alert = signal<DismissibleAlert | null>(null);
-  const pollError = signal<string | null>(
-    initialPollErrors.length > 0 ? initialPollErrors.join("；") : null,
+  // RR1: Synchronous quit lock preventing new launches/mutations during async quitRequest.
+  const quitting = signal<boolean>(false);
+  // RR2: Retain authoritative running handle when statusSnapshot polling fails after startTask ok.
+  const confirmedRunningRunId = signal<number | null>(
+    initialStatus.phase.kind === "running" ? initialStatus.phase.run_id : null,
   );
+  const statusPollError = signal<string | null>(
+    initialStatusRes.ok ? null : formatErrorSummary(initialStatusRes.error),
+  );
+  const logsPollError = signal<string | null>(
+    initialLogsRes.ok ? null : formatErrorSummary(initialLogsRes.error),
+  );
+
+  const alert = signal<DismissibleAlert | null>(null);
   const diagnosticsError = signal<DiagnosticsErrorState | null>(null);
   const saveFeedback = signal<string | null>(null);
 
@@ -172,16 +176,27 @@ export function PetitApp(props: PetitAppProps) {
   let validateReqId = 0;
   let activeStartGen = 0;
   let preemptedStartGen = 0;
+  // RR3: Only advance uiEpoch / clear handledStopKey on authoritative new-run proof
+  // (leaving historical Stopped or receiving startTask ok:true), never merely on clicking Start.
   let uiEpoch = 0;
-  let prevPhaseKind = initialStatus.phase.kind;
+  let leftPreviousStopped = initialStatus.phase.kind !== "stopped";
   let handledStopKey: string | null =
     initialStatus.phase.kind === "stopped"
       ? makeStopKey(0, initialStatus.phase.run_id, initialStatus.phase.reason)
       : null;
+  // RR4: Preserve user draft when retrying a failed loadConfig() after a dirty start.
+  let preserveDraftOnRetry = false;
   let exitStopDone = false;
   let disposed = false;
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let lastStatusJson = JSON.stringify(initialStatus);
+
+  const combinedPollError = () => {
+    const sErr = statusPollError();
+    const lErr = logsPollError();
+    if (sErr && lErr) return `${sErr}；${lErr}`;
+    return sErr ?? lErr;
+  };
 
   const isDirty = () => {
     const saved = savedConfig();
@@ -221,18 +236,25 @@ export function PetitApp(props: PetitAppProps) {
   const isEditingDisabled = () => {
     const s = status();
     return (
+      quitting() ||
       s.wedged ||
+      statusPollError() !== null ||
       isConfigBlocked() ||
       startInFlight() ||
       stopInFlight() ||
+      confirmedRunningRunId() !== null ||
       isEngineActivePhase(s.phase, s.starting)
     );
   };
 
   const canStart = () => {
     const s = status();
-    if (s.wedged || isConfigBlocked()) return false;
-    if (startInFlight() || stopInFlight()) return false;
+    if (quitting() || s.wedged || statusPollError() !== null || isConfigBlocked()) {
+      return false;
+    }
+    if (startInFlight() || stopInFlight() || confirmedRunningRunId() !== null) {
+      return false;
+    }
     if (isEngineActivePhase(s.phase, s.starting)) return false;
     if (hasEmptyFields()) return false;
     if (validationLoading()) return false;
@@ -242,8 +264,12 @@ export function PetitApp(props: PetitAppProps) {
 
   const canSave = () => {
     const s = status();
-    if (s.wedged || isConfigBlocked()) return false;
-    if (startInFlight() || stopInFlight()) return false;
+    if (quitting() || s.wedged || statusPollError() !== null || isConfigBlocked()) {
+      return false;
+    }
+    if (startInFlight() || stopInFlight() || confirmedRunningRunId() !== null) {
+      return false;
+    }
     if (isEngineActivePhase(s.phase, s.starting)) return false;
     if (hasEmptyFields()) return false;
     return true;
@@ -294,6 +320,7 @@ export function PetitApp(props: PetitAppProps) {
     resolvedAssets.set(data.resolved_assets);
     configPath.set(data.config_path);
     configUnavailableError.set(null);
+    preserveDraftOnRetry = false;
     emptyFields.set({});
   };
 
@@ -306,6 +333,7 @@ export function PetitApp(props: PetitAppProps) {
     resolvedAssets.set(data.resolved_assets);
     configPath.set(data.config_path);
     configUnavailableError.set(null);
+    preserveDraftOnRetry = false;
   };
 
   const triggerValidation = (taskKind: TaskKind, cfg: AppConfig) => {
@@ -354,10 +382,11 @@ export function PetitApp(props: PetitAppProps) {
   const syncStatusAndLogs = () => {
     if (disposed) return;
 
-    const errors: string[] = [];
-
     const snapRes = bridge.statusSnapshot();
     if (snapRes.ok) {
+      if (statusPollError() !== null) {
+        statusPollError.set(null);
+      }
       const next = snapRes.data;
       const nextJson = JSON.stringify(next);
       if (nextJson !== lastStatusJson) {
@@ -368,24 +397,30 @@ export function PetitApp(props: PetitAppProps) {
         configPath.set(next.config_path);
       }
       if (next.phase.kind === "running") {
+        confirmedRunningRunId.set(next.phase.run_id);
         const now = Date.now();
         if (Math.floor(now / 1000) !== Math.floor(nowMs() / 1000)) {
           nowMs.set(now);
         }
-      }
-
-      if (
-        (prevPhaseKind === "preflight" ||
-          prevPhaseKind === "running" ||
-          prevPhaseKind === "stopping") &&
-        next.phase.kind === "stopped"
+      } else if (
+        !next.starting &&
+        (next.phase.kind === "idle" || next.phase.kind === "stopped")
       ) {
-        uiEpoch += 1;
-        handledStopKey = null;
+        if (confirmedRunningRunId() !== null) {
+          confirmedRunningRunId.set(null);
+        }
       }
-      prevPhaseKind = next.phase.kind;
 
-      if (next.phase.kind === "stopped") {
+      // RR3: Only unlock a new Stopped epoch once we have authoritatively left a prior Stopped
+      // phase (observed idle/preflight/running/stopping) or received startTask ok:true.
+      if (next.phase.kind !== "stopped") {
+        leftPreviousStopped = true;
+      } else {
+        if (leftPreviousStopped) {
+          uiEpoch += 1;
+          handledStopKey = null;
+          leftPreviousStopped = false;
+        }
         const stopKey = makeStopKey(uiEpoch, next.phase.run_id, next.phase.reason);
         if (handledStopKey !== stopKey) {
           handledStopKey = stopKey;
@@ -393,17 +428,29 @@ export function PetitApp(props: PetitAppProps) {
         }
       }
     } else {
-      errors.push(formatErrorSummary(snapRes.error));
+      const nextErr = formatErrorSummary(snapRes.error);
+      if (statusPollError() !== nextErr) {
+        statusPollError.set(nextErr);
+      }
     }
 
     const prevSeq = lastFetchedSeq;
     const logRes = bridge.logsAfter(prevSeq, LOG_POLL_LIMIT);
     if (logRes.ok) {
+      if (logsPollError() !== null) {
+        logsPollError.set(null);
+      }
       const { entries, latest_seq } = logRes.data;
-      if (prevSeq > 0 && entries.length > 0 && entries[0].seq > prevSeq + 1) {
+      // RR5: Detect overflow gaps once the log cursor is initialized, even from initial seq 0.
+      if (
+        logCursorInitialized &&
+        entries.length > 0 &&
+        entries[0].seq > prevSeq + 1
+      ) {
         const gap = entries[0].seq - (prevSeq + 1);
         droppedLogCount.update((n) => n + gap);
       }
+      logCursorInitialized = true;
       if (latest_seq > lastFetchedSeq) {
         lastFetchedSeq = latest_seq;
       }
@@ -422,12 +469,10 @@ export function PetitApp(props: PetitAppProps) {
         }
       }
     } else {
-      errors.push(formatErrorSummary(logRes.error));
-    }
-
-    const nextPollError = errors.length > 0 ? errors.join("；") : null;
-    if (pollError() !== nextPollError) {
-      pollError.set(nextPollError);
+      const nextErr = formatErrorSummary(logRes.error);
+      if (logsPollError() !== nextErr) {
+        logsPollError.set(nextErr);
+      }
     }
   };
 
@@ -482,11 +527,11 @@ export function PetitApp(props: PetitAppProps) {
         if (isNormalStopReason(reason)) {
           return;
         }
-        // Only show if syncStatusAndLogs did not already show this exact stop reason.
         const currentPhase = status().phase;
         const alreadyShown =
           currentPhase.kind === "stopped" &&
-          handledStopKey === makeStopKey(uiEpoch, currentPhase.run_id, currentPhase.reason);
+          handledStopKey ===
+            makeStopKey(uiEpoch, currentPhase.run_id, currentPhase.reason);
         if (!alreadyShown) {
           showStopReasonBanner(reason, `start-${uiEpoch}`);
         }
@@ -510,11 +555,9 @@ export function PetitApp(props: PetitAppProps) {
   };
 
   const handleStart = async () => {
-    if (!canStart() || startInFlight() || stopInFlight()) return;
+    if (quitting() || !canStart() || startInFlight() || stopInFlight()) return;
     const gen = ++activeStartGen;
     exitStopDone = false;
-    uiEpoch += 1;
-    handledStopKey = null;
 
     startInFlight.set(true);
     alert.set(null);
@@ -526,8 +569,9 @@ export function PetitApp(props: PetitAppProps) {
     const res = await bridge.startTask(taskKind, payload);
     if (disposed) return;
 
-    // R2: Whenever configJson was submitted, ALWAYS re-sync authoritative savedConfig via
-    // loadConfig() regardless of startTask success or failure (never guess saved state).
+    // R2 + RR4: Whenever configJson was submitted, ALWAYS re-sync authoritative savedConfig via
+    // loadConfig() regardless of startTask success or failure. On reload failure, preserve draft
+    // for retry so user edits are never lost.
     if (payload !== null) {
       const reloadRes = bridge.loadConfig();
       if (reloadRes.ok) {
@@ -538,10 +582,21 @@ export function PetitApp(props: PetitAppProps) {
         }
       } else {
         savedConfig.set(null);
+        preserveDraftOnRetry = true;
         if (status().config_load_error === null) {
           configUnavailableError.set(formatErrorSummary(reloadRes.error));
         }
       }
+    }
+
+    if (res.ok) {
+      // RR2: Mark run confirmed active until a later successful snapshot confirms idle/stopped.
+      confirmedRunningRunId.set(res.data.run_id);
+      // RR3: Authoritative new run started -> advance epoch so even rebuilt Engine reusing run_id=1
+      // with immediate stop surfaces its StopReason cleanly.
+      uiEpoch += 1;
+      handledStopKey = null;
+      leftPreviousStopped = false;
     }
 
     if (gen === activeStartGen) {
@@ -556,13 +611,21 @@ export function PetitApp(props: PetitAppProps) {
   };
 
   const handleStop = async () => {
-    if (status().wedged || stopInFlight()) return;
+    if (quitting() || status().wedged || stopInFlight()) return;
     // R1: Allow immediate stop to preempt an in-flight startTask (e.g. preflight_hold).
     preemptedStartGen = activeStartGen;
     stopInFlight.set(true);
 
     const res = await bridge.stopTask();
     if (disposed) return;
+
+    if (
+      res.ok &&
+      res.data.stopped &&
+      (res.data.phase.kind === "idle" || res.data.phase.kind === "stopped")
+    ) {
+      confirmedRunningRunId.set(null);
+    }
 
     stopInFlight.set(false);
     syncStatusAndLogs();
@@ -572,7 +635,7 @@ export function PetitApp(props: PetitAppProps) {
   };
 
   const handleSaveConfig = () => {
-    if (!canSave()) return;
+    if (quitting() || !canSave()) return;
     diagnosticsError.set(null);
     const res = bridge.saveConfig(JSON.stringify(draftConfig()));
     syncStatusAndLogs();
@@ -590,9 +653,12 @@ export function PetitApp(props: PetitAppProps) {
   const handleResetConfig = () => {
     const s = status();
     if (
+      quitting() ||
       s.wedged ||
+      statusPollError() !== null ||
       startInFlight() ||
       stopInFlight() ||
+      confirmedRunningRunId() !== null ||
       isEngineActivePhase(s.phase, s.starting)
     ) {
       return;
@@ -614,9 +680,11 @@ export function PetitApp(props: PetitAppProps) {
   const handleRetryLoadConfig = () => {
     const s = status();
     if (
+      quitting() ||
       s.wedged ||
       startInFlight() ||
       stopInFlight() ||
+      confirmedRunningRunId() !== null ||
       isEngineActivePhase(s.phase, s.starting)
     ) {
       return;
@@ -624,16 +692,23 @@ export function PetitApp(props: PetitAppProps) {
     syncStatusAndLogs();
     const res = bridge.loadConfig();
     if (res.ok) {
-      applyLoadedConfig(res.data);
-      triggerReadiness(false);
-      triggerValidation(selectedTask(), res.data.config);
+      if (preserveDraftOnRetry) {
+        // RR4: Restore authoritative savedConfig baseline while keeping user's edited draft intact.
+        applySavedBaselineOnly(res.data);
+        triggerReadiness(false);
+        triggerValidation(selectedTask(), draftConfig());
+      } else {
+        applyLoadedConfig(res.data);
+        triggerReadiness(false);
+        triggerValidation(selectedTask(), res.data.config);
+      }
     } else if (status().config_load_error === null) {
       configUnavailableError.set(formatErrorSummary(res.error));
     }
   };
 
   const handleOpenDiagnosticsDir = async () => {
-    if (isDiagnosticsDirDirty()) {
+    if (quitting() || isDiagnosticsDirDirty()) {
       return;
     }
     diagnosticsError.set(null);
@@ -663,13 +738,14 @@ export function PetitApp(props: PetitAppProps) {
     droppedLogCount.set(0);
   };
 
-  // R3: Unified, idempotent exit emergency-stop entry point that never relies solely on stale
-  // 250ms polled `status()` and runs before listener teardown or `bridge.dispose()`.
+  // R3 + RR1 + RR2: Unified, idempotent exit emergency-stop entry point that never relies solely
+  // on stale 250ms polled `status()` and runs before listener teardown or `bridge.dispose()`.
   const ensureStoppedOnExit = () => {
     if (exitStopDone) return;
     let needsStop =
       startInFlight() ||
-      stopInFlight() ||
+      (stopInFlight() && !quitting()) ||
+      confirmedRunningRunId() !== null ||
       isEngineActivePhase(status().phase, status().starting);
     if (!needsStop) {
       const liveSnap = bridge.statusSnapshot();
@@ -730,9 +806,23 @@ export function PetitApp(props: PetitAppProps) {
     Application.setQuitRequestOptions({ system: true });
     unsubHooks.push(
       Application.on("quitRequest", async () => {
+        // RR1: Immediately engage synchronous quit lock so no new start/config mutation can slip
+        // in while stopTask() is awaiting.
+        quitting.set(true);
+        stopInFlight.set(true);
+        const startGenAtQuit = activeStartGen;
+        const hadInFlightStart = startInFlight();
         try {
           const res = await bridge.stopTask();
-          if (res.ok && res.data.stopped) {
+          if (
+            quitting() &&
+            !hadInFlightStart &&
+            !startInFlight() &&
+            activeStartGen === startGenAtQuit &&
+            res.ok &&
+            res.data.stopped
+          ) {
+            confirmedRunningRunId.set(null);
             exitStopDone = true;
           }
         } finally {
@@ -784,6 +874,9 @@ export function PetitApp(props: PetitAppProps) {
           canStart={canStart}
           startInFlight={startInFlight}
           stopInFlight={stopInFlight}
+          confirmedRunning={() => confirmedRunningRunId() !== null}
+          statusDegraded={() => statusPollError() !== null}
+          quitting={quitting}
           onStart={() => {
             void handleStart();
           }}
@@ -796,12 +889,15 @@ export function PetitApp(props: PetitAppProps) {
           wedged={() => status().wedged}
           configLoadError={() => status().config_load_error}
           configUnavailableError={configUnavailableError}
-          pollError={pollError}
+          pollError={combinedPollError}
           alert={alert}
           resetDisabled={() =>
+            quitting() ||
             status().wedged ||
+            statusPollError() !== null ||
             startInFlight() ||
             stopInFlight() ||
+            confirmedRunningRunId() !== null ||
             isEngineActivePhase(status().phase, status().starting)
           }
           onResetCorruptConfig={handleResetConfig}

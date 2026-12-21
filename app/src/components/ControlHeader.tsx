@@ -16,6 +16,9 @@ export interface ControlHeaderProps {
   canStart: () => boolean;
   startInFlight: () => boolean;
   stopInFlight: () => boolean;
+  confirmedRunning: () => boolean;
+  statusDegraded: () => boolean;
+  quitting: () => boolean;
   onStart: () => void;
   onStop: () => void;
 }
@@ -23,7 +26,28 @@ export interface ControlHeaderProps {
 export function ControlHeader(props: ControlHeaderProps) {
   const isActive = () => {
     const s = props.status();
-    return props.startInFlight() || isEngineActivePhase(s.phase, s.starting);
+    return (
+      props.startInFlight() ||
+      props.confirmedRunning() ||
+      isEngineActivePhase(s.phase, s.starting)
+    );
+  };
+
+  const phaseText = () => {
+    const s = props.status();
+    if (
+      props.confirmedRunning() &&
+      props.statusDegraded() &&
+      s.phase.kind !== "running" &&
+      !s.wedged
+    ) {
+      return "运行中 · 状态同步中断";
+    }
+    return formatPhaseLabel(
+      s.phase,
+      s.starting || props.startInFlight(),
+      s.wedged,
+    );
   };
 
   const statusDotClass = () => {
@@ -34,13 +58,14 @@ export function ControlHeader(props: ControlHeaderProps) {
     if (
       props.startInFlight() ||
       props.stopInFlight() ||
+      props.quitting() ||
       s.starting ||
       s.phase.kind === "preflight" ||
       s.phase.kind === "stopping"
     ) {
       return "w-2 h-2 rounded-full bg-amber-500";
     }
-    if (s.phase.kind === "running") {
+    if (s.phase.kind === "running" || props.confirmedRunning()) {
       return "w-2 h-2 rounded-full bg-emerald-500";
     }
     if (s.phase.kind === "stopped") {
@@ -76,7 +101,7 @@ export function ControlHeader(props: ControlHeaderProps) {
 
   const primaryDisabled = () => {
     const s = props.status();
-    if (s.wedged) return true;
+    if (s.wedged || props.quitting()) return true;
     if (isActive()) {
       return s.phase.kind === "stopping" || props.stopInFlight();
     }
@@ -92,11 +117,7 @@ export function ControlHeader(props: ControlHeaderProps) {
             testID="status-phase-label"
             class="text-[14px] font-semibold text-foreground"
           >
-            {formatPhaseLabel(
-              props.status().phase,
-              props.status().starting || props.startInFlight(),
-              props.status().wedged,
-            )}
+            {phaseText()}
           </Text>
         </View>
 
