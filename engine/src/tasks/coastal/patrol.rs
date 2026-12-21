@@ -78,6 +78,9 @@ pub const COASTAL_SOLID_LAND_DEADEND_DIST_PX: f64 = 95.0;
 /// Maximum consecutive in-place `Pivot` commands without walking progress before escalating to
 /// bounded turnaround recovery (prevents unbounded spin loops on persistently blocked shores).
 pub const COASTAL_MAX_CONSECUTIVE_PIVOTS: usize = 6;
+/// Maximum consecutive in-place non-walk recovery ticks (any mix of `Pivot` and `SearchSweep`
+/// without `Walk` / `Sidestep` / `Turnaround`) before escalating to bounded turnaround recovery.
+pub const COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS: usize = 8;
 
 /// Sweep multiplier sequence when ocean or coastline contour temporarily leaves view.
 const COASTAL_SEARCH_SWEEP_STEPS: [i32; 8] = [1, 1, -3, -1, 4, 1, -5, -1];
@@ -1290,6 +1293,9 @@ pub struct CoastalPatrolConfig {
     /// Maximum consecutive in-place `Pivot` commands without walking progress before escalating
     /// to a bounded 180° turnaround.
     pub max_consecutive_pivots: usize,
+    /// Maximum consecutive in-place recovery ticks across ANY mix of `Pivot` and `SearchSweep`
+    /// without walking progress before escalating to a bounded 180° turnaround.
+    pub max_consecutive_no_walk_ticks: usize,
     /// Per-step yaw increment during bounded 180° turnaround (`move_rel` dx).
     pub turnaround_step_dx: i32,
     /// Minimum cumulative yaw before checking reverse coastline lock during turnaround.
@@ -1313,6 +1319,7 @@ impl Default for CoastalPatrolConfig {
             coast_end_confirm_ticks: 2,
             lost_coast_turnaround_ticks: 4,
             max_consecutive_pivots: COASTAL_MAX_CONSECUTIVE_PIVOTS,
+            max_consecutive_no_walk_ticks: COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS,
             turnaround_step_dx: COASTAL_TURNAROUND_STEP_DX,
             turnaround_min_dx: COASTAL_TURNAROUND_MIN_DX,
             turnaround_max_dx: COASTAL_TURNAROUND_MAX_DX,
@@ -1373,6 +1380,7 @@ pub struct CoastalPatrolController {
     coast_end_streak: usize,
     lost_coast_streak: usize,
     pivot_streak: usize,
+    no_walk_recovery_ticks: usize,
     search_step_idx: usize,
     sidestep_count: u32,
     turnaround_count: u32,
@@ -1389,6 +1397,7 @@ impl CoastalPatrolController {
             coast_end_streak: 0,
             lost_coast_streak: 0,
             pivot_streak: 0,
+            no_walk_recovery_ticks: 0,
             search_step_idx: 0,
             sidestep_count: 0,
             turnaround_count: 0,
@@ -1425,6 +1434,7 @@ impl CoastalPatrolController {
         self.coast_end_streak = 0;
         self.lost_coast_streak = 0;
         self.pivot_streak = 0;
+        self.no_walk_recovery_ticks = 0;
         self.search_step_idx = 0;
         self.last_bearing_deg = 0.0;
     }
@@ -1444,6 +1454,7 @@ impl CoastalPatrolController {
                 self.stall_streak = 0;
                 self.sidestep_attempts = 0;
                 self.pivot_streak = 0;
+                self.no_walk_recovery_ticks = 0;
             }
             MotionAssessment::Stalled { .. } => {
                 self.stall_streak = self.stall_streak.saturating_add(1);
@@ -1502,6 +1513,7 @@ impl CoastalPatrolController {
         if self.stall_streak >= self.cfg.stall_confirm_ticks.max(1) {
             self.stall_streak = 0;
             self.pivot_streak = 0;
+            self.no_walk_recovery_ticks = 0;
             let solid_land_deadend = plan.at_coast_end
                 || (plan.ahead_water_ratio < 0.15
                     && plan.player_ocean_dist_px.is_finite()
@@ -1527,9 +1539,10 @@ impl CoastalPatrolController {
             self.pivot_streak = 0;
             self.coast_end_streak = self.coast_end_streak.saturating_add(1);
             if self.coast_end_streak >= self.cfg.coast_end_confirm_ticks.max(1) {
+                self.no_walk_recovery_ticks = 0;
                 return self.make_turnaround_command(side);
             }
-            return self.next_search_sweep(side.inland_sign());
+            return self.emit_bounded_search_sweep(side, side.inland_sign());
         }
         self.coast_end_streak = 0;
 
@@ -1540,15 +1553,16 @@ impl CoastalPatrolController {
             self.pivot_streak = 0;
             self.lost_coast_streak = self.lost_coast_streak.saturating_add(1);
             if self.lost_coast_streak >= self.cfg.lost_coast_turnaround_ticks.max(1) {
+                self.no_walk_recovery_ticks = 0;
                 return self.make_turnaround_command(side);
             }
-            return self.next_search_sweep(side.seaward_sign());
+            return self.emit_bounded_search_sweep(side, side.seaward_sign());
         }
         self.lost_coast_streak = 0;
         self.search_step_idx = 0;
 
         // 4. Deep ocean directly blocking forward corridor -> stop walking and pivot inland
-        //    (bounded by `max_consecutive_pivots` so persistent dead-ends always escalate).
+        //    (bounded across both consecutive Pivots and interleaved Pivot/SearchSweep ticks).
         if plan.ahead_water_ratio >= 0.45 {
             self.last_bearing_deg = f64::from(side.inland_sign()) * 65.0;
             return self.emit_bounded_pivot(side, side.inland_sign() * 220);
@@ -1561,6 +1575,7 @@ impl CoastalPatrolController {
             self.emit_bounded_pivot(side, yaw_dx)
         } else {
             self.pivot_streak = 0;
+            self.no_walk_recovery_ticks = 0;
             let keys = bearing_to_coastal_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
             CoastalPatrolCommand::Walk {
                 keys,
@@ -1571,16 +1586,34 @@ impl CoastalPatrolController {
     }
 
     fn emit_bounded_pivot(&mut self, side: OceanSide, yaw_dx: i32) -> CoastalPatrolCommand {
-        let cap = self.cfg.max_consecutive_pivots.max(1);
-        if self.pivot_streak >= cap {
+        let pivot_cap = self.cfg.max_consecutive_pivots.max(1);
+        let no_walk_cap = self.cfg.max_consecutive_no_walk_ticks.max(1);
+        if self.pivot_streak >= pivot_cap || self.no_walk_recovery_ticks >= no_walk_cap {
             self.pivot_streak = 0;
+            self.no_walk_recovery_ticks = 0;
             return self.make_turnaround_command(side);
         }
         self.pivot_streak = self.pivot_streak.saturating_add(1);
+        self.no_walk_recovery_ticks = self.no_walk_recovery_ticks.saturating_add(1);
         CoastalPatrolCommand::Pivot {
             yaw_dx,
             settle_ms: self.cfg.pivot_settle_ms,
         }
+    }
+
+    fn emit_bounded_search_sweep(
+        &mut self,
+        side: OceanSide,
+        base_sign: i32,
+    ) -> CoastalPatrolCommand {
+        let no_walk_cap = self.cfg.max_consecutive_no_walk_ticks.max(1);
+        if self.no_walk_recovery_ticks >= no_walk_cap {
+            self.pivot_streak = 0;
+            self.no_walk_recovery_ticks = 0;
+            return self.make_turnaround_command(side);
+        }
+        self.no_walk_recovery_ticks = self.no_walk_recovery_ticks.saturating_add(1);
+        self.next_search_sweep(base_sign)
     }
 
     /// Build a bounded turnaround command turning inland from `side`.
@@ -1636,6 +1669,7 @@ impl CoastalPatrolController {
         self.coast_end_streak = 0;
         self.lost_coast_streak = 0;
         self.pivot_streak = 0;
+        self.no_walk_recovery_ticks = 0;
         self.search_step_idx = 0;
         self.last_bearing_deg = 0.0;
         if confirmed {

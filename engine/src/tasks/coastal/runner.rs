@@ -1338,6 +1338,7 @@ pub fn run_coastal_fishing_with_policy(
                             next_view.frame_720(),
                             patrol.ocean_side(),
                         );
+                        let mut step_shift_xy = (0.0f64, 0.0f64);
                         match evaluate_walk_progress(
                             &step_keys,
                             shift,
@@ -1350,6 +1351,7 @@ pub fn run_coastal_fishing_with_policy(
                             } => {
                                 if total_shift_px >= 1.0 {
                                     skip_zones.shift(dx, dy);
+                                    step_shift_xy = (dx, dy);
                                 }
                                 airwall_streak = 0;
                                 trace.cum_displacement_px += expected_proj_px;
@@ -1366,6 +1368,7 @@ pub fn run_coastal_fishing_with_policy(
                             } => {
                                 if total_shift_px >= 1.0 {
                                     skip_zones.shift(dx, dy);
+                                    step_shift_xy = (dx, dy);
                                 }
                                 airwall_streak += 1;
                                 if airwall_streak >= runtime_cfg.airwall_confirm_streak.max(1) {
@@ -1398,14 +1401,24 @@ pub fn run_coastal_fishing_with_policy(
                             .map_err(|e| {
                                 RuntimeError::Internal(format!("coastal_seg failed: {e}"))
                             })?;
-                        // R4: Advance the pier bypass policy on every fresh Approach segmentation
-                        // frame so a 2nd consecutive pier frame aborts approach & prevents casting.
+                        // R4 + RR2: Advance the pier bypass policy on every fresh Approach
+                        // segmentation frame; when bypass activates, record a temporary Skip Zone
+                        // at the aborted target's current screen position (translated back during
+                        // `return_to_coastal_route`) so returning to a clear shore never loops on
+                        // the same fish, then abort approach and skip Aim.
                         let approach_plan = patrol
                             .plan_frame(&active_seg, obstacle_policy_guard.as_mut_policy());
                         if approach_plan
                             .as_ref()
                             .is_some_and(|p| p.obstacle_augment.is_pier_bypass_active())
                         {
+                            skip_zones.record_target_failure(
+                                cur_tgt.cx + step_shift_xy.0,
+                                cur_tgt.cy + step_shift_xy.1,
+                                ctx.now(),
+                                CoastalSkipZoneReason::ApproachBlocked,
+                            );
+                            skip_zones_recorded = skip_zones_recorded.saturating_add(1);
                             aborted_for_pier_bypass = true;
                             pier_bypass_ticks = pier_bypass_ticks.saturating_add(1);
                             was_pier_bypass_active = true;

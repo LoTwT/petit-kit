@@ -14,7 +14,10 @@
 //!    `PreEmitHook` stamina `SafetyStop` with UID-masked diagnostic, mid-walk emergency stop),
 //!    and `CoastalFishingConfig` legacy JSON compatibility.
 
-use super::patrol::{COASTAL_MAX_CONSECUTIVE_PIVOTS, COASTAL_PLAN_H, COASTAL_PLAN_W};
+use super::patrol::{
+    COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS, COASTAL_MAX_CONSECUTIVE_PIVOTS, COASTAL_PLAN_H,
+    COASTAL_PLAN_W,
+};
 use super::tests::{
     assert_walk_only_no_right_sprint_and_zero_move_abs, draw_bite, draw_catch_dialogue_teardrop,
     draw_no_stamina_toast, draw_red_tension_line, draw_reticle_template, draw_tool_tab,
@@ -2027,4 +2030,309 @@ fn r5_injected_policy_resets_on_every_exit_path_preventing_cross_run_leakage() {
         "early Stopped error exit must reset injected policy"
     );
     assert!(shared_policy.cached_pier_mask_small().is_none());
+}
+
+// ===========================================================================
+// 7. Round 2 Review Regression Tests (RR1 - RR3)
+// ===========================================================================
+
+#[test]
+fn rr1_alternating_pivot_and_search_sweep_escalate_to_turnaround_within_no_walk_budget() {
+    let mut patrol = CoastalPatrolController::new(CoastalPatrolConfig::default());
+    patrol.set_ocean_side(OceanSide::Left);
+
+    let active_aug = CoastalObstacleAugment {
+        obstacle_active: true,
+        allow_without_ocean: true,
+        lookahead_override_px: Some(135.0),
+        standoff_bonus_px: 0.0,
+        pier_beside_player: true,
+        merged_pier_cells: 1600,
+        pier_bottom_y: Some(340.0),
+        pier_top_y: Some(160.0),
+        enter_debounce_frames: 0,
+        clear_debounce_frames: 0,
+    };
+    let frame_a = CoastalContourPlan {
+        ocean_side: OceanSide::Left,
+        found: true,
+        at_coast_end: false,
+        bearing_deg: 115.0,
+        preview_bearing_deg: 115.0,
+        signed_lateral_px: 0.0,
+        nearest_offset_xy: (0.0, 0.0),
+        dist_to_lane_px: 20.0,
+        player_ocean_dist_px: 55.0,
+        reach_px: 220.0,
+        target_xy: (760.0, 480.0),
+        preview_xy: (780.0, 510.0),
+        ocean_ratio: 0.25,
+        ahead_water_ratio: 0.60,
+        inland_ocean_ratio: 0.10,
+        is_recovery_turn: false,
+        obstacle_augment: active_aug,
+    };
+    let frame_b = CoastalContourPlan {
+        bearing_deg: 125.0,
+        preview_bearing_deg: 125.0,
+        at_coast_end: true,
+        ..frame_a.clone()
+    };
+
+    // Exact RR1 alternating sequence A (Pivot) -> B (SearchSweep) -> A -> B ...
+    // MUST escalate to Turnaround in <= COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS + 1 decisions!
+    let mut pivots = 0usize;
+    let mut sweeps = 0usize;
+    let mut escalated = false;
+    for step in 0..=(COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS + 2) {
+        let plan = if step % 2 == 0 { &frame_a } else { &frame_b };
+        match patrol.decide_command(plan) {
+            CoastalPatrolCommand::Pivot { .. } => pivots += 1,
+            CoastalPatrolCommand::SearchSweep { .. } => sweeps += 1,
+            CoastalPatrolCommand::Turnaround { .. } => {
+                escalated = true;
+                break;
+            }
+            other => panic!("unexpected command during RR1 alternation: {other:?}"),
+        }
+    }
+    assert!(
+        escalated,
+        "alternating Pivot / SearchSweep must escalate to Turnaround within bounded decisions"
+    );
+    assert!(pivots >= 1 && sweeps >= 1);
+    assert_eq!(
+        pivots + sweeps,
+        COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS,
+        "non-walk budget must trigger Turnaround right after COASTAL_MAX_CONSECUTIVE_NO_WALK_TICKS"
+    );
+
+    // Also verify alternating Pivot / lost-coast (`!found`) SearchSweep escalates within budget,
+    // and that a genuine Walk resets the non-walk budget cleanly.
+    let frame_lost = CoastalContourPlan {
+        found: false,
+        at_coast_end: false,
+        ..frame_a.clone()
+    };
+    let frame_walk = CoastalContourPlan {
+        ahead_water_ratio: 0.05,
+        bearing_deg: 4.0,
+        preview_bearing_deg: 4.0,
+        at_coast_end: false,
+        ..frame_a.clone()
+    };
+    let mut patrol2 = CoastalPatrolController::new(CoastalPatrolConfig {
+        max_consecutive_no_walk_ticks: 4,
+        ..CoastalPatrolConfig::default()
+    });
+    patrol2.set_ocean_side(OceanSide::Right);
+    assert!(matches!(
+        patrol2.decide_command(&frame_a),
+        CoastalPatrolCommand::Pivot { .. }
+    ));
+    assert!(matches!(
+        patrol2.decide_command(&frame_lost),
+        CoastalPatrolCommand::SearchSweep { .. }
+    ));
+    // Real Walk clears the non-walk budget back to 0.
+    assert!(matches!(
+        patrol2.decide_command(&frame_walk),
+        CoastalPatrolCommand::Walk { .. }
+    ));
+    for step in 0..4 {
+        let p = if step % 2 == 0 { &frame_a } else { &frame_lost };
+        let cmd = patrol2.decide_command(p);
+        assert!(
+            matches!(
+                cmd,
+                CoastalPatrolCommand::Pivot { .. } | CoastalPatrolCommand::SearchSweep { .. }
+            ),
+            "step {step} within budget=4 should emit Pivot/SearchSweep, got {cmd:?}"
+        );
+    }
+    assert!(
+        matches!(
+            patrol2.decide_command(&frame_a),
+            CoastalPatrolCommand::Turnaround { .. }
+        ),
+        "5th consecutive mixed Pivot/SearchSweep decision must escalate to Turnaround when cap=4"
+    );
+}
+
+#[test]
+fn rr2_approach_pier_abort_records_skip_zone_and_resumes_patrol_when_pier_vanishes() {
+    let tmp = make_temp_dir("rr2_approach_skip_zone");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let world_shift = Arc::new(Mutex::new((0i32, 0i32)));
+    let inp_f = Arc::clone(&input);
+    let sh_f = Arc::clone(&world_shift);
+    let last_rec_idx = Arc::new(AtomicUsize::new(0));
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |_seq| {
+            let rec = inp_f.recorded();
+            let prev_len = last_rec_idx.swap(rec.len(), Ordering::SeqCst);
+            for item in &rec[prev_len..] {
+                if let RecordedInput::SetHeldDiff { keys_down, .. } = item {
+                    if keys_down.contains(&LogicalKey::MoveLeft) {
+                        sh_f.lock().unwrap().0 += 36;
+                    }
+                    if keys_down.contains(&LogicalKey::MoveRight) {
+                        sh_f.lock().unwrap().0 -= 36;
+                    }
+                    if keys_down.contains(&LogicalKey::MoveForward) {
+                        sh_f.lock().unwrap().1 += 32;
+                    }
+                }
+            }
+            let (sx, sy) = *sh_f.lock().unwrap();
+            let mut img = textured_coastal_scene(sx, sy);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    // Ocean at x=480 (160 px left of player -> forces Approach toward fish at (440, 380)).
+    let mut clear_ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut clear_ocean, 0, 0, 480, REF_HEIGHT);
+    let clear_seg = make_coastal_seg(clear_ocean.clone(), vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize]);
+    let mut pier_mask = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut pier_mask, 460, 160, 760, 340);
+    let pier_seg = make_coastal_seg(clear_ocean, pier_mask);
+
+    let seg_calls = Arc::new(AtomicUsize::new(0));
+    let seg_calls_b = Arc::clone(&seg_calls);
+
+    // Exact RR2 timeline:
+    // - seg 1 (Patrol frame 1): NO pier + fish at (440, 380) -> enters Approach!
+    // - seg 2 (Approach pulse 1): pier appears (enter_streak = 1) + fish still present -> pulse 2!
+    // - seg 3 (Approach pulse 2): pier persists (enter_streak = 2 -> bypass ACTIVATES!) ->
+    //   aborts Approach, records Skip Zone BEFORE reversing pulses!
+    // - seg 4.. (return_to_coastal_route & subsequent Patrol ticks): pier IMMEDIATELY vanishes,
+    //   while backend CONTINUES reporting the exact same fish at (440, 380)!
+    //   Skip Zone translated back by return steps MUST suppress re-approaching that fish so
+    //   patrol resumes cleanly and reaches `max_patrol_ticks = Some(3)` with `approach_attempts == 1`.
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            let n = seg_calls_b.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                2 | 3 => pier_seg.clone(),
+                _ => clear_seg.clone(),
+            }
+        }),
+        fish_fn: Box::new(|_, _| vec![make_fish(440.0, 380.0, 0.90, false)]),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.99,
+            probs: [0.99, 0.01, 0.0, 0.0],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.max_patrol_ticks = Some(3);
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("RR2 approach pier abort + vanish must resume patrol without looping");
+
+    assert_eq!(
+        summary.approach_attempts, 1,
+        "Skip Zone recorded on Approach pier abort must prevent re-approaching the same fish after returning"
+    );
+    assert!(
+        summary.skip_zones_recorded >= 1,
+        "Approach pier abort must record a temporary Skip Zone for the aborted target"
+    );
+    assert!(
+        summary.return_steps >= 1,
+        "Approach pulses before pier abort must be reversed via return_to_coastal_route"
+    );
+    assert_eq!(
+        summary.patrol_ticks, 3,
+        "after Skip Zone suppresses the repeated fish, patrol must resume and advance patrol_ticks"
+    );
+    assert_eq!(summary.core.stats.casts, 0);
+    assert_eq!(recorded_left_mouse_down_count(&input.recorded()), 0);
+    assert!(summary.pier_bypasses <= 1);
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn rr3_unaligned_single_pier_preserves_exact_entry_threshold_across_all_4px_grid_offsets() {
+    let sw = COASTAL_PLAN_W;
+    let sh = COASTAL_PLAN_H;
+    let plane_len = (sw * sh) as usize;
+
+    // Exact RR3 counterexample: 180x90 solid pier (`16,200 px >= 16,000`) tested across ALL
+    // 16 `(dx, dy) in 0..4 x 0..4` grid alignments relative to the 4x downscale grid, starting
+    // from Astra's exact `x in [500, 680), y in [150, 240)` unaligned rectangle.
+    for dy in 0..4u32 {
+        for dx in 0..4u32 {
+            let x0 = 500 + dx;
+            let y0 = 150 + dy;
+            let x1 = x0 + 180;
+            let y1 = y0 + 90;
+            let seg = make_ocean_with_pier_rect(OceanSide::Left, x0, y0, x1, y1);
+            assert_eq!(seg.pier_px, 16_200);
+
+            let mut policy = UnifiedPierBypassPolicy::default();
+            let mut blocked = vec![0u8; plane_len];
+            let aug1 =
+                policy.augment_blocked_mask(&seg, OceanSide::Left, &mut blocked, sw, sh);
+            assert!(
+                !aug1.obstacle_active && aug1.enter_debounce_frames == 1,
+                "offset ({dx},{dy}) frame 1 must pass exact full-res entry gate (aug1={aug1:?})"
+            );
+
+            blocked.fill(0);
+            let aug2 =
+                policy.augment_blocked_mask(&seg, OceanSide::Left, &mut blocked, sw, sh);
+            assert!(
+                aug2.obstacle_active && aug2.merged_pier_cells > 0,
+                "offset ({dx},{dy}) frame 2 must activate bypass without grid-alignment pixel loss (aug2={aug2:?})"
+            );
+            assert!(blocked.iter().any(|&v| v > 0));
+        }
+    }
+
+    // Sub-threshold control (`180 x 88 = 15,840 px < 16,000`) MUST NOT activate bypass.
+    let sub_seg = make_ocean_with_pier_rect(OceanSide::Left, 500, 152, 680, 240);
+    assert_eq!(sub_seg.pier_px, 15_840);
+    let mut policy_sub = UnifiedPierBypassPolicy::default();
+    for _ in 0..3 {
+        let mut blocked = vec![0u8; plane_len];
+        let aug =
+            policy_sub.augment_blocked_mask(&sub_seg, OceanSide::Left, &mut blocked, sw, sh);
+        assert!(
+            !aug.obstacle_active && aug.enter_debounce_frames == 0,
+            "15,840 px (< 16,000) single pier must stay below entry threshold"
+        );
+    }
 }

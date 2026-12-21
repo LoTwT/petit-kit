@@ -33,9 +33,7 @@ use crate::tasks::coastal::patrol::{
 use crate::tasks::fishing::ai::{
     analyze_pier_obstacle, CoastalSegResult, PierObstacle, DEFAULT_PLAYER_XY,
 };
-use crate::vision::ops::{
-    connected_components_8, dilate_u8, morph_ellipse_kernel, resize_mask_nearest,
-};
+use crate::vision::ops::{connected_components_8, dilate_u8, morph_ellipse_kernel};
 
 /// Default minimum forward pier pixels passed to [`analyze_pier_obstacle`] (matches `coastal_ai.py`).
 pub const DEFAULT_PIER_AHEAD_MIN_PX: usize = 16_000;
@@ -122,9 +120,13 @@ impl Default for UnifiedPierBypassConfig {
     }
 }
 
-/// Per-component evaluated wooden-pier candidate after quarter-res connected-component denoising.
+/// Per-component evaluated wooden-pier candidate after full-resolution 8-connected denoising.
 struct EvaluatedPierComponent {
     label: u32,
+    bbox_x0: usize,
+    bbox_y0: usize,
+    bbox_x1: usize,
+    bbox_y1: usize,
     obstacle: PierObstacle,
     top_y_720: f64,
     bottom_y_720: f64,
@@ -283,9 +285,10 @@ impl UnifiedPierBypassPolicy {
         }
     }
 
-    /// Downsample `pier_mask` to `small_w × small_h`, filter out connected components below
-    /// `min_component_small_cells` (strictly NEVER falling back to raw noise), and evaluate each
-    /// surviving candidate component independently via [`analyze_pier_obstacle`].
+    /// Segment `pier_mask` into independent full-resolution 8-connected components so unaligned
+    /// pier boundaries never lose pixels to 4× nearest-neighbor downsampling (RR3), sub-threshold
+    /// noise specks are discarded without raw-noise fallback (R3), and each surviving candidate
+    /// pier body is evaluated independently via [`analyze_pier_obstacle`] (R2).
     fn evaluate_denoised_components(
         &self,
         pier_mask: &[u8],
@@ -307,93 +310,79 @@ impl UnifiedPierBypassPolicy {
             return None;
         }
 
-        let raw_s = resize_mask_nearest(pier_mask, src_w, src_h, small_w, small_h).ok()?;
-        let bin_s: Vec<u8> = raw_s
-            .into_iter()
-            .map(|v| if v > 0 { 255 } else { 0 })
-            .collect();
-        if !bin_s.iter().any(|&v| v > 0) {
+        // Minimum full-resolution component area: respects both `MIN_DETECTED_PIER_FULL_PX` (4000)
+        // and any stricter caller-configured `min_component_small_cells`.
+        let cell_area_full =
+            (f64::from(src_w) / f64::from(small_w)) * (f64::from(src_h) / f64::from(small_h));
+        let min_full_px = MIN_DETECTED_PIER_FULL_PX.max(
+            (f64::from(self.cfg.min_component_small_cells.max(1)) * cell_area_full).round()
+                as usize,
+        );
+
+        // Fast-path: skip full-res connected components when total non-zero pixels cannot form
+        // even a single credible pier body.
+        let total_nonzero = pier_mask.iter().filter(|&&v| v > 0).count();
+        if total_nonzero < min_full_px {
             return None;
         }
 
-        let cc = connected_components_8(&bin_s, small_w, small_h).ok()?;
-        let min_cells = self.cfg.min_component_small_cells.max(1);
-        let sw_u = small_w as usize;
-        let sh_u = small_h as usize;
+        let cc = connected_components_8(pier_mask, src_w, src_h).ok()?;
         let src_w_u = src_w as usize;
         let src_h_u = src_h as usize;
+        let qualifying_stats: Vec<_> = cc
+            .stats
+            .iter()
+            .filter(|st| (st.area as usize) >= min_full_px)
+            .collect();
+        if qualifying_stats.is_empty() {
+            return None;
+        }
 
-        // Area ratio between full-res and quarter-res cells (`16.0` for 1280×720 -> 320×180).
-        let cell_area_full =
-            (f64::from(src_w) / f64::from(small_w)) * (f64::from(src_h) / f64::from(small_h));
         let mut comp_full_buf = vec![0u8; expected_src];
-        let mut evaluated = Vec::new();
+        let mut evaluated = Vec::with_capacity(qualifying_stats.len());
 
-        for st in &cc.stats {
-            if st.area < min_cells {
-                continue;
-            }
-            // Fast lower-bound skip: components far below `MIN_DETECTED_PIER_FULL_PX` (4000) can
-            // never return `PierObstacle::Detected`. Allow a conservative 0.75× margin for rounding.
-            if (f64::from(st.area) * cell_area_full) < (MIN_DETECTED_PIER_FULL_PX as f64) * 0.75 {
-                continue;
-            }
+        for st in qualifying_stats {
+            let fx0 = (st.left as usize).min(src_w_u);
+            let fy0 = (st.top as usize).min(src_h_u);
+            let fx1 = ((st.left + st.width) as usize).min(src_w_u);
+            let fy1 = ((st.top + st.height) as usize).min(src_h_u);
 
-            // Project component's quarter-res bounding box onto full-res coordinates with ±1 cell
-            // margin and extract strictly the pixels belonging to `st.label`.
-            let sx0 = (st.left as usize).saturating_sub(1);
-            let sy0 = (st.top as usize).saturating_sub(1);
-            let sx1 = ((st.left + st.width) as usize).saturating_add(1).min(sw_u);
-            let sy1 = ((st.top + st.height) as usize).saturating_add(1).min(sh_u);
-
-            let fx0 = (sx0 * src_w_u) / sw_u;
-            let fy0 = (sy0 * src_h_u) / sh_u;
-            let fx1 = ((sx1 * src_w_u + sw_u - 1) / sw_u).min(src_w_u);
-            let fy1 = ((sy1 * src_h_u + sh_u - 1) / sh_u).min(src_h_u);
-
-            let mut comp_px = 0usize;
             for fy in fy0..fy1 {
-                let sy = ((fy * sh_u) / src_h_u).min(sh_u - 1);
-                let label_row = &cc.labels[sy * sw_u..(sy + 1) * sw_u];
-                let src_row = &pier_mask[fy * src_w_u..(fy + 1) * src_w_u];
-                let dst_row = &mut comp_full_buf[fy * src_w_u..(fy + 1) * src_w_u];
+                let row_off = fy * src_w_u;
+                let label_row = &cc.labels[row_off..row_off + src_w_u];
+                let dst_row = &mut comp_full_buf[row_off..row_off + src_w_u];
                 for fx in fx0..fx1 {
-                    let sx = ((fx * sw_u) / src_w_u).min(sw_u - 1);
-                    if src_row[fx] > 0 && label_row[sx] == st.label {
+                    if label_row[fx] == st.label {
                         dst_row[fx] = 255;
-                        comp_px += 1;
                     }
                 }
             }
 
-            if comp_px >= MIN_DETECTED_PIER_FULL_PX {
-                let obs = analyze_pier_obstacle(
-                    &comp_full_buf,
-                    src_w,
-                    src_h,
-                    self.cfg.ahead_min_px,
-                );
-                if let PierObstacle::Detected {
-                    pier_top_y,
-                    pier_bottom_y,
-                    ..
-                } = obs
-                {
-                    if pier_top_y.is_finite() && pier_bottom_y.is_finite() {
-                        let qualifies_entry = self.qualifies_for_entry(&obs, y_scale_to_720);
-                        let still_obstructing =
-                            self.still_obstructing_while_active(&obs, y_scale_to_720);
-                        let beside_player = self.is_pier_beside_player(&obs, y_scale_to_720);
-                        evaluated.push(EvaluatedPierComponent {
-                            label: st.label,
-                            obstacle: obs,
-                            top_y_720: pier_top_y * y_scale_to_720,
-                            bottom_y_720: pier_bottom_y * y_scale_to_720,
-                            qualifies_entry,
-                            still_obstructing,
-                            beside_player,
-                        });
-                    }
+            let obs = analyze_pier_obstacle(&comp_full_buf, src_w, src_h, self.cfg.ahead_min_px);
+            if let PierObstacle::Detected {
+                pier_top_y,
+                pier_bottom_y,
+                ..
+            } = obs
+            {
+                if pier_top_y.is_finite() && pier_bottom_y.is_finite() {
+                    let qualifies_entry = self.qualifies_for_entry(&obs, y_scale_to_720);
+                    let still_obstructing =
+                        self.still_obstructing_while_active(&obs, y_scale_to_720);
+                    let beside_player = self.is_pier_beside_player(&obs, y_scale_to_720);
+                    evaluated.push(EvaluatedPierComponent {
+                        label: st.label,
+                        bbox_x0: fx0,
+                        bbox_y0: fy0,
+                        bbox_x1: fx1,
+                        bbox_y1: fy1,
+                        obstacle: obs,
+                        top_y_720: pier_top_y * y_scale_to_720,
+                        bottom_y_720: pier_bottom_y * y_scale_to_720,
+                        qualifies_entry,
+                        still_obstructing,
+                        beside_player,
+                    });
                 }
             }
 
@@ -411,25 +400,44 @@ impl UnifiedPierBypassPolicy {
         }
     }
 
-    /// Rasterize only the selected denoised component labels into a quarter-res mask and apply
-    /// lightweight elliptical safety dilation (`pier_pad_px`) for piling/railing clearance.
-    fn build_dilated_mask_for_labels(
+    /// Conservatively downsample only the selected full-resolution obstructing pier components
+    /// into a quarter-resolution mask and apply lightweight elliptical safety dilation
+    /// (`pier_pad_px`) for piling/railing clearance.
+    fn build_dilated_mask_for_components(
         &self,
-        labels: &[u32],
-        selected_labels: &[u32],
+        full_labels: &[u32],
+        src_w: u32,
+        src_h: u32,
+        selected: &[&EvaluatedPierComponent],
         small_w: u32,
         small_h: u32,
     ) -> Option<(Vec<u8>, usize)> {
+        let expected_src = (src_w as usize).checked_mul(src_h as usize)?;
         let expected_small = (small_w as usize).checked_mul(small_h as usize)?;
-        if selected_labels.is_empty() || labels.len() != expected_small {
+        if selected.is_empty() || full_labels.len() != expected_src || expected_small == 0 {
             return None;
         }
+        let src_w_u = src_w as usize;
+        let src_h_u = src_h as usize;
+        let sw_u = small_w as usize;
+        let sh_u = small_h as usize;
+
         let mut clean_s = vec![0u8; expected_small];
         let mut clean_nonzero = 0usize;
-        for (dst, &lbl) in clean_s.iter_mut().zip(labels.iter()) {
-            if lbl != 0 && selected_labels.contains(&lbl) {
-                *dst = 255;
-                clean_nonzero += 1;
+        for comp in selected {
+            for fy in comp.bbox_y0..comp.bbox_y1 {
+                let sy = ((fy * sh_u) / src_h_u).min(sh_u - 1);
+                let label_row = &full_labels[fy * src_w_u..(fy + 1) * src_w_u];
+                let dst_row = &mut clean_s[sy * sw_u..(sy + 1) * sw_u];
+                for fx in comp.bbox_x0..comp.bbox_x1 {
+                    if label_row[fx] == comp.label {
+                        let sx = ((fx * sw_u) / src_w_u).min(sw_u - 1);
+                        if dst_row[sx] == 0 {
+                            dst_row[sx] = 255;
+                            clean_nonzero += 1;
+                        }
+                    }
+                }
             }
         }
         if clean_nonzero == 0 {
@@ -612,13 +620,17 @@ impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
         //    and update cache; on a 1-frame dropout / non-obstructing / pure-noise frame
         //    (`clear_streak > 0`), hold the existing valid cached mask without overwriting it.
         let current_obstructing = if any_still_obstructing {
-            denoised.as_ref().and_then(|(labels, comps)| {
-                let active_labels: Vec<u32> = comps
-                    .iter()
-                    .filter(|c| c.still_obstructing)
-                    .map(|c| c.label)
-                    .collect();
-                self.build_dilated_mask_for_labels(labels, &active_labels, small_w, small_h)
+            denoised.as_ref().and_then(|(full_labels, comps)| {
+                let active_comps: Vec<&EvaluatedPierComponent> =
+                    comps.iter().filter(|c| c.still_obstructing).collect();
+                self.build_dilated_mask_for_components(
+                    full_labels,
+                    seg.width,
+                    seg.height,
+                    &active_comps,
+                    small_w,
+                    small_h,
+                )
             })
         } else {
             None
