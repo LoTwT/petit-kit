@@ -339,7 +339,6 @@ impl LogRing {
     }
 
     pub fn push(&self, level: &str, message: impl Into<String>) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -348,6 +347,7 @@ impl LogRing {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if guard.len() >= self.cap {
             guard.pop_front();
         }
@@ -366,6 +366,47 @@ impl LogRing {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let n = limit.min(guard.len());
         guard.iter().skip(guard.len() - n).cloned().collect()
+    }
+
+    /// Return entries with `seq > after_seq` in ascending chronological (`seq`) order, capped at
+    /// `limit`. When more than `limit` entries match, returns the **latest** `limit` matching
+    /// entries (preserving ascending `seq` order) so tailing consumers stay caught up without
+    /// unbounded lag. Returns an empty `Vec` when `limit == 0` or no newer entries exist.
+    pub fn since(&self, after_seq: u64, limit: usize) -> Vec<LogEntry> {
+        self.since_with_latest(after_seq, limit).0
+    }
+
+    /// Atomically return `(entries_since(after_seq, limit), latest_seq)` under a single lock
+    /// acquisition so incremental pollers never miss entries published between reading entries
+    /// and reading `latest_seq`.
+    pub fn since_with_latest(&self, after_seq: u64, limit: usize) -> (Vec<LogEntry>, u64) {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let latest = guard.back().map(|e| e.seq).unwrap_or(0);
+        if limit == 0 {
+            return (Vec::new(), latest);
+        }
+        let matching_count = guard.iter().filter(|e| e.seq > after_seq).count();
+        let skip = matching_count.saturating_sub(limit);
+        let entries = guard
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .skip(skip)
+            .cloned()
+            .collect();
+        (entries, latest)
+    }
+
+    /// Return the highest `seq` currently committed to this ring (`0` if no entry has been pushed).
+    pub fn latest_seq(&self) -> u64 {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .back()
+            .map(|e| e.seq)
+            .unwrap_or(0)
     }
 }
 
@@ -4154,5 +4195,137 @@ mod tests {
             !input.is_armed(),
             "inputs must be disarmed even when worker is stuck in TLS Drop"
         );
+    }
+
+    #[test]
+    fn engine_new_with_log_ring_shares_process_run_lock_and_continuous_log_seq() {
+        let _global_guard = crate::platform::emergency::lock_global_hook_tests();
+
+        let shared_ring = LogRing::new(32);
+        let prod_a = Engine::new_with_log_ring(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&shared_ring),
+        );
+        let prod_b = Engine::new_with_log_ring(
+            AppConfig::default(),
+            AssetPaths::default(),
+            Arc::clone(&shared_ring),
+        );
+        assert!(
+            Arc::ptr_eq(prod_a.run_lock_ref(), prod_b.run_lock_ref()),
+            "Engine::new_with_log_ring instances must share process_run_lock()"
+        );
+        assert!(
+            Arc::ptr_eq(&prod_a.log_ring(), &shared_ring)
+                && Arc::ptr_eq(&prod_b.log_ring(), &shared_ring),
+            "Engine::new_with_log_ring must retain the caller-supplied Arc<LogRing>"
+        );
+
+        // Hold process_run_lock() via a running generation-A engine and verify generation-B
+        // constructed via Engine::new_with_log_ring rejects start() with TaskAlreadyRunning.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(release_tx);
+        let rx_slot = Arc::new(Mutex::new(Some(release_rx)));
+        let tx_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let ring_a = Arc::clone(&shared_ring);
+        let backend_a = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::new(MockInputController::new()),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let gen_a = Engine::with_backend_and_run_lock(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend_a,
+            Arc::clone(&shared_ring),
+            Arc::new(move |_, _, _| {
+                ring_a.push("INFO", "gen_a_running");
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                let rx = rx_slot.lock().unwrap().take().unwrap();
+                let _ = tx.send(());
+                let _ = rx.recv();
+                Ok(())
+            }),
+            crate::runtime::engine::process_run_lock(),
+        );
+
+        let run_a = gen_a.start(dummy_cooking_task()).expect("gen_a starts");
+        recv_bounded(&entered_rx, "gen_a worker running");
+
+        let err = prod_b.start(dummy_cooking_task()).unwrap_err();
+        assert_eq!(
+            err,
+            EngineError::TaskAlreadyRunning,
+            "generation B built via Engine::new_with_log_ring must observe generation A's active process_run_lock"
+        );
+
+        drop(_unblock);
+        let stopped_a = gen_a
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("gen_a stops cleanly");
+        assert!(matches!(
+            stopped_a.phase,
+            EnginePhase::Stopped {
+                run_id,
+                reason: StopReason::Completed
+            } if run_id == run_a
+        ));
+        drop(gen_a);
+
+        // Generation B shares the exact same Arc<LogRing> and continues seq without resetting.
+        let seq_after_a = prod_b.log_ring().latest_seq();
+        assert!(seq_after_a >= 1);
+        prod_b.log_ring().push("INFO", "gen_b_followup");
+        let seq_after_b = prod_b.log_ring().latest_seq();
+        assert_eq!(seq_after_b, seq_after_a + 1);
+        let delta = prod_b.log_ring().since(seq_after_a, 10);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].seq, seq_after_b);
+        assert_eq!(delta[0].message, "gen_b_followup");
+    }
+
+    #[test]
+    fn log_ring_since_and_latest_seq_handle_boundaries() {
+        let ring = LogRing::new(4);
+        assert_eq!(ring.latest_seq(), 0);
+        assert!(ring.since(0, 10).is_empty());
+        assert_eq!(ring.since_with_latest(0, 10), (Vec::new(), 0));
+
+        for i in 1..=6 {
+            ring.push("INFO", format!("msg-{i}"));
+        }
+        // Capacity 4 retains seq 3, 4, 5, 6.
+        assert_eq!(ring.latest_seq(), 6);
+
+        // after_seq = 0 returns all retained entries in ascending seq order when limit >= len.
+        let all = ring.since(0, 10);
+        let seqs: Vec<u64> = all.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5, 6]);
+
+        // limit truncation takes the latest `limit` matching entries in ascending seq order.
+        let tail2 = ring.since(0, 2);
+        let tail2_seqs: Vec<u64> = tail2.iter().map(|e| e.seq).collect();
+        assert_eq!(tail2_seqs, vec![5, 6]);
+
+        // Incremental cursor returns strictly greater seq entries.
+        let inc = ring.since(4, 10);
+        let inc_seqs: Vec<u64> = inc.iter().map(|e| e.seq).collect();
+        assert_eq!(inc_seqs, vec![5, 6]);
+
+        // Cursor at or beyond latest_seq returns empty without lowering latest_seq.
+        let (none_at, latest_at) = ring.since_with_latest(6, 10);
+        assert!(none_at.is_empty());
+        assert_eq!(latest_at, 6);
+        assert!(ring.since(99, 10).is_empty());
+
+        // limit == 0 returns empty while preserving latest_seq.
+        let (zero_entries, latest_zero) = ring.since_with_latest(0, 0);
+        assert!(zero_entries.is_empty());
+        assert_eq!(latest_zero, 6);
     }
 }

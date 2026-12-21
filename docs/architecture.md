@@ -10,6 +10,7 @@
 4. [`Engine` 4 个全 `serde` 窄接口契约](#4-engine-4-个全-serde-窄接口契约)
 5. [Stage 0 实机锁定参数](#5-stage-0-实机锁定参数)
 6. [无头 CLI 与离线回放闭环](#6-无头-cli-与离线回放闭环)
+7. [Stage 3 NSH 原生桥接层与线程模型](#7-stage-3-nsh-原生桥接层与线程模型)
 
 ---
 
@@ -27,8 +28,8 @@ petit-kit/
 │       ├── vision/         # 纯 Rust 视觉原语 (`cv`) + Stage 2 通用视觉算子库 (`ops`, 含纯 Rust `rustfft`) + `ort` ONNX 模型池 (`onnx_pool`) + 探针指标
 │       ├── tasks/          # 强类型任务配置与垂直切片（`cooking`, `fishing` 共享 AI/视觉层, `pond`, `coastal`）
 │       └── bin/            # `petit-cli`（无头运行/录屏/回放）与 `petit-probe`（Stage 0 探针）
-├── app/                    # 极薄 NSH 桌面壳（Stage 0 DesktopTwin 探针，Stage 3 接入 Engine 4 个窄接口）
-└── docs/                   # 架构文档、文档索引与 Stage 0 实机验收记录
+├── app/                    # 极薄 NSH 0.10.0 桌面壳（TSX 壳 + 独立 workspace 原生桥接 `ext/petit-native`）
+└── docs/                   # 架构文档、开发验证指南、Stage 3 桥接契约与 Stage 0 实机验收记录
 ```
 
 ### 5 个逻辑模块职责与依赖边界
@@ -165,3 +166,17 @@ impl Engine {
 - **统一 `contour_2d` 木栈桥距离场绕行（用户决策 Q1 零 3-DOF SIFT，`tasks::coastal::pier`）**：`UnifiedPierBypassPolicy` 作为 `run_coastal_fishing` 与 `run_coastal_fishing_with_backend` 的默认策略（受 `CoastalFishingConfig::pier_bypass_enabled` 控制，默认 `true`，保持 `#[serde(default, deny_unknown_fields)]` 兼容旧 JSON）。策略先对 `coastal_seg` class 2 `wooden_pier` 掩码在**全分辨率**执行 8-CC 连通域筛选（剔除低于 `max(4000, min_component_small_cells * cell_area_full)` 的噪点且无原始噪点回退，避免 4× 下采样丢失未对齐边界），并对每个独立连通域分别执行 `fishing::ai::analyze_pier_obstacle` 与 `pier_bottom_y` / `pier_top_y` 几何门控（防止跨桥拼接绕过门控）；再以 **2 帧防抖状态机**（进入需连续 `>= 2` 帧有单个连通域满足 `triggers_bypass` 且通过 `pier_bottom_y >= 200 px` / `pier_top_y <= 430 px` 阻挡带门控，拒绝视野顶部远桥或身后桥误触；退出需连续 `>= 2` 帧无阻挡或已完全过身，单帧漏检时保持缓存 1/4 分辨率栈桥掩码防轮廓回弹撞桥）与 **`pier_bottom_y` 滞回（`200 / 170 px`）** 管理激活态；激活期间**仅将通过门控的阻挡连通域保守投影至 1/4 分辨率（`320×180`）→ 按桥墩/栏杆净空执行轻量椭圆安全膨胀（默认 `24 px`）→ 逻辑 OR 合并入 `blocked_small`**，由同一 `distance_transform_l2_5x5` 自然生成向内陆弯曲绕桥后回岸的等距轮廓（内陆开放绕行时不误判 `at_coast_end`，内陆同被悬崖封死时正常回退侧绕/折返）；绕行激活期间抑制 `Approach`/`Aim` 杜绝桥边误抛，且 `Turnaround` 锁定后自动调用 `policy.reset()` 清零瞬态防抖状态。
 - **方向投影礁石侧绕与分段预算裁剪 180° 悬崖折返（`CoastalPhase::{Sidestep, Turnaround}`）**：巡逻及接近移动后均经纯 Rust `phase_correlate_hann`（优先采样背海陆地 ROI 抑制海浪反光干扰）计算画面位移并由 `evaluate_walk_progress` 沿预期运动方向投影区分 `Unmeasurable`（`None`，打破连续卡滞计数且不误判停滞）、`Stalled`（停滞或顶墙侧滑）与 `Progressed`；连续受阻时进入 `CoastalPhase::Sidestep` 执行有步数上限与最小海面占比护栏的 Walk-Only 向陆地侧绕 + 前移探测（前探严格区分真实 `Stalled` 确认受阻与低纹理 `Unmeasurable`：仅在确认 `Stalled` 或海面占比跌破护栏时升级 180° 折返，纯低纹理无法测量则在有界步数结束后回退继续巡逻而不盲目掉头），侧绕确认受阻、遇悬崖/海岸尽头或持续丢海时升级至 `CoastalPhase::Turnaround`，以末步按剩余预算严格裁剪的分段 `move_rel` 执行可急停 180° 转向，每段确认严格使用 `capture_fresh_after(move_done_at + settle)` 因果帧，**仅在视觉锁定反向海岸线且确认对侧 `OceanSide` 后才提交海侧翻转与折返计数并重置栈桥策略状态**（预算耗尽未锁定绝不虚报翻转）。
 - **海钓鱼影筛选、`wooden_pier` 排除、Skip Zone 与直接 `flick_cast` 同步状态机（`tasks::coastal::{target,runner}`、`runtime::engine`、`petit-cli`）**：`filter_castable_coastal_fishes` 结合 `TargetFishQuality`、默认置信度 `0.36`、最小海面覆盖率护栏、玩家/HUD 排除、`distance_transform_l2_3x3` 海面邻近距离 `<= 22 px` 与 **`wooden_pier`（class 2）掩码排除**筛选可抛鱼影；`CoastalSkipZoneTracker` 在巡逻、过桥、侧绕、接近、返回每步均基于因果后置帧位移同步平移，接近预算耗尽后无条件复核 `is_ready_to_cast_coastal`，返回海岸线仅在真实附着海岸轮廓（`is_plan_on_coastal_route`）上提前结束。`Engine::default_task_runner` 已将 `(TaskConfig::CoastalFishing, TaskModels::Coastal)` 正式接入 `tasks::coastal::run_coastal_fishing`（可注入 `CoastalAiBackend` / `OnnxCoastalAiBackend`），`petit-cli run coastal` 支持 `--max-catches`、`--max-duration-min`、`--no-catch-timeout-min`、`--target-quality`，拒绝池塘专属参数并保留 `try_with_config_path` 防覆盖校验与无界运行 fail-closed 检查；状态机共享单一 `Arc<FishingPreEmitGuard>`，瞄准抛竿直接复用 PR-6 `flick_cast`（不使用 `predictive_flick` / 3-DOF SIFT），串联 `wait_for_bite`、Q5 45 ms 红线免 TTL 收线、零 OCR 对话结算、fail-closed 撤竿/复位校验与 RAII 退出全释放守卫。
+
+---
+
+## 7. Stage 3 NSH 原生桥接层与线程模型
+
+Stage 3 在 `app/ext/petit-native/` 落地独立的 NSH 0.10.0 `nshm` 原生桥接 crate（`petit-native`，完整契约见 [specs/stage3-bridge.md](specs/stage3-bridge.md)），在不向 `engine/` 泄漏任何 NSH 依赖、不破坏 `Engine` 4 个全 `serde` 窄接口的前提下，将 `petit-engine` 安全接入极薄 TSX 桌面壳：
+
+- **独立 Workspace 与零 UI 耦合**：`app/ext/petit-native/Cargo.toml` 保留独立 `[workspace]`，仅依赖 `nsh-core = "0.10.0"` 与 `petit-engine`（**不依赖 `nsh-base`**），且显式关闭 `tracing-subscriber` 的 `tracing-log` 默认 feature，避免与 NSH 宿主的 `log::set_logger` 冲突；根 `Cargo.toml` 将 `ort` 精确锁定为 `"=2.0.0-rc.15"` 保障两个 workspace 的锁文件解析一致。
+- **跨代共享 `LogRing` 与进程级互斥**：`Engine::new_with_log_ring` 复用共享 `process_run_lock()` 与进程级唯一 `OnceLock<Arc<LogRing>>`，使空闲态配置保存重建 `Engine` 后日志 `seq` 连续不断流，并通过 `LogRing::since_with_latest` 支持增量日志拉取（`logsAfter`）；`AppConfig::save()` 升级为同目录独占临时文件 + `sync_all` + 关闭句柄 + 有界重试 `fs::rename` 原子替换。
+- **线程与锁模型**：
+  - **NSH Core 线程**：仅执行极轻量的同步调用（`statusSnapshot`、`loadConfig`、`logsAfter`、`recentLogs`、`saveConfig`、`resetConfig`、`ensureDiagnosticsDir`）以及退出钩子专用的 `stopSync()`（100 ms 有界等待 + 无锁进程级急停释放，确保在 NSH `Application.on("quit")` 200 ms 预算内返回）。
+  - **`nsh_core::blocking` 线程池**：承接所有可能阻塞或访问磁盘的异步操作（`startTask`、`stopTask`、`refreshReadiness`、`validateTask`），在释放 `BridgeState` 互斥锁后执行 `Engine::start` / `stop_with_timeout(3s)` 或只读文件系统探测，绝不阻塞 UI 渲染与状态轮询。
+  - **状态机与 `wedged` 保护**：`BridgeState` 串行化启动态与配置修改（`starting || wedged || phase ∉ {Idle, Stopped}` 一律拒绝并返回 `engine_busy` / `engine_wedged`）；活跃运行在 `stopTask` / `stopSync` 超时后未停机即置 `wedged = true` 并 fail-closed，防止在失控工作线程存活时重建或覆盖引擎。
+- **编译隔离离线 Mock 与单实例**：`src/mock.rs` 严格受 `#[cfg(any(test, debug_assertions, feature = "mock"))]` 编译隔离，生产 Release 构建完全不含 Mock 逻辑且不向 JS 暴露 Mock 开关；`app/nsh.json` 开启 `"singleInstance": true`（仅防 GUI 多开，仍禁止同时与 `petit-cli run` 并发操控游戏窗口）。

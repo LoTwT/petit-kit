@@ -11,12 +11,12 @@ license = "MIT"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-19"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-19"] }
 png = "0.17"
 rustfft = "6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "env-filter", "fmt", "ansi", "smallvec"] }
 windows = "0.61.3"

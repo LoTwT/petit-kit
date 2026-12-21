@@ -653,17 +653,22 @@ pub struct Engine {
     prestart_test_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
-fn process_run_lock() -> Arc<RunLock> {
+pub(crate) fn process_run_lock() -> Arc<RunLock> {
     static PROCESS_RUN_LOCK: OnceLock<Arc<RunLock>> = OnceLock::new();
     Arc::clone(PROCESS_RUN_LOCK.get_or_init(|| Arc::new(RunLock::new())))
 }
 
 impl Engine {
     /// Create a production `Engine` backed by the native Windows platform backend (or an
-    /// unsupported-OS stub on non-Windows hosts). All production `Engine::new()` instances
-    /// in the same process share a single process-wide `RunLock` so a second `start()` is
-    /// rejected with `EngineError::TaskAlreadyRunning` before preflight or `InputOwnership`.
-    pub fn new(config: AppConfig, asset_paths: AssetPaths) -> Self {
+    /// unsupported-OS stub on non-Windows hosts), sharing an existing `Arc<LogRing>` so
+    /// log sequence numbers stay continuous across idle `Engine` rebuilds. All production
+    /// instances share the process-wide `RunLock` so a second `start()` is rejected with
+    /// `EngineError::TaskAlreadyRunning` before preflight or `InputOwnership`.
+    pub fn new_with_log_ring(
+        config: AppConfig,
+        asset_paths: AssetPaths,
+        log_ring: Arc<LogRing>,
+    ) -> Self {
         #[cfg(windows)]
         let backend: Arc<dyn EngineBackend> = Arc::new(WinEngineBackend::default());
         #[cfg(not(windows))]
@@ -673,9 +678,21 @@ impl Engine {
             config,
             asset_paths,
             backend,
-            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
+            log_ring,
             default_task_runner(),
             process_run_lock(),
+        )
+    }
+
+    /// Create a production `Engine` backed by the native Windows platform backend (or an
+    /// unsupported-OS stub on non-Windows hosts). All production `Engine::new()` instances
+    /// in the same process share a single process-wide `RunLock` so a second `start()` is
+    /// rejected with `EngineError::TaskAlreadyRunning` before preflight or `InputOwnership`.
+    pub fn new(config: AppConfig, asset_paths: AssetPaths) -> Self {
+        Self::new_with_log_ring(
+            config,
+            asset_paths,
+            LogRing::new(DEFAULT_LOG_RING_CAPACITY),
         )
     }
 

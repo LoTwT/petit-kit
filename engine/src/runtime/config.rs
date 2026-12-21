@@ -5,8 +5,12 @@ use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::cooking::CookingConfig;
 use crate::tasks::pond::PondFishingConfig;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 /// Default emergency-stop hotkey (`VK_F10` = `0x79`).
 pub const DEFAULT_ESTOP_VK: u32 = 0x79;
@@ -65,21 +69,156 @@ impl AppConfig {
         })
     }
 
-    /// Persist `AppConfig` as pretty-printed JSON to `path`.
+    /// Atomically persist `AppConfig` as pretty-printed JSON to `path`.
+    ///
+    /// Writes to an exclusively created sibling temp file (`create_new(true)`), calls
+    /// `sync_all()`, closes the handle, and atomically replaces `path` via `fs::rename`
+    /// (with bounded retry on transient `PermissionDenied` contention on Windows). Any failure
+    /// cleans up the temp file and leaves the existing file at `path` intact.
     pub fn save(&self, path: &Path) -> Result<(), RuntimeError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    RuntimeError::ConfigIo(format!("create_dir_all {}: {e}", parent.display()))
-                })?;
-            }
-        }
+        self.save_with_hooks(
+            path,
+            || CONFIG_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1,
+            |src, dst| rename_with_transient_retry(src, dst, CONFIG_RENAME_MAX_ATTEMPTS, CONFIG_RENAME_RETRY_BACKOFF),
+        )
+    }
+
+    pub(crate) fn save_with_hooks<FSeq, FRename>(
+        &self,
+        path: &Path,
+        next_seq: FSeq,
+        mut rename_fn: FRename,
+    ) -> Result<(), RuntimeError>
+    where
+        FSeq: FnMut() -> u64,
+        FRename: FnMut(&Path, &Path) -> io::Result<()>,
+    {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| RuntimeError::ConfigIo(format!("serialize config: {e}")))?;
-        fs::write(path, json).map_err(|e| {
-            RuntimeError::ConfigIo(format!("write {}: {e}", path.display()))
-        })
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent).map_err(|e| {
+            RuntimeError::ConfigIo(format!("create_dir_all {}: {e}", parent.display()))
+        })?;
+
+        // Exclusively create a new sibling temp file BEFORE arming cleanup so an existing
+        // colliding file owned by another writer can never be deleted on error.
+        let (tmp_path, file) = create_unique_config_temp(parent, path, next_seq)?;
+        let mut cleanup = ConfigTempCleanup::arm(tmp_path.clone());
+
+        {
+            let mut file = file;
+            file.write_all(json.as_bytes()).map_err(|e| {
+                RuntimeError::ConfigIo(format!("write temp {}: {e}", tmp_path.display()))
+            })?;
+            file.sync_all().map_err(|e| {
+                RuntimeError::ConfigIo(format!("sync temp {}: {e}", tmp_path.display()))
+            })?;
+            // Explicitly drop/close file handle before rename (required on Windows).
+        }
+
+        rename_fn(&tmp_path, path).map_err(|e| {
+            RuntimeError::ConfigIo(format!(
+                "atomic replace {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ))
+        })?;
+        cleanup.disarm();
+        Ok(())
     }
+}
+
+static CONFIG_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_CONFIG_TEMP_CREATE_ATTEMPTS: usize = 64;
+const CONFIG_RENAME_MAX_ATTEMPTS: usize = 5;
+const CONFIG_RENAME_RETRY_BACKOFF: Duration = Duration::from_millis(15);
+
+struct ConfigTempCleanup {
+    path: Option<PathBuf>,
+}
+
+impl ConfigTempCleanup {
+    fn arm(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for ConfigTempCleanup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn create_unique_config_temp<F>(
+    parent: &Path,
+    target: &Path,
+    mut next_seq: F,
+) -> Result<(PathBuf, File), RuntimeError>
+where
+    F: FnMut() -> u64,
+{
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(DEFAULT_CONFIG_FILENAME);
+    let pid = std::process::id();
+    for _ in 0..MAX_CONFIG_TEMP_CREATE_ATTEMPTS {
+        let seq = next_seq();
+        let candidate = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(RuntimeError::ConfigIo(format!(
+                    "create temp {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(RuntimeError::ConfigIo(format!(
+        "failed to create unique sibling temp file beside {} after {MAX_CONFIG_TEMP_CREATE_ATTEMPTS} attempts",
+        target.display()
+    )))
+}
+
+fn rename_with_transient_retry(
+    src: &Path,
+    dst: &Path,
+    max_attempts: usize,
+    backoff: Duration,
+) -> io::Result<()> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied;
+                last_err = Some(err);
+                if retryable && attempt + 1 < attempts {
+                    thread::sleep(backoff);
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 /// Optional CLI overrides for asset locations.
@@ -234,4 +373,114 @@ pub fn paths_conflict_for_calibration(config_path: &Path, calibration_path: &Pat
         }
     }
     normalize_path_components(config_path) == normalize_path_components(calibration_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "petit_cfg_{prefix}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn app_config_save_atomically_overwrites_existing_file_without_leftover_temps() {
+        let dir = unique_temp_dir("atomic_overwrite");
+        let cfg_path = dir.join("petit-kit.json");
+
+        let mut initial = AppConfig::default();
+        initial.estop_vk = 0x79;
+        initial.cooking.max_rounds = 3;
+        initial.save(&cfg_path).expect("initial save");
+
+        let mut updated = AppConfig::default();
+        updated.estop_vk = 0x7A;
+        updated.cooking.max_rounds = 12;
+        updated.pond.max_catches = 42;
+        updated.save(&cfg_path).expect("atomic overwrite");
+
+        let reloaded = AppConfig::load_or_default(&cfg_path).expect("reload");
+        assert_eq!(reloaded, updated);
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["petit-kit.json".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_config_save_failure_preserves_existing_file_and_cleans_up_temp() {
+        let dir = unique_temp_dir("atomic_failure");
+        let cfg_path = dir.join("petit-kit.json");
+
+        let mut initial = AppConfig::default();
+        initial.cooking.max_rounds = 5;
+        initial.save(&cfg_path).expect("initial save");
+        let original_bytes = fs::read(&cfg_path).unwrap();
+
+        let mut updated = initial.clone();
+        updated.cooking.max_rounds = 99;
+        let err = updated
+            .save_with_hooks(
+                &cfg_path,
+                || 1,
+                |_src, _dst| Err(io::Error::new(io::ErrorKind::PermissionDenied, "simulated lock")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::ConfigIo(_)));
+
+        assert_eq!(
+            fs::read(&cfg_path).unwrap(),
+            original_bytes,
+            "failed atomic save must leave previous config intact"
+        );
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["petit-kit.json".to_string()],
+            "failed atomic save must clean up its sibling temp file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_config_save_skips_colliding_temp_without_deleting_foreign_file() {
+        let dir = unique_temp_dir("temp_collision");
+        let cfg_path = dir.join("petit-kit.json");
+        let foreign_tmp = dir.join(format!(".petit-kit.json.{}.1.tmp", std::process::id()));
+        fs::write(&foreign_tmp, b"foreign-writer").unwrap();
+
+        let seq = AtomicUsize::new(0);
+        let cfg = AppConfig::default();
+        cfg.save_with_hooks(
+            &cfg_path,
+            || (seq.fetch_add(1, Ordering::Relaxed) + 1) as u64,
+            |src, dst| fs::rename(src, dst),
+        )
+        .expect("should advance past colliding temp file");
+
+        assert_eq!(
+            fs::read(&foreign_tmp).unwrap(),
+            b"foreign-writer",
+            "colliding temp file owned by another writer must never be deleted"
+        );
+        assert_eq!(AppConfig::load_or_default(&cfg_path).unwrap(), cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

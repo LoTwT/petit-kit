@@ -1,0 +1,332 @@
+//! Compile-isolated offline mock backend and deterministic scripted task runner for
+//! `petit-native` unit tests and headless NSH development/testing (`PETIT_BRIDGE_MOCK=1`).
+//!
+//! Strictly gated behind `#[cfg(any(test, debug_assertions, feature = "mock"))]` so release
+//! builds without the `mock` feature never even compile this module.
+
+use petit_engine::platform::{
+    Clock, FrameSource, HdrStatus, InputController, MockInputController, PlatformError,
+    ReplayFrameSource, SystemClock,
+};
+use petit_engine::runtime::{
+    ActiveSessionGuards, AppConfig, AssetPaths, EngineBackend, PreflightResult, PreparedRun,
+    RuntimeError, StopReason, StopSignal, TaskRunnerFn,
+};
+use petit_engine::tasks::TaskConfig;
+use petit_engine::vision::onnx_pool::TaskModels;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Deterministic offline scenario driven by `PETIT_BRIDGE_MOCK_SCENARIO` or unit tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockScenario {
+    /// Preflight succeeds; worker stays in `Running` until `StopSignal` fires.
+    RunningHold,
+    /// `ensure_foreground` holds in `Preflight` until `StopSignal` fires or timeout elapses.
+    PreflightHold,
+    /// Worker enters `Running` and immediately returns a structured `RuntimeError::SafetyStop`.
+    SafetyStop,
+    /// Worker enters `Running` and ignores `StopSignal` until manually unblocked (simulates wedged worker).
+    Wedged,
+    /// Preflight succeeds; worker logs and completes immediately (`StopReason::Completed`).
+    QuickComplete,
+    /// Preflight fails with `PlatformError::HdrUnsupported { white_nits: 400.0 }`.
+    PreflightError,
+}
+
+impl MockScenario {
+    pub fn from_env() -> Self {
+        let raw = std::env::var("PETIT_BRIDGE_MOCK_SCENARIO").unwrap_or_default();
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "preflight_hold" => Self::PreflightHold,
+            "safety_stop" => Self::SafetyStop,
+            "wedged" => Self::Wedged,
+            "quick_complete" => Self::QuickComplete,
+            "preflight_error" => Self::PreflightError,
+            _ => Self::RunningHold,
+        }
+    }
+}
+
+/// Shared synchronization & observability handle for deterministic mock tests.
+pub struct MockControl {
+    pub scenario: Mutex<MockScenario>,
+    pub input: Arc<MockInputController>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub shared_release_counter: Arc<AtomicU64>,
+    preflight_entered: (Mutex<bool>, Condvar),
+    running_entered: (Mutex<bool>, Condvar),
+    wedged_unblock: (Mutex<bool>, Condvar),
+    preflight_hold_timeout: Duration,
+    wedged_max_hold: Duration,
+}
+
+impl MockControl {
+    pub fn new(scenario: MockScenario) -> Arc<Self> {
+        let shared_release_counter = Arc::new(AtomicU64::new(0));
+        let input = Arc::new(
+            MockInputController::new()
+                .with_shared_release_counter(Arc::clone(&shared_release_counter)),
+        );
+        Arc::new(Self {
+            scenario: Mutex::new(scenario),
+            input,
+            shared_release_counter,
+            preflight_entered: (Mutex::new(false), Condvar::new()),
+            running_entered: (Mutex::new(false), Condvar::new()),
+            wedged_unblock: (Mutex::new(false), Condvar::new()),
+            preflight_hold_timeout: Duration::from_secs(30),
+            wedged_max_hold: Duration::from_secs(10),
+        })
+    }
+
+    pub fn scenario(&self) -> MockScenario {
+        *self
+            .scenario
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn set_scenario(&self, scenario: MockScenario) {
+        *self
+            .scenario
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = scenario;
+        *self
+            .preflight_entered
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        *self
+            .running_entered
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        *self
+            .wedged_unblock
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+    }
+
+    #[cfg(test)]
+    pub fn release_count(&self) -> u64 {
+        self.shared_release_counter.load(Ordering::SeqCst)
+    }
+
+    fn mark_preflight_entered(&self) {
+        let (mu, cv) = &self.preflight_entered;
+        let mut entered = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *entered = true;
+        cv.notify_all();
+    }
+
+    fn mark_running_entered(&self) {
+        let (mu, cv) = &self.running_entered;
+        let mut entered = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *entered = true;
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn wait_preflight_entered(&self, timeout: Duration) -> bool {
+        wait_flag(&self.preflight_entered, timeout)
+    }
+
+    #[cfg(test)]
+    pub fn wait_running_entered(&self, timeout: Duration) -> bool {
+        wait_flag(&self.running_entered, timeout)
+    }
+
+    #[cfg(test)]
+    pub fn unblock_wedged(&self) {
+        let (mu, cv) = &self.wedged_unblock;
+        let mut flag = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *flag = true;
+        cv.notify_all();
+    }
+
+    fn wait_wedged_unblock(&self) {
+        let _ = wait_flag(&self.wedged_unblock, self.wedged_max_hold);
+    }
+}
+
+fn wait_flag(pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (mu, cv) = pair;
+    let mut flag = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if *flag {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remain = deadline.saturating_duration_since(now);
+        let (next, _) = cv
+            .wait_timeout(flag, remain)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        flag = next;
+    }
+}
+
+struct NoopGuards;
+impl ActiveSessionGuards for NoopGuards {
+    fn shutdown(self: Box<Self>) {}
+}
+
+pub struct MockEngineBackend {
+    control: Arc<MockControl>,
+}
+
+impl MockEngineBackend {
+    pub fn new(control: Arc<MockControl>) -> Self {
+        Self { control }
+    }
+}
+
+impl EngineBackend for MockEngineBackend {
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::new(SystemClock)
+    }
+
+    fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+        self.control.input.emergency_release_all();
+        self.control
+            .shared_release_counter
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+        if self.control.scenario() == MockScenario::PreflightError {
+            return Err(RuntimeError::Platform(PlatformError::HdrUnsupported {
+                white_nits: 400.0,
+            }));
+        }
+        Ok(PreflightResult {
+            hwnd: 0x1001,
+            client_size: [1280, 720],
+            hdr: HdrStatus {
+                is_hdr: false,
+                is_acm_only: false,
+                white_nits: 203.0,
+            },
+        })
+    }
+
+    fn ensure_foreground(
+        &self,
+        _hwnd: isize,
+        stop: &StopSignal,
+        _timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        if self.control.scenario() == MockScenario::PreflightHold {
+            // Register an emergency-release callback BEFORE signaling `preflight_entered` so
+            // process-wide emergency release (e.g. `stopSync()` / panic / Ctrl+C) is guaranteed
+            // observable even before `start_capture_and_safety` arms inputs (mirroring Windows's
+            // direct `send_raw_whitelist_release()` inside `trigger_process_emergency_release`).
+            let inp = Arc::clone(&self.control.input);
+            let counter = Arc::clone(&self.control.shared_release_counter);
+            let _reg = petit_engine::platform::emergency::register_emergency_release(Arc::new(
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    inp.emergency_release_all();
+                },
+            ));
+            self.control.mark_preflight_entered();
+            if stop.wait_timeout(self.control.preflight_hold_timeout) {
+                return Err(RuntimeError::Stopped(stop.reason()));
+            }
+            return Err(RuntimeError::PreflightFailed(
+                "mock preflight hold timed out".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_capture_and_safety(
+        &self,
+        _preflight: &PreflightResult,
+        run_id: u64,
+        _config: &AppConfig,
+        stop: Arc<StopSignal>,
+    ) -> Result<PreparedRun, RuntimeError> {
+        if stop.is_stopped() {
+            return Err(RuntimeError::Stopped(stop.reason()));
+        }
+        self.control
+            .input
+            .arm(run_id)
+            .map_err(RuntimeError::Platform)?;
+        let frames: Arc<dyn FrameSource> = Arc::new(ReplayFrameSource::from_frames(Vec::new()));
+        Ok(PreparedRun {
+            frames,
+            input: Arc::clone(&self.control.input) as Arc<dyn InputController>,
+            guards: Some(Box::new(NoopGuards)),
+        })
+    }
+
+    fn validate_models_prestart(
+        &self,
+        _task: &TaskConfig,
+        _assets: &AssetPaths,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn load_models_for_task(
+        &self,
+        _task: &TaskConfig,
+        _asset_paths: &AssetPaths,
+    ) -> Result<TaskModels, RuntimeError> {
+        Ok(TaskModels::None)
+    }
+}
+
+pub fn build_mock_runner(control: Arc<MockControl>) -> TaskRunnerFn {
+    Arc::new(move |task, ctx, _models| {
+        let task_label = match task {
+            TaskConfig::Cooking(_) => "cooking",
+            TaskConfig::PondFishing(_) => "pond_fishing",
+            TaskConfig::CoastalFishing(_) => "coastal_fishing",
+        };
+        ctx.set_phase_label(&format!("mock_{task_label}"));
+        tracing::info!(
+            task = task_label,
+            scenario = ?control.scenario(),
+            "mock task runner entered"
+        );
+        control.mark_running_entered();
+
+        match control.scenario() {
+            MockScenario::QuickComplete => {
+                tracing::info!(task = task_label, "mock task completed");
+                Ok(())
+            }
+            MockScenario::SafetyStop => Err(RuntimeError::SafetyStop {
+                code: "mock_safety_stop".into(),
+                message: "mock safety stop triggered".into(),
+            }),
+            MockScenario::Wedged => {
+                tracing::warn!(task = task_label, "mock worker entering wedged wait");
+                control.wait_wedged_unblock();
+                Err(RuntimeError::Stopped(
+                    ctx.stop_reason().or(Some(StopReason::UserRequested)),
+                ))
+            }
+            MockScenario::RunningHold | MockScenario::PreflightHold | MockScenario::PreflightError => {
+                loop {
+                    ctx.sleep_interruptible(Duration::from_millis(50))?;
+                }
+            }
+        }
+    })
+}
