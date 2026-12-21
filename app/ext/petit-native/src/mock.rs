@@ -473,6 +473,18 @@ pub fn build_mock_runner(control: Arc<MockControl>) -> TaskRunnerFn {
                     signal_flag(&entered);
                     let _ = wait_flag(&unblock, max_hold);
                 })));
+                // R2.2a: When `hold_after_syscall` is set, block the worker inside
+                // `after_syscall_hook` (immediately after `drop(syscall_guard)` wakes `drain_cv`,
+                // and BEFORE `execute_intent` runs its own disarm cleanup) so tests prove the
+                // background `petit-emergency-drain` thread independently emits trailing release.
+                if control.hold_after_syscall.load(Ordering::Acquire) {
+                    let post_unblock = Arc::clone(&control.post_syscall_unblock);
+                    control.input.set_after_syscall_hook(Some(Arc::new(move || {
+                        let _ = wait_flag(&post_unblock, max_hold);
+                    })));
+                } else {
+                    control.input.set_after_syscall_hook(None);
+                }
                 let intent = InputIntent {
                     run_id: ctx.run_id(),
                     source_frame: 1,
@@ -482,9 +494,7 @@ pub fn build_mock_runner(control: Arc<MockControl>) -> TaskRunnerFn {
                 };
                 let _ = control.input.execute_intent(&intent);
                 control.input.set_during_syscall_hook(None);
-                if control.hold_after_syscall.load(Ordering::Acquire) {
-                    let _ = wait_flag(&control.post_syscall_unblock, max_hold);
-                }
+                control.input.set_after_syscall_hook(None);
                 Err(RuntimeError::Stopped(
                     ctx.stop_reason().or(Some(StopReason::UserRequested)),
                 ))

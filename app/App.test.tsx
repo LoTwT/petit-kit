@@ -75,13 +75,12 @@ test("loads petit-native bridge on Windows viewport and independently verifies l
   expect(readiness.ok).toBe(true);
   expect(readiness.data?.templates.embedded_core_count).toBe(10);
 
-  // T1: Match ort_dylib expectation against host PETIT_ORT_DYLIB / ORT_DYLIB_PATH instead of
-  // hard-coding system_default when the host has an override configured.
-  const customOrtDylib = (
-    process.env.PETIT_ORT_DYLIB ??
-    process.env.ORT_DYLIB_PATH ??
-    ""
-  ).trim();
+  // T1 / T1a: Match ort_dylib expectation against host PETIT_ORT_DYLIB / ORT_DYLIB_PATH using
+  // the exact same whitespace-trimming fallback order as Rust `AssetPaths::resolve_with_env`.
+  const customOrtDylib =
+    process.env.PETIT_ORT_DYLIB?.trim() ||
+    process.env.ORT_DYLIB_PATH?.trim() ||
+    "";
   if (customOrtDylib === "") {
     expect(readiness.data?.ort_dylib.status).toBe("system_default");
     expect(readiness.data?.ort_dylib.ready).toBe(true);

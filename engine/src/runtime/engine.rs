@@ -1249,11 +1249,19 @@ impl Engine {
                         // once the stuck syscall exits, the trailing release still runs.
                         let bg_inp = Arc::clone(&inp);
                         let run_id = handle.run_id;
-                        let _ = thread::Builder::new()
+                        if let Err(err) = thread::Builder::new()
                             .name(format!("petit-emergency-drain-{run_id}"))
                             .spawn(move || {
                                 bg_inp.emergency_release_all();
-                            });
+                            })
+                        {
+                            tracing::error!(
+                                run_id,
+                                error = %err,
+                                "failed to spawn background emergency input drain thread; attempting immediate bounded fallback while keeping dirty cleanup flag"
+                            );
+                            let _ = inp.emergency_release_until(Instant::now());
+                        }
                         false
                     }
                 }
@@ -1278,6 +1286,17 @@ impl Engine {
             .current
             .as_ref()
             .map(|h| h.run_id)
+    }
+
+    /// Atomically read both the current [`EnginePhase`] and the latest registered `run_id`
+    /// under a single `lifecycle` lock acquisition (R1.1b).
+    pub fn current_phase_and_run_id(&self) -> (EnginePhase, Option<u64>) {
+        let lc = self
+            .state
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (lc.phase.clone(), lc.current.as_ref().map(|h| h.run_id))
     }
 
     /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle

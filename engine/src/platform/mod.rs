@@ -1423,6 +1423,7 @@ pub struct MockInputController {
     window: Mutex<WindowState>,
     log: Mutex<Vec<RecordedInput>>,
     emergency_release_count: AtomicU64,
+    release_thread_names: Mutex<Vec<String>>,
     before_syscall_hook: Mutex<Option<MockSendHook>>,
     during_syscall_hook: Mutex<Option<MockSendHook>>,
     after_syscall_hook: Mutex<Option<MockSendHook>>,
@@ -1462,6 +1463,7 @@ impl MockInputController {
             window: Mutex::new(window),
             log: Mutex::new(Vec::new()),
             emergency_release_count: AtomicU64::new(0),
+            release_thread_names: Mutex::new(Vec::new()),
             before_syscall_hook: Mutex::new(None),
             during_syscall_hook: Mutex::new(None),
             after_syscall_hook: Mutex::new(None),
@@ -1566,6 +1568,14 @@ impl MockInputController {
         self.emergency_release_count.load(Ordering::SeqCst)
     }
 
+    /// Return the thread names that have emitted an emergency whitelist release on this controller.
+    pub fn emergency_release_thread_names(&self) -> Vec<String> {
+        self.release_thread_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Test helper: acquire `io_lock` and run `f` while holding it (e.g. to verify
     /// `emergency_release_all()` never deadlocks when `io_lock` is already held).
     pub fn with_io_lock_held<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -1586,6 +1596,13 @@ impl MockInputController {
                 ));
             }
             self.emergency_release_count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut names) = self.release_thread_names.try_lock() {
+                let name = std::thread::current()
+                    .name()
+                    .unwrap_or("<unnamed>")
+                    .to_string();
+                names.push(name);
+            }
             if let Some(ref shared) = self.shared_release_counter {
                 shared.fetch_add(1, Ordering::SeqCst);
             }

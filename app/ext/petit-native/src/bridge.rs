@@ -684,6 +684,10 @@ fn mock_env_enabled_with(env_lookup: &EnvLookupFn) -> bool {
 struct PendingStart {
     launch_gen: u64,
     stop: Arc<StopSignal>,
+    /// R1.1b: Monotonic `BridgeState::engine_gen` observed at reservation time so rebuilding an
+    /// `Engine` whose `run_id` resets to `1` (e.g. Mock `RunLock::new()`) is never confused with
+    /// a historical run on the previous `Engine`.
+    prev_engine_gen_at_reserve: u64,
     /// R1.1: `Engine::current_run_id()` observed at reservation time so cancelling a pending
     /// launch before it installs a new `RunHandle` never touches or returns a historical run's
     /// `StopReason`.
@@ -692,6 +696,8 @@ struct PendingStart {
 
 struct BridgeState {
     engine: Arc<Engine>,
+    /// R1.1b: Monotonically incremented whenever `engine` is replaced.
+    engine_gen: u64,
     log_ring: Arc<LogRing>,
     config: AppConfig,
     /// R7: `Some(err)` when an existing `petit-kit.json` failed to read or parse on startup.
@@ -752,6 +758,11 @@ impl BridgeState {
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             self.mock_control.as_ref(),
         )
+    }
+
+    fn replace_engine(&mut self, new_engine: Arc<Engine>) -> Arc<Engine> {
+        self.engine_gen = self.engine_gen.saturating_add(1);
+        std::mem::replace(&mut self.engine, new_engine)
     }
 
     fn load_config_dto_with_assets(&self, assets: &AssetPaths) -> LoadConfigDto {
@@ -1046,6 +1057,7 @@ impl PetitBridgeCore {
         Self {
             state: Arc::new(Mutex::new(BridgeState {
                 engine,
+                engine_gen: 1,
                 log_ring,
                 config,
                 config_load_error,
@@ -1291,7 +1303,7 @@ impl PetitBridgeCore {
                 ));
             }
             let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
-            let replaced = std::mem::replace(&mut guard.engine, rebuilt);
+            let replaced = guard.replace_engine(rebuilt);
             guard.config = new_cfg;
             guard.assets = assets.clone();
             guard.config_load_error = None;
@@ -1366,10 +1378,12 @@ impl PetitBridgeCore {
         guard.next_launch_gen = guard.next_launch_gen.saturating_add(1);
         let launch_gen = guard.next_launch_gen;
         let stop_signal = Arc::new(StopSignal::new());
-        let prev_run_id_at_reserve = guard.engine.current_run_id();
+        let prev_engine_gen_at_reserve = guard.engine_gen;
+        let (_, prev_run_id_at_reserve) = guard.engine.current_phase_and_run_id();
         guard.pending_start = Some(PendingStart {
             launch_gen,
             stop: Arc::clone(&stop_signal),
+            prev_engine_gen_at_reserve,
             prev_run_id_at_reserve,
         });
 
@@ -1403,6 +1417,10 @@ impl PetitBridgeCore {
     /// atomically saves optional config & rebuilds idle `Engine` off the UI thread, and invokes
     /// `Engine::start_with_stop_signal` with the generation's pre-created `Arc<StopSignal>`.
     pub fn execute_reserved_start(reserved: ReservedStart) -> String {
+        Self::execute_reserved_start_inner(reserved).0
+    }
+
+    fn execute_reserved_start_inner(reserved: ReservedStart) -> (String, PendingStartGuard) {
         let ReservedStart {
             state,
             launch_gen,
@@ -1424,9 +1442,12 @@ impl PetitBridgeCore {
 
         // R1: Fast-abort if stop arrived between `reserve_start_task` and blocking thread entry.
         if stop_signal.is_stopped() {
-            return err_json(BridgeError::from_engine_error(EngineError::Stopped(
-                stop_signal.reason(),
-            )));
+            return (
+                err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                    stop_signal.reason(),
+                ))),
+                _guard,
+            );
         }
 
         // R6: Ensure previous run's OS worker thread (including TLS destructors) has exited
@@ -1434,31 +1455,40 @@ impl PetitBridgeCore {
         match prev_engine.try_reclaim_exited_worker(WORKER_RECLAIM_TIMEOUT) {
             ReclaimWorkerOutcome::Exited => {}
             ReclaimWorkerOutcome::Active => {
-                return err_json(BridgeError::new(
-                    "engine_busy",
-                    "previous engine worker is still active",
-                    Value::Null,
-                ));
+                return (
+                    err_json(BridgeError::new(
+                        "engine_busy",
+                        "previous engine worker is still active",
+                        Value::Null,
+                    )),
+                    _guard,
+                );
             }
             ReclaimWorkerOutcome::TimedOutDetached { run_id } => {
                 let mut guard = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.wedged = true;
-                return err_json(BridgeError::new(
-                    "engine_wedged",
-                    format!(
-                        "previous run_id={run_id} worker thread did not exit (e.g. blocked in TLS destructor); restart app before starting"
-                    ),
-                    serde_json::json!({ "run_id": run_id }),
-                ));
+                return (
+                    err_json(BridgeError::new(
+                        "engine_wedged",
+                        format!(
+                            "previous run_id={run_id} worker thread did not exit (e.g. blocked in TLS destructor); restart app before starting"
+                        ),
+                        serde_json::json!({ "run_id": run_id }),
+                    )),
+                    _guard,
+                );
             }
         }
 
         if stop_signal.is_stopped() {
-            return err_json(BridgeError::from_engine_error(EngineError::Stopped(
-                stop_signal.reason(),
-            )));
+            return (
+                err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                    stop_signal.reason(),
+                ))),
+                _guard,
+            );
         }
 
         // R8: Always resolve assets & calibration path conflict live (never stale cached state).
@@ -1469,35 +1499,48 @@ impl PetitBridgeCore {
             &env_lookup,
         );
         if let Some(msg) = conflict {
-            return err_json(BridgeError::new("path_conflict", msg, Value::Null));
+            return (
+                err_json(BridgeError::new("path_conflict", msg, Value::Null)),
+                _guard,
+            );
         }
 
         let effective_cfg = parsed_cfg.as_ref().unwrap_or(&current_config);
         // R10: Validate diagnostics_dir before saving or starting.
-        if let Err(msg) = validate_and_resolve_diagnostics_dir(&base_dir, &effective_cfg.diagnostics_dir)
+        if let Err(msg) =
+            validate_and_resolve_diagnostics_dir(&base_dir, &effective_cfg.diagnostics_dir)
         {
-            return err_json(BridgeError::new(
-                "path_conflict",
-                msg,
-                serde_json::json!({
-                    "diagnostics_dir": effective_cfg.diagnostics_dir.to_string_lossy()
-                }),
-            ));
+            return (
+                err_json(BridgeError::new(
+                    "path_conflict",
+                    msg,
+                    serde_json::json!({
+                        "diagnostics_dir": effective_cfg.diagnostics_dir.to_string_lossy()
+                    }),
+                )),
+                _guard,
+            );
         }
 
         // R5: Atomic disk save + idle Engine rebuild happens off the NSH core thread.
         let target_engine = if let Some(new_cfg) = parsed_cfg {
             if stop_signal.is_stopped() {
-                return err_json(BridgeError::from_engine_error(EngineError::Stopped(
-                    stop_signal.reason(),
-                )));
+                return (
+                    err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                        stop_signal.reason(),
+                    ))),
+                    _guard,
+                );
             }
             if let Err(err) = new_cfg.save(&config_path) {
-                return err_json(BridgeError::new(
-                    "config_io",
-                    err.to_string(),
-                    serde_json::json!({ "config_path": config_path.to_string_lossy() }),
-                ));
+                return (
+                    err_json(BridgeError::new(
+                        "config_io",
+                        err.to_string(),
+                        serde_json::json!({ "config_path": config_path.to_string_lossy() }),
+                    )),
+                    _guard,
+                );
             }
 
             let rebuilt = BridgeState::build_idle_engine_from_parts(
@@ -1518,7 +1561,7 @@ impl PetitBridgeCore {
                     .pending_start
                     .as_ref()
                     .is_some_and(|p| p.launch_gen == launch_gen);
-                let replaced = std::mem::replace(&mut guard.engine, Arc::clone(&rebuilt));
+                let replaced = guard.replace_engine(Arc::clone(&rebuilt));
                 guard.config = new_cfg.clone();
                 guard.assets = live_assets.clone();
                 guard.config_load_error = None;
@@ -1541,7 +1584,7 @@ impl PetitBridgeCore {
             drop(prev_engine);
 
             if let Some(err) = cancelled_or_wedged {
-                return err_json(err);
+                return (err_json(err), _guard);
             }
             rebuilt
         } else if live_assets != current_assets {
@@ -1563,7 +1606,7 @@ impl PetitBridgeCore {
                     .pending_start
                     .as_ref()
                     .is_some_and(|p| p.launch_gen == launch_gen);
-                let replaced = std::mem::replace(&mut guard.engine, Arc::clone(&rebuilt));
+                let replaced = guard.replace_engine(Arc::clone(&rebuilt));
                 guard.assets = live_assets.clone();
                 let err = if guard.wedged {
                     Some(BridgeError::new(
@@ -1583,7 +1626,7 @@ impl PetitBridgeCore {
             drop(replaced);
             drop(prev_engine);
             if let Some(err) = abort_err {
-                return err_json(err);
+                return (err_json(err), _guard);
             }
             rebuilt
         } else {
@@ -1595,25 +1638,32 @@ impl PetitBridgeCore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.wedged {
-                return err_json(BridgeError::new(
-                    "engine_wedged",
-                    "engine became wedged before start could launch",
-                    Value::Null,
-                ));
+                return (
+                    err_json(BridgeError::new(
+                        "engine_wedged",
+                        "engine became wedged before start could launch",
+                        Value::Null,
+                    )),
+                    _guard,
+                );
             }
             if stop_signal.is_stopped() {
-                return err_json(BridgeError::from_engine_error(EngineError::Stopped(
-                    stop_signal.reason(),
-                )));
+                return (
+                    err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                        stop_signal.reason(),
+                    ))),
+                    _guard,
+                );
             }
             task_kind.build_task_config(&guard.config)
         };
 
         // R1: Bind the exact pre-created `stop_signal` into `Engine`'s `RunHandle`.
-        match target_engine.start_with_stop_signal(task, stop_signal) {
+        let out = match target_engine.start_with_stop_signal(task, stop_signal) {
             Ok(run_id) => ok_json(StartTaskDto { run_id }),
             Err(err) => err_json(BridgeError::from_engine_error(err)),
-        }
+        };
+        (out, _guard)
     }
 
     /// Convenience blocking start helper for pure-Rust tests.
@@ -1625,25 +1675,29 @@ impl PetitBridgeCore {
         }
     }
 
-    /// Snapshot a generation-bound stop target under a short `BridgeState` lock (R1.1).
+    /// Snapshot a generation-bound stop target under a short `BridgeState` lock (R1.1 / R1.1a / R1.1b).
     pub(crate) fn snapshot_stop_target(&self, timeout: Duration, is_sync_quit: bool) -> StopTarget {
         let deadline = Instant::now() + timeout;
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cur_run_id = guard.engine.current_run_id();
-        let phase = guard.engine.status_snapshot().phase;
+        let cur_engine_gen = guard.engine_gen;
+        let (phase, cur_run_id) = guard.engine.current_phase_and_run_id();
         let (was_pending_start, target_run_id) = if let Some(ref pending) = guard.pending_start {
             // R1: Immediately trigger pending launch's pre-created `StopSignal`.
             pending.stop.trigger(StopReason::UserRequested);
-            // R1.1: Only target `Engine` if the pending launch has ALREADY installed a newer
-            // `RunHandle`; otherwise avoid stopping or returning a historical run's `Completed`.
-            let target = if cur_run_id != pending.prev_run_id_at_reserve {
-                cur_run_id
-            } else {
-                None
-            };
+            // R1.1 / R1.1b: Only target `Engine` if the pending launch has ALREADY installed a
+            // newer `RunHandle` (comparing `(engine_gen, run_id)` so a rebuilt Engine whose
+            // `run_id` restarts at `1` is still recognized as a new run, while an idle rebuilt
+            // Engine with `cur_run_id == None` or an unchanged historical run is never mis-targeted).
+            let is_new_run = cur_run_id.is_some()
+                && (cur_engine_gen, cur_run_id)
+                    != (
+                        pending.prev_engine_gen_at_reserve,
+                        pending.prev_run_id_at_reserve,
+                    );
+            let target = if is_new_run { cur_run_id } else { None };
             (true, target)
         } else {
             (false, cur_run_id)
@@ -2716,10 +2770,165 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// R2.2: Dropping `PetitBridgeCore` (and its `Engine`) after `stopSync()` timed out during a
-    /// blocked input syscall MUST NOT re-enter unbounded input drain (drop finishes < 150 ms),
-    /// and once the syscall unblocks while worker teardown is still held, the background drain
-    /// thread independently finishes the unconditional trailing whitelist release.
+    /// R1.1a: `stopTask()` snapshots `StopTarget` and anchors `deadline` synchronously at entry
+    /// BEFORE queueing onto `blocking(...)`. Queueing delay during which A finishes and B starts
+    /// MUST NOT stop B, and an already-expired deadline on a wedged run MUST NOT add another full
+    /// timeout window.
+    #[test]
+    fn r1_1a_stop_task_entry_snapshot_survives_queue_delay_and_anchors_deadline() {
+        let dir = temp_workspace("r1_1a_entry_snapshot");
+        let cfg_path = dir.join("petit-kit.json");
+        let ctrl = MockControl::new(MockScenario::RunningHold);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path,
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+        assert_eq!(
+            parse_json(&core.save_config_json(&make_valid_cooking_config_json()))["ok"],
+            true
+        );
+
+        // 1. Run A is active; mirror `PetitBridge::stop_task()` by snapshotting synchronously at
+        //    entry BEFORE queueing execution onto a background worker thread.
+        let run_a_id = parse_json(&core.start_task_blocking("cooking", None))["data"]["run_id"]
+            .as_u64()
+            .unwrap();
+        assert!(ctrl.wait_running_entered(Duration::from_secs(2)));
+        let queued_stop_a = core.snapshot_stop_target(ASYNC_STOP_TIMEOUT, false);
+
+        // Simulate blocking pool queueing delay: A finishes and B enters Running before the queued
+        // stop closure runs.
+        assert_eq!(
+            parse_json(&core.stop_with_budget_json(ASYNC_STOP_TIMEOUT, false))["data"]["stopped"],
+            true
+        );
+        ctrl.set_scenario(MockScenario::RunningHold);
+        let run_b_id = parse_json(&core.start_task_blocking("cooking", None))["data"]["run_id"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(run_a_id, run_b_id);
+        assert!(ctrl.wait_running_entered(Duration::from_secs(2)));
+
+        let stale_out = parse_json(&core.execute_stop_target(queued_stop_a));
+        assert_eq!(stale_out["ok"], true);
+        assert_eq!(stale_out["data"]["stopped"], true);
+        assert!(stale_out["data"]["reason"].is_null());
+        let snap_b = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap_b["data"]["phase"]["kind"], "running");
+        assert_eq!(snap_b["data"]["phase"]["run_id"], run_b_id);
+
+        // 2. Finish B, start a Wedged run, snapshot with a 40ms budget, wait 55ms to simulate
+        //    thread-pool queueing consuming the deadline, then execute -> must return immediately
+        //    as timed_out (< 30ms execution time) rather than waiting another 40ms!
+        assert_eq!(
+            parse_json(&core.stop_with_budget_json(ASYNC_STOP_TIMEOUT, false))["data"]["stopped"],
+            true
+        );
+        ctrl.set_scenario(MockScenario::Wedged);
+        assert_eq!(
+            parse_json(&core.start_task_blocking("cooking", None))["ok"],
+            true
+        );
+        assert!(ctrl.wait_running_entered(Duration::from_secs(2)));
+
+        let anchored = core.snapshot_stop_target(Duration::from_millis(40), false);
+        thread::sleep(Duration::from_millis(55));
+        let t_exec = Instant::now();
+        let out = parse_json(&core.execute_stop_target(anchored));
+        let exec_elapsed = t_exec.elapsed();
+        assert_eq!(out["data"]["timed_out"], true);
+        assert_eq!(out["data"]["wedged"], true);
+        assert!(
+            exec_elapsed < Duration::from_millis(35),
+            "anchored deadline should have already elapsed during queue delay, execution took {exec_elapsed:?}"
+        );
+
+        ctrl.unblock_wedged();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R1.1b: When Mock Engine A completes `run_id = 1` and a config-bearing `startTask` rebuilds
+    /// Mock Engine B (whose fresh `RunLock` reuses `run_id = 1`), calling `stopSync()` while
+    /// `pending_start` is still active MUST still target Engine B's `run_id = 1` (closing frames,
+    /// disarming/releasing input, and reporting timeout/wedged on `SyscallDrainHold`) instead of
+    /// confusing Engine B's `run_id = 1` with Engine A's historical `run_id = 1`.
+    #[test]
+    fn r1_1b_rebuilt_mock_engine_reusing_run_id_is_still_targeted_by_stop_sync() {
+        let dir = temp_workspace("r1_1b_reused_run_id");
+        let cfg_path = dir.join("petit-kit.json");
+        let ctrl = MockControl::new(MockScenario::QuickComplete);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path,
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        // 1. Engine A (engine_gen=1) completes `run_id = 1`.
+        let run_a = parse_json(&core.start_task_blocking(
+            "cooking",
+            Some(&make_valid_cooking_config_json()),
+        ));
+        assert_eq!(run_a["ok"], true);
+        assert_eq!(run_a["data"]["run_id"], 1);
+        for _ in 0..50 {
+            if parse_json(&core.status_snapshot_json())["data"]["phase"]["kind"] == "stopped" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            parse_json(&core.status_snapshot_json())["data"]["phase"]["run_id"],
+            1
+        );
+
+        // 2. Reserve config-bearing startTask -> rebuilds Mock Engine B (engine_gen=2) whose fresh
+        //    `RunLock` ALSO assigns `run_id = 1`. Keep `_held_guard` alive to reproduce the exact
+        //    window where Engine B is already running `SyscallDrainHold` while `pending_start` is
+        //    still `Some`.
+        ctrl.set_scenario(MockScenario::SyscallDrainHold);
+        let reserved = core
+            .reserve_start_task("cooking", Some(&make_valid_cooking_config_json()))
+            .expect("reserve on idle Engine A must succeed");
+        let (run_b_raw, _held_guard) = PetitBridgeCore::execute_reserved_start_inner(reserved);
+        let run_b = parse_json(&run_b_raw);
+        assert_eq!(run_b["ok"], true);
+        assert_eq!(
+            run_b["data"]["run_id"], 1,
+            "rebuilt Mock Engine B reuses run_id=1"
+        );
+        assert!(ctrl.wait_syscall_entered(Duration::from_secs(2)));
+
+        // 3. Call `stopSync()` while `pending_start` is still active: MUST target Engine B's
+        //    `run_id = 1` (NOT skip with `target_run_id = None`!).
+        let rel_before = ctrl.release_count();
+        let stop_res = parse_json(&core.stop_sync_json());
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["stopped"], false);
+        assert_eq!(stop_res["data"]["timed_out"], true);
+        assert_eq!(stop_res["data"]["wedged"], true);
+        assert!(
+            ctrl.is_frame_source_closed(),
+            "stopSync must close Engine B's FrameSource even when run_id=1 was reused"
+        );
+        assert!(!ctrl.input.is_armed());
+        assert!(ctrl.release_count() > rel_before);
+
+        drop(_held_guard);
+        ctrl.unblock_syscall();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R2.2 / R2.2a: Dropping `PetitBridgeCore` (and its `Engine`) after `stopSync()` timed out
+    /// during a blocked input syscall MUST NOT re-enter unbounded input drain (drop finishes
+    /// < 150 ms). Once the syscall unblocks while the worker is STILL frozen inside
+    /// `after_syscall_hook` (before `execute_intent` can run any self-cleanup or teardown), the
+    /// background `petit-emergency-drain-*` thread independently executes the trailing whitelist
+    /// release and reaches a cleanly released state.
     #[test]
     fn r2_2_drop_bridge_after_syscall_drain_timeout_does_not_hang_and_bg_drain_finishes_independently() {
         let dir = temp_workspace("r2_2_drop_no_hang");
@@ -2758,8 +2967,9 @@ mod tests {
             "Engine::drop() after timeout must not re-enter unbounded drain, took {drop_elapsed:?}"
         );
 
-        // Unblock syscall while keeping worker teardown held via `post_syscall_unblock` ->
-        // proves the background `petit-emergency-drain` thread independently runs trailing release!
+        // Unblock syscall while worker remains frozen inside `after_syscall_hook` (BEFORE
+        // `execute_intent` executes its own disarm cleanup): ONLY the background
+        // `petit-emergency-drain-*` thread can emit the trailing release and mark cleanly released!
         ctrl.unblock_syscall();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
@@ -2770,15 +2980,25 @@ mod tests {
         }
         assert!(
             ctrl.release_count() > rel_after_first,
-            "background drain thread must emit trailing whitelist release independently of worker teardown"
+            "background drain thread must emit trailing whitelist release while worker is frozen in after_syscall_hook"
         );
         assert!(ctrl.input.is_released_cleanly());
+        let release_threads = ctrl.input.emergency_release_thread_names();
+        assert!(
+            release_threads
+                .iter()
+                .any(|name| name.starts_with("petit-emergency-drain-")),
+            "expected trailing whitelist release from petit-emergency-drain-* thread, saw {release_threads:?}"
+        );
 
         ctrl.unblock_post_syscall();
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// R4.1: Active Mock run NEVER registers in the global process-wide emergency registry.
+    /// R4.1 / R4.1a: Active Mock run NEVER registers in the global process-wide emergency registry
+    /// and is never invoked when registered callbacks fire — tested via the zero-OS-input
+    /// `registered_emergency_callback_count` + `trigger_registered_emergency_callbacks_only` entry
+    /// points so Windows tests NEVER send physical `SendInput` events.
     #[test]
     fn r4_1_mock_run_never_registers_in_process_emergency_registry() {
         let dir = temp_workspace("r4_1_no_global_reg");
@@ -2791,6 +3011,8 @@ mod tests {
             Arc::clone(&ctrl),
         );
 
+        let reg_count_before =
+            petit_engine::platform::emergency::registered_emergency_callback_count();
         assert_eq!(
             parse_json(&core.start_task_blocking(
                 "cooking",
@@ -2800,17 +3022,22 @@ mod tests {
         );
         assert!(ctrl.wait_running_entered(Duration::from_secs(2)));
         assert!(ctrl.input.is_armed());
+        assert_eq!(
+            petit_engine::platform::emergency::registered_emergency_callback_count(),
+            reg_count_before,
+            "active Mock run must not add any callback to the global emergency registry"
+        );
 
         let rel_before = ctrl.release_count();
-        petit_engine::platform::emergency::trigger_process_emergency_release();
+        let _ = petit_engine::platform::emergency::trigger_registered_emergency_callbacks_only();
         assert_eq!(
             ctrl.release_count(),
             rel_before,
-            "process-wide trigger_process_emergency_release must never hit MockInputController"
+            "trigger_registered_emergency_callbacks_only must never hit MockInputController"
         );
         assert!(
             ctrl.input.is_armed(),
-            "MockInputController must remain armed when global emergency registry fires"
+            "MockInputController must remain armed when global emergency callbacks fire"
         );
 
         let _ = core.stop_sync_json();

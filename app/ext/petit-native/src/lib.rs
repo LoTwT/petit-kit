@@ -103,9 +103,16 @@ impl PetitBridge {
     }
 
     /// Stop the active run on the blocking thread pool with a 3-second bounded deadline.
+    /// R1.1a: Snapshots the generation-bound `StopTarget` (and anchors the 3 s deadline + triggers
+    /// any pending start cancellation) synchronously on the NSH core thread BEFORE queueing onto
+    /// `blocking(...)`, so queueing delay can never target a later run generation.
     pub async fn stop_task(this: Instance<Self>) -> String {
-        let core = this.with(|bridge| Arc::clone(&bridge.core));
-        match blocking(move || core.stop_with_budget_json(ASYNC_STOP_TIMEOUT, false)).await {
+        let (core, target) = this.with(|bridge| {
+            let core = Arc::clone(&bridge.core);
+            let target = core.snapshot_stop_target(ASYNC_STOP_TIMEOUT, false);
+            (core, target)
+        });
+        match blocking(move || core.execute_stop_target(target)).await {
             Ok(json) => json,
             Err(join_err) => err_json(BridgeError::new(
                 "internal",

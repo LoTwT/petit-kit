@@ -80,6 +80,35 @@ pub fn trigger_raw_whitelist_release_nonblocking() {
     }
 }
 
+/// Return the current number of registered process-level emergency release callbacks.
+pub fn registered_emergency_callback_count() -> usize {
+    let reg = registry();
+    reg.callbacks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+/// Invoke registered process-level emergency release callbacks ONLY, without sending any raw
+/// OS physical key/mouse release events (`SendInput`).
+///
+/// Uses `try_lock` so it never deadlocks; returns the number of callbacks invoked.
+pub fn trigger_registered_emergency_callbacks_only() -> usize {
+    let reg = registry();
+    if let Ok(guard) = reg.callbacks.try_lock() {
+        let callbacks: Vec<EmergencyCallback> =
+            guard.iter().map(|(_, cb)| Arc::clone(cb)).collect();
+        drop(guard);
+        let count = callbacks.len();
+        for cb in callbacks {
+            cb();
+        }
+        count
+    } else {
+        0
+    }
+}
+
 /// Non-blocking process-wide emergency release trigger.
 ///
 /// Uses `try_lock` so it NEVER deadlocks if called from a panic hook while another
@@ -91,15 +120,7 @@ pub fn trigger_process_emergency_release() {
         let _ = crate::platform::win_input::send_raw_whitelist_release();
     }
 
-    let reg = registry();
-    if let Ok(guard) = reg.callbacks.try_lock() {
-        let callbacks: Vec<EmergencyCallback> =
-            guard.iter().map(|(_, cb)| Arc::clone(cb)).collect();
-        drop(guard);
-        for cb in callbacks {
-            cb();
-        }
-    }
+    let _ = trigger_registered_emergency_callbacks_only();
 }
 
 /// Install a process-wide panic hook that triggers `trigger_process_emergency_release()`
