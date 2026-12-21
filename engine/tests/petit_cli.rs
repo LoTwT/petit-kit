@@ -749,3 +749,120 @@ fn r3_petit_cli_refuses_config_colliding_with_calibration_and_preserves_file() {
         );
     }
 }
+
+#[test]
+fn petit_cli_run_coastal_validates_flags_fails_closed_on_unbounded_and_calibration_collision() {
+    let bin = env!("CARGO_BIN_EXE_petit-cli");
+
+    // 1. Unbounded coastal run (`0 / 0 / 0`) MUST fail closed at prestart validation.
+    let out_unbounded = Command::new(bin)
+        .args([
+            "--models-dir",
+            "/nonexistent/petit/models",
+            "run",
+            "coastal",
+            "--max-catches",
+            "0",
+            "--max-duration-min",
+            "0",
+            "--no-catch-timeout-min",
+            "0",
+            "--target-quality",
+            "gold-only",
+        ])
+        .output()
+        .expect("spawn petit-cli run coastal unbounded");
+    assert!(
+        !out_unbounded.status.success(),
+        "unbounded coastal config must fail closed"
+    );
+    let stderr_unbounded = String::from_utf8_lossy(&out_unbounded.stderr);
+    assert!(
+        stderr_unbounded.contains("unbounded"),
+        "expected unbounded prestart rejection for coastal, got:\n{stderr_unbounded}"
+    );
+
+    // 2. Pond-only and cooking-only flags MUST be rejected fail-closed on `run coastal`.
+    for extra in [
+        vec!["--patrol-mode", "auto"],
+        vec!["--route-mode", "turnaround"],
+        vec!["--aim-mode", "predictive"],
+        vec!["--max-rounds", "3"],
+        vec!["--max-quality", "purple"],
+        vec!["--no-auto-max-batch"],
+    ] {
+        let mut args = vec!["run", "coastal"];
+        args.extend(extra.iter().copied());
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("spawn petit-cli run coastal cross-task flag check");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {:?}",
+            args
+        );
+    }
+
+    // 3. Valid coastal flags parse cleanly and must NEVER create stray `fishing_calibration.json`.
+    let tmp_clean = make_temp_dir("coastal_prestart_no_leak");
+    let out_valid = Command::new(bin)
+        .current_dir(&tmp_clean.0)
+        .args([
+            "--config",
+            "petit-kit.json",
+            "--models-dir",
+            "/nonexistent/petit/models",
+            "run",
+            "coastal",
+            "--max-catches",
+            "2",
+            "--max-duration-min",
+            "10",
+            "--no-catch-timeout-min",
+            "5",
+            "--target-quality",
+            "normal-only",
+        ])
+        .output()
+        .expect("spawn petit-cli run coastal with valid flags");
+    assert!(!out_valid.status.success());
+    let stderr_valid = String::from_utf8_lossy(&out_valid.stderr);
+    assert!(
+        !stderr_valid.contains("invalid run arguments"),
+        "valid coastal flags must parse cleanly, got:\n{stderr_valid}"
+    );
+    assert!(
+        !tmp_clean.0.join("fishing_calibration.json").exists(),
+        "failed coastal prestart must never create fishing_calibration.json"
+    );
+
+    // 4. `--config fishing_calibration.json` collision protection for `run coastal`.
+    let tmp_col = make_temp_dir("coastal_config_collision");
+    let original_json = r#"{
+  "estop_vk": 121,
+  "freeze_threshold_ms": 1500,
+  "coastal": {
+    "max_catches": 4,
+    "target_quality": "all"
+  }
+}"#;
+    for filename in ["fishing_calibration.json", "Fishing_Calibration.JSON"] {
+        let cfg_path = tmp_col.0.join(filename);
+        fs::write(&cfg_path, original_json).expect("write coastal test config");
+        let out = Command::new(bin)
+            .args(["--config"])
+            .arg(&cfg_path)
+            .args(["run", "coastal", "--max-catches", "1"])
+            .output()
+            .expect("spawn petit-cli run coastal with colliding config path");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("conflicts with fishing calibration path"),
+            "expected calibration collision error for coastal {filename}, got:\n{stderr}"
+        );
+        let after = fs::read_to_string(&cfg_path).expect("re-read coastal config");
+        assert_eq!(after, original_json);
+    }
+}
