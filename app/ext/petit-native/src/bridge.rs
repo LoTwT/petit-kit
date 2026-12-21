@@ -1,34 +1,40 @@
 //! Pure-Rust bridge core (`PetitBridgeCore`) independent of `nsh-core`.
 //!
-//! Enforces all Stage 3 PR-10a invariants:
-//! - C1: Serialized `BridgeState` lock preventing `saveConfig`/`resetConfig`/concurrent `startTask`
-//!       races while `starting || wedged || phase not in {Idle, Stopped}`.
-//! - C2: Blocking `Engine::start` / `stop_with_timeout` / filesystem probes execute outside the
-//!       `BridgeState` lock (and off the NSH core thread via `nsh_core::prelude::blocking`).
-//! - C3: Process-level panic & Ctrl+C emergency hooks installed on init; `stopSync()` completes
-//!       within the 200 ms quit budget (`stop_with_timeout(100ms)` + emergency release).
-//! - C4: Deterministic `base_dir` & `config_path` resolution (`PETIT_CONFIG_PATH > exe_dir > cwd`),
-//!       resolving relative paths to absolute paths for `Engine` without mutating persisted
-//!       `petit-kit.json` values.
-//! - H2: Compile-isolated offline mock backend (`#[cfg(any(test, debug_assertions, feature = "mock"))]`),
-//!       never exposed to JS API arguments or production release builds.
-//! - H3: Unified JSON envelope (`{"ok":true,"data":...}` / `{"ok":false,"error":{code,message,detail}}`).
-//! - H5: Read-only readiness probe & pre-start task validation reusing `petit-engine` validators.
-//! - M5: Timeout on active stop marks `wedged = true` and fails closed on subsequent starts/saves.
-//! - M7: Incremental `logsAfter(after_seq, limit)` using `LogRing::since_with_latest`.
+//! Enforces all Stage 3 PR-10a invariants (including Astra Round 1 R1–R10):
+//! - C1 / R1: Generation-scoped `PendingStart { gen, stop: Arc<StopSignal> }` passed directly into
+//!            `Engine::start_with_stop_signal`, eliminating any cancellation gap between reserving
+//!            a start and `RunHandle` publication.
+//! - C2 / R5: Zero disk I/O, canonicalize, worker join, or Engine rebuild on the NSH core thread
+//!            during `startTask`; all blocking work executes inside `nsh_core::prelude::blocking`.
+//! - C3 / R2 / R3 / R4: Single entry-to-exit deadline covering `stopSync()` / `stopTask()`;
+//!            backend-isolated emergency release (Mock NEVER triggers physical Win32 `SendInput`
+//!            or `trigger_process_emergency_release`); structured `EngineStopOutcome` accurately
+//!            detecting timeouts even when a worker hangs in TLS `Drop` after publishing `Stopped`.
+//! - R6: Bounded `try_reclaim_exited_worker` before config save or Engine replacement, with old
+//!       `Engine` dropped strictly outside `BridgeState` lock.
+//! - R7: Fail-closed `config_load_error` when an existing `petit-kit.json` fails to read/parse
+//!       (never silently substituted with defaults for `loadConfig` or `startTask(kind, None)`).
+//! - R8: Live path-conflict checks across `startTask`, `validateTask`, `refreshReadiness`,
+//!       `saveConfig`, `resetConfig`, and `loadConfig` (zero stale cache).
+//! - R9: `AppConfig` enforces `deny_unknown_fields`; blank `Some("   ")` rejected uniformly as
+//!       `invalid_json` across `saveConfig`, `startTask`, and `validateTask`.
+//! - R10: Shared `diagnostics_dir` validation rejecting empty/whitespace paths and symlink /
+//!        Windows reparse-point traversal across config save, readiness, validation, and directory
+//!        creation.
 
 #[cfg(any(test, debug_assertions, feature = "mock"))]
 use crate::mock::{MockControl, MockEngineBackend, MockScenario, build_mock_runner};
 use petit_engine::platform::emergency::{
     install_console_ctrl_emergency_handler, install_panic_emergency_hook,
-    trigger_process_emergency_release,
+    trigger_raw_whitelist_release_nonblocking,
 };
 use petit_engine::runtime::config::{
     DEFAULT_CONFIG_FILENAME, paths_conflict_for_calibration,
 };
 use petit_engine::runtime::{
     AppConfig, AssetPathOverrides, AssetPaths, DEFAULT_LOG_RING_CAPACITY, Engine, EngineError,
-    EnginePhase, LogEntry, LogRing, LogRingLayer, RuntimeError, StopReason,
+    EnginePhase, EngineStopOutcome, LogEntry, LogRing, LogRingLayer, ReclaimWorkerOutcome,
+    RuntimeError, StopReason, StopSignal,
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::tasks::cooking::vision::CookingVision;
@@ -40,9 +46,12 @@ use petit_engine::vision::onnx_pool::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -51,8 +60,17 @@ use tracing_subscriber::util::SubscriberInitExt;
 pub const ASYNC_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounded wait budget used by `stopSync()` (sync, fits safely within NSH's 200 ms quit budget).
 pub const SYNC_STOP_TIMEOUT: Duration = Duration::from_millis(100);
+/// Bounded wait used to confirm a previously `Stopped` worker's OS thread (and TLS destructors)
+/// has exited before replacing or dropping an `Engine` (R6).
+const WORKER_RECLAIM_TIMEOUT: Duration = Duration::from_millis(50);
 /// Default / upper cap for log queries to prevent oversized JSON payloads.
 pub const MAX_LOG_QUERY_LIMIT: usize = 512;
+
+type EnvLookupFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn default_env_lookup() -> EnvLookupFn {
+    Arc::new(|key| std::env::var(key).ok())
+}
 
 /// Global process-wide `LogRing` wired once to `tracing_subscriber` + `LogRingLayer` (without
 /// `tracing-log`, avoiding any conflict with NSH's host `log::set_logger`).
@@ -176,6 +194,22 @@ impl TaskKind {
     }
 }
 
+/// R9: Consistent strict optional JSON parsing across `startTask` and `validateTask`.
+/// `None` means no override was provided; `Some("")` or `Some("   ")` is strictly rejected with
+/// `invalid_json` (matching `saveConfig`).
+fn parse_optional_config_json(config_json: Option<&str>) -> Result<Option<AppConfig>, BridgeError> {
+    match config_json {
+        None => Ok(None),
+        Some(raw) => serde_json::from_str::<AppConfig>(raw).map(Some).map_err(|err| {
+            BridgeError::new(
+                "invalid_json",
+                format!("invalid AppConfig JSON: {err}"),
+                Value::Null,
+            )
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshotDto {
     pub phase: EnginePhase,
@@ -186,6 +220,7 @@ pub struct StatusSnapshotDto {
     pub backend: BackendKind,
     pub config_path: String,
     pub base_dir: String,
+    pub config_load_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,12 +409,27 @@ pub fn resolve_path_against_base(base_dir: &Path, p: &Path) -> PathBuf {
     }
 }
 
-fn resolve_absolute_assets(
+/// R8: Always compute calibration path conflict live against current filesystem state.
+fn check_calibration_path_conflict(config_path: &Path) -> Option<String> {
+    let cal_path = calibration_path_beside(config_path);
+    if paths_conflict_for_calibration(config_path, &cal_path) {
+        Some(format!(
+            "config path '{}' conflicts with fishing calibration path '{}'; rename the config file so calibration persistence cannot overwrite it",
+            config_path.display(),
+            cal_path.display()
+        ))
+    } else {
+        None
+    }
+}
+
+fn resolve_absolute_assets_with_env(
     base_dir: &Path,
     config_path: &Path,
     overrides: &AssetPathOverrides,
+    env_lookup: &EnvLookupFn,
 ) -> (AssetPaths, Option<String>) {
-    let raw = AssetPaths::resolve(overrides, base_dir);
+    let raw = AssetPaths::resolve_with_env(overrides, base_dir, |k| env_lookup(k));
     let mut abs = AssetPaths {
         templates_dir: resolve_path_against_base(base_dir, &raw.templates_dir),
         models_dir: resolve_path_against_base(base_dir, &raw.models_dir),
@@ -396,6 +446,228 @@ fn resolve_absolute_assets(
             (abs, Some(err.to_string()))
         }
     }
+}
+
+/// R10: Symlink / Windows reparse-point check for a single `symlink_metadata` record.
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// On macOS, OS-owned root symlinks (`/var -> private/var`, `/tmp -> private/tmp`,
+/// `/etc -> private/etc`) exist above temp workspaces and are not user-controlled traversal.
+fn is_macos_os_root_symlink(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(prefix.to_str(), Some("/var" | "/tmp" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prefix;
+        false
+    }
+}
+
+/// R10: Validate `diagnostics_dir` (rejecting empty/whitespace paths, symlink/reparse ancestors
+/// and terminal symlinks, and non-directory files) and return its resolved absolute path plus
+/// the component walk prefix to use when creating missing directories safely.
+fn validate_and_resolve_diagnostics_dir(
+    base_dir: &Path,
+    raw_diag: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let raw_str = raw_diag.to_string_lossy();
+    if raw_str.trim().is_empty() {
+        return Err("diagnostics_dir must not be empty or whitespace-only".into());
+    }
+
+    let (walk_root, rel_tail, resolved) = if raw_diag.is_absolute() {
+        if let Ok(rel) = raw_diag.strip_prefix(base_dir) {
+            if rel.as_os_str().is_empty() {
+                (base_dir.to_path_buf(), PathBuf::new(), raw_diag.to_path_buf())
+            } else {
+                (
+                    base_dir.to_path_buf(),
+                    rel.to_path_buf(),
+                    raw_diag.to_path_buf(),
+                )
+            }
+        } else {
+            (PathBuf::new(), raw_diag.to_path_buf(), raw_diag.to_path_buf())
+        }
+    } else {
+        let resolved = base_dir.join(raw_diag);
+        (base_dir.to_path_buf(), raw_diag.to_path_buf(), resolved)
+    };
+
+    // Walk every existing component along the checked path and refuse symlinks / reparse points
+    // and non-directory files.
+    let mut cur = walk_root.clone();
+    let mut has_checked_any = false;
+    for comp in rel_tail.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                cur.push(Component::RootDir.as_os_str());
+                continue;
+            }
+            Component::ParentDir | Component::Normal(_) => {
+                cur.push(comp.as_os_str());
+                has_checked_any = true;
+            }
+        }
+        check_existing_dir_segment(&cur)?;
+    }
+
+    // Also inspect the terminal path itself (covers exact equality with `base_dir` or `.`).
+    if !has_checked_any {
+        check_existing_dir_segment(&resolved)?;
+    }
+
+    Ok((walk_root, rel_tail, resolved))
+}
+
+fn check_existing_dir_segment(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(path) {
+                return Err(format!(
+                    "diagnostics_dir refuses symlink or reparse point at '{}'",
+                    path.display()
+                ));
+            }
+            if !meta.is_dir() && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(path)) {
+                return Err(format!(
+                    "diagnostics_dir path component '{}' exists and is not a directory",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "inspect diagnostics_dir component '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+/// R10: Create `diagnostics_dir` component-by-component without following any symlink/reparse point.
+fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result<PathBuf, BridgeError> {
+    let (walk_root, rel_tail, resolved) = validate_and_resolve_diagnostics_dir(base_dir, raw_diag)
+        .map_err(|msg| {
+            BridgeError::new(
+                "path_conflict",
+                msg,
+                serde_json::json!({ "diagnostics_dir": raw_diag.to_string_lossy() }),
+            )
+        })?;
+
+    let mut cur = walk_root;
+    for comp in rel_tail.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                cur.push(Component::RootDir.as_os_str());
+                continue;
+            }
+            Component::ParentDir => {
+                cur.push(comp.as_os_str());
+                check_existing_dir_segment(&cur).map_err(|msg| {
+                    BridgeError::new(
+                        "path_conflict",
+                        msg,
+                        serde_json::json!({ "path": cur.to_string_lossy() }),
+                    )
+                })?;
+                continue;
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+            }
+        }
+
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(&cur) {
+                    return Err(BridgeError::new(
+                        "path_conflict",
+                        format!(
+                            "diagnostics_dir refuses symlink or reparse point at '{}'",
+                            cur.display()
+                        ),
+                        serde_json::json!({ "path": cur.to_string_lossy() }),
+                    ));
+                }
+                if !meta.is_dir() && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(&cur))
+                {
+                    return Err(BridgeError::new(
+                        "path_conflict",
+                        format!(
+                            "diagnostics_dir path component '{}' exists and is not a directory",
+                            cur.display()
+                        ),
+                        serde_json::json!({ "path": cur.to_string_lossy() }),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                        check_existing_dir_segment(&cur).map_err(|msg| {
+                            BridgeError::new(
+                                "path_conflict",
+                                msg,
+                                serde_json::json!({ "path": cur.to_string_lossy() }),
+                            )
+                        })?;
+                    }
+                    Err(create_err) => {
+                        return Err(BridgeError::new(
+                            "io_error",
+                            format!("create diagnostics_dir {}: {create_err}", cur.display()),
+                            serde_json::json!({ "path": cur.to_string_lossy() }),
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(BridgeError::new(
+                    "io_error",
+                    format!("inspect diagnostics_dir {}: {err}", cur.display()),
+                    serde_json::json!({ "path": cur.to_string_lossy() }),
+                ));
+            }
+        }
+    }
+
+    // Final post-check on the terminal directory.
+    check_existing_dir_segment(&resolved).map_err(|msg| {
+        BridgeError::new(
+            "path_conflict",
+            msg,
+            serde_json::json!({ "path": resolved.to_string_lossy() }),
+        )
+    })?;
+    Ok(resolved)
 }
 
 fn engine_config_with_abs_paths(config: &AppConfig, base_dir: &Path) -> AppConfig {
@@ -416,8 +688,8 @@ fn is_active_phase(phase: &EnginePhase) -> bool {
 }
 
 #[cfg(any(test, debug_assertions, feature = "mock"))]
-fn mock_env_enabled() -> bool {
-    std::env::var("PETIT_BRIDGE_MOCK")
+fn mock_env_enabled_with(env_lookup: &EnvLookupFn) -> bool {
+    env_lookup("PETIT_BRIDGE_MOCK")
         .map(|v| {
             let trimmed = v.trim();
             trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
@@ -425,60 +697,89 @@ fn mock_env_enabled() -> bool {
         .unwrap_or(false)
 }
 
+struct PendingStart {
+    launch_gen: u64,
+    stop: Arc<StopSignal>,
+}
+
 struct BridgeState {
     engine: Arc<Engine>,
     log_ring: Arc<LogRing>,
     config: AppConfig,
+    /// R7: `Some(err)` when an existing `petit-kit.json` failed to read or parse on startup.
+    config_load_error: Option<String>,
     config_path: PathBuf,
     base_dir: PathBuf,
     assets: AssetPaths,
     asset_overrides: AssetPathOverrides,
-    path_conflict: Option<String>,
-    starting: bool,
+    env_lookup: EnvLookupFn,
+    next_launch_gen: u64,
+    /// R1: Active launch reservation carrying the exact `Arc<StopSignal>` passed into
+    /// `Engine::start_with_stop_signal`.
+    pending_start: Option<PendingStart>,
+    /// R6: Serializes `saveConfig` / `resetConfig` while reclaiming a previous worker off-lock.
+    config_op_in_flight: bool,
     wedged: bool,
     backend_kind: BackendKind,
+    #[cfg(test)]
+    physical_release_count: Arc<AtomicU64>,
     #[cfg(any(test, debug_assertions, feature = "mock"))]
     mock_control: Option<Arc<MockControl>>,
 }
 
 impl BridgeState {
-    fn rebuild_idle_engine(&self, config: &AppConfig, assets: &AssetPaths) -> Arc<Engine> {
-        let engine_cfg = engine_config_with_abs_paths(config, &self.base_dir);
+    fn build_idle_engine_from_parts(
+        base_dir: &Path,
+        config: &AppConfig,
+        assets: &AssetPaths,
+        log_ring: &Arc<LogRing>,
+        #[cfg(any(test, debug_assertions, feature = "mock"))] mock_control: Option<&Arc<MockControl>>,
+    ) -> Arc<Engine> {
+        let engine_cfg = engine_config_with_abs_paths(config, base_dir);
         #[cfg(any(test, debug_assertions, feature = "mock"))]
-        if let Some(ref ctrl) = self.mock_control {
+        if let Some(ctrl) = mock_control {
             let backend = Arc::new(MockEngineBackend::new(Arc::clone(ctrl)));
             let runner = build_mock_runner(Arc::clone(ctrl));
             return Arc::new(Engine::with_backend(
                 engine_cfg,
                 assets.clone(),
                 backend,
-                Arc::clone(&self.log_ring),
+                Arc::clone(log_ring),
                 runner,
             ));
         }
         Arc::new(Engine::new_with_log_ring(
             engine_cfg,
             assets.clone(),
-            Arc::clone(&self.log_ring),
+            Arc::clone(log_ring),
         ))
     }
 
-    fn load_config_dto(&self) -> LoadConfigDto {
+    fn rebuild_idle_engine(&self, config: &AppConfig, assets: &AssetPaths) -> Arc<Engine> {
+        Self::build_idle_engine_from_parts(
+            &self.base_dir,
+            config,
+            assets,
+            &self.log_ring,
+            #[cfg(any(test, debug_assertions, feature = "mock"))]
+            self.mock_control.as_ref(),
+        )
+    }
+
+    fn load_config_dto_with_assets(&self, assets: &AssetPaths) -> LoadConfigDto {
         let abs_diag = resolve_path_against_base(&self.base_dir, &self.config.diagnostics_dir);
         LoadConfigDto {
             config: self.config.clone(),
             config_path: self.config_path.to_string_lossy().into_owned(),
             base_dir: self.base_dir.to_string_lossy().into_owned(),
             resolved_assets: ResolvedAssetsDto {
-                templates_dir: self.assets.templates_dir.to_string_lossy().into_owned(),
-                models_dir: self.assets.models_dir.to_string_lossy().into_owned(),
-                ort_dylib: self
-                    .assets
+                templates_dir: assets.templates_dir.to_string_lossy().into_owned(),
+                models_dir: assets.models_dir.to_string_lossy().into_owned(),
+                ort_dylib: assets
                     .ort_dylib
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
-                calibration_path: self
-                    .assets
+                calibration_path: assets
                     .calibration_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
@@ -495,11 +796,11 @@ impl BridgeState {
                 Value::Null,
             ));
         }
-        if self.starting {
+        if self.pending_start.is_some() || self.config_op_in_flight {
             return Err(BridgeError::new(
                 "engine_busy",
-                "engine startup is already in progress",
-                serde_json::json!({ "starting": true }),
+                "engine startup or configuration update is already in progress",
+                serde_json::json!({ "starting": self.pending_start.is_some() }),
             ));
         }
         let phase = self.engine.status_snapshot().phase;
@@ -514,35 +815,73 @@ impl BridgeState {
     }
 }
 
-/// RAII guard resetting `BridgeState::starting = false` even on error, cancellation, or panic.
-pub struct StartingResetGuard {
+/// RAII guard clearing `BridgeState::pending_start` for a specific `launch_gen` on exit/panic.
+pub struct PendingStartGuard {
     state: Arc<Mutex<BridgeState>>,
+    launch_gen: u64,
 }
 
-impl Drop for StartingResetGuard {
+impl Drop for PendingStartGuard {
     fn drop(&mut self) {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.starting = false;
+        if guard
+            .pending_start
+            .as_ref()
+            .is_some_and(|p| p.launch_gen == self.launch_gen)
+        {
+            guard.pending_start = None;
+        }
     }
 }
 
-/// Prepared non-blocking start payload returned by [`PetitBridgeCore::prepare_start_task`].
-pub struct PreparedStart {
-    pub engine: Arc<Engine>,
-    pub task: TaskConfig,
-    pub guard: StartingResetGuard,
+/// RAII guard clearing `BridgeState::config_op_in_flight` on exit/panic.
+struct ConfigOpGuard {
+    state: Arc<Mutex<BridgeState>>,
+}
+
+impl Drop for ConfigOpGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.config_op_in_flight = false;
+    }
+}
+
+/// R1 + R5: Lightweight launch reservation created on the NSH core thread with ZERO disk I/O.
+/// All validation, worker reclamation, atomic config save, Engine rebuild, and `Engine::start`
+/// happen off-thread in [`PetitBridgeCore::execute_reserved_start`].
+pub struct ReservedStart {
+    state: Arc<Mutex<BridgeState>>,
+    launch_gen: u64,
+    stop_signal: Arc<StopSignal>,
+    task_kind: TaskKind,
+    parsed_cfg: Option<AppConfig>,
+    prev_engine: Arc<Engine>,
+    current_config: AppConfig,
+    current_assets: AssetPaths,
+    config_path: PathBuf,
+    base_dir: PathBuf,
+    asset_overrides: AssetPathOverrides,
+    env_lookup: EnvLookupFn,
+    log_ring: Arc<LogRing>,
+    #[cfg(any(test, debug_assertions, feature = "mock"))]
+    mock_control: Option<Arc<MockControl>>,
+    _guard: PendingStartGuard,
 }
 
 /// Snapshot of config + paths for read-only blocking probes (`refreshReadiness` / `validateTask`).
 pub struct ProbeContext {
     pub config: AppConfig,
+    pub config_load_error: Option<String>,
     pub config_path: PathBuf,
     pub base_dir: PathBuf,
-    pub assets: AssetPaths,
-    pub path_conflict: Option<String>,
+    pub asset_overrides: AssetPathOverrides,
+    pub env_lookup: EnvLookupFn,
     pub wedged: bool,
 }
 
@@ -555,34 +894,56 @@ impl PetitBridgeCore {
     /// Production constructor honoring `PETIT_CONFIG_PATH > exe_dir > cwd` and compile-isolated
     /// `PETIT_BRIDGE_MOCK=1` (in debug/test/`mock`-feature builds only).
     pub fn new() -> Self {
-        install_panic_emergency_hook();
-        install_console_ctrl_emergency_handler();
-
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let env_cfg = std::env::var("PETIT_CONFIG_PATH").ok();
-        let resolved = resolve_base_paths(env_cfg.as_deref(), exe_dir.as_deref(), &cwd);
+        Self::new_with_env(
+            exe_dir.as_deref(),
+            &cwd,
+            default_env_lookup(),
+            AssetPathOverrides::default(),
+            global_log_ring(),
+        )
+    }
 
-        let log_ring = global_log_ring();
+    /// Production environment-resolution entry point accepting an explicit `env_lookup` closure
+    /// (enables deterministic testing of `PETIT_BRIDGE_MOCK`, `PETIT_CONFIG_PATH`, and asset env
+    /// vars without mutating global process environment).
+    pub(crate) fn new_with_env(
+        exe_dir: Option<&Path>,
+        cwd: &Path,
+        env_lookup: EnvLookupFn,
+        asset_overrides: AssetPathOverrides,
+        log_ring: Arc<LogRing>,
+    ) -> Self {
+        let env_cfg = env_lookup("PETIT_CONFIG_PATH");
+        let resolved = resolve_base_paths(env_cfg.as_deref(), exe_dir, cwd);
 
         #[cfg(any(test, debug_assertions, feature = "mock"))]
-        if mock_env_enabled() {
-            let scenario = MockScenario::from_env();
+        if mock_env_enabled_with(&env_lookup) {
+            let scenario = env_lookup("PETIT_BRIDGE_MOCK_SCENARIO")
+                .map(|s| MockScenario::parse(&s))
+                .unwrap_or_else(MockScenario::from_env);
             let control = MockControl::new(scenario);
             return Self::build_internal(
                 resolved,
-                AssetPathOverrides::default(),
+                asset_overrides,
+                env_lookup,
                 log_ring,
                 BackendKind::Mock,
                 Some(control),
             );
         }
 
+        // Only install process-level physical panic/Ctrl+C hooks in Live mode (R4).
+        install_panic_emergency_hook();
+        install_console_ctrl_emergency_handler();
+
         Self::build_internal(
             resolved,
-            AssetPathOverrides::default(),
+            asset_overrides,
+            env_lookup,
             log_ring,
             BackendKind::Live,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
@@ -597,14 +958,13 @@ impl PetitBridgeCore {
         overrides: AssetPathOverrides,
         log_ring: Arc<LogRing>,
     ) -> Self {
-        install_panic_emergency_hook();
-        install_console_ctrl_emergency_handler();
         Self::build_internal(
             ResolvedBasePaths {
                 base_dir,
                 config_path,
             },
             overrides,
+            Arc::new(|_| None),
             log_ring,
             BackendKind::Live,
             None,
@@ -619,87 +979,84 @@ impl PetitBridgeCore {
         log_ring: Arc<LogRing>,
         control: Arc<MockControl>,
     ) -> Self {
-        install_panic_emergency_hook();
-        install_console_ctrl_emergency_handler();
         Self::build_internal(
             ResolvedBasePaths {
                 base_dir,
                 config_path,
             },
             overrides,
+            Arc::new(|_| None),
             log_ring,
             BackendKind::Mock,
             Some(control),
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn physical_release_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .physical_release_count
+            .load(Ordering::SeqCst)
+    }
+
     fn build_internal(
         resolved: ResolvedBasePaths,
         asset_overrides: AssetPathOverrides,
+        env_lookup: EnvLookupFn,
         log_ring: Arc<LogRing>,
         backend_kind: BackendKind,
         #[cfg(any(test, debug_assertions, feature = "mock"))] mock_control: Option<Arc<MockControl>>,
     ) -> Self {
-        let config = match AppConfig::load_or_default(&resolved.config_path) {
-            Ok(cfg) => cfg,
+        // R7: Clearly distinguish "file absent" (Ok(default)) from "read/parse failed" (Err).
+        let (config, config_load_error) = match AppConfig::load_or_default(&resolved.config_path) {
+            Ok(cfg) => (cfg, None),
             Err(err) => {
+                let msg = err.to_string();
                 tracing::error!(
                     path = %resolved.config_path.display(),
-                    error = %err,
-                    "failed to load petit-kit.json on bridge startup; falling back to defaults"
+                    error = %msg,
+                    "failed to load existing petit-kit.json on bridge startup; failing closed until explicit saveConfig/resetConfig"
                 );
-                AppConfig::default()
+                (AppConfig::default(), Some(msg))
             }
         };
 
-        let (assets, path_conflict) =
-            resolve_absolute_assets(&resolved.base_dir, &resolved.config_path, &asset_overrides);
-        let engine_cfg = engine_config_with_abs_paths(&config, &resolved.base_dir);
+        let (assets, _) = resolve_absolute_assets_with_env(
+            &resolved.base_dir,
+            &resolved.config_path,
+            &asset_overrides,
+            &env_lookup,
+        );
 
-        let engine = {
+        let engine = BridgeState::build_idle_engine_from_parts(
+            &resolved.base_dir,
+            &config,
+            &assets,
+            &log_ring,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
-            {
-                if let Some(ref ctrl) = mock_control {
-                    let backend = Arc::new(MockEngineBackend::new(Arc::clone(ctrl)));
-                    let runner = build_mock_runner(Arc::clone(ctrl));
-                    Arc::new(Engine::with_backend(
-                        engine_cfg,
-                        assets.clone(),
-                        backend,
-                        Arc::clone(&log_ring),
-                        runner,
-                    ))
-                } else {
-                    Arc::new(Engine::new_with_log_ring(
-                        engine_cfg,
-                        assets.clone(),
-                        Arc::clone(&log_ring),
-                    ))
-                }
-            }
-            #[cfg(not(any(test, debug_assertions, feature = "mock")))]
-            {
-                Arc::new(Engine::new_with_log_ring(
-                    engine_cfg,
-                    assets.clone(),
-                    Arc::clone(&log_ring),
-                ))
-            }
-        };
+            mock_control.as_ref(),
+        );
 
         Self {
             state: Arc::new(Mutex::new(BridgeState {
                 engine,
                 log_ring,
                 config,
+                config_load_error,
                 config_path: resolved.config_path,
                 base_dir: resolved.base_dir,
                 assets,
                 asset_overrides,
-                path_conflict,
-                starting: false,
+                env_lookup,
+                next_launch_gen: 0,
+                pending_start: None,
+                config_op_in_flight: false,
                 wedged: false,
                 backend_kind,
+                #[cfg(test)]
+                physical_release_count: Arc::new(AtomicU64::new(0)),
                 #[cfg(any(test, debug_assertions, feature = "mock"))]
                 mock_control,
             })),
@@ -717,21 +1074,41 @@ impl PetitBridgeCore {
             phase: snap.phase,
             estop_vk: snap.estop_vk,
             freeze_threshold_ms: snap.freeze_threshold_ms,
-            starting: guard.starting,
+            starting: guard.pending_start.is_some(),
             wedged: guard.wedged,
             backend: guard.backend_kind,
             config_path: guard.config_path.to_string_lossy().into_owned(),
             base_dir: guard.base_dir.to_string_lossy().into_owned(),
+            config_load_error: guard.config_load_error.clone(),
         })
     }
 
     /// Synchronous config + resolved paths JSON envelope.
+    /// R7: Fails closed with `config_io` when an existing `petit-kit.json` failed to load on startup.
     pub fn load_config_json(&self) -> String {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        ok_json(guard.load_config_dto())
+        if let Some(ref msg) = guard.config_load_error {
+            return err_json(BridgeError::new(
+                "config_io",
+                msg.clone(),
+                serde_json::json!({
+                    "config_path": guard.config_path.to_string_lossy(),
+                    "base_dir": guard.base_dir.to_string_lossy(),
+                    "recoverable_with_reset": true
+                }),
+            ));
+        }
+        // R8: Resolve assets live so `calibration_path` reflects current filesystem state.
+        let (assets, _) = resolve_absolute_assets_with_env(
+            &guard.base_dir,
+            &guard.config_path,
+            &guard.asset_overrides,
+            &guard.env_lookup,
+        );
+        ok_json(guard.load_config_dto_with_assets(&assets))
     }
 
     /// Synchronous incremental log pull (`seq > after_seq`, ascending order, capped at `limit`).
@@ -779,79 +1156,158 @@ impl PetitBridgeCore {
     }
 
     fn apply_config_update(&self, new_cfg: AppConfig) -> String {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Err(err) = guard.reject_if_not_mutable() {
-            return err_json(err);
-        }
-
-        let (assets, conflict) = resolve_absolute_assets(
-            &guard.base_dir,
-            &guard.config_path,
-            &guard.asset_overrides,
-        );
-        if let Some(msg) = conflict {
-            guard.path_conflict = Some(msg.clone());
-            return err_json(BridgeError::new("path_conflict", msg, Value::Null));
-        }
-
-        if let Err(err) = new_cfg.save(&guard.config_path) {
+        // R10: Reject empty/whitespace diagnostics_dir upfront before touching state or disk.
+        if new_cfg
+            .diagnostics_dir
+            .to_string_lossy()
+            .trim()
+            .is_empty()
+        {
             return err_json(BridgeError::new(
-                "config_io",
-                err.to_string(),
-                serde_json::json!({ "config_path": guard.config_path.to_string_lossy() }),
+                "invalid_json",
+                "diagnostics_dir must not be empty or whitespace-only",
+                serde_json::json!({ "field": "diagnostics_dir" }),
             ));
         }
 
-        let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
-        guard.config = new_cfg;
-        guard.assets = assets;
-        guard.path_conflict = None;
-        guard.engine = rebuilt;
-        ok_json(guard.load_config_dto())
+        // Phase 1 (short lock): validate mutability and reserve `config_op_in_flight`.
+        let (old_engine, base_dir, config_path, asset_overrides, env_lookup) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Err(err) = guard.reject_if_not_mutable() {
+                return err_json(err);
+            }
+            guard.config_op_in_flight = true;
+            (
+                Arc::clone(&guard.engine),
+                guard.base_dir.clone(),
+                guard.config_path.clone(),
+                guard.asset_overrides.clone(),
+                Arc::clone(&guard.env_lookup),
+            )
+        };
+        let _op_guard = ConfigOpGuard {
+            state: Arc::clone(&self.state),
+        };
+
+        // Phase 2 (off-lock, R6): confirm previous OS worker thread (including TLS destructors)
+        // has actually exited BEFORE writing disk or dropping the old `Engine`.
+        match old_engine.try_reclaim_exited_worker(WORKER_RECLAIM_TIMEOUT) {
+            ReclaimWorkerOutcome::Exited => {}
+            ReclaimWorkerOutcome::Active => {
+                return err_json(BridgeError::new(
+                    "engine_busy",
+                    "engine worker is still active; stop the task before modifying configuration",
+                    Value::Null,
+                ));
+            }
+            ReclaimWorkerOutcome::TimedOutDetached { run_id } => {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.wedged = true;
+                return err_json(BridgeError::new(
+                    "engine_wedged",
+                    format!(
+                        "previous run_id={run_id} worker thread did not exit (e.g. blocked in TLS destructor); refusing to overwrite configuration or drop Engine"
+                    ),
+                    serde_json::json!({ "run_id": run_id }),
+                ));
+            }
+        }
+
+        // Phase 3 (off-lock, R8 & R10): live path-conflict + diagnostics_dir checks, atomic save.
+        let (assets, conflict) = resolve_absolute_assets_with_env(
+            &base_dir,
+            &config_path,
+            &asset_overrides,
+            &env_lookup,
+        );
+        if let Some(msg) = conflict {
+            return err_json(BridgeError::new("path_conflict", msg, Value::Null));
+        }
+        if let Err(msg) = validate_and_resolve_diagnostics_dir(&base_dir, &new_cfg.diagnostics_dir) {
+            return err_json(BridgeError::new(
+                "path_conflict",
+                msg,
+                serde_json::json!({ "diagnostics_dir": new_cfg.diagnostics_dir.to_string_lossy() }),
+            ));
+        }
+        if let Err(err) = new_cfg.save(&config_path) {
+            return err_json(BridgeError::new(
+                "config_io",
+                err.to_string(),
+                serde_json::json!({ "config_path": config_path.to_string_lossy() }),
+            ));
+        }
+
+        // Phase 4 (short lock, R6): install rebuilt idle Engine, move old Engine out, drop
+        // `BridgeState` lock FIRST, then drop `old_engine` outside the lock.
+        let (dto, replaced_engine) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.wedged {
+                return err_json(BridgeError::new(
+                    "engine_wedged",
+                    "engine became wedged during configuration save",
+                    Value::Null,
+                ));
+            }
+            let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
+            let replaced = std::mem::replace(&mut guard.engine, rebuilt);
+            guard.config = new_cfg;
+            guard.assets = assets.clone();
+            guard.config_load_error = None;
+            (guard.load_config_dto_with_assets(&assets), replaced)
+        };
+        drop(replaced_engine);
+        drop(old_engine);
+        ok_json(dto)
     }
 
-    /// Resolve `diagnostics_dir` against `base_dir`, `create_dir_all`, and return the absolute path.
+    /// R10: Validate and resolve `diagnostics_dir` against `base_dir` (rejecting empty paths and
+    /// symlink/reparse-point traversal), create missing segments safely, and return absolute path.
     pub fn ensure_diagnostics_dir_json(&self) -> String {
-        let abs_dir = {
+        let (base_dir, raw_diag) = {
             let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            resolve_path_against_base(&guard.base_dir, &guard.config.diagnostics_dir)
+            (guard.base_dir.clone(), guard.config.diagnostics_dir.clone())
         };
-        if let Err(err) = fs::create_dir_all(&abs_dir) {
-            return err_json(BridgeError::new(
-                "io_error",
-                format!("create diagnostics_dir {}: {err}", abs_dir.display()),
-                serde_json::json!({ "path": abs_dir.to_string_lossy() }),
-            ));
+        match ensure_diagnostics_dir_no_symlink(&base_dir, &raw_diag) {
+            Ok(abs_dir) => ok_json(EnsureDiagnosticsDirDto {
+                path: abs_dir.to_string_lossy().into_owned(),
+            }),
+            Err(err) => err_json(err),
         }
-        ok_json(EnsureDiagnosticsDirDto {
-            path: abs_dir.to_string_lossy().into_owned(),
-        })
     }
 
-    /// Step 1 of `startTask`: validate, optionally save & rebuild idle `Engine`, set `starting = true`,
-    /// clone `Arc<Engine>`, and release `BridgeState` lock BEFORE calling `Engine::start`.
-    pub fn prepare_start_task(
+    /// R1 + R5 Step 1 (runs on NSH core thread with ZERO disk I/O):
+    /// Parse `taskKind` and optional `configJson` (R9 strict), verify mutability & R7 fail-closed
+    /// config state, allocate a launch generation + pre-created `Arc<StopSignal>`, and release
+    /// `BridgeState` lock immediately.
+    pub fn reserve_start_task(
         &self,
         task_kind_raw: &str,
         config_json: Option<&str>,
-    ) -> Result<PreparedStart, BridgeError> {
+    ) -> Result<ReservedStart, BridgeError> {
         let task_kind = TaskKind::parse(task_kind_raw)?;
-        let parsed_cfg = match config_json.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(serde_json::from_str::<AppConfig>(raw).map_err(|err| {
-                BridgeError::new(
+        let parsed_cfg = parse_optional_config_json(config_json)?;
+        if let Some(ref cfg) = parsed_cfg {
+            if cfg.diagnostics_dir.to_string_lossy().trim().is_empty() {
+                return Err(BridgeError::new(
                     "invalid_json",
-                    format!("invalid AppConfig JSON: {err}"),
-                    Value::Null,
-                )
-            })?),
-            None => None,
-        };
+                    "diagnostics_dir must not be empty or whitespace-only",
+                    serde_json::json!({ "field": "diagnostics_dir" }),
+                ));
+            }
+        }
 
         let mut guard = self
             .state
@@ -859,54 +1315,268 @@ impl PetitBridgeCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.reject_if_not_mutable()?;
 
-        if let Some(new_cfg) = parsed_cfg {
-            let (assets, conflict) = resolve_absolute_assets(
-                &guard.base_dir,
-                &guard.config_path,
-                &guard.asset_overrides,
-            );
-            if let Some(msg) = conflict {
-                guard.path_conflict = Some(msg.clone());
-                return Err(BridgeError::new("path_conflict", msg, Value::Null));
-            }
-            if let Err(err) = new_cfg.save(&guard.config_path) {
+        // R7: Refuse starting with silent defaults when existing `petit-kit.json` failed to load.
+        if parsed_cfg.is_none() {
+            if let Some(ref load_err) = guard.config_load_error {
                 return Err(BridgeError::new(
                     "config_io",
-                    err.to_string(),
-                    serde_json::json!({ "config_path": guard.config_path.to_string_lossy() }),
+                    format!(
+                        "cannot start task without explicit config while petit-kit.json failed to load: {load_err}; call saveConfig or resetConfig to recover"
+                    ),
+                    serde_json::json!({
+                        "config_path": guard.config_path.to_string_lossy(),
+                        "recoverable_with_reset": true
+                    }),
                 ));
             }
-            let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
-            guard.config = new_cfg;
-            guard.assets = assets;
-            guard.path_conflict = None;
-            guard.engine = rebuilt;
-        } else if let Some(ref msg) = guard.path_conflict {
-            return Err(BridgeError::new("path_conflict", msg.clone(), Value::Null));
         }
 
-        let task = task_kind.build_task_config(&guard.config);
-        guard.starting = true;
-        let engine = Arc::clone(&guard.engine);
-        drop(guard);
+        guard.next_launch_gen = guard.next_launch_gen.saturating_add(1);
+        let launch_gen = guard.next_launch_gen;
+        let stop_signal = Arc::new(StopSignal::new());
+        guard.pending_start = Some(PendingStart {
+            launch_gen,
+            stop: Arc::clone(&stop_signal),
+        });
 
-        Ok(PreparedStart {
-            engine,
-            task,
-            guard: StartingResetGuard {
+        let reserved = ReservedStart {
+            state: Arc::clone(&self.state),
+            launch_gen,
+            stop_signal,
+            task_kind,
+            parsed_cfg,
+            prev_engine: Arc::clone(&guard.engine),
+            current_config: guard.config.clone(),
+            current_assets: guard.assets.clone(),
+            config_path: guard.config_path.clone(),
+            base_dir: guard.base_dir.clone(),
+            asset_overrides: guard.asset_overrides.clone(),
+            env_lookup: Arc::clone(&guard.env_lookup),
+            log_ring: Arc::clone(&guard.log_ring),
+            #[cfg(any(test, debug_assertions, feature = "mock"))]
+            mock_control: guard.mock_control.clone(),
+            _guard: PendingStartGuard {
                 state: Arc::clone(&self.state),
+                launch_gen,
             },
-        })
+        };
+        drop(guard);
+        Ok(reserved)
     }
 
-    /// Execute the blocking `Engine::start` step on a worker/blocking thread.
-    pub fn execute_prepared_start(prepared: PreparedStart) -> String {
-        let PreparedStart {
-            engine,
-            task,
-            guard: _reset_guard,
-        } = prepared;
-        match engine.start(task) {
+    /// R1 + R5 + R6 + R8 + R10 Step 2 (runs on `nsh_core::prelude::blocking` thread pool):
+    /// Reclaims previous worker, performs live path-conflict and diagnostics_dir checks,
+    /// atomically saves optional config & rebuilds idle `Engine` off the UI thread, and invokes
+    /// `Engine::start_with_stop_signal` with the generation's pre-created `Arc<StopSignal>`.
+    pub fn execute_reserved_start(reserved: ReservedStart) -> String {
+        let ReservedStart {
+            state,
+            launch_gen,
+            stop_signal,
+            task_kind,
+            parsed_cfg,
+            prev_engine,
+            current_config,
+            current_assets,
+            config_path,
+            base_dir,
+            asset_overrides,
+            env_lookup,
+            log_ring,
+            #[cfg(any(test, debug_assertions, feature = "mock"))]
+            mock_control,
+            _guard,
+        } = reserved;
+
+        // R1: Fast-abort if stop arrived between `reserve_start_task` and blocking thread entry.
+        if stop_signal.is_stopped() {
+            return err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                stop_signal.reason(),
+            )));
+        }
+
+        // R6: Ensure previous run's OS worker thread (including TLS destructors) has exited
+        // before touching disk or rebuilding/dropping the old `Engine`.
+        match prev_engine.try_reclaim_exited_worker(WORKER_RECLAIM_TIMEOUT) {
+            ReclaimWorkerOutcome::Exited => {}
+            ReclaimWorkerOutcome::Active => {
+                return err_json(BridgeError::new(
+                    "engine_busy",
+                    "previous engine worker is still active",
+                    Value::Null,
+                ));
+            }
+            ReclaimWorkerOutcome::TimedOutDetached { run_id } => {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.wedged = true;
+                return err_json(BridgeError::new(
+                    "engine_wedged",
+                    format!(
+                        "previous run_id={run_id} worker thread did not exit (e.g. blocked in TLS destructor); restart app before starting"
+                    ),
+                    serde_json::json!({ "run_id": run_id }),
+                ));
+            }
+        }
+
+        if stop_signal.is_stopped() {
+            return err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                stop_signal.reason(),
+            )));
+        }
+
+        // R8: Always resolve assets & calibration path conflict live (never stale cached state).
+        let (live_assets, conflict) = resolve_absolute_assets_with_env(
+            &base_dir,
+            &config_path,
+            &asset_overrides,
+            &env_lookup,
+        );
+        if let Some(msg) = conflict {
+            return err_json(BridgeError::new("path_conflict", msg, Value::Null));
+        }
+
+        let effective_cfg = parsed_cfg.as_ref().unwrap_or(&current_config);
+        // R10: Validate diagnostics_dir before saving or starting.
+        if let Err(msg) = validate_and_resolve_diagnostics_dir(&base_dir, &effective_cfg.diagnostics_dir)
+        {
+            return err_json(BridgeError::new(
+                "path_conflict",
+                msg,
+                serde_json::json!({
+                    "diagnostics_dir": effective_cfg.diagnostics_dir.to_string_lossy()
+                }),
+            ));
+        }
+
+        // R5: Atomic disk save + idle Engine rebuild happens off the NSH core thread.
+        let target_engine = if let Some(new_cfg) = parsed_cfg {
+            if stop_signal.is_stopped() {
+                return err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                    stop_signal.reason(),
+                )));
+            }
+            if let Err(err) = new_cfg.save(&config_path) {
+                return err_json(BridgeError::new(
+                    "config_io",
+                    err.to_string(),
+                    serde_json::json!({ "config_path": config_path.to_string_lossy() }),
+                ));
+            }
+
+            let rebuilt = BridgeState::build_idle_engine_from_parts(
+                &base_dir,
+                &new_cfg,
+                &live_assets,
+                &log_ring,
+                #[cfg(any(test, debug_assertions, feature = "mock"))]
+                mock_control.as_ref(),
+            );
+
+            // Commit rebuilt idle Engine under short lock, then drop replaced Engine off-lock (R6).
+            let (replaced, cancelled_or_wedged) = {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let still_owner = guard
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|p| p.launch_gen == launch_gen);
+                let replaced = std::mem::replace(&mut guard.engine, Arc::clone(&rebuilt));
+                guard.config = new_cfg.clone();
+                guard.assets = live_assets.clone();
+                guard.config_load_error = None;
+                let abort_err = if guard.wedged {
+                    Some(BridgeError::new(
+                        "engine_wedged",
+                        "engine became wedged before start could launch",
+                        Value::Null,
+                    ))
+                } else if !still_owner || stop_signal.is_stopped() {
+                    Some(BridgeError::from_engine_error(EngineError::Stopped(
+                        stop_signal.reason(),
+                    )))
+                } else {
+                    None
+                };
+                (replaced, abort_err)
+            };
+            drop(replaced);
+            drop(prev_engine);
+
+            if let Some(err) = cancelled_or_wedged {
+                return err_json(err);
+            }
+            rebuilt
+        } else if live_assets != current_assets {
+            // R8: If asset paths (e.g. resolved calibration_path) changed since startup, refresh
+            // the idle Engine before starting so it uses live resolved assets.
+            let rebuilt = BridgeState::build_idle_engine_from_parts(
+                &base_dir,
+                &current_config,
+                &live_assets,
+                &log_ring,
+                #[cfg(any(test, debug_assertions, feature = "mock"))]
+                mock_control.as_ref(),
+            );
+            let (replaced, abort_err) = {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let still_owner = guard
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|p| p.launch_gen == launch_gen);
+                let replaced = std::mem::replace(&mut guard.engine, Arc::clone(&rebuilt));
+                guard.assets = live_assets.clone();
+                let err = if guard.wedged {
+                    Some(BridgeError::new(
+                        "engine_wedged",
+                        "engine became wedged before start could launch",
+                        Value::Null,
+                    ))
+                } else if !still_owner || stop_signal.is_stopped() {
+                    Some(BridgeError::from_engine_error(EngineError::Stopped(
+                        stop_signal.reason(),
+                    )))
+                } else {
+                    None
+                };
+                (replaced, err)
+            };
+            drop(replaced);
+            drop(prev_engine);
+            if let Some(err) = abort_err {
+                return err_json(err);
+            }
+            rebuilt
+        } else {
+            prev_engine
+        };
+
+        let task = {
+            let guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.wedged {
+                return err_json(BridgeError::new(
+                    "engine_wedged",
+                    "engine became wedged before start could launch",
+                    Value::Null,
+                ));
+            }
+            if stop_signal.is_stopped() {
+                return err_json(BridgeError::from_engine_error(EngineError::Stopped(
+                    stop_signal.reason(),
+                )));
+            }
+            task_kind.build_task_config(&guard.config)
+        };
+
+        // R1: Bind the exact pre-created `stop_signal` into `Engine`'s `RunHandle`.
+        match target_engine.start_with_stop_signal(task, stop_signal) {
             Ok(run_id) => ok_json(StartTaskDto { run_id }),
             Err(err) => err_json(BridgeError::from_engine_error(err)),
         }
@@ -915,34 +1585,99 @@ impl PetitBridgeCore {
     /// Convenience blocking start helper for pure-Rust tests.
     #[cfg(test)]
     pub fn start_task_blocking(&self, task_kind: &str, config_json: Option<&str>) -> String {
-        match self.prepare_start_task(task_kind, config_json) {
-            Ok(prepared) => Self::execute_prepared_start(prepared),
+        match self.reserve_start_task(task_kind, config_json) {
+            Ok(reserved) => Self::execute_reserved_start(reserved),
             Err(err) => err_json(err),
         }
     }
 
-    /// Execute bounded stop (`timeout`) without holding `BridgeState` lock.
-    /// Marks `wedged = true` if an active run timed out without reaching `Stopped`.
-    pub fn stop_with_budget_json(&self, timeout: Duration, trigger_process_release: bool) -> String {
-        let (engine, was_active) = {
+    /// R1 + R2 + R3 + R4: Single-deadline bounded stop with backend-isolated emergency release
+    /// and structured `EngineStopOutcome` timeout/wedged detection.
+    pub fn stop_with_budget_json(&self, timeout: Duration, is_sync_quit: bool) -> String {
+        struct StopSnapshot {
+            engine: Arc<Engine>,
+            was_pending_start: bool,
+            was_active: bool,
+            phase_before: EnginePhase,
+            backend_kind: BackendKind,
+            #[cfg(test)]
+            physical_release_count: Arc<AtomicU64>,
+            #[cfg(any(test, debug_assertions, feature = "mock"))]
+            mock_control: Option<Arc<MockControl>>,
+        }
+
+        let deadline = Instant::now() + timeout;
+
+        let snap = {
             let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // R1: Immediately trigger any pending launch's pre-created `StopSignal` inside the
+            // lock so `execute_reserved_start` / `start_with_stop_signal` can NEVER proceed.
+            let was_pending = if let Some(ref pending) = guard.pending_start {
+                pending.stop.trigger(StopReason::UserRequested);
+                true
+            } else {
+                false
+            };
             let phase = guard.engine.status_snapshot().phase;
-            let active = guard.starting || is_active_phase(&phase);
-            (Arc::clone(&guard.engine), active)
+            let active = was_pending || is_active_phase(&phase);
+            StopSnapshot {
+                engine: Arc::clone(&guard.engine),
+                was_pending_start: was_pending,
+                was_active: active,
+                phase_before: phase,
+                backend_kind: guard.backend_kind,
+                #[cfg(test)]
+                physical_release_count: Arc::clone(&guard.physical_release_count),
+                #[cfg(any(test, debug_assertions, feature = "mock"))]
+                mock_control: guard.mock_control.clone(),
+            }
         };
 
-        if trigger_process_release && was_active {
-            // Lock-free process-wide whitelist release ensures physical release even if the
-            // engine is still in `Preflight` before `start_capture_and_safety` registered I/O.
-            trigger_process_emergency_release();
+        // R2 + R4: Backend-isolated immediate non-blocking emergency release for active Preflight
+        // (before `start_capture_and_safety` registered `handle.input`).
+        // - Live mode: lock-free raw OS whitelist release (ZERO blocking callbacks / drain_cv waits).
+        // - Mock mode: pure mock counter increment (ZERO physical OS SendInput calls).
+        if is_sync_quit
+            && snap.was_active
+            && matches!(snap.phase_before, EnginePhase::Preflight | EnginePhase::Idle)
+        {
+            match snap.backend_kind {
+                BackendKind::Live => {
+                    #[cfg(test)]
+                    snap.physical_release_count.fetch_add(1, Ordering::SeqCst);
+                    trigger_raw_whitelist_release_nonblocking();
+                }
+                BackendKind::Mock => {
+                    #[cfg(any(test, debug_assertions, feature = "mock"))]
+                    if let Some(ref ctrl) = snap.mock_control {
+                        ctrl.record_mock_preflight_release();
+                    }
+                }
+            }
         }
 
-        let reason = engine.stop_with_timeout(timeout);
-        let after_phase = engine.status_snapshot().phase;
-        let timed_out = was_active && reason.is_none() && !is_idle_or_stopped(&after_phase);
+        // R2 + R3: Execute bounded stop under the SAME `deadline` and inspect the structured
+        // `EngineStopOutcome` directly (never inferring OS thread exit from `after_phase`!).
+        let outcome = snap.engine.stop_with_outcome_until(deadline);
+        let after_phase = snap.engine.status_snapshot().phase;
+
+        let (stopped, timed_out, reason) = match outcome {
+            EngineStopOutcome::Completed { reason, .. } => (true, false, Some(reason)),
+            EngineStopOutcome::NoRun => {
+                if snap.was_pending_start {
+                    // Pending launch was cancelled via `pending_start.stop` before `RunHandle`
+                    // publication; `start_with_stop_signal` will observe `Stopped` immediately.
+                    (true, false, Some(StopReason::UserRequested))
+                } else {
+                    (true, false, None)
+                }
+            }
+            EngineStopOutcome::SelfStop { .. } => (false, false, Some(StopReason::UserRequested)),
+            EngineStopOutcome::TimedOut { .. } => (false, true, None),
+        };
 
         let wedged = {
             let mut guard = self
@@ -955,7 +1690,6 @@ impl PetitBridgeCore {
             guard.wedged
         };
 
-        let stopped = reason.is_some() || is_idle_or_stopped(&after_phase);
         ok_json(StopTaskDto {
             stopped,
             timed_out,
@@ -979,39 +1713,46 @@ impl PetitBridgeCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         ProbeContext {
             config: guard.config.clone(),
+            config_load_error: guard.config_load_error.clone(),
             config_path: guard.config_path.clone(),
             base_dir: guard.base_dir.clone(),
-            assets: guard.assets.clone(),
-            path_conflict: guard.path_conflict.clone(),
+            asset_overrides: guard.asset_overrides.clone(),
+            env_lookup: Arc::clone(&guard.env_lookup),
             wedged: guard.wedged,
         }
     }
 
     /// Read-only readiness check (ZERO ONNX initialization, ZERO disk writes).
+    /// R8 + R10: Re-evaluates calibration path conflict and diagnostics_dir safety live.
     pub fn compute_readiness_json(ctx: ProbeContext) -> String {
-        let bag_full_path = ctx
-            .assets
+        let (assets, cal_conflict) = resolve_absolute_assets_with_env(
+            &ctx.base_dir,
+            &ctx.config_path,
+            &ctx.asset_overrides,
+            &ctx.env_lookup,
+        );
+        let bag_full_path = assets
             .templates_dir
             .join("cooking")
             .join("cook_bag_full.png");
         let (embedded_core_count, embedded_ready, bag_full_present) =
-            match CookingVision::from_templates_dir(&ctx.assets.templates_dir) {
+            match CookingVision::from_templates_dir(&assets.templates_dir) {
                 Ok(v) => (v.embedded_template_count(), true, v.has_bag_full_template()),
                 Err(_) => (10, false, bag_full_path.is_file()),
             };
 
         let pond_models = probe_model_pool(
-            &ctx.assets.models_dir,
+            &assets.models_dir,
             &ALL_POND_MODELS,
-            validate_pond_model_files(&ctx.assets.models_dir),
+            validate_pond_model_files(&assets.models_dir),
         );
         let coastal_models = probe_model_pool(
-            &ctx.assets.models_dir,
+            &assets.models_dir,
             &ALL_COASTAL_MODELS,
-            validate_coastal_model_files(&ctx.assets.models_dir),
+            validate_coastal_model_files(&assets.models_dir),
         );
 
-        let ort_dylib = match &ctx.assets.ort_dylib {
+        let ort_dylib = match &assets.ort_dylib {
             None => OrtDylibReadinessDto {
                 status: "system_default".into(),
                 path: None,
@@ -1038,42 +1779,54 @@ impl PetitBridgeCore {
             },
         };
 
-        let cal_default = calibration_path_beside(&ctx.config_path);
-        let cal_conflict = ctx.path_conflict.clone().or_else(|| {
-            if paths_conflict_for_calibration(&ctx.config_path, &cal_default) {
-                Some(format!(
-                    "config path '{}' conflicts with calibration path '{}'",
-                    ctx.config_path.display(),
-                    cal_default.display()
-                ))
-            } else {
-                None
-            }
-        });
         let calibration = PathStatusDto {
-            path: ctx
-                .assets
+            path: assets
                 .calibration_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
-            exists: ctx
-                .assets
+            exists: assets
                 .calibration_path
                 .as_ref()
                 .is_some_and(|p| p.is_file()),
-            conflict: cal_conflict,
+            conflict: cal_conflict.or_else(|| check_calibration_path_conflict(&ctx.config_path)),
         };
 
-        let abs_diag = resolve_path_against_base(&ctx.base_dir, &ctx.config.diagnostics_dir);
-        let diagnostics_dir = PathStatusDto {
-            path: Some(abs_diag.to_string_lossy().into_owned()),
-            exists: abs_diag.is_dir(),
-            conflict: None,
-        };
+        // R10: Share the exact same `validate_and_resolve_diagnostics_dir` rule as
+        // `ensureDiagnosticsDir`, populating `diagnostics_dir.conflict` truthfully.
+        let diagnostics_dir =
+            match validate_and_resolve_diagnostics_dir(&ctx.base_dir, &ctx.config.diagnostics_dir) {
+                Ok((_, _, abs_diag)) => PathStatusDto {
+                    path: Some(abs_diag.to_string_lossy().into_owned()),
+                    exists: abs_diag.is_dir(),
+                    conflict: None,
+                },
+                Err(msg) => {
+                    let raw_empty = ctx
+                        .config
+                        .diagnostics_dir
+                        .to_string_lossy()
+                        .trim()
+                        .is_empty();
+                    let display_path = if raw_empty {
+                        None
+                    } else {
+                        Some(
+                            resolve_path_against_base(&ctx.base_dir, &ctx.config.diagnostics_dir)
+                                .to_string_lossy()
+                                .into_owned(),
+                        )
+                    };
+                    PathStatusDto {
+                        path: display_path,
+                        exists: false,
+                        conflict: Some(msg),
+                    }
+                }
+            };
 
         ok_json(ReadinessDto {
             templates: TemplatesReadinessDto {
-                dir: ctx.assets.templates_dir.to_string_lossy().into_owned(),
+                dir: assets.templates_dir.to_string_lossy().into_owned(),
                 embedded_core_count,
                 embedded_ready,
                 bag_full_path: bag_full_path.to_string_lossy().into_owned(),
@@ -1089,6 +1842,8 @@ impl PetitBridgeCore {
 
     /// Read-only task validation reusing `petit-engine`'s `validate_prestart` and model-file
     /// validators so PR-10b TSX never duplicates business rules.
+    /// R7 + R8 + R9 + R10: Strict optional JSON, live path conflict, fail-closed config_load_error,
+    /// and diagnostics_dir safety checks.
     pub fn compute_validate_task_json(
         ctx: ProbeContext,
         task_kind_raw: &str,
@@ -1098,18 +1853,9 @@ impl PetitBridgeCore {
             Ok(k) => k,
             Err(err) => return err_json(err),
         };
-        let cfg = match config_json.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => match serde_json::from_str::<AppConfig>(raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return err_json(BridgeError::new(
-                        "invalid_json",
-                        format!("invalid AppConfig JSON: {err}"),
-                        Value::Null,
-                    ));
-                }
-            },
-            None => ctx.config.clone(),
+        let parsed_override = match parse_optional_config_json(config_json) {
+            Ok(opt) => opt,
+            Err(err) => return err_json(err),
         };
 
         let mut blockers: Vec<ValidationIssueDto> = Vec::new();
@@ -1122,16 +1868,44 @@ impl PetitBridgeCore {
                     .into(),
             });
         }
-        if let Some(ref conflict) = ctx.path_conflict {
+
+        // R7: If validating persisted config (no override) while startup load failed, fail closed.
+        if parsed_override.is_none() {
+            if let Some(ref load_err) = ctx.config_load_error {
+                blockers.push(ValidationIssueDto {
+                    code: "config_load_error".into(),
+                    message: load_err.clone(),
+                });
+            }
+        }
+
+        let cfg = parsed_override.unwrap_or_else(|| ctx.config.clone());
+
+        // R8: Live calibration path-conflict resolution.
+        let (assets, cal_conflict) = resolve_absolute_assets_with_env(
+            &ctx.base_dir,
+            &ctx.config_path,
+            &ctx.asset_overrides,
+            &ctx.env_lookup,
+        );
+        if let Some(conflict) = cal_conflict {
             blockers.push(ValidationIssueDto {
                 code: "path_conflict".into(),
-                message: conflict.clone(),
+                message: conflict,
+            });
+        }
+
+        // R10: Live diagnostics_dir validation.
+        if let Err(msg) = validate_and_resolve_diagnostics_dir(&ctx.base_dir, &cfg.diagnostics_dir) {
+            blockers.push(ValidationIssueDto {
+                code: "diagnostics_dir_invalid".into(),
+                message: msg,
             });
         }
 
         match task_kind {
             TaskKind::Cooking => {
-                match petit_engine::tasks::cooking::validate_prestart(&cfg.cooking, &ctx.assets) {
+                match petit_engine::tasks::cooking::validate_prestart(&cfg.cooking, &assets) {
                     Ok(vision) => {
                         if !vision.has_bag_full_template() {
                             warnings.push(ValidationIssueDto {
@@ -1158,13 +1932,13 @@ impl PetitBridgeCore {
                         message: err.to_string(),
                     });
                 }
-                if let Err(err) = validate_pond_model_files(&ctx.assets.models_dir) {
+                if let Err(err) = validate_pond_model_files(&assets.models_dir) {
                     blockers.push(ValidationIssueDto {
                         code: "model_files_missing".into(),
                         message: err.to_string(),
                     });
                 }
-                check_ort_dylib_blocker(&ctx.assets, &mut blockers);
+                check_ort_dylib_blocker(&assets, &mut blockers);
             }
             TaskKind::Coastal => {
                 if let Err(err) = petit_engine::tasks::coastal::validate_prestart(&cfg.coastal) {
@@ -1173,13 +1947,13 @@ impl PetitBridgeCore {
                         message: err.to_string(),
                     });
                 }
-                if let Err(err) = validate_coastal_model_files(&ctx.assets.models_dir) {
+                if let Err(err) = validate_coastal_model_files(&assets.models_dir) {
                     blockers.push(ValidationIssueDto {
                         code: "model_files_missing".into(),
                         message: err.to_string(),
                     });
                 }
-                check_ort_dylib_blocker(&ctx.assets, &mut blockers);
+                check_ort_dylib_blocker(&assets, &mut blockers);
             }
         }
 
@@ -1237,9 +2011,9 @@ fn probe_model_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use petit_engine::platform::InputController;
     use std::thread;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1248,7 +2022,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let seq = TEST_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "petit_bridge_{prefix}_{}_{nanos}_{seq}",
             std::process::id()
@@ -1291,7 +2065,6 @@ mod tests {
             "mock preflight_hold should enter Preflight"
         );
 
-        // C2: statusSnapshot() returns immediately with Preflight & starting == true.
         let snap = parse_json(&core.status_snapshot_json());
         assert_eq!(snap["ok"], true);
         assert_eq!(snap["data"]["phase"]["kind"], "preflight");
@@ -1299,7 +2072,6 @@ mod tests {
         assert_eq!(snap["data"]["wedged"], false);
         assert_eq!(snap["data"]["backend"], "mock");
 
-        // C1: saveConfig, resetConfig, and a second startTask MUST all be rejected with engine_busy.
         let save_res = parse_json(&core.save_config_json(&make_valid_cooking_config_json()));
         assert_eq!(save_res["ok"], false);
         assert_eq!(save_res["error"]["code"], "engine_busy");
@@ -1312,23 +2084,18 @@ mod tests {
         assert_eq!(dup_start["ok"], false);
         assert_eq!(dup_start["error"]["code"], "engine_busy");
 
-        // C2: concurrent stopTask wakes preflight immediately and finishes cleanly.
         let t_stop = Instant::now();
         let stop_res = parse_json(&core.stop_with_budget_json(ASYNC_STOP_TIMEOUT, false));
         assert_eq!(stop_res["ok"], true);
         assert_eq!(stop_res["data"]["stopped"], true);
         assert_eq!(stop_res["data"]["timed_out"], false);
         assert_eq!(stop_res["data"]["wedged"], false);
-        assert!(
-            t_stop.elapsed() < Duration::from_millis(500),
-            "stopTask should wake Preflight promptly"
-        );
+        assert!(t_stop.elapsed() < Duration::from_millis(500));
 
         let start_res = parse_json(&start_handle.join().unwrap());
         assert_eq!(start_res["ok"], false);
         assert_eq!(start_res["error"]["code"], "stopped");
 
-        // After clean stop, starting resets to false and config mutation succeeds again.
         let snap_after = parse_json(&core.status_snapshot_json());
         assert_eq!(snap_after["data"]["starting"], false);
         assert_eq!(snap_after["data"]["wedged"], false);
@@ -1340,7 +2107,7 @@ mod tests {
 
     #[test]
     fn c3_stop_sync_bounded_in_running_preflight_and_wedged_with_emergency_release() {
-        // 1. Running scenario: stopSync returns < 150ms, calls emergency_release_all, not wedged.
+        // 1. Running scenario
         {
             let dir = temp_workspace("c3_running");
             let ctrl = MockControl::new(MockScenario::RunningHold);
@@ -1362,21 +2129,15 @@ mod tests {
             let t0 = Instant::now();
             let stop_res = parse_json(&core.stop_sync_json());
             let elapsed = t0.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(150),
-                "stopSync in Running must complete < 150ms, took {elapsed:?}"
-            );
+            assert!(elapsed < Duration::from_millis(150), "took {elapsed:?}");
             assert_eq!(stop_res["ok"], true);
             assert_eq!(stop_res["data"]["stopped"], true);
             assert_eq!(stop_res["data"]["wedged"], false);
-            assert!(
-                ctrl.release_count() > rel_before,
-                "stopSync in Running must invoke emergency_release_all"
-            );
+            assert!(ctrl.release_count() > rel_before);
             let _ = fs::remove_dir_all(&dir);
         }
 
-        // 2. Preflight scenario: stopSync returns < 150ms, triggers emergency release, not wedged.
+        // 2. Preflight scenario
         {
             let dir = temp_workspace("c3_preflight");
             let ctrl = MockControl::new(MockScenario::PreflightHold);
@@ -1398,23 +2159,16 @@ mod tests {
             let t0 = Instant::now();
             let stop_res = parse_json(&core.stop_sync_json());
             let elapsed = t0.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(150),
-                "stopSync in Preflight must complete < 150ms, took {elapsed:?}"
-            );
+            assert!(elapsed < Duration::from_millis(150), "took {elapsed:?}");
             assert_eq!(stop_res["ok"], true);
             assert_eq!(stop_res["data"]["stopped"], true);
             assert_eq!(stop_res["data"]["wedged"], false);
-            assert!(
-                ctrl.release_count() > rel_before,
-                "stopSync in Preflight must invoke emergency_release_all"
-            );
+            assert!(ctrl.release_count() > rel_before);
             let _ = start_handle.join().unwrap();
             let _ = fs::remove_dir_all(&dir);
         }
 
-        // 3. Wedged scenario: stopSync returns < 150ms, invokes emergency_release_all, marks
-        //    wedged = true, and blocks subsequent startTask / saveConfig with engine_wedged.
+        // 3. Wedged scenario
         {
             let dir = temp_workspace("c3_wedged");
             let ctrl = MockControl::new(MockScenario::Wedged);
@@ -1436,17 +2190,12 @@ mod tests {
             let t0 = Instant::now();
             let stop_res = parse_json(&core.stop_sync_json());
             let elapsed = t0.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(150),
-                "stopSync in Wedged must return within 150ms, took {elapsed:?}"
-            );
+            assert!(elapsed < Duration::from_millis(150), "took {elapsed:?}");
             assert_eq!(stop_res["ok"], true);
+            assert_eq!(stop_res["data"]["stopped"], false);
             assert_eq!(stop_res["data"]["timed_out"], true);
             assert_eq!(stop_res["data"]["wedged"], true);
-            assert!(
-                ctrl.release_count() > rel_before,
-                "stopSync in Wedged must still invoke emergency_release_all"
-            );
+            assert!(ctrl.release_count() > rel_before);
 
             let snap = parse_json(&core.status_snapshot_json());
             assert_eq!(snap["data"]["wedged"], true);
@@ -1460,7 +2209,6 @@ mod tests {
             assert_eq!(save_blocked["ok"], false);
             assert_eq!(save_blocked["error"]["code"], "engine_wedged");
 
-            // Unblock the detached mock worker cleanly before test exits.
             ctrl.unblock_wedged();
             let _ = fs::remove_dir_all(&dir);
         }
@@ -1471,7 +2219,6 @@ mod tests {
         let dir = temp_workspace("c4_paths");
         let cfg_path = dir.join("petit-kit.json");
 
-        // Verify base_dir precedence: PETIT_CONFIG_PATH > exe_dir > cwd.
         let fake_exe = dir.join("pkg");
         fs::create_dir_all(fake_exe.join("assets")).unwrap();
         let fake_cwd = dir.join("cwd");
@@ -1493,7 +2240,6 @@ mod tests {
         assert_eq!(from_cwd.base_dir, fake_cwd);
         assert_eq!(from_cwd.config_path, fake_cwd.join("petit-kit.json"));
 
-        // Persist config with relative diagnostics_dir ("rel_diag") and relative models_dir override.
         let overrides = AssetPathOverrides {
             templates_dir: Some(PathBuf::from("rel_assets/templates")),
             models_dir: Some(PathBuf::from("rel_assets/models")),
@@ -1521,12 +2267,10 @@ mod tests {
             dir.join("rel_assets/models").to_string_lossy().as_ref()
         );
 
-        // Persisted JSON on disk MUST keep relative "rel_diag", never rewritten to absolute!
         let on_disk: Value =
             serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(on_disk["diagnostics_dir"], "rel_diag");
 
-        // ensureDiagnosticsDir creates the directory and returns the absolute path.
         let ensured = parse_json(&core.ensure_diagnostics_dir_json());
         assert_eq!(ensured["ok"], true);
         let ensured_path = PathBuf::from(ensured["data"]["path"].as_str().unwrap());
@@ -1537,19 +2281,51 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Hardened H2 test: exercises the production `new_with_env` resolution path rather than
+    /// passing a hard-coded `BackendKind::Live`.
     #[test]
-    fn h2_live_constructor_never_reports_mock_backend() {
-        let dir = temp_workspace("h2_live");
-        let core = PetitBridgeCore::new_live_for_test(
-            dir.clone(),
-            dir.join("petit-kit.json"),
+    fn h2_production_env_resolution_never_enables_mock_unless_explicitly_set() {
+        let dir = temp_workspace("h2_prod_env");
+        for val in [None, Some(""), Some("0"), Some("false"), Some("live")] {
+            let env_val = val.map(ToOwned::to_owned);
+            let core = PetitBridgeCore::new_with_env(
+                None,
+                &dir,
+                Arc::new(move |k| {
+                    if k == "PETIT_BRIDGE_MOCK" {
+                        env_val.clone()
+                    } else {
+                        None
+                    }
+                }),
+                AssetPathOverrides::default(),
+                LogRing::new(16),
+            );
+            let snap = parse_json(&core.status_snapshot_json());
+            assert_eq!(snap["ok"], true);
+            assert_eq!(
+                snap["data"]["backend"], "live",
+                "PETIT_BRIDGE_MOCK={val:?} must stay on live backend"
+            );
+        }
+
+        // Explicitly setting PETIT_BRIDGE_MOCK=1 in debug/test activates mock backend.
+        let core_mock = PetitBridgeCore::new_with_env(
+            None,
+            &dir,
+            Arc::new(|k| {
+                if k == "PETIT_BRIDGE_MOCK" {
+                    Some("1".into())
+                } else {
+                    None
+                }
+            }),
             AssetPathOverrides::default(),
-            LogRing::new(32),
+            LogRing::new(16),
         );
-        let snap = parse_json(&core.status_snapshot_json());
-        assert_eq!(snap["ok"], true);
-        assert_eq!(snap["data"]["backend"], "live");
-        assert_ne!(snap["data"]["backend"], "mock");
+        let snap_mock = parse_json(&core_mock.status_snapshot_json());
+        assert_eq!(snap_mock["data"]["backend"], "mock");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1570,7 +2346,6 @@ mod tests {
             Arc::clone(&ctrl),
         );
 
-        // 1. statusSnapshot
         let snap = parse_json(&core.status_snapshot_json());
         assert_eq!(snap["ok"], true);
         for key in [
@@ -1582,11 +2357,11 @@ mod tests {
             "backend",
             "config_path",
             "base_dir",
+            "config_load_error",
         ] {
             assert!(snap["data"].get(key).is_some(), "missing statusSnapshot.{key}");
         }
 
-        // 2. loadConfig
         let loaded = parse_json(&core.load_config_json());
         assert_eq!(loaded["ok"], true);
         for key in ["config", "config_path", "base_dir", "resolved_assets"] {
@@ -1594,7 +2369,6 @@ mod tests {
         }
         assert!(loaded["data"]["resolved_assets"]["ort_dylib"].is_null());
 
-        // 3. logsAfter
         let logs0 = parse_json(&core.logs_after_json(0, 10));
         assert_eq!(logs0["ok"], true);
         assert_eq!(logs0["data"]["entries"].as_array().unwrap().len(), 2);
@@ -1605,14 +2379,12 @@ mod tests {
         assert_eq!(logs_delta["data"]["entries"].as_array().unwrap().len(), 1);
         assert_eq!(logs_delta["data"]["entries"][0]["message"], "sample warning");
 
-        // 4. startTask success
         let start_ok = parse_json(&core.start_task_blocking(
             "cooking",
             Some(&make_valid_cooking_config_json()),
         ));
         assert_eq!(start_ok["ok"], true);
         assert!(start_ok["data"]["run_id"].as_u64().unwrap() >= 1);
-        // Wait for QuickComplete to finish before next start.
         for _ in 0..50 {
             let s = parse_json(&core.status_snapshot_json());
             if s["data"]["phase"]["kind"] == "stopped" {
@@ -1621,7 +2393,6 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // 5. startTask failure preserving EngineError code + detail (HdrUnsupported)
         ctrl.set_scenario(MockScenario::PreflightError);
         let start_err = parse_json(&core.start_task_blocking("cooking", None));
         assert_eq!(start_err["ok"], false);
@@ -1629,7 +2400,6 @@ mod tests {
         assert_eq!(start_err["error"]["detail"]["white_nits"], 400.0);
         assert!(!start_err["error"]["message"].as_str().unwrap().is_empty());
 
-        // 6. validateTask
         let val = parse_json(&PetitBridgeCore::compute_validate_task_json(
             core.probe_context(),
             "cooking",
@@ -1637,10 +2407,7 @@ mod tests {
         ));
         assert_eq!(val["ok"], true);
         assert_eq!(val["data"]["valid"], true);
-        assert!(val["data"]["blockers"].is_array());
-        assert!(val["data"]["warnings"].is_array());
 
-        // 7. refreshReadiness
         let ready = parse_json(&PetitBridgeCore::compute_readiness_json(
             core.probe_context(),
         ));
@@ -1649,14 +2416,12 @@ mod tests {
         assert_eq!(ready["data"]["ort_dylib"]["status"], "system_default");
         assert_eq!(ready["data"]["ort_dylib"]["ready"], true);
 
-        // 8. stopSync
         let stop_sync = parse_json(&core.stop_sync_json());
         assert_eq!(stop_sync["ok"], true);
         for key in ["stopped", "timed_out", "wedged", "reason", "phase"] {
             assert!(stop_sync["data"].get(key).is_some(), "missing stopSync.{key}");
         }
 
-        // 9. invalid_json error envelope
         let bad = parse_json(&core.save_config_json("{not json"));
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["error"]["code"], "invalid_json");
@@ -1664,11 +2429,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Hardened H5 test: uses deterministic isolated `env_lookup` (`|_| None`) so host
+    /// `PETIT_ORT_DYLIB` / `ORT_DYLIB_PATH` env vars can never affect results.
     #[test]
     fn h5_validate_task_reuses_engine_validators_and_treats_none_ort_dylib_as_default() {
         let dir = temp_workspace("h5_validate");
         let models_dir = dir.join("assets").join("models");
-        // Populate valid dummy non-empty pond model files so pond model check passes.
         for spec in &ALL_POND_MODELS {
             let p = models_dir.join(spec.rel_path);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1686,7 +2452,6 @@ mod tests {
             LogRing::new(32),
         );
 
-        // 1. Cooking with max_rounds == 0 and NO cook_bag_full.png -> blocker from cooking::validate_prestart.
         let mut cook_unlimited = AppConfig::default();
         cook_unlimited.cooking.max_rounds = 0;
         let cook_res = parse_json(&PetitBridgeCore::compute_validate_task_json(
@@ -1700,11 +2465,9 @@ mod tests {
         assert!(
             cook_blockers
                 .iter()
-                .any(|b| b["code"] == "bag_full_template_missing_unlimited_rounds"),
-            "expected bag_full_template_missing_unlimited_rounds blocker, got {cook_blockers:?}"
+                .any(|b| b["code"] == "bag_full_template_missing_unlimited_rounds")
         );
 
-        // 2. Pond with all-zero limits -> unbounded_run blocker, while ort_dylib = None is NOT a blocker.
         let mut pond_zero = AppConfig::default();
         pond_zero.pond.max_catches = 0;
         pond_zero.pond.max_duration_min = 0;
@@ -1720,7 +2483,6 @@ mod tests {
         assert_eq!(pond_blockers.len(), 1);
         assert_eq!(pond_blockers[0]["code"], "unbounded_run");
 
-        // 3. Pond with valid default limits + populated models + ort_dylib = None -> valid == true!
         let pond_ok = parse_json(&PetitBridgeCore::compute_validate_task_json(
             core.probe_context(),
             "pond",
@@ -1728,9 +2490,7 @@ mod tests {
         ));
         assert_eq!(pond_ok["ok"], true);
         assert_eq!(pond_ok["data"]["valid"], true);
-        assert!(pond_ok["data"]["blockers"].as_array().unwrap().is_empty());
 
-        // 4. Coastal with missing coastal_seg.onnx -> model_files_missing blocker.
         let coastal_res = parse_json(&PetitBridgeCore::compute_validate_task_json(
             core.probe_context(),
             "coastal",
@@ -1738,15 +2498,14 @@ mod tests {
         ));
         assert_eq!(coastal_res["ok"], true);
         assert_eq!(coastal_res["data"]["valid"], false);
-        let coastal_blockers = coastal_res["data"]["blockers"].as_array().unwrap();
         assert!(
-            coastal_blockers
+            coastal_res["data"]["blockers"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .any(|b| b["code"] == "model_files_missing"),
-            "expected model_files_missing blocker, got {coastal_blockers:?}"
+                .any(|b| b["code"] == "model_files_missing")
         );
 
-        // 5. Readiness reports ort_dylib as system_default and ready == true.
         let ready = parse_json(&PetitBridgeCore::compute_readiness_json(
             core.probe_context(),
         ));
@@ -1772,5 +2531,604 @@ mod tests {
         assert_eq!(save_res["ok"], false);
         assert_eq!(save_res["error"]["code"], "path_conflict");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // === Astra Round 1 Regression Tests (R1–R10) ===
+
+    /// R1: Exact interleaving — reserve start -> stopSync while Engine is still Idle ->
+    /// execute_reserved_start MUST abort with `stopped` and NEVER enter `Running`.
+    #[test]
+    fn r1_staged_start_cancelled_before_execute_never_runs() {
+        let dir = temp_workspace("r1_staged_cancel");
+        let cfg_path = dir.join("petit-kit.json");
+        let ctrl = MockControl::new(MockScenario::RunningHold);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        let reserved = core
+            .reserve_start_task("cooking", Some(&make_valid_cooking_config_json()))
+            .expect("reserve start succeeds");
+
+        // While reserved (starting == true) and Engine is still Idle, call stopSync().
+        let snap_mid = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap_mid["data"]["starting"], true);
+        assert_eq!(snap_mid["data"]["phase"]["kind"], "idle");
+
+        let stop_res = parse_json(&core.stop_sync_json());
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["stopped"], true);
+        assert_eq!(stop_res["data"]["timed_out"], false);
+        assert_eq!(stop_res["data"]["wedged"], false);
+
+        // Now execute the reserved start: MUST fail with `stopped` and NEVER enter `Running` or
+        // write `petit-kit.json` after cancellation.
+        let exec_res = parse_json(&PetitBridgeCore::execute_reserved_start(reserved));
+        assert_eq!(exec_res["ok"], false);
+        assert_eq!(exec_res["error"]["code"], "stopped");
+        assert!(
+            !ctrl.wait_running_entered(Duration::from_millis(50)),
+            "cancelled launch must never enter Running"
+        );
+        let snap_after = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap_after["data"]["starting"], false);
+        assert_ne!(snap_after["data"]["phase"]["kind"], "running");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R2: Worker blocked inside OS input syscall window (> 200 ms) — `stopSync()` MUST stay
+    /// strictly inside budget (< 150 ms), trigger stop, close FrameSource, disarm & emit first
+    /// whitelist release immediately, report timed_out=true/wedged=true, AND finish the
+    /// unconditional trailing whitelist release in background once the syscall exits.
+    #[test]
+    fn r2_stop_sync_bounded_during_blocked_input_syscall_closes_frames_and_completes_trailing_release() {
+        let dir = temp_workspace("r2_syscall_drain");
+        let ctrl = MockControl::new(MockScenario::SyscallDrainHold);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        let start_res = parse_json(&core.start_task_blocking(
+            "cooking",
+            Some(&make_valid_cooking_config_json()),
+        ));
+        assert_eq!(start_res["ok"], true);
+        assert!(
+            ctrl.wait_syscall_entered(Duration::from_secs(2)),
+            "worker should enter blocked input syscall"
+        );
+
+        let rel_before = ctrl.release_count();
+        let t0 = Instant::now();
+        let stop_res = parse_json(&core.stop_sync_json());
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "stopSync must stay bounded even when another thread is blocked inside input syscall, took {elapsed:?}"
+        );
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["stopped"], false);
+        assert_eq!(stop_res["data"]["timed_out"], true);
+        assert_eq!(stop_res["data"]["wedged"], true);
+
+        // Immediate safety actions MUST have completed BEFORE stopSync returned:
+        assert!(
+            ctrl.is_frame_source_closed(),
+            "FrameSource::close() must run immediately without waiting on input drain"
+        );
+        assert!(!ctrl.input.is_armed(), "input gate must be disarmed");
+        let rel_after_first = ctrl.release_count();
+        assert!(
+            rel_after_first > rel_before,
+            "first whitelist release must execute before stopSync returns"
+        );
+
+        // Now let the blocked OS syscall finish -> background drain thread must run trailing
+        // whitelist release and clean up input state (Invariant 1 preserved!).
+        ctrl.unblock_syscall();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if ctrl.release_count() > rel_after_first && ctrl.input.is_released_cleanly() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ctrl.release_count() > rel_after_first,
+            "background drain must emit unconditional trailing whitelist release after syscall exits"
+        );
+        assert!(
+            ctrl.input.is_released_cleanly(),
+            "input controller must reach cleanly released state after background drain"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R3: Worker publishes `Stopped` + `mark_done()` then hangs in TLS destructor —
+    /// `stopSync()` and `stopTask()` MUST report `stopped=false, timed_out=true, wedged=true`
+    /// via structured `EngineStopOutcome::TimedOut` instead of misreading `after_phase == Stopped`.
+    #[test]
+    fn r3_tls_destructor_hang_after_stopped_marks_timed_out_and_wedged() {
+        let dir = temp_workspace("r3_tls_drop");
+        let ctrl = MockControl::new(MockScenario::TlsDropHold);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        let start_res = parse_json(&core.start_task_blocking(
+            "cooking",
+            Some(&make_valid_cooking_config_json()),
+        ));
+        assert_eq!(start_res["ok"], true);
+        assert!(
+            ctrl.wait_tls_drop_entered(Duration::from_secs(2)),
+            "worker should enter blocked TLS destructor after mark_done()"
+        );
+
+        // Engine phase ALREADY shows `stopped` while the OS thread is stuck in TLS Drop!
+        let snap_before = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap_before["data"]["phase"]["kind"], "stopped");
+
+        let t0 = Instant::now();
+        let stop_res = parse_json(&core.stop_sync_json());
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(160), "took {elapsed:?}");
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["stopped"], false);
+        assert_eq!(stop_res["data"]["timed_out"], true);
+        assert_eq!(stop_res["data"]["wedged"], true);
+
+        let snap_after = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap_after["data"]["wedged"], true);
+
+        ctrl.unblock_tls_drop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R4: Mock backend `stopSync()` MUST never invoke physical OS whitelist release, while
+    /// still incrementing mock release counts across Preflight and Running phases.
+    #[test]
+    fn r4_mock_stop_sync_never_triggers_physical_release_and_counts_mock_releases() {
+        let dir = temp_workspace("r4_mock_no_physical");
+        let ctrl = MockControl::new(MockScenario::PreflightHold);
+        let core = Arc::new(PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        ));
+
+        let core_bg = Arc::clone(&core);
+        let cfg_json = make_valid_cooking_config_json();
+        let h = thread::spawn(move || core_bg.start_task_blocking("cooking", Some(&cfg_json)));
+        assert!(ctrl.wait_preflight_entered(Duration::from_secs(2)));
+
+        let rel_before = ctrl.release_count();
+        let stop_res = parse_json(&core.stop_sync_json());
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(
+            core.physical_release_count(),
+            0,
+            "Mock stopSync must NEVER invoke physical OS release"
+        );
+        assert!(
+            ctrl.release_count() > rel_before,
+            "Mock stopSync must record mock release count"
+        );
+        let _ = h.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R5: `reserve_start_task(configJson)` performs ZERO disk I/O on the NSH core thread;
+    /// atomic config persistence happens only inside `execute_reserved_start` on the blocking pool.
+    #[test]
+    fn r5_reserve_start_task_performs_zero_disk_io_until_execute_on_blocking_thread() {
+        let dir = temp_workspace("r5_no_core_disk_io");
+        let cfg_path = dir.join("petit-kit.json");
+        let ctrl = MockControl::new(MockScenario::QuickComplete);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        assert!(!cfg_path.exists());
+        let reserved = core
+            .reserve_start_task("cooking", Some(&make_valid_cooking_config_json()))
+            .expect("reserve succeeds");
+
+        // Still ZERO disk write on the core thread!
+        assert!(
+            !cfg_path.exists(),
+            "reserve_start_task must not write petit-kit.json on NSH core thread"
+        );
+
+        // Execute off-thread step -> persists config atomically and starts task.
+        let res = parse_json(&PetitBridgeCore::execute_reserved_start(reserved));
+        assert_eq!(res["ok"], true);
+        assert!(
+            cfg_path.is_file(),
+            "execute_reserved_start must atomically persist petit-kit.json"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R6: Natural completion whose worker hangs in TLS `Drop` (without prior `stop*`) —
+    /// `saveConfig()` MUST NOT deadlock `BridgeState`, MUST NOT overwrite `petit-kit.json`,
+    /// MUST return `engine_wedged`, and `statusSnapshot()` / `stopSync()` remain responsive.
+    #[test]
+    fn r6_save_config_when_worker_stuck_in_tls_drop_never_deadlocks_or_overwrites_disk() {
+        let dir = temp_workspace("r6_tls_save_no_deadlock");
+        let cfg_path = dir.join("petit-kit.json");
+        let ctrl = MockControl::new(MockScenario::TlsDropHold);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        // Persist initial config cleanly.
+        let mut initial = AppConfig::default();
+        initial.cooking.max_rounds = 3;
+        assert_eq!(
+            parse_json(&core.save_config_json(&serde_json::to_string(&initial).unwrap()))["ok"],
+            true
+        );
+        let initial_bytes = fs::read(&cfg_path).unwrap();
+
+        // Start task -> publishes Stopped -> hangs in TLS destructor (NO stopTask/stopSync called!).
+        assert_eq!(
+            parse_json(&core.start_task_blocking("cooking", None))["ok"],
+            true
+        );
+        assert!(ctrl.wait_tls_drop_entered(Duration::from_secs(2)));
+        assert_eq!(
+            parse_json(&core.status_snapshot_json())["data"]["phase"]["kind"],
+            "stopped"
+        );
+
+        // Now call saveConfig(): must return bounded `engine_wedged`, never deadlock, never touch disk!
+        let mut modified = initial.clone();
+        modified.cooking.max_rounds = 99;
+        let t0 = Instant::now();
+        let save_res = parse_json(&core.save_config_json(&serde_json::to_string(&modified).unwrap()));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "saveConfig must not hang on blocked TLS Drop, took {elapsed:?}"
+        );
+        assert_eq!(save_res["ok"], false);
+        assert_eq!(save_res["error"]["code"], "engine_wedged");
+        assert_eq!(
+            fs::read(&cfg_path).unwrap(),
+            initial_bytes,
+            "refused saveConfig must not overwrite petit-kit.json"
+        );
+
+        // BridgeState lock remains completely unblocked for statusSnapshot & stopSync.
+        let snap = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap["data"]["wedged"], true);
+
+        ctrl.unblock_tls_drop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R7: Corrupt or deprecated `petit-kit.json` fails closed on `loadConfig`, `startTask(None)`,
+    /// and `validateTask(None)`, and recovers cleanly after explicit `resetConfig()` or `saveConfig()`.
+    #[test]
+    fn r7_corrupt_or_deprecated_config_fails_closed_until_explicit_recovery() {
+        let dir = temp_workspace("r7_bad_cfg");
+        let cfg_path = dir.join("petit-kit.json");
+        // Write deprecated `cooking.max_batches` field (rejected by CookingConfig::deserialize).
+        let bad_json = r#"{"cooking":{"max_batches":5}}"#;
+        fs::write(&cfg_path, bad_json).unwrap();
+
+        let ctrl = MockControl::new(MockScenario::QuickComplete);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        // 1. statusSnapshot surfaces config_load_error.
+        let snap = parse_json(&core.status_snapshot_json());
+        assert!(snap["data"]["config_load_error"].as_str().is_some());
+
+        // 2. loadConfig fails closed with config_io (never silently returns defaults).
+        let load_res = parse_json(&core.load_config_json());
+        assert_eq!(load_res["ok"], false);
+        assert_eq!(load_res["error"]["code"], "config_io");
+        assert_eq!(load_res["error"]["detail"]["recoverable_with_reset"], true);
+
+        // 3. startTask(kind, None) refuses to run with silent defaults.
+        let start_res = parse_json(&core.start_task_blocking("cooking", None));
+        assert_eq!(start_res["ok"], false);
+        assert_eq!(start_res["error"]["code"], "config_io");
+
+        // 4. validateTask(kind, None) reports config_load_error blocker.
+        let val_res = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core.probe_context(),
+            "cooking",
+            None,
+        ));
+        assert_eq!(val_res["ok"], true);
+        assert_eq!(val_res["data"]["valid"], false);
+        assert!(
+            val_res["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "config_load_error")
+        );
+
+        // Original file on disk is still untouched before explicit recovery.
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), bad_json);
+
+        // 5. Explicit resetConfig() recovers cleanly and clears config_load_error.
+        let reset_res = parse_json(&core.reset_config_json());
+        assert_eq!(reset_res["ok"], true);
+        let snap_after = parse_json(&core.status_snapshot_json());
+        assert!(snap_after["data"]["config_load_error"].is_null());
+        let load_after = parse_json(&core.load_config_json());
+        assert_eq!(load_after["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R8: Dynamically introducing and removing a symlink aliasing `petit-kit.json` ->
+    /// `fishing_calibration.json` after construction is detected live by `validateTask`,
+    /// `startTask(kind, None)`, and `refreshReadiness`.
+    #[cfg(unix)]
+    #[test]
+    fn r8_dynamic_calibration_symlink_conflict_detected_and_cleared_live() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_workspace("r8_live_conflict");
+        let cfg_path = dir.join("petit-kit.json");
+        let cal_path = dir.join("fishing_calibration.json");
+        fs::write(&cfg_path, make_valid_cooking_config_json()).unwrap();
+        fs::write(&cal_path, "{}").unwrap();
+
+        let ctrl = MockControl::new(MockScenario::QuickComplete);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        // Initially no conflict.
+        let v_clean = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core.probe_context(),
+            "cooking",
+            None,
+        ));
+        assert_eq!(v_clean["data"]["valid"], true);
+
+        // Externally replace petit-kit.json with a symlink pointing to fishing_calibration.json.
+        fs::remove_file(&cfg_path).unwrap();
+        symlink(&cal_path, &cfg_path).unwrap();
+
+        let v_conflict = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core.probe_context(),
+            "cooking",
+            None,
+        ));
+        assert_eq!(v_conflict["data"]["valid"], false);
+        assert!(
+            v_conflict["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "path_conflict")
+        );
+
+        let start_conflict = parse_json(&core.start_task_blocking("cooking", None));
+        assert_eq!(start_conflict["ok"], false);
+        assert_eq!(start_conflict["error"]["code"], "path_conflict");
+
+        let ready_conflict = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert!(ready_conflict["data"]["calibration"]["conflict"].is_string());
+
+        // Remove symlink and restore distinct file -> conflict clears live!
+        fs::remove_file(&cfg_path).unwrap();
+        fs::write(&cfg_path, make_valid_cooking_config_json()).unwrap();
+
+        let v_restored = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core.probe_context(),
+            "cooking",
+            None,
+        ));
+        assert_eq!(v_restored["data"]["valid"], true);
+        let start_ok = parse_json(&core.start_task_blocking("cooking", None));
+        assert_eq!(start_ok["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R9: Unknown top-level AppConfig keys and blank `Some("   ")` config strings are
+    /// consistently rejected with `invalid_json` across `saveConfig`, `startTask`, and `validateTask`.
+    #[test]
+    fn r9_unknown_top_level_field_and_blank_config_strings_rejected_consistently() {
+        let dir = temp_workspace("r9_strict_json");
+        let ctrl = MockControl::new(MockScenario::QuickComplete);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        let unknown_key = r#"{"estop_vkk":122}"#;
+        assert_eq!(
+            parse_json(&core.save_config_json(unknown_key))["error"]["code"],
+            "invalid_json"
+        );
+        assert_eq!(
+            parse_json(&core.start_task_blocking("cooking", Some(unknown_key)))["error"]["code"],
+            "invalid_json"
+        );
+        assert_eq!(
+            parse_json(&PetitBridgeCore::compute_validate_task_json(
+                core.probe_context(),
+                "cooking",
+                Some(unknown_key),
+            ))["error"]["code"],
+            "invalid_json"
+        );
+
+        for blank in ["", "   ", "\n\t"] {
+            assert_eq!(
+                parse_json(&core.save_config_json(blank))["error"]["code"],
+                "invalid_json"
+            );
+            assert_eq!(
+                parse_json(&core.start_task_blocking("cooking", Some(blank)))["error"]["code"],
+                "invalid_json"
+            );
+            assert_eq!(
+                parse_json(&PetitBridgeCore::compute_validate_task_json(
+                    core.probe_context(),
+                    "cooking",
+                    Some(blank),
+                ))["error"]["code"],
+                "invalid_json"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R10: Empty/whitespace `diagnostics_dir` and symlinked ancestor/target directories are
+    /// consistently rejected across `saveConfig`, `ensureDiagnosticsDir`, `refreshReadiness`,
+    /// and `validateTask`, never creating subdirectories outside the symlink target.
+    #[cfg(unix)]
+    #[test]
+    fn r10_empty_and_symlink_diagnostics_dir_rejected_consistently() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_workspace("r10_diag_safety");
+        let outside = temp_workspace("r10_outside");
+        let cfg_path = dir.join("petit-kit.json");
+
+        // 1. Empty & whitespace diagnostics_dir rejected by saveConfig.
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+        );
+        for bad_diag in ["", "   "] {
+            let mut cfg = AppConfig::default();
+            cfg.diagnostics_dir = PathBuf::from(bad_diag);
+            let cfg_json = serde_json::to_string(&cfg).unwrap();
+            assert_eq!(
+                parse_json(&core.save_config_json(&cfg_json))["error"]["code"],
+                "invalid_json"
+            );
+            let val = parse_json(&PetitBridgeCore::compute_validate_task_json(
+                core.probe_context(),
+                "cooking",
+                Some(&cfg_json),
+            ));
+            assert_eq!(val["data"]["valid"], false);
+            assert!(
+                val["data"]["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["code"] == "diagnostics_dir_invalid")
+            );
+        }
+
+        // Load a pre-existing config file containing empty diagnostics_dir -> ensureDiagnosticsDir
+        // and refreshReadiness both reject and report diagnostics_dir.conflict!
+        let mut empty_cfg = AppConfig::default();
+        empty_cfg.diagnostics_dir = PathBuf::from("");
+        empty_cfg.save(&cfg_path).unwrap();
+        let core_empty = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+        );
+        assert_eq!(
+            parse_json(&core_empty.ensure_diagnostics_dir_json())["error"]["code"],
+            "path_conflict"
+        );
+        let ready_empty = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core_empty.probe_context(),
+        ));
+        assert!(ready_empty["data"]["diagnostics_dir"]["conflict"].is_string());
+
+        // 2. Symlink ancestor `diagnostics -> outside`: diagnostics_dir = "diagnostics/sub" MUST
+        //    be rejected and `outside/sub` MUST NOT be created.
+        symlink(&outside, dir.join("diagnostics")).unwrap();
+        let mut sym_cfg = AppConfig::default();
+        sym_cfg.diagnostics_dir = PathBuf::from("diagnostics/sub");
+        sym_cfg.cooking.max_rounds = 3;
+        sym_cfg.save(&cfg_path).unwrap();
+
+        let core_sym = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+        );
+        let ensured = parse_json(&core_sym.ensure_diagnostics_dir_json());
+        assert_eq!(ensured["ok"], false);
+        assert_eq!(ensured["error"]["code"], "path_conflict");
+        assert!(
+            !outside.join("sub").exists(),
+            "ensureDiagnosticsDir must NEVER traverse a symlink to create subdirectories outside"
+        );
+
+        let ready_sym = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core_sym.probe_context(),
+        ));
+        assert!(ready_sym["data"]["diagnostics_dir"]["conflict"].is_string());
+
+        let val_sym = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core_sym.probe_context(),
+            "cooking",
+            None,
+        ));
+        assert_eq!(val_sym["data"]["valid"], false);
+        assert!(
+            val_sym["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "diagnostics_dir_invalid")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

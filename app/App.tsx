@@ -17,6 +17,7 @@ interface StatusSnapshotData {
   backend: "live" | "mock";
   config_path: string;
   base_dir: string;
+  config_load_error: string | null;
 }
 
 interface LoadConfigData {
@@ -61,7 +62,7 @@ function App() {
 
   const configSummaryText = initialConfig.ok && initialConfig.data
     ? `Bridge Config: ok · estop_vk=0x${initialConfig.data.config.estop_vk.toString(16).toUpperCase()}`
-    : `Bridge Config: error (${initialConfig.error?.code ?? "unknown"})`;
+    : `Bridge Config: error (${initialConfig.error?.code ?? "unknown"})${initialStatus.data?.config_load_error ? " · reset required" : ""}`;
 
   const logsSummaryText = initialLogs.ok && initialLogs.data
     ? `Bridge Logs: ${initialLogs.data.entries.length} entries (latest_seq=${initialLogs.data.latest_seq})`

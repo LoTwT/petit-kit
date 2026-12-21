@@ -27,8 +27,8 @@ pub struct PetitBridge {
 
 #[class]
 impl PetitBridge {
-    /// Construct the bridge, installing process-level emergency release hooks and wiring the
-    /// process-wide `LogRing` tracing layer.
+    /// Construct the bridge, installing process-level emergency release hooks (live mode) and
+    /// wiring the process-wide `LogRing` tracing layer.
     pub fn new() -> Self {
         Self {
             core: Arc::new(PetitBridgeCore::new()),
@@ -41,6 +41,7 @@ impl PetitBridge {
     }
 
     /// Return the current `AppConfig`, `config_path`, `base_dir`, and resolved absolute asset paths.
+    /// Fails closed with `config_io` when an existing `petit-kit.json` failed to load on startup.
     pub fn load_config(&self) -> String {
         self.core.load_config_json()
     }
@@ -66,31 +67,32 @@ impl PetitBridge {
         self.core.recent_logs_json(limit)
     }
 
-    /// Resolve `diagnostics_dir` against `base_dir`, create it if missing, and return its absolute path.
+    /// Validate and resolve `diagnostics_dir` against `base_dir` (rejecting empty paths and
+    /// symlink/reparse traversal), create it if missing, and return its absolute path.
     pub fn ensure_diagnostics_dir(&self) -> String {
         self.core.ensure_diagnostics_dir_json()
     }
 
-    /// Synchronously stop the active run within a 100 ms bounded wait (+ lock-free emergency
-    /// input release), fitting safely inside NSH's 200 ms `Application.on("quit")` budget.
+    /// Synchronously stop the active run within a single 100 ms bounded deadline (+ immediate
+    /// backend-isolated emergency release), fitting safely inside NSH's 200 ms quit budget.
     pub fn stop_sync(&self) -> String {
         self.core.stop_sync_json()
     }
 
     /// Start `"cooking"`, `"pond"`, or `"coastal"` on the blocking thread pool without stalling
-    /// the NSH UI/core thread. Optional `config_json` atomically saves and rebuilds the idle
-    /// `Engine` before starting.
+    /// the NSH UI/core thread. Optional `config_json` (strictly validated; blank string rejected)
+    /// atomically saves and rebuilds the idle `Engine` off the UI thread before starting.
     pub async fn start_task(
         this: Instance<Self>,
         task_kind: String,
         config_json: Option<String>,
     ) -> String {
         let core = this.with(|bridge| Arc::clone(&bridge.core));
-        let prepared = match core.prepare_start_task(&task_kind, config_json.as_deref()) {
-            Ok(p) => p,
+        let reserved = match core.reserve_start_task(&task_kind, config_json.as_deref()) {
+            Ok(r) => r,
             Err(err) => return err_json(err),
         };
-        match blocking(move || PetitBridgeCore::execute_prepared_start(prepared)).await {
+        match blocking(move || PetitBridgeCore::execute_reserved_start(reserved)).await {
             Ok(json) => json,
             Err(join_err) => err_json(BridgeError::new(
                 "internal",
@@ -100,7 +102,7 @@ impl PetitBridge {
         }
     }
 
-    /// Stop the active run on the blocking thread pool with a 3-second bounded timeout.
+    /// Stop the active run on the blocking thread pool with a 3-second bounded deadline.
     pub async fn stop_task(this: Instance<Self>) -> String {
         let core = this.with(|bridge| Arc::clone(&bridge.core));
         match blocking(move || core.stop_with_budget_json(ASYNC_STOP_TIMEOUT, false)).await {

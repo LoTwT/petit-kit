@@ -70,6 +70,16 @@ fn unregister_emergency_release(id: u64) {
     guard.retain(|(entry_id, _)| *entry_id != id);
 }
 
+/// Non-blocking raw OS whitelist release (Windows `SendInput` key-up sweep only; never invokes
+/// registered callbacks or blocks on cross-thread drain waits). Safe for bounded quit budgets
+/// when no `InputController` handle has been registered yet (e.g. during `Preflight`).
+pub fn trigger_raw_whitelist_release_nonblocking() {
+    #[cfg(windows)]
+    {
+        let _ = crate::platform::win_input::send_raw_whitelist_release();
+    }
+}
+
 /// Non-blocking process-wide emergency release trigger.
 ///
 /// Uses `try_lock` so it NEVER deadlocks if called from a panic hook while another

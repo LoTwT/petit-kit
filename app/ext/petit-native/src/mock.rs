@@ -3,9 +3,15 @@
 //!
 //! Strictly gated behind `#[cfg(any(test, debug_assertions, feature = "mock"))]` so release
 //! builds without the `mock` feature never even compile this module.
+//!
+//! R4 isolation invariant: Mock mode NEVER invokes `trigger_process_emergency_release()`,
+//! `trigger_raw_whitelist_release_nonblocking()`, or any physical Win32 `SendInput`, nor does
+//! it register callbacks into the process-wide emergency registry.
 
+#[cfg(test)]
+use petit_engine::platform::{InputAction, InputIntent};
 use petit_engine::platform::{
-    Clock, FrameSource, HdrStatus, InputController, MockInputController, PlatformError,
+    Clock, Frame, FrameSource, HdrStatus, InputController, MockInputController, PlatformError,
     ReplayFrameSource, SystemClock,
 };
 use petit_engine::runtime::{
@@ -14,7 +20,9 @@ use petit_engine::runtime::{
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::onnx_pool::TaskModels;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +41,14 @@ pub enum MockScenario {
     QuickComplete,
     /// Preflight fails with `PlatformError::HdrUnsupported { white_nits: 400.0 }`.
     PreflightError,
+    /// Worker blocks inside `MockInputController`'s OS syscall window (`during_syscall_hook`)
+    /// until manually unblocked (R2 regression scenario).
+    #[cfg(test)]
+    SyscallDrainHold,
+    /// Worker installs a blocking `thread_local!` guard and returns `Ok(())` so `Engine`
+    /// publishes `Stopped` + `mark_done()` before the OS thread hangs in TLS `Drop` (R3/R6).
+    #[cfg(test)]
+    TlsDropHold,
 }
 
 impl MockScenario {
@@ -53,15 +69,85 @@ impl MockScenario {
     }
 }
 
+/// Observable wrapper around `ReplayFrameSource` recording whether `FrameSource::close()` ran.
+struct ObservableFrameSource {
+    inner: ReplayFrameSource,
+    closed: Arc<AtomicBool>,
+}
+
+impl ObservableFrameSource {
+    fn new(closed: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: ReplayFrameSource::from_frames(Vec::new()),
+            closed,
+        }
+    }
+}
+
+impl FrameSource for ObservableFrameSource {
+    fn latest_frame(&self) -> Option<Arc<Frame>> {
+        self.inner.latest_frame()
+    }
+
+    fn wait_frame_after_seq(
+        &self,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, PlatformError> {
+        self.inner.wait_frame_after_seq(after_seq, timeout)
+    }
+
+    fn capture_fresh_after(
+        &self,
+        after: Instant,
+        timeout: Duration,
+    ) -> Result<Arc<Frame>, PlatformError> {
+        self.inner.capture_fresh_after(after, timeout)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.inner.close();
+    }
+}
+
+#[cfg(test)]
+struct BlockingTlsGuard {
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    unblock: Arc<(Mutex<bool>, Condvar)>,
+    max_hold: Duration,
+}
+
+#[cfg(test)]
+impl Drop for BlockingTlsGuard {
+    fn drop(&mut self) {
+        signal_flag(&self.entered);
+        let _ = wait_flag(&self.unblock, self.max_hold);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOCK_BLOCKING_TLS: RefCell<Option<BlockingTlsGuard>> = const { RefCell::new(None) };
+}
+
 /// Shared synchronization & observability handle for deterministic mock tests.
 pub struct MockControl {
     pub scenario: Mutex<MockScenario>,
     pub input: Arc<MockInputController>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub shared_release_counter: Arc<AtomicU64>,
-    preflight_entered: (Mutex<bool>, Condvar),
-    running_entered: (Mutex<bool>, Condvar),
-    wedged_unblock: (Mutex<bool>, Condvar),
+    pub frame_source_closed: Arc<AtomicBool>,
+    preflight_entered: Arc<(Mutex<bool>, Condvar)>,
+    running_entered: Arc<(Mutex<bool>, Condvar)>,
+    wedged_unblock: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(test)]
+    syscall_entered: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(test)]
+    syscall_unblock: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(test)]
+    tls_drop_entered: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(test)]
+    tls_drop_unblock: Arc<(Mutex<bool>, Condvar)>,
     preflight_hold_timeout: Duration,
     wedged_max_hold: Duration,
 }
@@ -77,9 +163,18 @@ impl MockControl {
             scenario: Mutex::new(scenario),
             input,
             shared_release_counter,
-            preflight_entered: (Mutex::new(false), Condvar::new()),
-            running_entered: (Mutex::new(false), Condvar::new()),
-            wedged_unblock: (Mutex::new(false), Condvar::new()),
+            frame_source_closed: Arc::new(AtomicBool::new(false)),
+            preflight_entered: Arc::new((Mutex::new(false), Condvar::new())),
+            running_entered: Arc::new((Mutex::new(false), Condvar::new())),
+            wedged_unblock: Arc::new((Mutex::new(false), Condvar::new())),
+            #[cfg(test)]
+            syscall_entered: Arc::new((Mutex::new(false), Condvar::new())),
+            #[cfg(test)]
+            syscall_unblock: Arc::new((Mutex::new(false), Condvar::new())),
+            #[cfg(test)]
+            tls_drop_entered: Arc::new((Mutex::new(false), Condvar::new())),
+            #[cfg(test)]
+            tls_drop_unblock: Arc::new((Mutex::new(false), Condvar::new())),
             preflight_hold_timeout: Duration::from_secs(30),
             wedged_max_hold: Duration::from_secs(10),
         })
@@ -92,27 +187,27 @@ impl MockControl {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Pure mock-only non-blocking emergency release accounting (never calls Win32 `SendInput`
+    /// or `trigger_process_emergency_release`).
+    pub fn record_mock_preflight_release(&self) {
+        self.shared_release_counter.fetch_add(1, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub fn set_scenario(&self, scenario: MockScenario) {
         *self
             .scenario
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = scenario;
-        *self
-            .preflight_entered
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
-        *self
-            .running_entered
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
-        *self
-            .wedged_unblock
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        self.frame_source_closed.store(false, Ordering::SeqCst);
+        reset_flag(&self.preflight_entered);
+        reset_flag(&self.running_entered);
+        reset_flag(&self.wedged_unblock);
+        reset_flag(&self.syscall_entered);
+        reset_flag(&self.syscall_unblock);
+        reset_flag(&self.tls_drop_entered);
+        reset_flag(&self.tls_drop_unblock);
+        self.input.set_during_syscall_hook(None);
     }
 
     #[cfg(test)]
@@ -120,18 +215,17 @@ impl MockControl {
         self.shared_release_counter.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub fn is_frame_source_closed(&self) -> bool {
+        self.frame_source_closed.load(Ordering::SeqCst)
+    }
+
     fn mark_preflight_entered(&self) {
-        let (mu, cv) = &self.preflight_entered;
-        let mut entered = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *entered = true;
-        cv.notify_all();
+        signal_flag(&self.preflight_entered);
     }
 
     fn mark_running_entered(&self) {
-        let (mu, cv) = &self.running_entered;
-        let mut entered = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *entered = true;
-        cv.notify_all();
+        signal_flag(&self.running_entered);
     }
 
     #[cfg(test)]
@@ -145,16 +239,47 @@ impl MockControl {
     }
 
     #[cfg(test)]
+    pub fn wait_syscall_entered(&self, timeout: Duration) -> bool {
+        wait_flag(&self.syscall_entered, timeout)
+    }
+
+    #[cfg(test)]
+    pub fn unblock_syscall(&self) {
+        signal_flag(&self.syscall_unblock);
+    }
+
+    #[cfg(test)]
+    pub fn wait_tls_drop_entered(&self, timeout: Duration) -> bool {
+        wait_flag(&self.tls_drop_entered, timeout)
+    }
+
+    #[cfg(test)]
+    pub fn unblock_tls_drop(&self) {
+        signal_flag(&self.tls_drop_unblock);
+    }
+
+    #[cfg(test)]
     pub fn unblock_wedged(&self) {
-        let (mu, cv) = &self.wedged_unblock;
-        let mut flag = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *flag = true;
-        cv.notify_all();
+        signal_flag(&self.wedged_unblock);
     }
 
     fn wait_wedged_unblock(&self) {
         let _ = wait_flag(&self.wedged_unblock, self.wedged_max_hold);
     }
+}
+
+fn signal_flag(pair: &(Mutex<bool>, Condvar)) {
+    let (mu, cv) = pair;
+    let mut flag = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *flag = true;
+    cv.notify_all();
+}
+
+#[cfg(test)]
+fn reset_flag(pair: &(Mutex<bool>, Condvar)) {
+    let (mu, _) = pair;
+    let mut flag = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *flag = false;
 }
 
 fn wait_flag(pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
@@ -229,18 +354,6 @@ impl EngineBackend for MockEngineBackend {
         _timeout: Duration,
     ) -> Result<(), RuntimeError> {
         if self.control.scenario() == MockScenario::PreflightHold {
-            // Register an emergency-release callback BEFORE signaling `preflight_entered` so
-            // process-wide emergency release (e.g. `stopSync()` / panic / Ctrl+C) is guaranteed
-            // observable even before `start_capture_and_safety` arms inputs (mirroring Windows's
-            // direct `send_raw_whitelist_release()` inside `trigger_process_emergency_release`).
-            let inp = Arc::clone(&self.control.input);
-            let counter = Arc::clone(&self.control.shared_release_counter);
-            let _reg = petit_engine::platform::emergency::register_emergency_release(Arc::new(
-                move || {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    inp.emergency_release_all();
-                },
-            ));
             self.control.mark_preflight_entered();
             if stop.wait_timeout(self.control.preflight_hold_timeout) {
                 return Err(RuntimeError::Stopped(stop.reason()));
@@ -262,11 +375,14 @@ impl EngineBackend for MockEngineBackend {
         if stop.is_stopped() {
             return Err(RuntimeError::Stopped(stop.reason()));
         }
+        self.control.frame_source_closed.store(false, Ordering::SeqCst);
         self.control
             .input
             .arm(run_id)
             .map_err(RuntimeError::Platform)?;
-        let frames: Arc<dyn FrameSource> = Arc::new(ReplayFrameSource::from_frames(Vec::new()));
+        let frames: Arc<dyn FrameSource> = Arc::new(ObservableFrameSource::new(Arc::clone(
+            &self.control.frame_source_closed,
+        )));
         Ok(PreparedRun {
             frames,
             input: Arc::clone(&self.control.input) as Arc<dyn InputController>,
@@ -322,11 +438,47 @@ pub fn build_mock_runner(control: Arc<MockControl>) -> TaskRunnerFn {
                     ctx.stop_reason().or(Some(StopReason::UserRequested)),
                 ))
             }
-            MockScenario::RunningHold | MockScenario::PreflightHold | MockScenario::PreflightError => {
-                loop {
-                    ctx.sleep_interruptible(Duration::from_millis(50))?;
-                }
+            #[cfg(test)]
+            MockScenario::SyscallDrainHold => {
+                let entered = Arc::clone(&control.syscall_entered);
+                let unblock = Arc::clone(&control.syscall_unblock);
+                let max_hold = control.wedged_max_hold;
+                control.input.set_during_syscall_hook(Some(Arc::new(move || {
+                    signal_flag(&entered);
+                    let _ = wait_flag(&unblock, max_hold);
+                })));
+                let intent = InputIntent {
+                    run_id: ctx.run_id(),
+                    source_frame: 1,
+                    geometry_epoch: 1,
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                    action: InputAction::KeyDown(petit_engine::game::LogicalKey::Interact),
+                };
+                let _ = control.input.execute_intent(&intent);
+                control.input.set_during_syscall_hook(None);
+                Err(RuntimeError::Stopped(
+                    ctx.stop_reason().or(Some(StopReason::UserRequested)),
+                ))
             }
+            #[cfg(test)]
+            MockScenario::TlsDropHold => {
+                let entered = Arc::clone(&control.tls_drop_entered);
+                let unblock = Arc::clone(&control.tls_drop_unblock);
+                let max_hold = control.wedged_max_hold;
+                MOCK_BLOCKING_TLS.with(|cell| {
+                    *cell.borrow_mut() = Some(BlockingTlsGuard {
+                        entered,
+                        unblock,
+                        max_hold,
+                    });
+                });
+                Ok(())
+            }
+            MockScenario::RunningHold
+            | MockScenario::PreflightHold
+            | MockScenario::PreflightError => loop {
+                ctx.sleep_interruptible(Duration::from_millis(50))?;
+            },
         }
     })
 }

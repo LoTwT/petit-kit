@@ -116,6 +116,38 @@ pub enum EnginePhase {
     },
 }
 
+/// Structured result of a bounded stop call (`Engine::stop_with_outcome` /
+/// `Engine::stop_with_outcome_until`), unambiguously distinguishing absence of a run,
+/// clean completion (including OS worker thread & TLS destructor exit), self-stop, and timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineStopOutcome {
+    /// No run has ever been registered on this `Engine`.
+    NoRun,
+    /// Invoked from inside the active run's own worker thread (stop triggered, no self-wait).
+    SelfStop { run_id: u64 },
+    /// The run reached `Stopped` and its OS worker thread (including TLS destructors) and
+    /// input drain finished before the deadline.
+    Completed { run_id: u64, reason: StopReason },
+    /// The deadline elapsed while the worker thread (or its TLS destructors / in-flight input
+    /// syscall drain) had not yet finished; waiting has been detached while inputs remain
+    /// disarmed and any pending trailing whitelist release continues in the background.
+    TimedOut { run_id: u64 },
+}
+
+/// Result of attempting a bounded reclamation of an `Engine`'s latest worker OS thread before
+/// dropping or replacing an idle `Engine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimWorkerOutcome {
+    /// No run exists or the latest run's OS worker thread (including TLS destructors) has exited.
+    Exited,
+    /// A run is still actively executing (`done_reason` has not been published yet).
+    Active,
+    /// The run published `Stopped` (or was already detached), yet its OS worker thread did not
+    /// exit within the timeout (e.g. blocked in a TLS destructor); marked detached so drop never
+    /// hangs, and caller should treat the engine as wedged.
+    TimedOutDetached { run_id: u64 },
+}
+
 /// Serializable status snapshot returned by `Engine::status_snapshot()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -333,10 +365,10 @@ struct RunHandle {
 }
 
 impl RunHandle {
-    fn new(run_id: u64) -> Self {
+    fn with_stop_signal(run_id: u64, stop: Arc<StopSignal>) -> Self {
         Self {
             run_id,
-            stop: Arc::new(StopSignal::new()),
+            stop,
             input: Mutex::new(None),
             frames: Mutex::new(None),
             done_reason: Mutex::new(None),
@@ -525,10 +557,13 @@ impl RunHandle {
     ///   (including thread-local / closure destructors after `mark_done()`), returning `None` if
     ///   the thread is still blocked when `deadline` elapses.
     fn wait_done(&self, timeout: Option<Duration>) -> Option<StopReason> {
+        self.wait_done_deadline(timeout.map(|t| Instant::now() + t))
+    }
+
+    fn wait_done_deadline(&self, deadline: Option<Instant>) -> Option<StopReason> {
         if self.is_current_thread_worker() {
             return None;
         }
-        let deadline = timeout.map(|t| Instant::now() + t);
         let reason = {
             let mut guard = self
                 .done_reason
@@ -765,13 +800,27 @@ impl Engine {
     /// release -> preflight -> focus handover -> SafetyGuard + WgcFrameSource -> conditional model
     /// load -> atomic `Preflight -> Running` transition and `catch_unwind` worker thread.
     pub fn start(&self, task: TaskConfig) -> Result<u64, EngineError> {
+        self.start_with_stop_signal(task, Arc::new(StopSignal::new()))
+    }
+
+    /// Start a task bound to a caller-created `Arc<StopSignal>` so cancellation requests arriving
+    /// BEFORE `RunHandle` publication (e.g. while a bridge is handing off to a blocking thread)
+    /// share the exact same stop token with zero cancellation gap.
+    pub fn start_with_stop_signal(
+        &self,
+        task: TaskConfig,
+        stop_signal: Arc<StopSignal>,
+    ) -> Result<u64, EngineError> {
+        if stop_signal.is_stopped() {
+            return Err(EngineError::Stopped(stop_signal.reason()));
+        }
         let run_guard: OwnedRunGuard = self
             .run_lock
             .try_acquire_owned()
             .map_err(EngineError::from)?;
         let run_id = run_guard.run_id();
         let task_name = task_name_for(&task).to_string();
-        let handle = Arc::new(RunHandle::new(run_id));
+        let handle = Arc::new(RunHandle::with_stop_signal(run_id, stop_signal));
 
         // Atomically install the new `Arc<RunHandle>` and publish `Preflight`, returning any
         // previous run's handle so its already-finished worker thread can be joined outside the lock.
@@ -1129,7 +1178,7 @@ impl Engine {
         }
     }
 
-    fn initiate_stop(&self) -> Option<Arc<RunHandle>> {
+    fn initiate_stop_bounded(&self, deadline: Option<Instant>) -> Option<(Arc<RunHandle>, bool)> {
         let (handle, input, frames) = {
             let mut lc = self
                 .state
@@ -1148,15 +1197,45 @@ impl Engine {
             (handle, input, frames)
         };
 
-        if let Some(inp) = input {
-            inp.emergency_release_all();
-        }
-        // Immediately close the active FrameSource so any worker blocked in wait_frame_after_seq /
-        // capture_fresh_after wakes right away instead of waiting out a long frame timeout.
+        // Immediately close the active FrameSource BEFORE any input drain wait so workers blocked
+        // in frame capture wake right away even if another thread is stuck in an OS input syscall.
         if let Some(src) = frames {
             src.close();
         }
-        Some(handle)
+
+        let input_drained = if let Some(inp) = input {
+            match deadline {
+                None => {
+                    inp.emergency_release_all();
+                    true
+                }
+                Some(dl) => {
+                    if inp.emergency_release_until(dl) {
+                        true
+                    } else {
+                        // Preserve Invariant 1: never abandon the trailing whitelist release.
+                        // Hand off blocking drain + trailing release to a background thread so
+                        // once the stuck syscall exits, the trailing release still runs.
+                        let bg_inp = Arc::clone(&inp);
+                        let run_id = handle.run_id;
+                        let _ = thread::Builder::new()
+                            .name(format!("petit-emergency-drain-{run_id}"))
+                            .spawn(move || {
+                                bg_inp.emergency_release_all();
+                            });
+                        false
+                    }
+                }
+            }
+        } else {
+            true
+        };
+
+        Some((handle, input_drained))
+    }
+
+    fn initiate_stop(&self) -> Option<Arc<RunHandle>> {
+        self.initiate_stop_bounded(None).map(|(h, _)| h)
     }
 
     /// Narrow serde API #2: trigger immediate stop on the current `RunHandle` inside the lifecycle
@@ -1176,6 +1255,41 @@ impl Engine {
         let _ = handle.wait_done(None);
     }
 
+    /// Bounded stop returning an explicit [`EngineStopOutcome`] bounded by a single `deadline`
+    /// covering input drain, worker completion, and OS thread (TLS destructor) exit.
+    pub fn stop_with_outcome_until(&self, deadline: Instant) -> EngineStopOutcome {
+        let Some((handle, input_drained)) = self.initiate_stop_bounded(Some(deadline)) else {
+            return EngineStopOutcome::NoRun;
+        };
+        if handle.is_current_thread_worker() {
+            return EngineStopOutcome::SelfStop {
+                run_id: handle.run_id,
+            };
+        }
+        match (input_drained, handle.wait_done_deadline(Some(deadline))) {
+            (true, Some(reason)) => EngineStopOutcome::Completed {
+                run_id: handle.run_id,
+                reason,
+            },
+            _ => {
+                handle.detached_on_timeout.store(true, Ordering::Release);
+                tracing::warn!(
+                    run_id = handle.run_id,
+                    input_drained,
+                    "engine worker or input drain did not finish before stop deadline; detaching wait while keeping inputs disarmed"
+                );
+                EngineStopOutcome::TimedOut {
+                    run_id: handle.run_id,
+                }
+            }
+        }
+    }
+
+    /// Bounded stop returning an explicit [`EngineStopOutcome`] within `timeout`.
+    pub fn stop_with_outcome(&self, timeout: Duration) -> EngineStopOutcome {
+        self.stop_with_outcome_until(Instant::now() + timeout)
+    }
+
     /// Trigger immediate stop + emergency input release + frame-source closure, then wait at most
     /// `timeout` for the active worker thread to exit.
     ///
@@ -1185,20 +1299,50 @@ impl Engine {
     /// subsequent `Engine::drop()` will not block indefinitely while keeping physical inputs
     /// disarmed and `OwnedRunGuard` held on the worker thread.
     pub fn stop_with_timeout(&self, timeout: Duration) -> Option<StopReason> {
-        let handle = self.initiate_stop()?;
-        if handle.is_current_thread_worker() {
-            return None;
+        match self.stop_with_outcome(timeout) {
+            EngineStopOutcome::Completed { reason, .. } => Some(reason),
+            EngineStopOutcome::NoRun
+            | EngineStopOutcome::SelfStop { .. }
+            | EngineStopOutcome::TimedOut { .. } => None,
         }
-        match handle.wait_done(Some(timeout)) {
-            Some(reason) => Some(reason),
-            None => {
-                handle.detached_on_timeout.store(true, Ordering::Release);
-                tracing::warn!(
-                    run_id = handle.run_id,
-                    timeout_ms = timeout.as_millis() as u64,
-                    "engine worker did not exit within bounded stop timeout; detaching wait while keeping inputs disarmed"
-                );
-                None
+    }
+
+    /// Attempt to confirm and reclaim the latest run's OS worker thread (including TLS destructors)
+    /// within `timeout`, without triggering stop on an actively running task.
+    ///
+    /// Used before dropping or replacing an idle/stopped `Engine` so a worker thread wedged inside
+    /// a TLS destructor after publishing `Stopped` never deadlocks `Engine::drop()`.
+    pub fn try_reclaim_exited_worker(&self, timeout: Duration) -> ReclaimWorkerOutcome {
+        let handle = {
+            let lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match lc.current.as_ref() {
+                Some(h) => Arc::clone(h),
+                None => return ReclaimWorkerOutcome::Exited,
+            }
+        };
+        if handle.detached_on_timeout.load(Ordering::Acquire) {
+            return ReclaimWorkerOutcome::TimedOutDetached {
+                run_id: handle.run_id,
+            };
+        }
+        let has_done = handle
+            .done_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !has_done {
+            return ReclaimWorkerOutcome::Active;
+        }
+        if handle.join_worker_until(Instant::now() + timeout) {
+            ReclaimWorkerOutcome::Exited
+        } else {
+            handle.detached_on_timeout.store(true, Ordering::Release);
+            ReclaimWorkerOutcome::TimedOutDetached {
+                run_id: handle.run_id,
             }
         }
     }

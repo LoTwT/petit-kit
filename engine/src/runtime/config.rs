@@ -23,7 +23,7 @@ pub const DEFAULT_CONFIG_FILENAME: &str = "petit-kit.json";
 
 /// Persistent engine configuration stored in `petit-kit.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     /// Global emergency-stop virtual-key code (default `0x79` = `F10`).
     pub estop_vk: u32,
@@ -482,5 +482,14 @@ mod tests {
         );
         assert_eq!(AppConfig::load_or_default(&cfg_path).unwrap(), cfg);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_config_rejects_unknown_top_level_fields() {
+        let err = serde_json::from_str::<AppConfig>(r#"{"estop_vkk": 122}"#).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error: {err}"
+        );
     }
 }

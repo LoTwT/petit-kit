@@ -42,7 +42,7 @@ pub use diagnostics::{
 pub use engine::{
     default_task_runner, load_task_models, validate_task_model_kind, validate_task_models_match,
     ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
-    PreflightResult, PreparedRun, TaskRunnerFn,
+    EngineStopOutcome, PreflightResult, PreparedRun, ReclaimWorkerOutcome, TaskRunnerFn,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -4327,5 +4327,102 @@ mod tests {
         let (zero_entries, latest_zero) = ring.since_with_latest(0, 0);
         assert!(zero_entries.is_empty());
         assert_eq!(latest_zero, 6);
+    }
+
+    #[test]
+    fn start_with_pretriggered_stop_signal_aborts_before_backend_or_run_lock() {
+        let input = Arc::new(MockInputController::new());
+        let residual = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::clone(&input),
+            residual_releases: Arc::clone(&residual),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(16),
+            Arc::new(|_, _, _| Ok(())),
+        );
+
+        let stop = Arc::new(StopSignal::new());
+        stop.trigger(StopReason::UserRequested);
+        let err = engine
+            .start_with_stop_signal(dummy_cooking_task(), stop)
+            .unwrap_err();
+        assert_eq!(err, EngineError::Stopped(Some(StopReason::UserRequested)));
+        assert_eq!(residual.load(Ordering::SeqCst), 0);
+        assert!(!input.is_armed());
+        assert_eq!(engine.status_snapshot().phase, EnginePhase::Idle);
+    }
+
+    #[test]
+    fn stop_with_outcome_and_reclaim_detect_tls_destructor_hang_after_stopped() {
+        use std::cell::RefCell;
+
+        struct BlockingTls {
+            entered: std::sync::mpsc::Sender<()>,
+            unblock: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingTls {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.unblock.recv();
+            }
+        }
+        thread_local! {
+            static R3_TLS: RefCell<Option<BlockingTls>> = const { RefCell::new(None) };
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock = UnblockOnDrop::new(unblock_tx);
+        let tx_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let rx_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+
+        let backend = Arc::new(TestBackend {
+            clock: Arc::new(MockClock::new()),
+            frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+            input: Arc::new(MockInputController::new()),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(16),
+            Arc::new(move |_, _, _| {
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                let rx = rx_slot.lock().unwrap().take().unwrap();
+                R3_TLS.with(|cell| {
+                    *cell.borrow_mut() = Some(BlockingTls {
+                        entered: tx,
+                        unblock: rx,
+                    });
+                });
+                Ok(())
+            }),
+        );
+
+        let run_id = engine.start(dummy_cooking_task()).expect("start");
+        recv_bounded(&entered_rx, "worker entering R3/R6 blocked TLS Drop");
+        assert!(matches!(
+            engine.status_snapshot().phase,
+            EnginePhase::Stopped { run_id: id, .. } if id == run_id
+        ));
+
+        // Both stop_with_outcome and try_reclaim_exited_worker MUST detect timeout!
+        assert_eq!(
+            engine.stop_with_outcome(Duration::from_millis(60)),
+            EngineStopOutcome::TimedOut { run_id }
+        );
+        assert_eq!(
+            engine.try_reclaim_exited_worker(Duration::from_millis(20)),
+            ReclaimWorkerOutcome::TimedOutDetached { run_id }
+        );
     }
 }
