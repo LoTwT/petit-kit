@@ -56,7 +56,7 @@ use crate::tasks::fishing::reel::{
     DialogueDismissOutcome, ReelConfig, ReelOutcome, WaitBiteConfig,
 };
 use crate::tasks::fishing::rod::{
-    ensure_fishing_rod_equipped_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
+    ensure_fishing_rod_equipped_strict_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
     PitchConfig, RodEquipConfig,
 };
 use crate::tasks::fishing::vision::{FishingVisionBundle, StaminaVision};
@@ -389,10 +389,23 @@ fn emit_chunked_yaw(
     Ok(settled_at)
 }
 
+/// Outcome of a single Walk-Only `WASD` pulse with final pre-press limit gating.
+enum WalkPulseOutcome {
+    /// Walk keys were held, released, and settled; carries `release_done_at + settle`.
+    Completed(Instant),
+    /// A stop limit (`max_catches` / `max_duration_min` / `no_catch_timeout_min`) fired
+    /// immediately before key press; ZERO walk keys were emitted.
+    LimitReached(FishingStopTrigger),
+}
+
 /// Execute one strictly Walk-Only `WASD` pulse (`ZERO LShift`, `ZERO MoveAbs`) using nested
 /// RAII [`TaskContext::with_key_held`] scopes so ANY interruption (`StopSignal` mid-sleep,
 /// `PreEmitHook` block, focus loss, or panic unwind) guarantees immediate release with
-/// `emergency_release_all()` fallback even outside `Engine`. Returns `release_done_at + settle`.
+/// `emergency_release_all()` fallback even outside `Engine`.
+///
+/// Performs a final stop-signal, latched-stamina, and [`FishingStopGuard::check_limits`] check
+/// strictly AFTER any preceding frame capture / segmentation / planning and IMMEDIATELY BEFORE
+/// pressing keys, returning [`WalkPulseOutcome::LimitReached`] with zero input if expired.
 #[allow(clippy::too_many_arguments)]
 fn execute_walk_pulse(
     ctx: &TaskContext,
@@ -402,10 +415,18 @@ fn execute_walk_pulse(
     keys: &[LogicalKey],
     pulse_ms: u64,
     settle_ms: u64,
-) -> Result<Instant, RuntimeError> {
+) -> Result<WalkPulseOutcome, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    pre_emit_guard.check_latched_stamina(ctx, guard)?;
+    if let Some(trigger) = guard.check_limits(ctx.now()) {
+        return Ok(WalkPulseOutcome::LimitReached(trigger));
+    }
+
     let desired = coastal_walk_only_held_inputs(keys);
     if desired.is_empty() || pulse_ms == 0 {
-        return Ok(ctx.now());
+        return Ok(WalkPulseOutcome::Completed(ctx.now()));
     }
     let mut walk_keys: Vec<LogicalKey> = desired.keys.into_iter().collect();
     walk_keys.sort_by_key(|k| match k {
@@ -447,7 +468,7 @@ fn execute_walk_pulse(
     if !settle.is_zero() {
         ctx.sleep_interruptible(settle)?;
     }
-    Ok(settled_at)
+    Ok(WalkPulseOutcome::Completed(settled_at))
 }
 
 fn detect_coastal_fishes(
@@ -539,7 +560,7 @@ fn execute_coastal_sidestep(
             .frame_720())
         .clone();
         let strafe_keys = [inland_key];
-        let strafe_settled_at = execute_walk_pulse(
+        let strafe_settled_at = match execute_walk_pulse(
             ctx,
             guard,
             pre_emit_guard,
@@ -547,7 +568,12 @@ fn execute_coastal_sidestep(
             &strafe_keys,
             pulse_ms,
             settle_ms,
-        )?;
+        )? {
+            WalkPulseOutcome::Completed(t) => t,
+            WalkPulseOutcome::LimitReached(trigger) => {
+                return Ok(SidestepOutcome::LimitReached(trigger));
+            }
+        };
         *cur_frame = capture_fresh_settled_after(ctx, strafe_settled_at, frame_timeout)?;
         let strafe_view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -585,7 +611,7 @@ fn execute_coastal_sidestep(
             .frame_720())
         .clone();
         let fwd_keys = [LogicalKey::MoveForward];
-        let fwd_settled_at = execute_walk_pulse(
+        let fwd_settled_at = match execute_walk_pulse(
             ctx,
             guard,
             pre_emit_guard,
@@ -593,7 +619,12 @@ fn execute_coastal_sidestep(
             &fwd_keys,
             pulse_ms,
             settle_ms,
-        )?;
+        )? {
+            WalkPulseOutcome::Completed(t) => t,
+            WalkPulseOutcome::LimitReached(trigger) => {
+                return Ok(SidestepOutcome::LimitReached(trigger));
+            }
+        };
         *cur_frame = capture_fresh_settled_after(ctx, fwd_settled_at, frame_timeout)?;
         let fwd_view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -827,7 +858,7 @@ fn return_to_coastal_route(
             .frame_720())
         .clone();
 
-        let settled_at = execute_walk_pulse(
+        let settled_at = match execute_walk_pulse(
             ctx,
             guard,
             pre_emit_guard,
@@ -835,7 +866,13 @@ fn return_to_coastal_route(
             &rev_keys,
             pulse.pulse_ms,
             runtime_cfg.move_settle_ms,
-        )?;
+        )? {
+            WalkPulseOutcome::Completed(t) => t,
+            WalkPulseOutcome::LimitReached(trigger) => {
+                release_all_held_best_effort(ctx, cur_frame);
+                return Ok(Some(trigger));
+            }
+        };
         *return_steps_counter = return_steps_counter.saturating_add(1);
 
         let next = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
@@ -1017,7 +1054,7 @@ pub fn run_coastal_fishing_with_policy(
         require_idle_rod_recovery(recovered, "startup active rod reset", ctx, &cur_frame)?;
         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
     } else {
-        let _equip = ensure_fishing_rod_equipped_with_guard(
+        let _equip = ensure_fishing_rod_equipped_strict_with_guard(
             ctx,
             &fishing_vision,
             Some(&stop_guard),
@@ -1055,7 +1092,7 @@ pub fn run_coastal_fishing_with_policy(
     let mut prev_patrol_720: Option<BgrImage> = None;
     let mut last_walk_keys: Vec<LogicalKey> = Vec::new();
 
-    let stop_trigger: Option<FishingStopTrigger> = loop {
+    let stop_trigger: Option<FishingStopTrigger> = 'main_loop: loop {
         if ctx.is_stopped() {
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
@@ -1205,7 +1242,7 @@ pub fn run_coastal_fishing_with_policy(
                             .frame_720())
                         .clone();
 
-                        let settled_at = execute_walk_pulse(
+                        let settled_at = match execute_walk_pulse(
                             ctx,
                             &stop_guard,
                             &pre_emit_guard,
@@ -1213,7 +1250,12 @@ pub fn run_coastal_fishing_with_policy(
                             &step_keys,
                             runtime_cfg.approach_pulse_ms,
                             runtime_cfg.move_settle_ms,
-                        )?;
+                        )? {
+                            WalkPulseOutcome::Completed(t) => t,
+                            WalkPulseOutcome::LimitReached(trigger) => {
+                                break 'main_loop Some(trigger);
+                            }
+                        };
 
                         cur_frame = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
                         let next_view = FrameView::new(&cur_frame)
@@ -1647,6 +1689,12 @@ pub fn run_coastal_fishing_with_policy(
             None => patrol.decide_initial_search_sweep(),
         };
 
+        // RR2: Re-check stop limits after segmentation/detection/planning before emitting
+        // any yaw or walk command for this patrol tick.
+        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+            break Some(trigger);
+        }
+
         let mut next_fresh_after: Option<Instant> = None;
         match cmd {
             CoastalPatrolCommand::Walk {
@@ -1671,7 +1719,7 @@ pub fn run_coastal_fishing_with_policy(
                 } else {
                     prev_patrol_720 = Some((**cur_720).clone());
                 }
-                let settled_at = execute_walk_pulse(
+                let settled_at = match execute_walk_pulse(
                     ctx,
                     &stop_guard,
                     &pre_emit_guard,
@@ -1679,7 +1727,10 @@ pub fn run_coastal_fishing_with_policy(
                     &keys,
                     pulse_ms,
                     runtime_cfg.move_settle_ms,
-                )?;
+                )? {
+                    WalkPulseOutcome::Completed(t) => t,
+                    WalkPulseOutcome::LimitReached(trigger) => break Some(trigger),
+                };
                 last_walk_keys = keys;
                 next_fresh_after = Some(settled_at);
             }

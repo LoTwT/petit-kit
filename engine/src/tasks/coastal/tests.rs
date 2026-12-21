@@ -950,8 +950,15 @@ fn rock_sidestep_clears_obstacle_shifts_skip_zone_and_resumes_patrol() {
     let skip_rec_b = Arc::clone(&initial_skip_recorded);
     let shift_b = Arc::clone(&world_shift);
     let targets_b = Arc::clone(&post_sidestep_aim_targets);
-    let post_sidestep_offered = Arc::new(AtomicBool::new(false));
-    let offered_b = Arc::clone(&post_sidestep_offered);
+    // RR3-A: Two separate post-sidestep single-fish probes eliminate closer-target masking and
+    // verify BOTH dx (-125) and dy (+60) sign & magnitude:
+    // - Probe 1 offers ONLY `(335, 480)`: 80 px from true shifted Skip Zone `(335, 400)` -> MUST be
+    //   suppressed (if dy=+60 is dropped -> 140 px; if dx sign is flipped -> 262.5 px; if dx is
+    //   dropped -> 148.4 px; if no shift -> 187.7 px: EVERY wrong shift fails to suppress it!).
+    // - Probe 2 offers ONLY `(460, 340)`: 138.6 px from true shifted Skip Zone `(335, 400)` ->
+    //   MUST now be selected and aimed (if no shift -> 0 px, stays suppressed -> fails!).
+    let post_sidestep_probe_stage = Arc::new(AtomicUsize::new(0));
+    let stage_b = Arc::clone(&post_sidestep_probe_stage);
 
     let mut backend = MockCoastalBackend {
         seg_fn: Box::new(move |_| seg_left.clone()),
@@ -961,14 +968,13 @@ fn rock_sidestep_clears_obstacle_shifts_skip_zone_and_resumes_patrol() {
                 return vec![make_fish(460.0, 340.0, 0.90, false)];
             }
             let (sx, sy) = *shift_b.lock().unwrap();
-            if sx <= -125 && sy >= 60 && !offered_b.swap(true, Ordering::SeqCst) {
-                // After sidestep translated Skip Zone by (-125, +60) to (335, 400):
-                // - (335, 400) is closer to shifted Skip Zone center -> MUST be suppressed!
-                // - (460, 340) is now 138.6 px (> 110 px) away -> MUST be selected!
-                return vec![
-                    make_fish(335.0, 400.0, 0.92, false),
-                    make_fish(460.0, 340.0, 0.88, false),
-                ];
+            if sx <= -125 && sy >= 60 {
+                let stage = stage_b.fetch_add(1, Ordering::SeqCst);
+                if stage == 0 {
+                    return vec![make_fish(335.0, 480.0, 0.92, false)];
+                } else if stage == 1 {
+                    return vec![make_fish(460.0, 340.0, 0.88, false)];
+                }
             }
             Vec::new()
         }),
@@ -1004,7 +1010,7 @@ fn rock_sidestep_clears_obstacle_shifts_skip_zone_and_resumes_patrol() {
     rt_cfg.cast.red_cancel_streak = 1;
     rt_cfg.cast.cancel_settle_ms = 10;
     rt_cfg.patrol.stall_confirm_ticks = 2;
-    rt_cfg.max_patrol_ticks = Some(4);
+    rt_cfg.max_patrol_ticks = Some(6);
 
     let summary = run_coastal_fishing_with_backend(
         &cfg,
@@ -1027,17 +1033,21 @@ fn rock_sidestep_clears_obstacle_shifts_skip_zone_and_resumes_patrol() {
     assert!(summary.phases_visited.contains(&CoastalPhase::Sidestep));
     assert_eq!(summary.phases_visited.last(), Some(&CoastalPhase::Patrol));
 
-    // Verify Skip Zone actually translated during sidestep:
-    // - Post-sidestep aim MUST target (460, 340) (now outside shifted Skip Zone)
-    // - Post-sidestep aim MUST NOT target (335, 400) (suppressed by shifted Skip Zone)
+    assert!(
+        post_sidestep_probe_stage.load(Ordering::SeqCst) >= 2,
+        "expected both Probe 1 (suppressed shifted target) and Probe 2 (released old target) to run"
+    );
+    // Verify Skip Zone translated by both dx=-125 and dy=+60 during sidestep:
+    // - Probe 1 `(335, 480)` MUST be suppressed (never aimed)
+    // - Probe 2 `(460, 340)` MUST be un-suppressed and aimed
     let aimed = post_sidestep_aim_targets.lock().unwrap();
     assert!(
         !aimed.is_empty(),
-        "expected post-sidestep fish at (460, 340) to be un-suppressed after Skip Zone shift"
+        "expected Probe 2 fish at (460, 340) to be un-suppressed after Skip Zone shift"
     );
     assert!(
         aimed.iter().all(|&(x, y)| x == 460 && y == 340),
-        "shifted Skip Zone must suppress (335, 400) and allow (460, 340), got aimed={aimed:?}"
+        "shifted Skip Zone must suppress Probe 1 (335, 480) and allow Probe 2 (460, 340), got aimed={aimed:?}"
     );
 
     let recorded = input.recorded();
@@ -2277,6 +2287,153 @@ fn r2_startup_active_rod_reset_false_fails_closed_without_wheel_switch() {
 }
 
 #[test]
+fn rr1_startup_cross_frame_active_rod_reset_false_fails_closed_without_wheel_switch() {
+    let tmp = make_temp_dir("rr1_cross_frame_active_rod");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    // RR1 counterexample:
+    // - Frame F1 (read by runner as `init_view`): NO active rod and NO equipped rod -> runner
+    //   enters the `else` branch calling `ensure_fishing_rod_equipped_strict_with_guard`.
+    // - Frame F2 (read inside `ensure_fishing_rod_equipped_strict_with_guard::current_or_fresh_frame`):
+    //   active rod appears, and stays active through `reset_active_rod_with_guard` (`Ok(false)`).
+    // Strict entry MUST fail closed immediately with ZERO `ToolWheel` (`Tab`) presses!
+    struct CrossFrameActiveRodSource {
+        clock: Arc<MockClock>,
+        stop: Arc<StopSignal>,
+        input: Arc<MockInputController>,
+        latest_calls: AtomicUsize,
+        next_seq: AtomicU64,
+        closed: AtomicBool,
+    }
+
+    impl CrossFrameActiveRodSource {
+        fn build_frame(&self, active_rod: bool) -> Arc<Frame> {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut img = textured_coastal_scene(0, 0);
+            if recorded_key_down_count(&self.input.recorded(), LogicalKey::ToolWheel) > 0 {
+                draw_wheel_rod(&mut img, RefPoint::new(642, 206), true);
+            } else if active_rod {
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            }
+            Arc::new(Frame {
+                seq,
+                captured_at: self.clock.now(),
+                captured_at_reliable: true,
+                system_relative_time_100ns: Some((seq as i64) * 330_000),
+                geometry_epoch: 1,
+                width: img.width(),
+                height: img.height(),
+                bgr: img.into_data(),
+            })
+        }
+    }
+
+    impl FrameSource for CrossFrameActiveRodSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            let n = self.latest_calls.fetch_add(1, Ordering::SeqCst);
+            // Call 0 (`init_view` F1): no active rod; Call >= 1 (F2 inside equip): active rod!
+            Some(self.build_frame(n >= 1))
+        }
+
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.stop.is_stopped() || self.closed.load(Ordering::SeqCst) {
+                return Err(PlatformError::WindowClosed);
+            }
+            self.clock.advance(Duration::from_millis(30));
+            Ok(self.build_frame(true))
+        }
+
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            if self.stop.is_stopped() || self.closed.load(Ordering::SeqCst) {
+                return Err(PlatformError::WindowClosed);
+            }
+            if self.clock.now() <= after {
+                let delta = after.saturating_duration_since(self.clock.now())
+                    + Duration::from_millis(20);
+                self.clock.advance(delta);
+            } else {
+                self.clock.advance(Duration::from_millis(20));
+            }
+            Ok(self.build_frame(true))
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let frames: Arc<dyn FrameSource> = Arc::new(CrossFrameActiveRodSource {
+        clock: Arc::clone(&clock),
+        stop: Arc::clone(&stop),
+        input: Arc::clone(&input),
+        latest_calls: AtomicUsize::new(0),
+        next_seq: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+    });
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let seg_left = make_straight_ocean_seg(OceanSide::Left);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| seg_left.clone()),
+        fish_fn: Box::new(|_, _| Vec::new()),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 1.0,
+            probs: [1.0, 0.0, 0.0, 0.0],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.rod.active_reset_wait_ms = 20;
+    rt_cfg.rod.retract_timeout_ms = 120;
+    rt_cfg.rod.retract_retries = 1;
+
+    let res = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    );
+    assert!(
+        matches!(res, Err(RuntimeError::Other(ref msg)) if msg.contains("fail-closed")),
+        "RR1: cross-frame active-rod reset returning Ok(false) must abort fail-closed, got {res:?}"
+    );
+    let recorded = input.recorded();
+    assert!(
+        recorded_left_mouse_down_count(&recorded) >= 1,
+        "RR1: F2 active rod inside equip must have attempted active-rod reset"
+    );
+    assert_eq!(
+        recorded_key_down_count(&recorded, LogicalKey::ToolWheel),
+        0,
+        "RR1: failed active-rod reset inside strict equip MUST NOT fall through to Tab wheel"
+    );
+    assert!(input.held_inputs().is_empty());
+}
+
+#[test]
 fn r3_unconfirmed_diagonal_pulse_rejects_away_from_contour_and_missing_pre_plan() {
     let make_plan = |ox: f64, oy: f64| -> CoastalContourPlan {
         let dist = ox.hypot(oy);
@@ -2343,18 +2500,59 @@ fn r4_curved_patrol_yaw_rotation_does_not_mask_rock_stall() {
     let stop = Arc::new(StopSignal::new());
     let input = make_mock_input();
 
-    // Character is stuck on a rock along a curved Left coast (Walk commands emit BOTH `yaw_dx > 0`
-    // AND `[W, D]`):
-    // - Camera yaw (`MoveRel3d { dx != 0 }`) shifts the scene horizontally (`sx -= 28`)!
-    // - Holding `W`/`D` during Patrol produces ZERO shift (stuck on rock!).
-    // - Only after Sidestep (`MoveRight` alone) + `MoveForward` probe does the rock clear.
+    // RR3-B + R4: Construct a curved Left coastline that genuinely produces diagonal `[W, D]`
+    // Walk commands with `yaw_dx > 0` (`bearing ~ 28.9 deg`, `ahead_water_ratio ~ 0.35 < 0.45`):
+    // - Camera yaw (`MoveRel3d { dx != 0 }`) shifts scenery horizontally (`sx -= 28`)!
+    // - Reconstruct historical held keys chronologically from `rec[prev..]` (NEVER reading live
+    //   `inp_f.held_inputs()` after RAII release!) so `[W, D]` patrol pulses are NEVER mistaken
+    //   for pure `[D]` sidesteps!
+    // - Holding `[W, D]` during Patrol produces ZERO walk shift (stuck on rock!).
+    // - Only a pure Sidestep `MoveRight` (without `MoveForward` held) clears the rock.
+    let curved_left = {
+        let mut oc = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        let w = REF_WIDTH as usize;
+        for y in 0..REF_HEIGHT {
+            let bend = ((420i32 - (y as i32)).max(0) as f64) * 0.65;
+            let x_edge = (545.0 + bend).round().clamp(0.0, f64::from(REF_WIDTH)) as usize;
+            oc[(y as usize) * w..(y as usize) * w + x_edge].fill(255);
+        }
+        make_coastal_seg(oc, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+    {
+        // Self-check fixture geometry: MUST emit Walk { keys: [W, D], yaw_dx > 0 }!
+        let mut probe_ctrl = CoastalPatrolController::new(CoastalPatrolConfig::default());
+        let mut probe_policy = NoOpPierBypassPolicy;
+        let plan = probe_ctrl
+            .plan_frame(&curved_left, &mut probe_policy)
+            .expect("curved_left fixture must produce contour plan");
+        match probe_ctrl.decide_command(&plan) {
+            CoastalPatrolCommand::Walk {
+                ref keys, yaw_dx, ..
+            } => {
+                assert!(yaw_dx > 0, "curved_left fixture must emit yaw_dx > 0, got {yaw_dx}");
+                assert!(
+                    keys.contains(&LogicalKey::MoveForward)
+                        && keys.contains(&LogicalKey::MoveRight),
+                    "curved_left fixture must emit diagonal [W, D], got {keys:?}"
+                );
+            }
+            other => panic!("curved_left fixture must emit Walk [W, D] + yaw, got {other:?}"),
+        }
+    }
+
     let world_shift = Arc::new(Mutex::new((0i32, 0i32)));
-    let yaw_seen = Arc::new(AtomicBool::new(false));
+    let sim_held = Arc::new(Mutex::new(std::collections::HashSet::<LogicalKey>::new()));
+    let pending_yaw_for_walk = Arc::new(AtomicBool::new(false));
+    let diagonal_wd_with_yaw_pulses = Arc::new(AtomicUsize::new(0));
+    let pure_sidestep_d_pulses = Arc::new(AtomicUsize::new(0));
     let rock_cleared = Arc::new(AtomicBool::new(false));
     let last_rec_len = Arc::new(AtomicUsize::new(0));
     let inp_f = Arc::clone(&input);
     let sh_f = Arc::clone(&world_shift);
-    let yaw_f = Arc::clone(&yaw_seen);
+    let held_f = Arc::clone(&sim_held);
+    let yaw_pend_f = Arc::clone(&pending_yaw_for_walk);
+    let diag_wd_f = Arc::clone(&diagonal_wd_with_yaw_pulses);
+    let sidestep_d_f = Arc::clone(&pure_sidestep_d_pulses);
     let rock_f = Arc::clone(&rock_cleared);
 
     let frames = ReactiveFrameSource::new(
@@ -2364,21 +2562,44 @@ fn r4_curved_patrol_yaw_rotation_does_not_mask_rock_stall() {
         move |_seq| {
             let rec = inp_f.recorded();
             let prev = last_rec_len.swap(rec.len(), Ordering::SeqCst);
+            let mut held = held_f.lock().unwrap();
             for item in &rec[prev..] {
                 match item {
                     RecordedInput::Action(InputAction::MoveRel3d { dx, .. }) if *dx != 0 => {
-                        yaw_f.store(true, Ordering::SeqCst);
+                        yaw_pend_f.store(true, Ordering::SeqCst);
                         // Camera rotation shifts scenery horizontally even though player is stuck!
                         sh_f.lock().unwrap().0 -= 28;
                     }
-                    RecordedInput::SetHeldDiff { keys_down, .. } => {
-                        // Pure inland sidestep (`MoveRight` without `MoveForward`) clears the rock.
-                        if keys_down.contains(&LogicalKey::MoveRight)
-                            && !inp_f.held_inputs().keys.contains(&LogicalKey::MoveForward)
-                        {
-                            let mut sh = sh_f.lock().unwrap();
-                            sh.0 -= 32;
-                            rock_f.store(true, Ordering::SeqCst);
+                    RecordedInput::Action(InputAction::KeyDown(k)) => {
+                        held.insert(*k);
+                    }
+                    RecordedInput::Action(InputAction::KeyUp(k)) => {
+                        held.remove(k);
+                    }
+                    RecordedInput::Action(InputAction::ReleaseAll) => {
+                        held.clear();
+                    }
+                    RecordedInput::SetHeldDiff {
+                        keys_down, keys_up, ..
+                    } => {
+                        for k in keys_up {
+                            held.remove(k);
+                        }
+                        for k in keys_down {
+                            held.insert(*k);
+                        }
+                        if keys_down.contains(&LogicalKey::MoveRight) {
+                            if held.contains(&LogicalKey::MoveForward) {
+                                // Diagonal `W+D` patrol pulse while stuck on rock -> ZERO walk shift!
+                                if yaw_pend_f.swap(false, Ordering::SeqCst) {
+                                    diag_wd_f.fetch_add(1, Ordering::SeqCst);
+                                }
+                            } else {
+                                // Pure inland sidestep (`MoveRight` alone) clears the rock!
+                                sidestep_d_f.fetch_add(1, Ordering::SeqCst);
+                                sh_f.lock().unwrap().0 -= 32;
+                                rock_f.store(true, Ordering::SeqCst);
+                            }
                         } else if keys_down.contains(&LogicalKey::MoveForward)
                             && rock_f.load(Ordering::SeqCst)
                         {
@@ -2388,6 +2609,7 @@ fn r4_curved_patrol_yaw_rotation_does_not_mask_rock_stall() {
                     _ => {}
                 }
             }
+            drop(held);
             let (sx, sy) = *sh_f.lock().unwrap();
             let mut img = textured_coastal_scene(sx, sy);
             draw_tool_tab(&mut img);
@@ -2404,7 +2626,6 @@ fn r4_curved_patrol_yaw_rotation_does_not_mask_rock_stall() {
         tmp.0.clone(),
     );
 
-    let curved_left = make_curved_ocean_seg(OceanSide::Left);
     let mut backend = MockCoastalBackend {
         seg_fn: Box::new(move |_| curved_left.clone()),
         fish_fn: Box::new(|_, _| Vec::new()),
@@ -2437,12 +2658,17 @@ fn r4_curved_patrol_yaw_rotation_does_not_mask_rock_stall() {
     .expect("curved patrol with rock stall must trigger sidestep");
 
     assert!(
-        yaw_seen.load(Ordering::SeqCst),
-        "test must exercise curved Walk command with non-zero yaw_dx"
+        diagonal_wd_with_yaw_pulses.load(Ordering::SeqCst) >= 2,
+        "RR3-B: must exercise >= 2 diagonal [W, D] patrol pulses preceded by non-zero yaw_dx, got {}",
+        diagonal_wd_with_yaw_pulses.load(Ordering::SeqCst)
+    );
+    assert!(
+        pure_sidestep_d_pulses.load(Ordering::SeqCst) >= 1,
+        "RR3-B: must emit >= 1 standalone Sidestep MoveRight pulse after diagonal stalls"
     );
     assert!(
         summary.sidesteps >= 1,
-        "R4: camera yaw during Walk must NOT mask rock stall; expected sidesteps >= 1, got {summary:?}"
+        "R4: camera yaw during diagonal Walk must NOT mask rock stall; expected sidesteps >= 1, got {summary:?}"
     );
     assert!(summary.phases_visited.contains(&CoastalPhase::Sidestep));
     assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
@@ -2675,6 +2901,198 @@ fn r5_return_to_route_rechecks_limits_before_reverse_pulse() {
     assert_eq!(
         recorded_key_down_count(&input.recorded(), LogicalKey::MoveRight),
         0
+    );
+    assert!(input.held_inputs().is_empty());
+}
+
+#[test]
+fn rr2_unconfirmed_return_inference_crossing_limit_blocks_reverse_walk_pulse() {
+    let tmp = make_temp_dir("rr2_return_inference_limit");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    // RR2 counterexample:
+    // - `max_duration_min = 1` (60s).
+    // - Approach executes 1 UNCONFIRMED `MoveLeft` pulse (flat low-texture land -> Unmeasurable),
+    //   leaving `confirmed_motion == false` in `trace.moved_pulses` with an attached pre-plan.
+    // - After `flick_cast` Red-cancels, advance clock to 59.95s so `return_to_coastal_route`'s
+    //   loop-top `guard.check_limits` returns `None`!
+    // - Then inside `return_to_coastal_route`'s `backend.segment_coastal` inference, advance
+    //   clock by 100 ms to 60.05s (still within the 250 ms frame TTL!).
+    // - Final limit gate in `execute_walk_pulse` MUST catch 60.05s >= 60s and return
+    //   `MaxDurationMin(1)` with ZERO reverse `MoveRight` pulses emitted!
+    let start_instant = clock.now();
+    let last_rec_len = Arc::new(AtomicUsize::new(0));
+    let moved_left = Arc::new(AtomicBool::new(false));
+    let aim_active = Arc::new(AtomicBool::new(false));
+    let ready_for_return_seg = Arc::new(AtomicBool::new(false));
+    let inference_crossed_limit = Arc::new(AtomicBool::new(false));
+
+    let inp_f = Arc::clone(&input);
+    let clk_f = Arc::clone(&clock);
+    let moved_f = Arc::clone(&moved_left);
+    let aim_f = Arc::clone(&aim_active);
+    let ready_ret_f = Arc::clone(&ready_for_return_seg);
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(10),
+        move |_seq| {
+            let rec = inp_f.recorded();
+            let prev = last_rec_len.swap(rec.len(), Ordering::SeqCst);
+            for item in &rec[prev..] {
+                if let RecordedInput::SetHeldDiff {
+                    keys_down,
+                    left_change,
+                    ..
+                } = item
+                {
+                    if keys_down.contains(&LogicalKey::MoveLeft) {
+                        moved_f.store(true, Ordering::SeqCst);
+                    }
+                    if *left_change == Some(true) {
+                        aim_f.store(true, Ordering::SeqCst);
+                    }
+                    if *left_change == Some(false) {
+                        aim_f.store(false, Ordering::SeqCst);
+                        if !ready_ret_f.swap(true, Ordering::SeqCst) {
+                            // Position clock at ~59.95s so loop-top check_limits STILL returns None!
+                            let target = start_instant + Duration::from_millis(59_950);
+                            let cur = clk_f.now();
+                            if target > cur {
+                                clk_f.advance(target.saturating_duration_since(cur));
+                            }
+                        }
+                    }
+                }
+            }
+            // Flat uniform gray scene -> phase correlation returns `None` (`Unmeasurable`) so
+            // approach records `confirmed_motion = false` and return MUST run `segment_coastal`!
+            let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [120, 128, 132]).unwrap();
+            if aim_f.load(Ordering::SeqCst) {
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            } else {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            }
+            img
+        },
+    );
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    // Pre-approach ocean x < 520 (shore_dist = 120 > 95 -> triggers approach; contour x = 575,
+    // pre_offset = (-65, 0), pre_dist = 65).
+    // Post-approach ocean x < 710 (contour x = 765, cur_offset = (+125, 0), cur_dist = 125):
+    // `should_reverse_unconfirmed_coastal_pulse` for `[MoveRight]` (`rx = +1`) is strictly TRUE
+    // (cur_proj = +125 > 32.5, proj growth = +190 >= 12, dist growth = +60 >= 12), proving ONLY
+    // the RR2 post-inference limit gate prevents emitting `MoveRight`!
+    let seg_pre = {
+        let mut oc = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut oc, 0, 0, 520, REF_HEIGHT);
+        make_coastal_seg(oc, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+    let seg_post_shifted_right = {
+        let mut oc = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut oc, 0, 0, 710, REF_HEIGHT);
+        make_coastal_seg(oc, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+    {
+        // Self-check: return direction gate MUST allow `[MoveRight]` so only RR2's limit gate blocks it.
+        let mut probe_ctrl = CoastalPatrolController::new(CoastalPatrolConfig::default());
+        let mut probe_policy = NoOpPierBypassPolicy;
+        let pre_plan = probe_ctrl
+            .plan_frame(&seg_pre, &mut probe_policy)
+            .expect("pre_plan");
+        let cur_plan = probe_ctrl
+            .plan_frame(&seg_post_shifted_right, &mut probe_policy)
+            .expect("cur_plan");
+        assert!(
+            crate::tasks::coastal::runner::should_reverse_unconfirmed_coastal_pulse(
+                &[LogicalKey::MoveRight],
+                &cur_plan,
+                Some(&pre_plan),
+                65.0
+            ),
+            "RR2 fixture must pass should_reverse_unconfirmed_coastal_pulse so only the final limit gate stops MoveRight"
+        );
+    }
+    let moved_b = Arc::clone(&moved_left);
+    let ready_ret_b = Arc::clone(&ready_for_return_seg);
+    let crossed_b = Arc::clone(&inference_crossed_limit);
+    let clk_b = Arc::clone(&clock);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            if ready_ret_b.load(Ordering::SeqCst) {
+                // Simulate 100 ms `coastal_seg` inference inside `return_to_coastal_route`,
+                // crossing 60.0s AFTER loop-top `check_limits` passed and BEFORE `execute_walk_pulse`!
+                if !crossed_b.swap(true, Ordering::SeqCst) {
+                    clk_b.advance(Duration::from_millis(100));
+                }
+                seg_post_shifted_right.clone()
+            } else if moved_b.load(Ordering::SeqCst) {
+                seg_post_shifted_right.clone()
+            } else {
+                seg_pre.clone()
+            }
+        }),
+        fish_fn: Box::new(|_, _| vec![make_fish(450.0, 340.0, 0.90, false)]),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::Red,
+            confidence: 0.95,
+            probs: [0.01, 0.02, 0.02, 0.95],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 0,
+        max_duration_min: 1,
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.max_approach_pulses = 1;
+    rt_cfg.cast.initial_appear_wait_ms = 10;
+    rt_cfg.cast.step_settle_ms = 10;
+    rt_cfg.cast.red_cancel_streak = 1;
+    rt_cfg.cast.cancel_settle_ms = 10;
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("RR2 return-inference limit stop must complete cleanly");
+
+    assert!(
+        inference_crossed_limit.load(Ordering::SeqCst),
+        "RR2: test must cross max_duration_min DURING return_to_coastal_route's segment_coastal call"
+    );
+    assert_eq!(
+        summary.core.stop_trigger,
+        Some(FishingStopTrigger::MaxDurationMin(1))
+    );
+    assert_eq!(
+        summary.return_steps, 0,
+        "RR2: execute_walk_pulse MUST block reverse walk after inference crossed max_duration_min"
+    );
+    assert_eq!(
+        recorded_key_down_count(&input.recorded(), LogicalKey::MoveRight),
+        0,
+        "RR2: ZERO MoveRight reverse key presses may be emitted after limit expires mid-inference"
     );
     assert!(input.held_inputs().is_empty());
 }
