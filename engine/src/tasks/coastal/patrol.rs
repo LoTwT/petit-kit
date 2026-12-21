@@ -75,6 +75,9 @@ pub const COASTAL_TURNAROUND_MAX_AHEAD_WATER: f64 = 0.35;
 pub const COASTAL_DEFAULT_STALL_SHIFT_PX: f64 = 9.0;
 /// Distance-to-ocean threshold indicating a solid inland wall/cliff dead-end rather than a shore rock.
 pub const COASTAL_SOLID_LAND_DEADEND_DIST_PX: f64 = 95.0;
+/// Maximum consecutive in-place `Pivot` commands without walking progress before escalating to
+/// bounded turnaround recovery (prevents unbounded spin loops on persistently blocked shores).
+pub const COASTAL_MAX_CONSECUTIVE_PIVOTS: usize = 6;
 
 /// Sweep multiplier sequence when ocean or coastline contour temporarily leaves view.
 const COASTAL_SEARCH_SWEEP_STEPS: [i32; 8] = [1, 1, -3, -1, 4, 1, -5, -1];
@@ -956,13 +959,18 @@ pub fn plan_coastal_contour_2d(
 
     let bearing_deg = screen_bearing_deg(near_xy.0, near_xy.1, opts.player_xy);
     let preview_bearing_deg = screen_bearing_deg(far_xy.0, far_xy.1, opts.player_xy);
+    let inland_blocked_ratio = inland_half_ocean_ratio(&blocked_s, sw, sh, ocean_side);
+    // An inland pier detour is only considered open when the near contour still progresses
+    // forward/inland (`|bearing| < 120°`, not doubling back behind the player) AND the merged
+    // ocean+pier blocked mask leaves the inland half open.
     let pier_inland_detour_open = augment.obstacle_active
         && reach_px >= COASTAL_MIN_FORWARD_REACH_PX
-        && inland_ocean_ratio < COASTAL_TURNAROUND_MAX_INLAND_OCEAN_RATIO;
+        && bearing_deg.abs() < 120.0
+        && inland_blocked_ratio < COASTAL_TURNAROUND_MAX_INLAND_OCEAN_RATIO;
     let hairpin_dead_end = ahead_water_ratio >= 0.45
-        && !(pier_inland_detour_open && reach_px >= 95.0)
         && (bearing_deg.abs() >= 120.0
-            || (preview_bearing_deg.abs() >= 130.0 && inland_ocean_ratio >= 0.25));
+            || (preview_bearing_deg.abs() >= 130.0
+                && inland_ocean_ratio.max(inland_blocked_ratio) >= 0.25));
     let at_coast_end = reach_px < COASTAL_MIN_FORWARD_REACH_PX
         || (ahead_water_ratio >= 0.48 && reach_px < 95.0 && !pier_inland_detour_open)
         || hairpin_dead_end;
@@ -1279,6 +1287,9 @@ pub struct CoastalPatrolConfig {
     pub coast_end_confirm_ticks: usize,
     /// Consecutive lost-coast search ticks before escalating to a 180° turnaround.
     pub lost_coast_turnaround_ticks: usize,
+    /// Maximum consecutive in-place `Pivot` commands without walking progress before escalating
+    /// to a bounded 180° turnaround.
+    pub max_consecutive_pivots: usize,
     /// Per-step yaw increment during bounded 180° turnaround (`move_rel` dx).
     pub turnaround_step_dx: i32,
     /// Minimum cumulative yaw before checking reverse coastline lock during turnaround.
@@ -1301,6 +1312,7 @@ impl Default for CoastalPatrolConfig {
             sidestep_min_ocean_ratio: 0.06,
             coast_end_confirm_ticks: 2,
             lost_coast_turnaround_ticks: 4,
+            max_consecutive_pivots: COASTAL_MAX_CONSECUTIVE_PIVOTS,
             turnaround_step_dx: COASTAL_TURNAROUND_STEP_DX,
             turnaround_min_dx: COASTAL_TURNAROUND_MIN_DX,
             turnaround_max_dx: COASTAL_TURNAROUND_MAX_DX,
@@ -1360,6 +1372,7 @@ pub struct CoastalPatrolController {
     sidestep_attempts: usize,
     coast_end_streak: usize,
     lost_coast_streak: usize,
+    pivot_streak: usize,
     search_step_idx: usize,
     sidestep_count: u32,
     turnaround_count: u32,
@@ -1375,6 +1388,7 @@ impl CoastalPatrolController {
             sidestep_attempts: 0,
             coast_end_streak: 0,
             lost_coast_streak: 0,
+            pivot_streak: 0,
             search_step_idx: 0,
             sidestep_count: 0,
             turnaround_count: 0,
@@ -1410,6 +1424,7 @@ impl CoastalPatrolController {
         self.stall_streak = 0;
         self.coast_end_streak = 0;
         self.lost_coast_streak = 0;
+        self.pivot_streak = 0;
         self.search_step_idx = 0;
         self.last_bearing_deg = 0.0;
     }
@@ -1428,6 +1443,7 @@ impl CoastalPatrolController {
             MotionAssessment::Progressed { .. } => {
                 self.stall_streak = 0;
                 self.sidestep_attempts = 0;
+                self.pivot_streak = 0;
             }
             MotionAssessment::Stalled { .. } => {
                 self.stall_streak = self.stall_streak.saturating_add(1);
@@ -1485,6 +1501,7 @@ impl CoastalPatrolController {
         // 1. Confirmed directional stall -> attempt bounded inland rock sidestep or escalate to 180° turnaround.
         if self.stall_streak >= self.cfg.stall_confirm_ticks.max(1) {
             self.stall_streak = 0;
+            self.pivot_streak = 0;
             let solid_land_deadend = plan.at_coast_end
                 || (plan.ahead_water_ratio < 0.15
                     && plan.player_ocean_dist_px.is_finite()
@@ -1507,6 +1524,7 @@ impl CoastalPatrolController {
 
         // 2. Coastline end / cliff dead-end confirmation.
         if plan.at_coast_end {
+            self.pivot_streak = 0;
             self.coast_end_streak = self.coast_end_streak.saturating_add(1);
             if self.coast_end_streak >= self.cfg.coast_end_confirm_ticks.max(1) {
                 return self.make_turnaround_command(side);
@@ -1519,6 +1537,7 @@ impl CoastalPatrolController {
         let ocean_ok = plan.ocean_ratio >= COASTAL_MIN_ACTIVE_OCEAN_RATIO
             || plan.obstacle_augment.allow_without_ocean;
         if !plan.found || !ocean_ok {
+            self.pivot_streak = 0;
             self.lost_coast_streak = self.lost_coast_streak.saturating_add(1);
             if self.lost_coast_streak >= self.cfg.lost_coast_turnaround_ticks.max(1) {
                 return self.make_turnaround_command(side);
@@ -1528,30 +1547,39 @@ impl CoastalPatrolController {
         self.lost_coast_streak = 0;
         self.search_step_idx = 0;
 
-        // 4. Deep ocean directly blocking forward corridor -> stop walking and pivot inland.
+        // 4. Deep ocean directly blocking forward corridor -> stop walking and pivot inland
+        //    (bounded by `max_consecutive_pivots` so persistent dead-ends always escalate).
         if plan.ahead_water_ratio >= 0.45 {
             self.last_bearing_deg = f64::from(side.inland_sign()) * 65.0;
-            return CoastalPatrolCommand::Pivot {
-                yaw_dx: side.inland_sign() * 220,
-                settle_ms: self.cfg.pivot_settle_ms,
-            };
+            return self.emit_bounded_pivot(side, side.inland_sign() * 220);
         }
 
         // 5. `contour_2d` Pure Pursuit steering (pivot on sharp bends, else walk-only + bounded yaw).
         let (need_pivot, yaw_dx) = contour_2d_steer_step(plan.bearing_deg, self.last_bearing_deg);
         self.last_bearing_deg = plan.bearing_deg;
         if need_pivot {
-            CoastalPatrolCommand::Pivot {
-                yaw_dx,
-                settle_ms: self.cfg.pivot_settle_ms,
-            }
+            self.emit_bounded_pivot(side, yaw_dx)
         } else {
+            self.pivot_streak = 0;
             let keys = bearing_to_coastal_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
             CoastalPatrolCommand::Walk {
                 keys,
                 yaw_dx,
                 pulse_ms: self.cfg.walk_pulse_ms,
             }
+        }
+    }
+
+    fn emit_bounded_pivot(&mut self, side: OceanSide, yaw_dx: i32) -> CoastalPatrolCommand {
+        let cap = self.cfg.max_consecutive_pivots.max(1);
+        if self.pivot_streak >= cap {
+            self.pivot_streak = 0;
+            return self.make_turnaround_command(side);
+        }
+        self.pivot_streak = self.pivot_streak.saturating_add(1);
+        CoastalPatrolCommand::Pivot {
+            yaw_dx,
+            settle_ms: self.cfg.pivot_settle_ms,
         }
     }
 
@@ -1607,6 +1635,7 @@ impl CoastalPatrolController {
         self.sidestep_attempts = 0;
         self.coast_end_streak = 0;
         self.lost_coast_streak = 0;
+        self.pivot_streak = 0;
         self.search_step_idx = 0;
         self.last_bearing_deg = 0.0;
         if confirmed {

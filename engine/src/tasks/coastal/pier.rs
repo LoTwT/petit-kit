@@ -6,24 +6,25 @@
 //! shoreline contour smoothly curves inland around the pier and returns to the shore afterward.
 //!
 //! ## Core Safeguards
+//! - **Denoised Connected-Component Evaluation**:
+//!   - Downsamples `wooden_pier` to quarter-resolution (`small_w × small_h`) and filters out
+//!     sub-threshold noise components (`< min_component_small_cells`) WITHOUT falling back to
+//!     raw noise pixels when all components are rejected.
+//!   - Runs [`analyze_pier_obstacle`] independently per denoised candidate pier component so
+//!     disconnected regions (e.g. a distant top-horizon pier plus a pier already behind feet)
+//!     can never splice their statistics to bypass `pier_bottom_y` / `pier_top_y` gating.
 //! - **2-Frame Anti-Flicker Debounce**:
-//!   - Entry requires `>= 2` consecutive frames satisfying both `analyze_pier_obstacle`'s bypass
-//!     trigger (`triggers_bypass`) and `pier_bottom_y` / `pier_top_y` approach-band gating.
-//!   - Exit requires `>= 2` consecutive frames where the pier is absent, out of the hysteresis
-//!     depth band, or has passed completely behind the player. During a 1-frame segmentation
-//!     dropout while active, the last quarter-resolution pier mask is held so the contour never
-//!     snaps back into the pier.
+//!   - Entry requires `>= 2` consecutive frames with a single denoised pier component satisfying
+//!     both `triggers_bypass` and `pier_bottom_y` / `pier_top_y` approach-band gating.
+//!   - Exit requires `>= 2` consecutive frames with no obstructing pier component. During a
+//!     1-frame dropout or pure-noise frame while active, the last valid quarter-resolution pier
+//!     mask is preserved untouched so the contour never snaps back into the pier or caches noise.
 //! - **`pier_bottom_y` Gating & Hysteresis**:
 //!   - Distant piers near the top horizon (`pier_bottom_y < enter_min_bottom_y`) and piers already
 //!     behind the player (`pier_top_y > enter_max_top_y`) never trigger needless inland detours.
 //!   - Active bypass uses a lower `active_min_bottom_y` hysteresis threshold and tracks side-front
 //!     clearance (`side_front_px` / `pier_top_y < player_feet_y + clear_foot_margin_px`) so the
 //!     player stays clear until the pier has fully passed behind.
-//! - **Fail-Safe Mask Merging**:
-//!   - Validates full-res and quarter-res mask dimensions before indexing (zero panic / OOB risk),
-//!     removes tiny noise specks via `connected_components_8`, and applies lightweight elliptical
-//!     safety dilation (`pier_pad_px`) for piling/railing clearance before OR-merging into
-//!     `blocked_small`.
 
 use crate::game::{REF_HEIGHT, REF_WIDTH};
 use crate::tasks::coastal::patrol::{
@@ -63,6 +64,9 @@ pub const DEFAULT_PIER_EXTRA_PAD_PX: f64 = 24.0;
 pub const DEFAULT_PIER_BYPASS_LOOKAHEAD_PX: f64 = 135.0;
 /// Minimum connected-component area in quarter-res cells (`320×180`) to keep as real pier body.
 pub const DEFAULT_PIER_MIN_COMPONENT_SMALL_CELLS: u32 = 12;
+
+/// Minimum full-resolution pixels (`analyze_pier_obstacle` returns `Absent` below `4000`).
+const MIN_DETECTED_PIER_FULL_PX: usize = 4_000;
 
 /// Tuning parameters for [`UnifiedPierBypassPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,10 +122,22 @@ impl Default for UnifiedPierBypassConfig {
     }
 }
 
+/// Per-component evaluated wooden-pier candidate after quarter-res connected-component denoising.
+struct EvaluatedPierComponent {
+    label: u32,
+    obstacle: PierObstacle,
+    top_y_720: f64,
+    bottom_y_720: f64,
+    qualifies_entry: bool,
+    still_obstructing: bool,
+    beside_player: bool,
+}
+
 /// Stateful Stage 2 PR-8b wooden-pier bypass policy implementing [`CoastalContourObstaclePolicy`].
 ///
-/// Merges `coastal_seg` class 2 (`wooden_pier`) into `contour_2d`'s quarter-resolution blocked
-/// mask with 2-frame enter/exit debounce and `pier_bottom_y` gating/hysteresis.
+/// Merges denoised, component-gated `coastal_seg` class 2 (`wooden_pier`) into `contour_2d`'s
+/// quarter-resolution blocked mask with 2-frame enter/exit debounce and `pier_bottom_y`
+/// gating/hysteresis.
 #[derive(Debug, Clone)]
 pub struct UnifiedPierBypassPolicy {
     cfg: UnifiedPierBypassConfig,
@@ -175,12 +191,17 @@ impl UnifiedPierBypassPolicy {
         self.clear_streak
     }
 
-    /// Last observed 720p `pier_bottom_y` (if any pier was detected or held).
+    /// Last observed 720p `pier_bottom_y` (if any credible pier component was detected or held).
     pub const fn last_pier_bottom_y(&self) -> Option<f64> {
         self.last_pier_bottom_y
     }
 
-    /// Evaluate whether a `PierObstacle` observation qualifies to ENTER bypass on the current frame.
+    /// Read-only view of the cached quarter-resolution dilated pier mask (if any).
+    pub fn cached_pier_mask_small(&self) -> Option<&[u8]> {
+        self.last_pier_small.as_deref()
+    }
+
+    /// Evaluate whether a single component's `PierObstacle` qualifies to ENTER bypass.
     fn qualifies_for_entry(&self, obstacle: &PierObstacle, y_scale_to_720: f64) -> bool {
         match *obstacle {
             PierObstacle::Absent { .. } => false,
@@ -200,8 +221,8 @@ impl UnifiedPierBypassPolicy {
         }
     }
 
-    /// Evaluate whether a `PierObstacle` observation still obstructs or sits beside the player
-    /// while bypass is already active (applies `pier_bottom_y` hysteresis and side-front clearance).
+    /// Evaluate whether a single component's `PierObstacle` still obstructs or sits beside the
+    /// player while bypass is already active (`pier_bottom_y` hysteresis + side-front clearance).
     fn still_obstructing_while_active(&self, obstacle: &PierObstacle, y_scale_to_720: f64) -> bool {
         match *obstacle {
             PierObstacle::Absent { .. } => false,
@@ -262,16 +283,18 @@ impl UnifiedPierBypassPolicy {
         }
     }
 
-    /// Downsample `seg.pier_mask` to `small_w × small_h`, denoise tiny specks, and apply
-    /// elliptical safety dilation (`pier_pad_px`) for piling/railing clearance.
-    fn build_dilated_pier_small(
+    /// Downsample `pier_mask` to `small_w × small_h`, filter out connected components below
+    /// `min_component_small_cells` (strictly NEVER falling back to raw noise), and evaluate each
+    /// surviving candidate component independently via [`analyze_pier_obstacle`].
+    fn evaluate_denoised_components(
         &self,
         pier_mask: &[u8],
         src_w: u32,
         src_h: u32,
         small_w: u32,
         small_h: u32,
-    ) -> Option<(Vec<u8>, usize)> {
+        y_scale_to_720: f64,
+    ) -> Option<(Vec<u32>, Vec<EvaluatedPierComponent>)> {
         let expected_src = (src_w as usize).checked_mul(src_h as usize)?;
         let expected_small = (small_w as usize).checked_mul(small_h as usize)?;
         if src_w == 0
@@ -279,40 +302,138 @@ impl UnifiedPierBypassPolicy {
             || small_w == 0
             || small_h == 0
             || pier_mask.len() != expected_src
+            || expected_small == 0
         {
             return None;
         }
+
         let raw_s = resize_mask_nearest(pier_mask, src_w, src_h, small_w, small_h).ok()?;
-        let bin_s: Vec<u8> = raw_s.into_iter().map(|v| if v > 0 { 255 } else { 0 }).collect();
-        let raw_nonzero = bin_s.iter().filter(|&&v| v > 0).count();
-        if raw_nonzero == 0 {
+        let bin_s: Vec<u8> = raw_s
+            .into_iter()
+            .map(|v| if v > 0 { 255 } else { 0 })
+            .collect();
+        if !bin_s.iter().any(|&v| v > 0) {
             return None;
         }
 
-        // Remove isolated low-res noise specks while preserving real pier bodies.
-        let mut clean_s = vec![0u8; expected_small];
-        let mut clean_nonzero = 0usize;
-        if let Ok(cc) = connected_components_8(&bin_s, small_w, small_h) {
-            let sw_u = small_w as usize;
-            let min_cells = self.cfg.min_component_small_cells.max(1);
-            for st in &cc.stats {
-                if st.area < min_cells {
-                    continue;
-                }
-                for y in (st.top as usize)..((st.top + st.height) as usize) {
-                    let row = y * sw_u;
-                    for x in (st.left as usize)..((st.left + st.width) as usize) {
-                        if cc.labels[row + x] == st.label {
-                            clean_s[row + x] = 255;
-                            clean_nonzero += 1;
-                        }
+        let cc = connected_components_8(&bin_s, small_w, small_h).ok()?;
+        let min_cells = self.cfg.min_component_small_cells.max(1);
+        let sw_u = small_w as usize;
+        let sh_u = small_h as usize;
+        let src_w_u = src_w as usize;
+        let src_h_u = src_h as usize;
+
+        // Area ratio between full-res and quarter-res cells (`16.0` for 1280×720 -> 320×180).
+        let cell_area_full =
+            (f64::from(src_w) / f64::from(small_w)) * (f64::from(src_h) / f64::from(small_h));
+        let mut comp_full_buf = vec![0u8; expected_src];
+        let mut evaluated = Vec::new();
+
+        for st in &cc.stats {
+            if st.area < min_cells {
+                continue;
+            }
+            // Fast lower-bound skip: components far below `MIN_DETECTED_PIER_FULL_PX` (4000) can
+            // never return `PierObstacle::Detected`. Allow a conservative 0.75× margin for rounding.
+            if (f64::from(st.area) * cell_area_full) < (MIN_DETECTED_PIER_FULL_PX as f64) * 0.75 {
+                continue;
+            }
+
+            // Project component's quarter-res bounding box onto full-res coordinates with ±1 cell
+            // margin and extract strictly the pixels belonging to `st.label`.
+            let sx0 = (st.left as usize).saturating_sub(1);
+            let sy0 = (st.top as usize).saturating_sub(1);
+            let sx1 = ((st.left + st.width) as usize).saturating_add(1).min(sw_u);
+            let sy1 = ((st.top + st.height) as usize).saturating_add(1).min(sh_u);
+
+            let fx0 = (sx0 * src_w_u) / sw_u;
+            let fy0 = (sy0 * src_h_u) / sh_u;
+            let fx1 = ((sx1 * src_w_u + sw_u - 1) / sw_u).min(src_w_u);
+            let fy1 = ((sy1 * src_h_u + sh_u - 1) / sh_u).min(src_h_u);
+
+            let mut comp_px = 0usize;
+            for fy in fy0..fy1 {
+                let sy = ((fy * sh_u) / src_h_u).min(sh_u - 1);
+                let label_row = &cc.labels[sy * sw_u..(sy + 1) * sw_u];
+                let src_row = &pier_mask[fy * src_w_u..(fy + 1) * src_w_u];
+                let dst_row = &mut comp_full_buf[fy * src_w_u..(fy + 1) * src_w_u];
+                for fx in fx0..fx1 {
+                    let sx = ((fx * sw_u) / src_w_u).min(sw_u - 1);
+                    if src_row[fx] > 0 && label_row[sx] == st.label {
+                        dst_row[fx] = 255;
+                        comp_px += 1;
                     }
                 }
             }
+
+            if comp_px >= MIN_DETECTED_PIER_FULL_PX {
+                let obs = analyze_pier_obstacle(
+                    &comp_full_buf,
+                    src_w,
+                    src_h,
+                    self.cfg.ahead_min_px,
+                );
+                if let PierObstacle::Detected {
+                    pier_top_y,
+                    pier_bottom_y,
+                    ..
+                } = obs
+                {
+                    if pier_top_y.is_finite() && pier_bottom_y.is_finite() {
+                        let qualifies_entry = self.qualifies_for_entry(&obs, y_scale_to_720);
+                        let still_obstructing =
+                            self.still_obstructing_while_active(&obs, y_scale_to_720);
+                        let beside_player = self.is_pier_beside_player(&obs, y_scale_to_720);
+                        evaluated.push(EvaluatedPierComponent {
+                            label: st.label,
+                            obstacle: obs,
+                            top_y_720: pier_top_y * y_scale_to_720,
+                            bottom_y_720: pier_bottom_y * y_scale_to_720,
+                            qualifies_entry,
+                            still_obstructing,
+                            beside_player,
+                        });
+                    }
+                }
+            }
+
+            // Clear only the touched bounding-box rows so the buffer can be reused in O(bbox).
+            for fy in fy0..fy1 {
+                let dst_row = &mut comp_full_buf[fy * src_w_u..(fy + 1) * src_w_u];
+                dst_row[fx0..fx1].fill(0);
+            }
+        }
+
+        if evaluated.is_empty() {
+            None
+        } else {
+            Some((cc.labels, evaluated))
+        }
+    }
+
+    /// Rasterize only the selected denoised component labels into a quarter-res mask and apply
+    /// lightweight elliptical safety dilation (`pier_pad_px`) for piling/railing clearance.
+    fn build_dilated_mask_for_labels(
+        &self,
+        labels: &[u32],
+        selected_labels: &[u32],
+        small_w: u32,
+        small_h: u32,
+    ) -> Option<(Vec<u8>, usize)> {
+        let expected_small = (small_w as usize).checked_mul(small_h as usize)?;
+        if selected_labels.is_empty() || labels.len() != expected_small {
+            return None;
+        }
+        let mut clean_s = vec![0u8; expected_small];
+        let mut clean_nonzero = 0usize;
+        for (dst, &lbl) in clean_s.iter_mut().zip(labels.iter()) {
+            if lbl != 0 && selected_labels.contains(&lbl) {
+                *dst = 255;
+                clean_nonzero += 1;
+            }
         }
         if clean_nonzero == 0 {
-            // Fallback to raw binarized mask if a fragmented pier had no component >= min_cells.
-            clean_s = bin_s;
+            return None;
         }
 
         let pad_px = if self.cfg.pier_pad_px.is_finite() && self.cfg.pier_pad_px > 0.0 {
@@ -348,6 +469,23 @@ impl UnifiedPierBypassPolicy {
     }
 }
 
+fn component_rank_key(c: &EvaluatedPierComponent) -> (u8, usize, usize) {
+    let priority = if c.qualifies_entry {
+        3
+    } else if c.still_obstructing {
+        2
+    } else {
+        1
+    };
+    let (ahead_px, total_px) = match c.obstacle {
+        PierObstacle::Detected {
+            ahead_px, total_px, ..
+        } => (ahead_px, total_px),
+        PierObstacle::Absent { total_px } => (0, total_px),
+    };
+    (priority, ahead_px, total_px)
+}
+
 impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
     fn augment_blocked_mask(
         &mut self,
@@ -380,29 +518,48 @@ impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
             1.0
         };
 
-        let obstacle = if valid_pier_plane {
-            analyze_pier_obstacle(&seg.pier_mask, seg.width, seg.height, self.cfg.ahead_min_px)
+        // 1. Denoise `wooden_pier` at quarter-resolution and evaluate each surviving connected
+        //    component independently (prevents cross-pier splicing and raw-noise reintroduction).
+        let denoised = if valid_pier_plane {
+            self.evaluate_denoised_components(
+                &seg.pier_mask,
+                seg.width,
+                seg.height,
+                small_w,
+                small_h,
+                y_scale_to_720,
+            )
         } else {
-            PierObstacle::Absent { total_px: 0 }
+            None
         };
 
-        let (obs_top_y, obs_bottom_y) = match obstacle {
-            PierObstacle::Detected {
-                pier_top_y,
-                pier_bottom_y,
-                ..
-            } if pier_top_y.is_finite() && pier_bottom_y.is_finite() => {
-                (Some(pier_top_y * y_scale_to_720), Some(pier_bottom_y * y_scale_to_720))
-            }
-            _ => (None, None),
+        let any_qualifies_entry = denoised
+            .as_ref()
+            .is_some_and(|(_, comps)| comps.iter().any(|c| c.qualifies_entry));
+        let any_still_obstructing = denoised
+            .as_ref()
+            .is_some_and(|(_, comps)| comps.iter().any(|c| c.still_obstructing));
+        let any_beside_player = denoised
+            .as_ref()
+            .is_some_and(|(_, comps)| comps.iter().any(|c| c.still_obstructing && c.beside_player));
+
+        let primary_obs = denoised.as_ref().and_then(|(_, comps)| {
+            comps
+                .iter()
+                .max_by_key(|c| component_rank_key(c))
+                .map(|c| (c.top_y_720, c.bottom_y_720))
+        });
+        let (obs_top_y, obs_bottom_y) = match primary_obs {
+            Some((top, bottom)) => (Some(top), Some(bottom)),
+            None => (None, None),
         };
 
         let enter_req = self.cfg.enter_confirm_frames.max(1);
         let exit_req = self.cfg.exit_confirm_frames.max(1);
 
-        // 1. Update 2-frame anti-flicker debounce state machine.
+        // 2. Update 2-frame anti-flicker debounce state machine.
         if !self.active {
-            if self.qualifies_for_entry(&obstacle, y_scale_to_720) {
+            if any_qualifies_entry {
                 self.enter_streak = self.enter_streak.saturating_add(1);
                 if self.enter_streak >= enter_req {
                     self.active = true;
@@ -412,7 +569,7 @@ impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
             } else {
                 self.enter_streak = 0;
             }
-        } else if self.still_obstructing_while_active(&obstacle, y_scale_to_720) {
+        } else if any_still_obstructing {
             self.clear_streak = 0;
         } else {
             self.clear_streak = self.clear_streak.saturating_add(1);
@@ -451,18 +608,23 @@ impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
             };
         }
 
-        // 2. Active bypass: build quarter-res dilated pier mask from a confirmed `PierDetected`
-        //    body, or hold cached quarter-res pier mask during a 1-frame dropout / sub-threshold
-        //    speckle flicker so the contour never snaps back into the pier.
-        let current_pier = if valid_pier_plane
-            && matches!(obstacle, PierObstacle::Detected { .. })
-        {
-            self.build_dilated_pier_small(&seg.pier_mask, seg.width, seg.height, small_w, small_h)
+        // 3. Active bypass: merge ONLY denoised obstructing pier components into `blocked_small`
+        //    and update cache; on a 1-frame dropout / non-obstructing / pure-noise frame
+        //    (`clear_streak > 0`), hold the existing valid cached mask without overwriting it.
+        let current_obstructing = if any_still_obstructing {
+            denoised.as_ref().and_then(|(labels, comps)| {
+                let active_labels: Vec<u32> = comps
+                    .iter()
+                    .filter(|c| c.still_obstructing)
+                    .map(|c| c.label)
+                    .collect();
+                self.build_dilated_mask_for_labels(labels, &active_labels, small_w, small_h)
+            })
         } else {
             None
         };
 
-        let merged_pier_cells = if let Some((pier_s, cells)) = current_pier {
+        let merged_pier_cells = if let Some((pier_s, cells)) = current_obstructing {
             for (dst, &src) in blocked_small.iter_mut().zip(pier_s.iter()) {
                 if src > 0 {
                     *dst = 255;
@@ -472,7 +634,7 @@ impl CoastalContourObstaclePolicy for UnifiedPierBypassPolicy {
             self.last_small_dims = (small_w, small_h);
             self.last_pier_bottom_y = obs_bottom_y;
             self.last_pier_top_y = obs_top_y;
-            self.last_pier_beside = self.is_pier_beside_player(&obstacle, y_scale_to_720);
+            self.last_pier_beside = any_beside_player;
             cells
         } else if let Some(ref cached) = self.last_pier_small {
             if cached.len() == expected_small {

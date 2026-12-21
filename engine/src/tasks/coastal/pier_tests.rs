@@ -14,7 +14,7 @@
 //!    `PreEmitHook` stamina `SafetyStop` with UID-masked diagnostic, mid-walk emergency stop),
 //!    and `CoastalFishingConfig` legacy JSON compatibility.
 
-use super::patrol::{COASTAL_PLAN_H, COASTAL_PLAN_W};
+use super::patrol::{COASTAL_MAX_CONSECUTIVE_PIVOTS, COASTAL_PLAN_H, COASTAL_PLAN_W};
 use super::tests::{
     assert_walk_only_no_right_sprint_and_zero_move_abs, draw_bite, draw_catch_dialogue_teardrop,
     draw_no_stamina_toast, draw_red_tension_line, draw_reticle_template, draw_tool_tab,
@@ -793,6 +793,7 @@ fn turnaround_lock_resets_unified_pier_policy_transient_state() {
         inner: UnifiedPierBypassPolicy,
         reset_calls: Arc<AtomicUsize>,
         active_after_last_reset: Arc<AtomicBool>,
+        saw_clean_opposite_side: Arc<AtomicBool>,
     }
 
     impl CoastalContourObstaclePolicy for SpyPierPolicy {
@@ -804,6 +805,14 @@ fn turnaround_lock_resets_unified_pier_policy_transient_state() {
             small_w: u32,
             small_h: u32,
         ) -> CoastalObstacleAugment {
+            if ocean_side == OceanSide::Right
+                && !self.inner.is_active()
+                && self.inner.enter_streak() == 0
+                && self.inner.clear_streak() == 0
+                && self.inner.cached_pier_mask_small().is_none()
+            {
+                self.saw_clean_opposite_side.store(true, Ordering::SeqCst);
+            }
             self.inner
                 .augment_blocked_mask(seg, ocean_side, blocked_small, small_w, small_h)
         }
@@ -878,10 +887,12 @@ fn turnaround_lock_resets_unified_pier_policy_transient_state() {
 
     let reset_calls = Arc::new(AtomicUsize::new(0));
     let active_after_reset = Arc::new(AtomicBool::new(true));
+    let saw_clean_opposite_side = Arc::new(AtomicBool::new(false));
     let mut spy = SpyPierPolicy {
         inner: UnifiedPierBypassPolicy::default(),
         reset_calls: Arc::clone(&reset_calls),
         active_after_last_reset: Arc::clone(&active_after_reset),
+        saw_clean_opposite_side: Arc::clone(&saw_clean_opposite_side),
     };
 
     let cfg = CoastalFishingConfig {
@@ -920,8 +931,12 @@ fn turnaround_lock_resets_unified_pier_policy_transient_state() {
         "turnaround-aborted pier bypass must not be miscounted as completed bypass"
     );
     assert!(
-        reset_calls.load(Ordering::SeqCst) >= 1,
-        "Turnaround lock must invoke obstacle_policy.reset()"
+        reset_calls.load(Ordering::SeqCst) >= 2,
+        "lifecycle guard + Turnaround lock must invoke obstacle_policy.reset()"
+    );
+    assert!(
+        saw_clean_opposite_side.load(Ordering::SeqCst),
+        "Turnaround lock must reset policy state BEFORE the first post-turnaround OceanSide::Right patrol frame"
     );
     assert!(
         !active_after_reset.load(Ordering::SeqCst),
@@ -1319,4 +1334,697 @@ fn coastal_config_legacy_json_defaults_pier_bypass_enabled_and_allows_disable() 
     assert_eq!(summary.pier_bypass_ticks, 0);
     assert_eq!(summary.pier_bypasses, 0);
     assert_eq!(recorded_left_mouse_down_count(&input.recorded()), 0);
+}
+
+// ===========================================================================
+// 6. Round 1 Review Regression Tests (R1 - R5)
+// ===========================================================================
+
+#[test]
+fn r1_persistent_sealed_pier_hairpin_and_pivots_escalate_to_turnaround_in_bounded_steps() {
+    // 1a. Controller multi-frame test with exact R1 counterexample:
+    //     obstacle_active = true, found = true, at_coast_end = false, reach_px = 220,
+    //     ahead_water_ratio = 0.60, inland_ocean_ratio = 0.10, bearing_deg = 155 deg.
+    let mut patrol = CoastalPatrolController::new(CoastalPatrolConfig::default());
+    patrol.set_ocean_side(OceanSide::Left);
+
+    let stuck_plan = CoastalContourPlan {
+        ocean_side: OceanSide::Left,
+        found: true,
+        at_coast_end: false,
+        bearing_deg: 155.0,
+        preview_bearing_deg: 155.0,
+        signed_lateral_px: 0.0,
+        nearest_offset_xy: (0.0, 0.0),
+        dist_to_lane_px: 20.0,
+        player_ocean_dist_px: 55.0,
+        reach_px: 220.0,
+        target_xy: (700.0, 560.0),
+        preview_xy: (700.0, 620.0),
+        ocean_ratio: 0.25,
+        ahead_water_ratio: 0.60,
+        inland_ocean_ratio: 0.10,
+        is_recovery_turn: false,
+        obstacle_augment: CoastalObstacleAugment {
+            obstacle_active: true,
+            allow_without_ocean: true,
+            lookahead_override_px: Some(135.0),
+            standoff_bonus_px: 0.0,
+            pier_beside_player: true,
+            merged_pier_cells: 1800,
+            pier_bottom_y: Some(340.0),
+            pier_top_y: Some(160.0),
+            enter_debounce_frames: 0,
+            clear_debounce_frames: 0,
+        },
+    };
+
+    let mut pivots = 0usize;
+    let mut escalated_to_turnaround = false;
+    for _ in 0..=(COASTAL_MAX_CONSECUTIVE_PIVOTS + 2) {
+        match patrol.decide_command(&stuck_plan) {
+            CoastalPatrolCommand::Pivot { .. } => {
+                pivots += 1;
+            }
+            CoastalPatrolCommand::Turnaround { .. } => {
+                escalated_to_turnaround = true;
+                break;
+            }
+            other => panic!("expected Pivot then Turnaround on persistent blocked shore, got {other:?}"),
+        }
+    }
+    assert!(
+        escalated_to_turnaround,
+        "persistent blocked pier pivots MUST escalate to Turnaround in bounded steps"
+    );
+    assert_eq!(
+        pivots, COASTAL_MAX_CONSECUTIVE_PIVOTS,
+        "must emit at most COASTAL_MAX_CONSECUTIVE_PIVOTS before escalating"
+    );
+
+    // 1b. Sharp-bearing pivot loop without high ahead_water_ratio is ALSO bounded, and a normal
+    //     Walk resets pivot_streak so healthy cornering is unaffected.
+    let mut patrol2 = CoastalPatrolController::new(CoastalPatrolConfig {
+        max_consecutive_pivots: 3,
+        ..CoastalPatrolConfig::default()
+    });
+    patrol2.set_ocean_side(OceanSide::Right);
+    let sharp_plan = CoastalContourPlan {
+        ocean_side: OceanSide::Right,
+        ahead_water_ratio: 0.10,
+        bearing_deg: -85.0,
+        preview_bearing_deg: -85.0,
+        ..stuck_plan.clone()
+    };
+    let straight_walk_plan = CoastalContourPlan {
+        ocean_side: OceanSide::Right,
+        ahead_water_ratio: 0.05,
+        bearing_deg: 5.0,
+        preview_bearing_deg: 5.0,
+        ..stuck_plan.clone()
+    };
+    assert!(matches!(
+        patrol2.decide_command(&sharp_plan),
+        CoastalPatrolCommand::Pivot { .. }
+    ));
+    assert!(matches!(
+        patrol2.decide_command(&sharp_plan),
+        CoastalPatrolCommand::Pivot { .. }
+    ));
+    // A forward Walk resets pivot_streak back to 0.
+    assert!(matches!(
+        patrol2.decide_command(&straight_walk_plan),
+        CoastalPatrolCommand::Walk { .. }
+    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            patrol2.decide_command(&sharp_plan),
+            CoastalPatrolCommand::Pivot { .. }
+        ));
+    }
+    assert!(
+        matches!(
+            patrol2.decide_command(&sharp_plan),
+            CoastalPatrolCommand::Turnaround { .. }
+        ),
+        "4th consecutive sharp-bearing Pivot must escalate to Turnaround when cap=3"
+    );
+
+    // 1c. Verify `plan_coastal_contour_2d` preserves true hairpin dead-end detection even when
+    //     pier bypass is active and `inland_ocean_ratio` alone is low (pier seals inland half).
+    let mut sealed_ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    // Ocean on left + flooding the entire forward corridor above y=360 (`ahead_water_ratio >= 0.45`),
+    // while keeping inland half below y=360 mostly dry so `inland_ocean_ratio < 0.25`.
+    fill_mask_rect(&mut sealed_ocean, 0, 0, 520, REF_HEIGHT);
+    fill_mask_rect(&mut sealed_ocean, 0, 0, 900, 360);
+    let mut sealed_pier = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    // Pier seals the entire remaining right/inland flank (`x in 640..1280, y in 160..420`)
+    // leaving only a backward-pointing contour below player feet (`|bearing| >= 120°`).
+    fill_mask_rect(&mut sealed_pier, 640, 160, REF_WIDTH, 420);
+    let sealed_seg = make_coastal_seg(sealed_ocean, sealed_pier);
+
+    let mut policy = UnifiedPierBypassPolicy::default();
+    let _ = plan_coastal_contour_2d(
+        &sealed_seg,
+        OceanSide::Left,
+        &mut policy,
+        CoastalContourOptions::default(),
+    );
+    let plan = plan_coastal_contour_2d(
+        &sealed_seg,
+        OceanSide::Left,
+        &mut policy,
+        CoastalContourOptions::default(),
+    );
+    assert!(plan.obstacle_augment.obstacle_active);
+    assert!(
+        plan.inland_ocean_ratio < 0.25,
+        "fixture must keep inland_ocean_ratio low ({}) while pier seals inland half",
+        plan.inland_ocean_ratio
+    );
+    assert!(
+        plan.at_coast_end || !plan.found,
+        "pier-sealed forward hairpin must NOT mask at_coast_end (plan={plan:?})"
+    );
+}
+
+#[test]
+fn r2_disconnected_far_and_behind_piers_cannot_splice_entry_or_block_exit() {
+    let sw = COASTAL_PLAN_W;
+    let sh = COASTAL_PLAN_H;
+    let plane_len = (sw * sh) as usize;
+
+    for side in [OceanSide::Left, OceanSide::Right] {
+        // Exact R2 dual-region mask:
+        // - Far pier A:    x in [400, 840), y in [80, 160)   (pier_bottom_y < 200)
+        // - Behind pier B: x in [400, 840), y in [500, 620)  (pier_top_y > 430)
+        let mut ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        let mut dual_pier = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        match side {
+            OceanSide::Left => fill_mask_rect(&mut ocean, 0, 0, 540, REF_HEIGHT),
+            OceanSide::Right => fill_mask_rect(&mut ocean, 740, 0, REF_WIDTH, REF_HEIGHT),
+        }
+        fill_mask_rect(&mut dual_pier, 400, 80, 840, 160);
+        fill_mask_rect(&mut dual_pier, 400, 500, 840, 620);
+        let dual_seg = make_coastal_seg(ocean, dual_pier);
+
+        // Sanity check: naive global `analyze_pier_obstacle` WOULD have spliced A + B!
+        let global_obs = analyze_pier_obstacle(
+            &dual_seg.pier_mask,
+            dual_seg.width,
+            dual_seg.height,
+            DEFAULT_PIER_AHEAD_MIN_PX,
+        );
+        assert!(
+            global_obs.triggers_bypass(),
+            "sanity check: global mask splices A + B into triggers_bypass=true"
+        );
+
+        // 2a. Entry test: feeding A + B for 4 consecutive frames MUST NOT activate bypass.
+        let mut policy = UnifiedPierBypassPolicy::default();
+        for frame_idx in 0..4 {
+            let mut blocked = vec![0u8; plane_len];
+            let aug = policy.augment_blocked_mask(&dual_seg, side, &mut blocked, sw, sh);
+            assert!(
+                !aug.obstacle_active,
+                "{side:?} frame {frame_idx}: disconnected far+behind piers must NOT activate bypass"
+            );
+            assert_eq!(aug.enter_debounce_frames, 0);
+            assert_eq!(aug.merged_pier_cells, 0);
+            assert!(blocked.iter().all(|&v| v == 0));
+        }
+
+        // 2b. Exit test: activate on a real blocking pier, then present A + B for 2 frames ->
+        //     MUST cleanly exit on frame 2 without being held active by the spliced pair!
+        let real_pier = make_blocking_pier_seg(side);
+        let mut blocked = vec![0u8; plane_len];
+        let _ = policy.augment_blocked_mask(&real_pier, side, &mut blocked, sw, sh);
+        blocked.fill(0);
+        let aug_active = policy.augment_blocked_mask(&real_pier, side, &mut blocked, sw, sh);
+        assert!(aug_active.obstacle_active);
+
+        blocked.fill(0);
+        let aug_exit1 = policy.augment_blocked_mask(&dual_seg, side, &mut blocked, sw, sh);
+        assert!(aug_exit1.obstacle_active);
+        assert_eq!(aug_exit1.clear_debounce_frames, 1);
+
+        blocked.fill(0);
+        let aug_exit2 = policy.augment_blocked_mask(&dual_seg, side, &mut blocked, sw, sh);
+        assert!(
+            !aug_exit2.obstacle_active,
+            "{side:?} disconnected far+behind piers must NOT hold active bypass on exit frame 2"
+        );
+        assert_eq!(aug_exit2.merged_pier_cells, 0);
+        assert!(blocked.iter().all(|&v| v == 0));
+    }
+}
+
+#[test]
+fn r3_sub_threshold_noise_specks_never_reintroduce_noise_or_overwrite_cached_pier() {
+    let sw = COASTAL_PLAN_W;
+    let sh = COASTAL_PLAN_H;
+    let plane_len = (sw * sh) as usize;
+
+    // Build exact R3 noise mask: 1,100 disconnected 4x4 blocks aligned to the 4x downscale grid
+    // inside the central forward lane (total = 17,600 px, every 8-CC at 320x180 has area == 1 < 12).
+    let mut ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut ocean, 0, 0, 540, REF_HEIGHT);
+    let mut noise_pier = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    let mut placed = 0usize;
+    'outer: for gy in (30..108).step_by(2) {
+        for gx in (110..210).step_by(2) {
+            if placed >= 1100 {
+                break 'outer;
+            }
+            let x0 = (gx * 4) as u32;
+            let y0 = (gy * 4) as u32;
+            fill_mask_rect(&mut noise_pier, x0, y0, x0 + 4, y0 + 4);
+            placed += 1;
+        }
+    }
+    assert_eq!(placed, 1100);
+    let noise_seg = make_coastal_seg(ocean, noise_pier);
+    assert_eq!(noise_seg.pier_px, 17_600);
+    // Sanity check: global analyze_pier_obstacle sees 17,600 px in the center-ahead zone.
+    assert!(
+        analyze_pier_obstacle(
+            &noise_seg.pier_mask,
+            noise_seg.width,
+            noise_seg.height,
+            DEFAULT_PIER_AHEAD_MIN_PX
+        )
+        .triggers_bypass(),
+        "sanity check: raw 1,100-block noise mask triggers naive global analyze_pier_obstacle"
+    );
+
+    // 3a. Fresh policy rejects pure noise on entry (never enters, never writes blocked_small).
+    let mut fresh_policy = UnifiedPierBypassPolicy::default();
+    for _ in 0..3 {
+        let mut blocked = vec![0u8; plane_len];
+        let aug = fresh_policy.augment_blocked_mask(&noise_seg, OceanSide::Left, &mut blocked, sw, sh);
+        assert!(!aug.obstacle_active);
+        assert_eq!(aug.enter_debounce_frames, 0);
+        assert_eq!(aug.merged_pier_cells, 0);
+        assert!(blocked.iter().all(|&v| v == 0));
+        assert!(fresh_policy.cached_pier_mask_small().is_none());
+    }
+
+    // 3b. Active policy with valid cached pier:
+    //     - Frame 3 (1st noise frame) MUST treat noise as no valid observation (clear_streak=1),
+    //       keep exact valid cache untouched, and merge ONLY the valid cache (ZERO noise cells).
+    //     - Frame 4 (2nd consecutive noise frame) MUST cleanly exit and clear cache.
+    let mut policy = UnifiedPierBypassPolicy::default();
+    let real_pier = make_blocking_pier_seg(OceanSide::Left);
+    let mut blocked = vec![0u8; plane_len];
+    let _ = policy.augment_blocked_mask(&real_pier, OceanSide::Left, &mut blocked, sw, sh);
+    blocked.fill(0);
+    let aug_active = policy.augment_blocked_mask(&real_pier, OceanSide::Left, &mut blocked, sw, sh);
+    assert!(aug_active.obstacle_active);
+    let valid_cache = policy
+        .cached_pier_mask_small()
+        .expect("active policy must cache valid dilated pier mask")
+        .to_vec();
+    let valid_cells = aug_active.merged_pier_cells;
+    assert_eq!(blocked, valid_cache);
+
+    let mut blocked_noise1 = vec![0u8; plane_len];
+    let aug_n1 =
+        policy.augment_blocked_mask(&noise_seg, OceanSide::Left, &mut blocked_noise1, sw, sh);
+    assert!(aug_n1.obstacle_active);
+    assert_eq!(
+        aug_n1.clear_debounce_frames, 1,
+        "noise-only frame must advance clear debounce instead of counting as valid obstruction"
+    );
+    assert_eq!(aug_n1.merged_pier_cells, valid_cells);
+    assert_eq!(
+        blocked_noise1, valid_cache,
+        "synthesized blocked mask must match cached valid pier exactly with ZERO noise cells"
+    );
+    assert_eq!(
+        policy.cached_pier_mask_small(),
+        Some(valid_cache.as_slice()),
+        "valid pier cache must NOT be overwritten by sub-threshold noise"
+    );
+
+    let mut blocked_noise2 = vec![0u8; plane_len];
+    let aug_n2 =
+        policy.augment_blocked_mask(&noise_seg, OceanSide::Left, &mut blocked_noise2, sw, sh);
+    assert!(
+        !aug_n2.obstacle_active,
+        "sustained noise-only frames must cleanly exit bypass on frame 2"
+    );
+    assert_eq!(aug_n2.merged_pier_cells, 0);
+    assert!(blocked_noise2.iter().all(|&v| v == 0));
+    assert!(policy.cached_pier_mask_small().is_none());
+}
+
+#[test]
+fn r4_approach_fresh_segmentation_activates_pier_bypass_aborts_cast_and_preserves_bypass() {
+    let tmp = make_temp_dir("r4_approach_pier_abort");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let world_shift = Arc::new(Mutex::new((0i32, 0i32)));
+    let inp_f = Arc::clone(&input);
+    let sh_f = Arc::clone(&world_shift);
+    let last_rec_idx = Arc::new(AtomicUsize::new(0));
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |_seq| {
+            let rec = inp_f.recorded();
+            let prev_len = last_rec_idx.swap(rec.len(), Ordering::SeqCst);
+            for item in &rec[prev_len..] {
+                if let RecordedInput::SetHeldDiff { keys_down, .. } = item {
+                    if keys_down.contains(&LogicalKey::MoveLeft) {
+                        sh_f.lock().unwrap().0 += 36;
+                    }
+                    if keys_down.contains(&LogicalKey::MoveRight) {
+                        sh_f.lock().unwrap().0 -= 36;
+                    }
+                    if keys_down.contains(&LogicalKey::MoveForward) {
+                        sh_f.lock().unwrap().1 += 32;
+                    }
+                }
+            }
+            let (sx, sy) = *sh_f.lock().unwrap();
+            let mut img = textured_coastal_scene(sx, sy);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    // Ocean starts at x=480 (160 px left of player -> forces Approach toward fish at (440, 380)),
+    // while protruding blocking pier occupies x in [460, 760), y in [160, 340) (fish is OUTSIDE pier!).
+    let mut pier_approach_ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut pier_approach_ocean, 0, 0, 480, REF_HEIGHT);
+    let mut pier_approach_mask = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut pier_approach_mask, 460, 160, 760, 340);
+    let pier_approach_seg = make_coastal_seg(pier_approach_ocean, pier_approach_mask);
+    let clear_seg = make_straight_ocean_seg(OceanSide::Left);
+
+    let seg_calls = Arc::new(AtomicUsize::new(0));
+    let seg_calls_b = Arc::clone(&seg_calls);
+    let fish_calls_after_abort = Arc::new(AtomicUsize::new(0));
+    let fish_calls_after_abort_b = Arc::clone(&fish_calls_after_abort);
+
+    // Timeline:
+    // - seg 1 (Patrol tick 1): blocking pier (enter_streak = 1) + fish outside pier -> enters Approach!
+    // - seg 2 (Approach pulse 1 fresh seg): blocking pier (enter_streak = 2 -> ACTIVATES bypass!)
+    //   -> MUST abort Approach, skip Aim, reverse the approach pulse via return_to_coastal_route!
+    // - seg 3 (return_to_coastal_route post-return seg): blocking pier -> stays active!
+    // - seg 4 (Patrol tick 2): blocking pier -> STILL active immediately (fish scan MUST be suppressed!)
+    // - seg 5..=6 (Patrol ticks 3..=4): clear straight shore -> cleanly exits bypass!
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            let n = seg_calls_b.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 4 {
+                pier_approach_seg.clone()
+            } else {
+                clear_seg.clone()
+            }
+        }),
+        fish_fn: Box::new(move |_, _| {
+            let n = seg_calls.load(Ordering::SeqCst);
+            if n == 1 {
+                // Only fish outside pier on patrol tick 1 triggers Approach.
+                vec![make_fish(440.0, 380.0, 0.90, false)]
+            } else if n <= 4 {
+                // While pier bypass is active (seg 2..=4), runner MUST NOT scan fish!
+                fish_calls_after_abort_b.fetch_add(1, Ordering::SeqCst);
+                vec![make_fish(440.0, 380.0, 0.90, false)]
+            } else {
+                Vec::new()
+            }
+        }),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.99,
+            probs: [0.99, 0.01, 0.0, 0.0],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.max_patrol_ticks = Some(4);
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("R4 approach pier abort scenario must succeed cleanly");
+
+    assert!(
+        summary.phases_visited.contains(&CoastalPhase::Approach),
+        "scenario must enter Approach on frame 1 (enter_streak=1)"
+    );
+    assert!(
+        !summary.phases_visited.contains(&CoastalPhase::Aim),
+        "activating pier bypass during Approach MUST abort before entering Aim"
+    );
+    assert_eq!(summary.core.stats.casts, 0, "ZERO casts permitted after pier abort");
+    assert_eq!(
+        recorded_left_mouse_down_count(&input.recorded()),
+        0,
+        "ZERO left-mouse cast presses permitted"
+    );
+    assert!(
+        summary.return_steps >= 1,
+        "approach displacement prior to pier abort must be reversed safely"
+    );
+    assert_eq!(
+        fish_calls_after_abort.load(Ordering::SeqCst),
+        0,
+        "active pier bypass preserved into subsequent Patrol must suppress fish scanning immediately"
+    );
+    assert!(
+        summary.pier_bypass_ticks >= 2,
+        "expected active pier bypass ticks across Approach abort + subsequent Patrol, got {}",
+        summary.pier_bypass_ticks
+    );
+    assert_eq!(
+        summary.pier_bypasses, 1,
+        "pier bypass must complete cleanly after 2 clear frames"
+    );
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+}
+
+#[test]
+fn r5_injected_policy_resets_on_every_exit_path_preventing_cross_run_leakage() {
+    let mut shared_policy = UnifiedPierBypassPolicy::default();
+
+    // 5a. Run #1 exits normally via `max_patrol_ticks = Some(2)` while pier bypass is ACTIVE.
+    {
+        let tmp = make_temp_dir("r5_run1_active_exit");
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = make_mock_input();
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(25),
+            |seq| {
+                let mut img = textured_coastal_scene(0, (seq as i32) * 24);
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                img
+            },
+        );
+        let (ctx, _diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+        let pier_seg = make_blocking_pier_seg(OceanSide::Left);
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| pier_seg.clone()),
+            fish_fn: Box::new(|_, _| Vec::new()),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.99,
+                probs: [0.99, 0.01, 0.0, 0.0],
+            }),
+        };
+        let cfg = CoastalFishingConfig {
+            no_catch_timeout_min: 5,
+            ..CoastalFishingConfig::default()
+        };
+        let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+        rt_cfg.pitch.steps = 1;
+        rt_cfg.pitch.step_delay_ms = 0;
+        rt_cfg.pitch.settle_ms = 0;
+        rt_cfg.max_patrol_ticks = Some(2);
+
+        let summary1 = run_coastal_fishing_with_policy(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut shared_policy,
+            CalibrationStore::memory_only(),
+            &rt_cfg,
+        )
+        .expect("Run #1 must succeed");
+        assert!(
+            summary1.pier_bypass_ticks >= 1,
+            "Run #1 must activate pier bypass before exiting on max_patrol_ticks"
+        );
+    }
+
+    // Immediately after Run #1 returns, `shared_policy` MUST be completely reset!
+    assert!(
+        !shared_policy.is_active(),
+        "injected policy must NOT remain active after Run #1 returns"
+    );
+    assert_eq!(shared_policy.enter_streak(), 0);
+    assert_eq!(shared_policy.clear_streak(), 0);
+    assert!(
+        shared_policy.cached_pier_mask_small().is_none(),
+        "injected policy must NOT retain cached pier mask after Run #1 returns"
+    );
+
+    // 5b. Run #2 reuses the SAME `shared_policy` on a clear straight ocean shore ->
+    //     frame 1 MUST NOT inherit stale active bypass or suppress fish scanning!
+    {
+        let tmp = make_temp_dir("r5_run2_clean_start");
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = make_mock_input();
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(25),
+            |seq| {
+                let mut img = textured_coastal_scene(0, (seq as i32) * 24);
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                img
+            },
+        );
+        let (ctx, _diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+        let clear_seg = make_straight_ocean_seg(OceanSide::Left);
+        let fish_scanned_frame1 = Arc::new(AtomicBool::new(false));
+        let fish_scanned_b = Arc::clone(&fish_scanned_frame1);
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| clear_seg.clone()),
+            fish_fn: Box::new(move |_, _| {
+                fish_scanned_b.store(true, Ordering::SeqCst);
+                Vec::new()
+            }),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.99,
+                probs: [0.99, 0.01, 0.0, 0.0],
+            }),
+        };
+        let cfg = CoastalFishingConfig {
+            no_catch_timeout_min: 5,
+            ..CoastalFishingConfig::default()
+        };
+        let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+        rt_cfg.pitch.steps = 1;
+        rt_cfg.pitch.step_delay_ms = 0;
+        rt_cfg.pitch.settle_ms = 0;
+        rt_cfg.max_patrol_ticks = Some(1);
+
+        let summary2 = run_coastal_fishing_with_policy(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut shared_policy,
+            CalibrationStore::memory_only(),
+            &rt_cfg,
+        )
+        .expect("Run #2 must succeed");
+        assert_eq!(
+            summary2.pier_bypass_ticks, 0,
+            "Run #2 frame 1 on clear shore must NOT inherit stale pier bypass state"
+        );
+        assert!(
+            fish_scanned_frame1.load(Ordering::SeqCst),
+            "Run #2 frame 1 on clear shore must scan fish normally (not suppressed by stale bypass)"
+        );
+    }
+
+    // 5c. Early error exit (pre-stopped `StopSignal` and mid-run `Err(Stopped)`) MUST ALSO reset
+    //     any pre-existing or mid-run active state on the injected policy!
+    let pier_seg = make_blocking_pier_seg(OceanSide::Left);
+    let mut blocked = vec![0u8; (COASTAL_PLAN_W * COASTAL_PLAN_H) as usize];
+    let _ = shared_policy.augment_blocked_mask(
+        &pier_seg,
+        OceanSide::Left,
+        &mut blocked,
+        COASTAL_PLAN_W,
+        COASTAL_PLAN_H,
+    );
+    blocked.fill(0);
+    let _ = shared_policy.augment_blocked_mask(
+        &pier_seg,
+        OceanSide::Left,
+        &mut blocked,
+        COASTAL_PLAN_W,
+        COASTAL_PLAN_H,
+    );
+    assert!(shared_policy.is_active());
+    assert!(shared_policy.cached_pier_mask_small().is_some());
+
+    {
+        let tmp = make_temp_dir("r5_early_err_exit");
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        stop.trigger(StopReason::UserRequested);
+        let input = make_mock_input();
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(25),
+            |_| textured_coastal_scene(0, 0),
+        );
+        let (ctx, _diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| pier_seg.clone()),
+            fish_fn: Box::new(|_, _| Vec::new()),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.99,
+                probs: [0.99, 0.01, 0.0, 0.0],
+            }),
+        };
+        let cfg = CoastalFishingConfig {
+            no_catch_timeout_min: 5,
+            ..CoastalFishingConfig::default()
+        };
+        let rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+        let res = run_coastal_fishing_with_policy(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut shared_policy,
+            CalibrationStore::memory_only(),
+            &rt_cfg,
+        );
+        assert!(matches!(
+            res,
+            Err(RuntimeError::Stopped(Some(StopReason::UserRequested)))
+        ));
+    }
+    assert!(
+        !shared_policy.is_active(),
+        "early Stopped error exit must reset injected policy"
+    );
+    assert!(shared_policy.cached_pier_mask_small().is_none());
 }
