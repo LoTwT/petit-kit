@@ -31,8 +31,8 @@ use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::Layer;
 
 pub use config::{
-    is_windows_drive_or_root_relative, validate_diagnostics_dir_syntax, AppConfig,
-    AssetPathOverrides, AssetPaths,
+    is_windows_drive_or_root_relative, is_windows_drive_or_root_relative_for_platform,
+    validate_diagnostics_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths,
 };
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
@@ -2358,6 +2358,58 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_prune_skips_when_dir_is_symlink_and_never_deletes_symlink_files() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_prune_symlink_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let real_dir = base.join("real_diags");
+        let outside_dir = base.join("outside_diags");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // 1. Symlinked directory passed to `prune_owned_diagnostic_pngs` must NOT delete any
+        //    `petit_diag_*.png` inside `outside_dir`.
+        for i in 1..=3 {
+            fs::write(
+                outside_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}ext_{i}.png")),
+                b"external",
+            )
+            .unwrap();
+        }
+        let sym_dir = base.join("linked_diags");
+        symlink(&outside_dir, &sym_dir).unwrap();
+        crate::runtime::diagnostics::prune_owned_diagnostic_pngs(&sym_dir, 1);
+        let outside_count = fs::read_dir(&outside_dir).unwrap().flatten().count();
+        assert_eq!(
+            outside_count, 3,
+            "prune_owned_diagnostic_pngs must refuse to prune through a symlinked directory"
+        );
+
+        // 2. Inside a real directory, symlinked `petit_diag_*.png` entries are never counted or
+        //    deleted while regular owned files beyond `max_files` are pruned normally.
+        let outside_file = base.join("outside_secret.png");
+        fs::write(&outside_file, b"keep").unwrap();
+        let sym_file = real_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}00_link.png"));
+        symlink(&outside_file, &sym_file).unwrap();
+        fs::write(real_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}01.png")), b"a").unwrap();
+        fs::write(real_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}02.png")), b"b").unwrap();
+
+        crate::runtime::diagnostics::prune_owned_diagnostic_pngs(&real_dir, 1);
+        assert!(
+            fs::symlink_metadata(&sym_file).is_ok(),
+            "symlinked diagnostic entry must never be removed by pruning"
+        );
+        assert_eq!(fs::read(&outside_file).unwrap(), b"keep");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn log_ring_layer_captures_tracing_events_bounded() {
         let ring = LogRing::new(3);
@@ -4654,8 +4706,17 @@ mod tests {
         let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
         let _unblock_guard = UnblockOnDrop::new(unblock_tx);
 
+        // Second synchronization barrier strictly AFTER `ctx.emit()` returns and BEFORE the runner
+        // exits into `Engine`'s unified teardown (`input.emergency_release_all()`), proving the
+        // sender's own post-syscall path performs final cleanup independently.
+        let (post_emit_tx, post_emit_rx) = std::sync::mpsc::channel::<()>();
+        let (release_runner_tx, release_runner_rx) = std::sync::mpsc::channel::<()>();
+        let _release_runner_guard = UnblockOnDrop::new(release_runner_tx);
+
         let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
         let unblock_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+        let post_emit_slot = Arc::new(Mutex::new(Some(post_emit_tx)));
+        let release_runner_slot = Arc::new(Mutex::new(Some(release_runner_rx)));
 
         let input = Arc::new(MockInputController::new());
         let entered_hook = Arc::clone(&entered_slot);
@@ -4694,6 +4755,13 @@ mod tests {
                     &f,
                     DEFAULT_INTENT_TTL,
                 );
+                // Pause BEFORE runner returns so Engine's unified teardown has NOT started yet.
+                if let Some(tx) = post_emit_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_runner_slot.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
                 Ok(())
             }),
         );
@@ -4717,8 +4785,12 @@ mod tests {
             "input controller must be disarmed even when drain thread spawn fails"
         );
         assert!(
+            input.has_pending_cleanup(),
+            "LinearizedGate::needs_cleanup dirty flag MUST remain set while syscall is still blocked and drain thread failed to spawn"
+        );
+        assert!(
             !input.is_released_cleanly(),
-            "dirty cleanup flag must remain set while syscall is still blocked and drain thread failed to spawn"
+            "needs_release_on_drop must remain set while syscall is still blocked"
         );
         // Both initial emergency_release_until(dl) AND immediate fallback emergency_release_until(now)
         // emit lock-free whitelist release attempts without blocking.
@@ -4728,24 +4800,33 @@ mod tests {
             "expected initial + immediate bounded fallback release attempts, before={rel_before_stop}, after={rel_after_stop}"
         );
 
-        // Once the blocked sender exits the OS syscall, its own post-syscall disarm/dirty-flag check
-        // completes the trailing whitelist release and clears held inputs safely.
+        // Unblock the syscall and wait for `ctx.emit()` to return, WHILE the runner is STILL
+        // paused before exiting into Engine's unified teardown!
         drop(_unblock_guard);
-        let wait_dl = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < wait_dl {
-            if input.is_released_cleanly() && input.emergency_release_count() > rel_after_stop {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        recv_bounded(
+            &post_emit_rx,
+            "runner paused right after ctx.emit() and strictly before Engine unified teardown",
+        );
+
+        assert!(
+            !input.has_pending_cleanup(),
+            "sender post-syscall path must clear LinearizedGate::needs_cleanup before Engine teardown runs"
+        );
         assert!(
             input.is_released_cleanly(),
-            "input controller must reach cleanly released state once sender exits syscall"
+            "sender post-syscall path must mark controller cleanly released before Engine teardown runs"
         );
         assert!(
             input.emergency_release_count() > rel_after_stop,
-            "sender exit must perform trailing whitelist release"
+            "sender post-syscall path must emit trailing whitelist release before Engine teardown runs"
         );
-        assert_eq!(input.held_inputs(), HeldInputs::empty());
+        assert_eq!(
+            input.held_inputs(),
+            HeldInputs::empty(),
+            "sender post-syscall path must clear held inputs before Engine teardown runs"
+        );
+
+        // Release second barrier so the worker finishes Engine teardown cleanly.
+        drop(_release_runner_guard);
     }
 }

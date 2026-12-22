@@ -437,15 +437,33 @@ impl CookingVision {
     /// Independently probe and decode optional `<templates_dir>/cooking/cook_bag_full.png`.
     ///
     /// Returns:
-    /// - `Ok(None)` when the file is absent (or larger than `BACKPACK_TOAST_ROI`),
+    /// - `Ok(None)` ONLY when the file does not exist (`ErrorKind::NotFound`, or decoded image is
+    ///   larger than `BACKPACK_TOAST_ROI`),
     /// - `Ok(Some(img))` when decoded cleanly within `BACKPACK_TOAST_ROI`,
-    /// - `Err(VisionError)` when the file exists on disk yet is unreadable or corrupt.
+    /// - `Err(VisionError)` when the path is a non-file entry (e.g. directory), unreadable
+    ///   (permission/I/O error), or corrupt PNG.
     pub fn load_optional_bag_full_template(
         templates_dir: &Path,
     ) -> Result<Option<GrayImage>, VisionError> {
         let bag_path = templates_dir.join("cooking").join("cook_bag_full.png");
-        if !bag_path.is_file() {
-            return Ok(None);
+        let meta = match std::fs::metadata(&bag_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(VisionError::Io {
+                    path: bag_path,
+                    source: err,
+                });
+            }
+        };
+        if !meta.is_file() {
+            return Err(VisionError::Io {
+                path: bag_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expected a regular PNG file, found a non-file entry (e.g. directory)",
+                ),
+            });
         }
         let tpl = load_template_gray(&bag_path)?;
         if tpl.width() <= BACKPACK_TOAST_ROI.w && tpl.height() <= BACKPACK_TOAST_ROI.h {

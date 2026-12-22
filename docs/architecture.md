@@ -55,7 +55,7 @@ petit-kit/
 | `petit-estop-hotkey` | `SafetyGuard`（`platform/win_focus.rs`） | 注册系统全局热键（默认 `VK_F10 = 0x79`）并运行 `GetMessageW` 循环。收到 `WM_HOTKEY` 后在热键线程上直接调用 `InputController::emergency_release_all_timed()` 并触发 `StopReason::Hotkey`，不等待任务循环或 ONNX 推理。`Drop` 时通过 `PostThreadMessageW(..., WM_QUIT, ...)` 退出并 `join`。 |
 | `petit-focus-watcher` | `SafetyGuard`（`platform/win_focus.rs`） | 以 5 ms 周期轮询目标 `HWND` 的 `IsWindow` / `GetForegroundWindow` / `IsIconic`。一旦窗口关闭、失焦或最小化，立即调用 `emergency_release_all()` 并触发 `StopReason::WindowClosed` 或 `StopReason::FocusLost`。 |
 | `petit-task-<run_id>` | `Engine::start`（`runtime/engine.rs`） | 单一受监管同步工作线程，持有 `OwnedRunGuard`、`EmergencyReleaseGuard`、`TaskContext` 与按任务区分的 `TaskModels`，在 `catch_unwind` 内执行 `TaskRunnerFn`。退出时执行统一收尾：`EnginePhase::Stopping` → `emergency_release_all()` → `drop(ctx)` → `ActiveSessionGuards::shutdown()` → 发布 `EnginePhase::Stopped` → `RunHandle::mark_done()` → 释放 `OwnedRunGuard`。 |
-| `petit-diag-writer` | `DiagnosticWriter`（`runtime/diagnostics.rs`） | 消费容量为 `DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY`（8）的有界 `sync_channel`：先画叠加框，再强制遮黑 UID 并校验 0 非零字节，写盘前复核目标 `diagnostics_dir`（及已存在祖先）非符号链接/Windows Reparse Point 并以 `create_new(true)` 防符号链接写入 PNG，最后按 `petit_diag_*.png` 前缀裁剪至 `diagnostic_max_files`（默认 50）。满队即丢弃，绝不阻塞控制循环。 |
+| `petit-diag-writer` | `DiagnosticWriter`（`runtime/diagnostics.rs`） | 消费容量为 `DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY`（8）的有界 `sync_channel`：先画叠加框，再强制遮黑 UID 并校验 0 非零字节，在写 PNG 前与滚动裁剪前均执行路径级非符号链接/Windows Reparse Point 复核，结合末段 `create_new(true)` 防末段符号链接覆盖与逐文件 `symlink_metadata` 过滤裁剪至 `diagnostic_max_files`（默认 50；v1 不承诺抵御本地并发/特权攻击者在编码/裁剪窗口中原子替换父目录的内核级目录句柄 TOCTOU）。满队即丢弃，绝不阻塞控制循环。 |
 
 ### 每代隔离（`Arc<RunHandle>`）与无死锁设计
 

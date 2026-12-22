@@ -7,6 +7,13 @@
 //!   the bottom-right player UID region and verifies zero non-zero bytes remain before PNG encoding.
 //! - Enforces a rolling retention cap (default 50 PNGs) strictly over `petit_diag_*.png` files
 //!   owned by this writer, never deleting unrelated screenshots in the same directory.
+//! - Security boundary (v1): re-verifies `output_dir` and its existing ancestors are not symlinks
+//!   or Windows Reparse Points right before PNG creation AND again right before rolling cleanup,
+//!   combined with `create_new(true)` (`O_CREAT | O_EXCL`) to prevent overwriting terminal file
+//!   symlinks and per-file `symlink_metadata` checks during pruning. v1 does NOT claim to defend
+//!   against a local privileged/concurrent attacker atomically swapping a parent directory mid-write
+//!   or mid-prune (kernel directory-handle TOCTOU mitigation would require `openat`/`O_NOFOLLOW` or
+//!   Win32 directory-handle relative opens).
 
 use crate::game::{mask_uid_bgr24, ClientRect, RefRect};
 use crate::platform::Frame;
@@ -397,9 +404,13 @@ fn check_existing_output_dir_segment(path: &Path) -> Result<(), RuntimeError> {
     }
 }
 
-/// Re-verify right before writing a PNG that `output_dir` and every existing ancestor component
-/// along the path is a real directory (not a symlink or Windows Reparse Point), creating missing
-/// directory segments component-by-component without following symlinks.
+/// Re-verify right before writing or pruning that `output_dir` and every existing ancestor
+/// component along the path is a real directory (not a symlink or Windows Reparse Point), creating
+/// missing directory segments component-by-component without following symlinks.
+///
+/// Note (v1 boundary): this is a path-level pre-write / pre-prune check paired with
+/// `create_new(true)` for terminal files; it does not eliminate kernel-level parent-directory
+/// swap TOCTOU against a concurrent local attacker.
 fn ensure_output_dir_safe_for_write(output_dir: &Path) -> Result<(), RuntimeError> {
     validate_diagnostics_dir_syntax(output_dir).map_err(RuntimeError::DiagnosticIo)?;
 
@@ -531,13 +542,13 @@ fn write_diagnostic_request(
         )));
     }
 
-    // 3. Re-verify `output_dir` (and its existing ancestors) is not a symlink/reparse point right
-    //    before writing, then convert BGR -> RGB and encode PNG via exclusive open (`create_new`).
-    ensure_output_dir_safe_for_write(output_dir)?;
-
+    // 3. Convert BGR -> RGB first, then re-verify `output_dir` (and its existing ancestors) is not
+    //    a symlink/reparse point right before creating the PNG via exclusive open (`create_new`).
     for px in bgr_copy.chunks_exact_mut(3) {
         px.swap(0, 2);
     }
+
+    ensure_output_dir_safe_for_write(output_dir)?;
 
     let file = create_diagnostic_file_exclusive(output_dir, &req.safe_name, seq)?;
     let w = BufWriter::new(file);
@@ -550,16 +561,33 @@ fn write_diagnostic_request(
     writer
         .write_image_data(&bgr_copy)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png write: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| RuntimeError::DiagnosticIo(format!("png finish: {e}")))?;
 
-    // 4. Enforce rolling file retention cap strictly on writer-owned regular `petit_diag_*.png` files.
-    prune_owned_diagnostic_pngs(output_dir, max_files);
+    // 4. Re-verify `output_dir` safety again right before rolling cleanup so a directory swapped
+    //    to a symlink after PNG creation cannot cause `prune_owned_diagnostic_pngs` to delete
+    //    files in an external target directory.
+    if let Err(err) = ensure_output_dir_safe_for_write(output_dir) {
+        tracing::warn!(
+            "skipping diagnostic prune after directory safety recheck failed: {err}"
+        );
+    } else {
+        prune_owned_diagnostic_pngs(output_dir, max_files);
+    }
 
     Ok(masked_rect)
 }
 
 /// Remove the oldest writer-owned regular `petit_diag_*.png` files in `dir` until at most
-/// `max_files` remain. Unrelated `.png` files and symlinks in `dir` are never counted or removed.
+/// `max_files` remain. Re-verifies `dir` is not a symlink/reparse point before reading entries
+/// and re-checks each candidate via `symlink_metadata` immediately before `remove_file`;
+/// unrelated `.png` files and symlinks in `dir` are never counted or removed.
 pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
+    if let Err(err) = ensure_output_dir_safe_for_write(dir) {
+        tracing::warn!("refusing to prune diagnostic directory '{}': {err}", dir.display());
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -568,7 +596,7 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
         .filter_map(|entry| {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).ok()?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -590,6 +618,12 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
     pngs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let excess = pngs.len() - max_files;
     for (_, _, path) in pngs.into_iter().take(excess) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
         let _ = fs::remove_file(path);
     }
 }

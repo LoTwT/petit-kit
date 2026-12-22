@@ -386,22 +386,37 @@ fn normalize_path_components(path: &Path) -> Vec<String> {
 }
 
 /// Returns `true` for Windows drive-relative paths (`C:`, `C:foo`, `D:sub\dir`) and drive-less
-/// root-relative paths starting with a single backslash (`\`, `\foo`, `\sub\dir`).
-///
-/// Such paths depend on per-drive working directories on Windows and look relative on Unix
-/// (`Path::is_absolute() == false`), so joining them onto `base_dir` would silently misinterpret
-/// them as ordinary subdirectories.
-pub fn is_windows_drive_or_root_relative(raw: &str) -> bool {
+/// root-relative paths:
+/// - single leading backslash (`\`, `\foo`, `\sub\dir`) on ALL platforms (while permitting UNC /
+///   verbatim prefixes `\\server\share`, `\\?\...`, `\\.\...`);
+/// - when `target_windows == true`, also single leading forward slash (`/`, `/logs`, `/sub/dir`)
+///   which on Windows is drive-less root-relative (`has_root() && !is_absolute()`), while still
+///   permitting Windows UNC forward-slash (`//server/share`) and drive-absolute (`C:/...`, `C:\...`)
+///   paths, and permitting Unix absolute paths (`/tmp/...`) when `target_windows == false`.
+pub fn is_windows_drive_or_root_relative_for_platform(raw: &str, target_windows: bool) -> bool {
     let s = raw.trim();
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return bytes.len() == 2 || (bytes[2] != b'\\' && bytes[2] != b'/');
     }
-    s.starts_with('\\') && !s.starts_with("\\\\")
+    if s.starts_with('\\') && !s.starts_with("\\\\") {
+        return true;
+    }
+    if target_windows && s.starts_with('/') && !s.starts_with("//") {
+        return true;
+    }
+    false
+}
+
+/// Platform-aware wrapper over [`is_windows_drive_or_root_relative_for_platform`] using
+/// `cfg!(windows)` for the active host OS.
+pub fn is_windows_drive_or_root_relative(raw: &str) -> bool {
+    is_windows_drive_or_root_relative_for_platform(raw, cfg!(windows))
 }
 
 /// Validate that a `diagnostics_dir` path is non-empty/non-whitespace and is neither a Windows
-/// drive-relative path (`C:foo`, `D:sub\dir`) nor a drive-less root-relative path (`\foo`).
+/// drive-relative path (`C:foo`, `D:sub\dir`) nor a drive-less root-relative path (`\foo`, and on
+/// Windows also `/foo` / `has_root() && !is_absolute()`).
 pub fn validate_diagnostics_dir_syntax(raw_diag: &Path) -> Result<(), String> {
     let raw_str = raw_diag.to_string_lossy();
     let trimmed = raw_str.trim();
@@ -411,6 +426,12 @@ pub fn validate_diagnostics_dir_syntax(raw_diag: &Path) -> Result<(), String> {
     if is_windows_drive_or_root_relative(trimmed) {
         return Err(format!(
             "diagnostics_dir refuses Windows drive-relative or root-relative path '{trimmed}'"
+        ));
+    }
+    #[cfg(windows)]
+    if raw_diag.has_root() && !raw_diag.is_absolute() {
+        return Err(format!(
+            "diagnostics_dir refuses Windows drive-less root-relative path '{trimmed}'"
         ));
     }
     Ok(())
@@ -598,11 +619,26 @@ mod tests {
 
     #[test]
     fn windows_drive_or_root_relative_paths_detected_cross_platform() {
-        for rejected in ["C:", "C:foo", "c:foo/bar", "D:sub\\dir", "\\", "\\foo", "\\sub\\dir", "  E:rel "] {
+        // Drive-relative & single-backslash root-relative paths are rejected on ALL platforms.
+        for rejected in [
+            "C:",
+            "C:foo",
+            "c:foo/bar",
+            "D:sub\\dir",
+            "\\",
+            "\\foo",
+            "\\sub\\dir",
+            "  E:rel ",
+        ] {
             assert!(
-                is_windows_drive_or_root_relative(rejected),
-                "expected '{rejected}' to be rejected as drive- or root-relative"
+                is_windows_drive_or_root_relative_for_platform(rejected, true),
+                "Windows semantics must reject '{rejected}'"
             );
+            assert!(
+                is_windows_drive_or_root_relative_for_platform(rejected, false),
+                "Unix semantics must reject '{rejected}'"
+            );
+            assert!(is_windows_drive_or_root_relative(rejected));
             let err = AssetPaths::resolve_diagnostics_dir(Path::new("/base"), Path::new(rejected))
                 .unwrap_err();
             assert!(
@@ -611,6 +647,31 @@ mod tests {
             );
         }
 
+        // Single-leading forward slash (`/` / `/logs`) is drive-less root-relative on Windows,
+        // while remaining a valid absolute path on Unix.
+        for slash_root in ["/", "/logs", "/abs/diagnostics", "  /logs/sub "] {
+            assert!(
+                is_windows_drive_or_root_relative_for_platform(slash_root, true),
+                "Windows semantics must reject forward-slash root-relative path '{slash_root}'"
+            );
+            assert!(
+                !is_windows_drive_or_root_relative_for_platform(slash_root, false),
+                "Unix semantics must allow Unix absolute path '{slash_root}'"
+            );
+            #[cfg(windows)]
+            assert!(
+                validate_diagnostics_dir_syntax(Path::new(slash_root)).is_err(),
+                "native Windows validation must reject '{slash_root}'"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                validate_diagnostics_dir_syntax(Path::new(slash_root)).is_ok(),
+                "native Unix validation must allow '{slash_root}'"
+            );
+        }
+
+        // Relative, Windows drive-absolute, UNC (both `\\` and `//`), and verbatim (`\\?\`) paths
+        // are allowed under both Windows and Unix semantics.
         for allowed in [
             "diagnostics",
             "sub/diagnostics",
@@ -618,11 +679,16 @@ mod tests {
             "C:\\diagnostics",
             "C:/diagnostics",
             "\\\\server\\share\\diag",
-            "/abs/diagnostics",
+            "//server/share/diag",
+            "\\\\?\\C:\\diagnostics",
         ] {
             assert!(
-                !is_windows_drive_or_root_relative(allowed),
-                "expected '{allowed}' NOT to be classified as drive- or root-relative"
+                !is_windows_drive_or_root_relative_for_platform(allowed, true),
+                "Windows semantics must allow '{allowed}'"
+            );
+            assert!(
+                !is_windows_drive_or_root_relative_for_platform(allowed, false),
+                "Unix semantics must allow '{allowed}'"
             );
             assert!(
                 validate_diagnostics_dir_syntax(Path::new(allowed)).is_ok(),

@@ -409,7 +409,15 @@ pub fn resolve_base_paths(
     }
 
     if let Some(dir) = exe_dir {
-        if dir.join(DEFAULT_CONFIG_FILENAME).is_file() || dir.join("assets").is_dir() {
+        // R2: Probe `exe_dir/petit-kit.json` with `symlink_metadata` so a directory placeholder,
+        // symlink, or permission/I/O error is NOT folded into "missing" and bypassed to `cwd`.
+        // Only fall through on explicit `ErrorKind::NotFound`.
+        let exe_cfg_present_or_error = match fs::symlink_metadata(dir.join(DEFAULT_CONFIG_FILENAME))
+        {
+            Ok(_) => true,
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        };
+        if exe_cfg_present_or_error || dir.join("assets").is_dir() {
             let abs_dir = if dir.is_absolute() {
                 dir.to_path_buf()
             } else {
@@ -4008,6 +4016,49 @@ mod tests {
     }
 
     #[test]
+    fn r2_exe_dir_directory_config_does_not_fallback_to_cwd_default() {
+        let ws = temp_workspace("r2_exe_dir_cfg");
+        let exe_dir = ws.join("exe_dir");
+        let cwd_dir = ws.join("cwd_dir");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+
+        // Directory placeholder at `exe_dir/petit-kit.json` (no `exe_dir/assets/`, and `cwd != exe_dir`).
+        let exe_cfg_dir = exe_dir.join(DEFAULT_CONFIG_FILENAME);
+        fs::create_dir(&exe_cfg_dir).unwrap();
+
+        let resolved = resolve_base_paths(None, Some(&exe_dir), &cwd_dir);
+        assert_eq!(resolved.base_dir, exe_dir);
+        assert_eq!(resolved.config_path, exe_cfg_dir);
+
+        // Production startup path-resolution entry (`new_with_env`) MUST fail closed with
+        // `config_load_error` instead of falling back to `cwd_dir` default config.
+        let core = PetitBridgeCore::new_with_env(
+            Some(&exe_dir),
+            &cwd_dir,
+            Arc::new(|_| None),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        let snap = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap["ok"], true);
+        assert_eq!(
+            snap["data"]["base_dir"].as_str(),
+            Some(exe_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            snap["data"]["config_load_error"].as_str().is_some(),
+            "exe_dir/petit-kit.json directory must surface config_load_error instead of falling back to cwd"
+        );
+
+        let load_res = parse_json(&core.load_config_json());
+        assert_eq!(load_res["ok"], false);
+        assert_eq!(load_res["error"]["code"], "config_io");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn f2_corrupt_bag_full_template_keeps_embedded_ready_true_and_reports_bag_full_error() {
         let dir = temp_workspace("f2_corrupt_bag_full");
         let tpl_dir = dir.join("assets").join("templates");
@@ -4040,6 +4091,39 @@ mod tests {
         let err_msg = readiness["data"]["templates"]["bag_full_error"]
             .as_str()
             .expect("corrupt cook_bag_full.png must populate bag_full_error");
+        assert!(!err_msg.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_directory_bag_full_template_keeps_embedded_ready_true_and_reports_bag_full_error() {
+        let dir = temp_workspace("r6_dir_bag_full");
+        let tpl_dir = dir.join("assets").join("templates");
+        let bag_as_dir = tpl_dir.join("cooking").join("cook_bag_full.png");
+        fs::create_dir_all(&bag_as_dir).unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(tpl_dir),
+                models_dir: None,
+                ort_dylib: None,
+            },
+            LogRing::new(16),
+        );
+
+        let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert_eq!(readiness["ok"], true);
+        assert_eq!(readiness["data"]["templates"]["embedded_core_count"], 10);
+        assert_eq!(readiness["data"]["templates"]["embedded_ready"], true);
+        assert_eq!(readiness["data"]["templates"]["bag_full_present"], false);
+        let err_msg = readiness["data"]["templates"]["bag_full_error"]
+            .as_str()
+            .expect("directory at cook_bag_full.png must populate bag_full_error rather than reporting absent");
         assert!(!err_msg.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -4119,8 +4203,19 @@ mod tests {
             );
 
             // Persisted config with bad_diag -> ensureDiagnosticsDir rejects and refreshReadiness
-            // reports diagnostics_dir.conflict without fabricating base_dir/<bad_diag>.
+            // reports diagnostics_dir.conflict without mutating `dir` contents (Windows-safe:
+            // never calls `dir.join("\\").exists()` which resolves to drive root on Windows).
             cfg.save(&cfg_path).unwrap();
+            let list_dir_entries = |root: &Path| -> Vec<String> {
+                let mut names: Vec<String> = fs::read_dir(root)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+            let entries_before = list_dir_entries(&dir);
             let loaded_core = PetitBridgeCore::new_live_for_test(
                 dir.clone(),
                 cfg_path.clone(),
@@ -4130,9 +4225,10 @@ mod tests {
             let ensured = parse_json(&loaded_core.ensure_diagnostics_dir_json());
             assert_eq!(ensured["ok"], false);
             assert_eq!(ensured["error"]["code"], "path_conflict");
-            assert!(
-                !dir.join(bad_diag).exists(),
-                "must never create '{bad_diag}' under base_dir"
+            assert_eq!(
+                list_dir_entries(&dir),
+                entries_before,
+                "rejected ensureDiagnosticsDir('{bad_diag}') must leave workspace directory unchanged"
             );
 
             let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
