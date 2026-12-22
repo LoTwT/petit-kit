@@ -188,6 +188,11 @@ export function PetitApp(props: PetitAppProps) {
   // R3-2: Track a structured StopReason already surfaced from a failed startTask while status
   // polling was degraded, so subsequent poll recovery with that same StopReason does not re-pop.
   let shownStartFailureReasonJson: string | null = null;
+  // R4-1: Track a stop event already handled by polling/stop reconciliation during the current
+  // in-flight start generation, so a delayed startTask failure with the same reason never re-pops
+  // a banner the user already saw and dismissed.
+  let handledStopDuringStart: { startGen: number; reasonKey: string } | null =
+    null;
   // RR4: Preserve user draft when retrying a failed loadConfig() after a dirty start.
   let preserveDraftOnRetry = false;
   let exitStopDone = false;
@@ -400,6 +405,9 @@ export function PetitApp(props: PetitAppProps) {
     if (handledStopKey !== stopKey) {
       handledStopKey = stopKey;
       const reasonKey = canonicalStopReasonKey(phase.reason);
+      if (startInFlight()) {
+        handledStopDuringStart = { startGen: activeStartGen, reasonKey };
+      }
       if (
         shownStartFailureReasonJson !== null &&
         shownStartFailureReasonJson === reasonKey
@@ -535,6 +543,7 @@ export function PetitApp(props: PetitAppProps) {
 
   const handleStartFailureError = (
     err: BridgeError,
+    myStartGen: number,
     wasPreempted: boolean,
     syncedNewStop: boolean,
   ) => {
@@ -549,18 +558,24 @@ export function PetitApp(props: PetitAppProps) {
         }
         const reasonKey = canonicalStopReasonKey(reason);
         const currentPhase = status().phase;
-        // R3-2: Skip only if this exact start attempt's fresh statusSnapshot() just surfaced the
-        // identical StopReason; never let a stale historical Stopped snapshot swallow a new reason.
-        const alreadyShown =
+        // R3-2 + R4-1: Skip only if this exact start generation already surfaced the identical
+        // StopReason (either during the final sync or via an earlier poll while startTask was
+        // still pending); historical Stopped snapshots from prior runs never match myStartGen.
+        const handledByFinalSync =
           syncedNewStop &&
           statusPollError() === null &&
           currentPhase.kind === "stopped" &&
           canonicalStopReasonKey(currentPhase.reason) === reasonKey &&
           handledStopKey ===
             makeStopKey(uiEpoch, currentPhase.run_id, currentPhase.reason);
-        if (!alreadyShown) {
+        const handledDuringThisStart =
+          statusPollError() === null &&
+          handledStopDuringStart !== null &&
+          handledStopDuringStart.startGen === myStartGen &&
+          handledStopDuringStart.reasonKey === reasonKey;
+        if (!handledByFinalSync && !handledDuringThisStart) {
           shownStartFailureReasonJson = reasonKey;
-          showStopReasonBanner(reason, `start-${uiEpoch}-${activeStartGen}`);
+          showStopReasonBanner(reason, `start-${uiEpoch}-${myStartGen}`);
         }
         return;
       }
@@ -588,6 +603,7 @@ export function PetitApp(props: PetitAppProps) {
     const gen = ++activeStartGen;
     exitStopDone = false;
     shownStartFailureReasonJson = null;
+    handledStopDuringStart = null;
 
     startInFlight.set(true);
     alert.set(null);
@@ -641,6 +657,7 @@ export function PetitApp(props: PetitAppProps) {
     if (!res.ok) {
       handleStartFailureError(
         res.error,
+        gen,
         preemptedStartGen >= gen,
         syncedNewStop,
       );

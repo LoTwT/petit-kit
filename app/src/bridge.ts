@@ -263,11 +263,15 @@ export function isNormalStopReason(reason: StopReason): boolean {
 export function canonicalStopReasonKey(reason: StopReason): string {
   switch (reason.kind) {
     case "safety_stop":
-      return `safety_stop:${reason.detail.code}:${reason.detail.message}`;
+      return JSON.stringify([
+        "safety_stop",
+        reason.detail.code,
+        reason.detail.message,
+      ]);
     case "task_error":
-      return `task_error:${reason.detail}`;
+      return JSON.stringify(["task_error", reason.detail]);
     case "panic":
-      return `panic:${reason.detail}`;
+      return JSON.stringify(["panic", reason.detail]);
     default:
       return reason.kind;
   }

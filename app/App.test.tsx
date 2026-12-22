@@ -1212,3 +1212,56 @@ test("R3-2: stale historical Stopped(UserRequested) snapshot never swallows a ne
   expect(app.texts()).toContain("已停止 · 安全停机");
   expect(app.shows("alert-banner")).toBe(false);
 });
+
+// ============================================================================
+// 6. Astra Round 4 Regression Test (R4-1)
+// ============================================================================
+
+test("R4-1: SafetyStop surfaced and dismissed during in-flight startTask is never re-popped when delayed startTask settles with the same reason", async () => {
+  const staminaReason = {
+    kind: "safety_stop" as const,
+    detail: { code: "no_stamina", message: "体力耗尽:需补给" },
+  };
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        startPrePublishHold: true,
+      },
+    },
+  });
+  await app.wait(80);
+
+  // Start task while Promise stays pending (`startPrePublishHold = true`).
+  await app.press("primary-action-btn");
+  await app.wait(30);
+
+  // Periodic poll observes SafetyStop(no_stamina) first and displays the banner.
+  await app.host.send("mock_cmd", {
+    type: "set_stopped",
+    reason: staminaReason,
+  });
+  await app.wait(100);
+  expect(app.shows("alert-banner")).toBe(true);
+  expect(app.texts().some((t) => t.includes("no_stamina"))).toBe(true);
+
+  // User explicitly dismisses the banner while startTask Promise is still pending.
+  await app.press("dismiss-alert-btn");
+  await app.wait(40);
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Delayed startTask Promise settles with the exact same SafetyStop reason -> MUST NOT re-pop!
+  await app.host.send("mock_cmd", {
+    type: "resolve_prepublish",
+    resolvePrePublish: {
+      ok: false,
+      error: {
+        code: "stopped",
+        message: "startup cancelled (safety_stop)",
+        detail: staminaReason,
+      },
+    },
+  });
+  await app.wait(120);
+  expect(app.shows("alert-banner")).toBe(false);
+});
