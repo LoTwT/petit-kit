@@ -59,7 +59,7 @@ use crate::tasks::fishing::reel::{
 };
 use crate::tasks::fishing::rod::{
     ensure_fishing_rod_equipped_strict_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
-    PitchConfig, RodEquipConfig,
+    PitchConfig, RodEquipConfig, DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
 use crate::tasks::fishing::vision::{FishingVisionBundle, StaminaVision};
 use crate::vision::cv::{BgrImage, FrameView};
@@ -207,7 +207,7 @@ impl CoastalRuntimeConfig {
             escape_grace_ms: 7_500,
             escape_check_interval_ms: 450,
             escape_missing_checks: 3,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
             max_patrol_ticks: None,
             save_safety_diagnostics: true,
         }

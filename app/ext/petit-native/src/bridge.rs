@@ -46,6 +46,9 @@ use petit_engine::vision::onnx_pool::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -305,6 +308,19 @@ pub struct StopTaskDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnsureDiagnosticsDirDto {
     pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDiagnosticsDirDto {
+    pub path: String,
+    pub opened: bool,
+}
+
+/// Snapshot of path + backend state for blocking `openDiagnosticsDir()` execution off NSH core.
+pub struct OpenDiagnosticsContext {
+    pub base_dir: PathBuf,
+    pub raw_diag: PathBuf,
+    pub backend_kind: BackendKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,6 +717,183 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
         )
     })?;
     Ok(resolved)
+}
+
+/// Purely lexical normalization of an already-verified diagnostics directory path for OS file
+/// manager launch — NEVER invokes `fs::canonicalize` (eliminating post-check symlink-following
+/// TOCTOU and silent error fallback).
+///
+/// Folds `.` / `..` segments, preserves non-UTF-8 `OsStr` path segments losslessly, and on
+/// Windows strips `\\?\` (`Prefix::VerbatimDisk`) and `\\?\UNC\` (`Prefix::VerbatimUNC`)
+/// prefixes into standard `D:\...` / `\\server\share\...` paths that `explorer.exe` accepts.
+fn normalize_dir_for_file_manager(abs_dir: &Path) -> PathBuf {
+    let mut prefix_os: Option<OsString> = None;
+    let mut has_root = false;
+    let mut segments: Vec<OsString> = Vec::new();
+
+    for comp in abs_dir.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_os = Some(normalize_windows_prefix_component(p));
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segments.pop();
+            }
+            Component::Normal(seg) => {
+                segments.push(seg.to_os_string());
+            }
+        }
+    }
+
+    let mut out = PathBuf::new();
+    if let Some(pref) = prefix_os {
+        out.push(pref);
+    }
+    if has_root {
+        out.push(Component::RootDir.as_os_str());
+    }
+    for seg in segments {
+        out.push(seg);
+    }
+    out
+}
+
+fn normalize_windows_prefix_component(prefix: std::path::PrefixComponent<'_>) -> OsString {
+    use std::path::Prefix;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+            let mut s = OsString::with_capacity(2);
+            s.push(format!("{}:", char::from(drive)));
+            s
+        }
+        Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+            let mut s = OsString::with_capacity(3 + server.len() + share.len());
+            s.push(r"\\");
+            s.push(server);
+            s.push(r"\");
+            s.push(share);
+            s
+        }
+        _ => prefix.as_os_str().to_os_string(),
+    }
+}
+
+/// Cross-platform pure lexical normalizer for Windows verbatim path strings (`\\?\C:\...` and
+/// `\\?\UNC\server\share\...`), used alongside `normalize_windows_prefix_component` and directly
+/// unit-tested on non-Windows hosts as well.
+#[cfg(test)]
+fn normalize_windows_verbatim_os_str(raw: &OsStr) -> OsString {
+    if let Some(s) = raw.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return OsString::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return OsString::from(rest);
+            }
+        }
+    }
+    raw.to_os_string()
+}
+
+/// Resolve `<SystemRoot>\explorer.exe` (falling back to `WINDIR`, then bare `explorer.exe`)
+/// so `CreateProcessW` does not search the app directory or CWD before SystemRoot.
+#[cfg(any(windows, test))]
+fn resolve_windows_explorer_exe(
+    system_root: Option<&OsStr>,
+    windir: Option<&OsStr>,
+    is_file: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    for root in [system_root, windir].into_iter().flatten() {
+        if !root.is_empty() {
+            let candidate = Path::new(root).join("explorer.exe");
+            if is_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("explorer.exe")
+}
+
+/// Validate that a Windows directory path contains no quotes (`"`) or ASCII control characters
+/// (`< 0x20`) and wrap it unconditionally in double quotes (`"<path>"`) for `CommandExt::raw_arg`.
+///
+/// Unconditional quoting is required because Windows `explorer.exe` uses a custom command-line
+/// parser that splits unquoted `,` and `=` tokens (for `/e,/root,...`, `/select,...`), unlike
+/// CRT `CommandLineToArgvW` / `Command::arg()`.
+#[cfg(any(windows, test))]
+fn build_windows_explorer_quoted_arg(dir: &Path) -> io::Result<OsString> {
+    let os = dir.as_os_str();
+    if os.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "diagnostics_dir path is empty",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for unit in os.encode_wide() {
+            if unit == u16::from(b'"') || unit < 0x20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "diagnostics_dir path contains forbidden quote or control character",
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for &b in os.as_bytes() {
+            if b == b'"' || b < 0x20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "diagnostics_dir path contains forbidden quote or control character",
+                ));
+            }
+        }
+    }
+    let mut quoted = OsString::with_capacity(os.len() + 2);
+    quoted.push("\"");
+    quoted.push(os);
+    quoted.push("\"");
+    Ok(quoted)
+}
+
+/// Spawn the OS native file manager for an already-validated diagnostics directory without
+/// blocking on child exit (on Windows: `<SystemRoot>\explorer.exe` with unconditionally quoted
+/// `raw_arg` to prevent `,`/`=` token splitting; on Unix: direct `.arg()` with no shell).
+fn spawn_system_file_manager(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let quoted = build_windows_explorer_quoted_arg(dir)?;
+        let explorer = resolve_windows_explorer_exe(
+            std::env::var_os("SystemRoot").as_deref(),
+            std::env::var_os("WINDIR").as_deref(),
+            |p| p.is_file(),
+        );
+        std::process::Command::new(explorer)
+            .raw_arg(quoted)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(dir).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        Ok(())
+    }
 }
 
 fn engine_config_with_abs_paths(config: &AppConfig, base_dir: &Path) -> AppConfig {
@@ -1411,6 +1604,66 @@ impl PetitBridgeCore {
                 path: abs_dir.to_string_lossy().into_owned(),
             }),
             Err(err) => err_json(err),
+        }
+    }
+
+    /// Snapshot the diagnostics directory configuration and active backend for blocking
+    /// `openDiagnosticsDir()` execution off the NSH core thread.
+    pub fn open_diagnostics_context(&self) -> OpenDiagnosticsContext {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        OpenDiagnosticsContext {
+            base_dir: guard.base_dir.clone(),
+            raw_diag: guard.config.diagnostics_dir.clone(),
+            backend_kind: guard.backend_kind,
+        }
+    }
+
+    /// Validate/create `diagnostics_dir` via `ensure_diagnostics_dir_no_symlink` and open it in
+    /// the OS file manager (Live backend only; Mock backend never spawns an OS process).
+    pub fn compute_open_diagnostics_dir_json(ctx: OpenDiagnosticsContext) -> String {
+        Self::compute_open_diagnostics_dir_json_with_launcher(ctx, spawn_system_file_manager)
+    }
+
+    fn compute_open_diagnostics_dir_json_with_launcher<F>(
+        ctx: OpenDiagnosticsContext,
+        launch: F,
+    ) -> String
+    where
+        F: FnOnce(&Path) -> io::Result<()>,
+    {
+        let abs_dir = match ensure_diagnostics_dir_no_symlink(&ctx.base_dir, &ctx.raw_diag) {
+            Ok(dir) => dir,
+            Err(err) => return err_json(err),
+        };
+        let open_target = normalize_dir_for_file_manager(&abs_dir);
+        let path_str = open_target.to_string_lossy().into_owned();
+
+        if ctx.backend_kind == BackendKind::Mock {
+            return ok_json(OpenDiagnosticsDirDto {
+                path: path_str,
+                opened: true,
+            });
+        }
+
+        match launch(&open_target) {
+            Ok(()) => ok_json(OpenDiagnosticsDirDto {
+                path: path_str,
+                opened: true,
+            }),
+            Err(err) => err_json(BridgeError::new(
+                "io_error",
+                format!(
+                    "failed to open diagnostics directory '{}': {err}",
+                    open_target.display()
+                ),
+                serde_json::json!({
+                    "path": path_str,
+                    "opened": false
+                }),
+            )),
         }
     }
 
@@ -4349,5 +4602,167 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_diagnostics_dir_live_launches_mock_never_spawns_and_failures_include_path_detail() {
+        let dir = temp_workspace("open_diag_dir");
+        let cfg_path = dir.join("petit-kit.json");
+
+        // 1. Live backend: creates directory, invokes launcher with exact validated path, returns opened=true.
+        let live_core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        let launched_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let lp = Arc::clone(&launched_paths);
+        let ok_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            live_core.open_diagnostics_context(),
+            move |p| {
+                lp.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            },
+        ));
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["data"]["opened"], true);
+        let expected_dir = normalize_dir_for_file_manager(&dir.join("diagnostics"));
+        assert_eq!(
+            ok_res["data"]["path"].as_str(),
+            Some(expected_dir.to_string_lossy().as_ref())
+        );
+        assert!(expected_dir.is_dir());
+        assert_eq!(*launched_paths.lock().unwrap(), vec![expected_dir.clone()]);
+
+        // 2. Live backend launcher failure: returns structured io_error with detail.path for copy fallback.
+        let err_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            live_core.open_diagnostics_context(),
+            |_| Err(io::Error::new(io::ErrorKind::NotFound, "explorer.exe missing")),
+        ));
+        assert_eq!(err_res["ok"], false);
+        assert_eq!(err_res["error"]["code"], "io_error");
+        assert_eq!(
+            err_res["error"]["detail"]["path"].as_str(),
+            Some(expected_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(err_res["error"]["detail"]["opened"], false);
+
+        // 3. Mock backend: validates/creates dir, returns opened=true, and NEVER invokes OS launcher.
+        let mock_dir = temp_workspace("open_diag_dir_mock");
+        let mock_ctrl = MockControl::new(MockScenario::RunningHold);
+        let mock_core = PetitBridgeCore::new_mock_for_test(
+            mock_dir.clone(),
+            mock_dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+            mock_ctrl,
+        );
+        let launcher_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lc = Arc::clone(&launcher_called);
+        let mock_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            mock_core.open_diagnostics_context(),
+            move |_| {
+                lc.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        assert_eq!(mock_res["ok"], true);
+        assert_eq!(mock_res["data"]["opened"], true);
+        assert!(
+            !launcher_called.load(Ordering::SeqCst),
+            "Mock backend must NEVER spawn an OS file manager process"
+        );
+        assert!(mock_dir.join("diagnostics").is_dir());
+
+        // 4. Invalid path (Windows drive-relative) rejected with path_conflict without invoking launcher.
+        let mut bad_cfg = AppConfig::default();
+        bad_cfg.diagnostics_dir = PathBuf::from("C:rel_diag");
+        bad_cfg.save(&cfg_path).unwrap();
+        let bad_core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        let bad_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bc = Arc::clone(&bad_called);
+        let bad_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            bad_core.open_diagnostics_context(),
+            move |_| {
+                bc.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        assert_eq!(bad_res["ok"], false);
+        assert_eq!(bad_res["error"]["code"], "path_conflict");
+        assert!(!bad_called.load(Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&mock_dir);
+    }
+
+    #[test]
+    fn r1_normalize_dir_is_purely_lexical_strips_verbatim_unc_and_quotes_explorer_args() {
+        // 1. Lexical `.` / `..` folding NEVER follows symlinks (zero `fs::canonicalize` TOCTOU).
+        let dir = temp_workspace("r1_lexical_norm");
+        let real_target = dir.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link_sub");
+            std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+            let with_dotdot = link_path.join("nested").join("..").join(".");
+            let normalized = normalize_dir_for_file_manager(&with_dotdot);
+            assert_eq!(
+                normalized, link_path,
+                "normalize_dir_for_file_manager must fold lexically without calling fs::canonicalize into symlink target"
+            );
+            assert_ne!(normalized, real_target);
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Verbatim disk and Verbatim UNC prefix stripping.
+        assert_eq!(
+            normalize_windows_verbatim_os_str(OsStr::new(r"\\?\C:\lo\petit-kit\diagnostics")),
+            OsString::from(r"C:\lo\petit-kit\diagnostics")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_os_str(OsStr::new(
+                r"\\?\UNC\server\share\petit-kit\diagnostics"
+            )),
+            OsString::from(r"\\server\share\petit-kit\diagnostics")
+        );
+
+        // 3. Unconditional quoting for explorer.exe raw_arg protects `,` and `=` paths.
+        for path_str in [
+            r"C:\Work\2026,Q4\petit-kit\diagnostics",
+            r"C:\Games\petit-kit\diag,calc.exe",
+            r"C:\Users\run=1\diagnostics",
+        ] {
+            let quoted = build_windows_explorer_quoted_arg(Path::new(path_str)).unwrap();
+            assert_eq!(quoted, OsString::from(format!("\"{path_str}\"")));
+        }
+        // Reject empty, quote, and control characters.
+        assert!(build_windows_explorer_quoted_arg(Path::new("")).is_err());
+        assert!(build_windows_explorer_quoted_arg(Path::new(r#"C:\bad"dir"#)).is_err());
+        assert!(build_windows_explorer_quoted_arg(Path::new("C:\\bad\ndir")).is_err());
+        assert!(build_windows_explorer_quoted_arg(Path::new("C:\\bad\tdir")).is_err());
+
+        // 4. `<SystemRoot>\explorer.exe` preferred over bare `explorer.exe`.
+        let resolved = resolve_windows_explorer_exe(
+            Some(OsStr::new("/win_root")),
+            Some(OsStr::new("/win_dir")),
+            |p| p == Path::new("/win_root/explorer.exe"),
+        );
+        assert_eq!(resolved, PathBuf::from("/win_root/explorer.exe"));
+        let fallback_windir = resolve_windows_explorer_exe(
+            Some(OsStr::new("/missing_root")),
+            Some(OsStr::new("/win_dir")),
+            |p| p == Path::new("/win_dir/explorer.exe"),
+        );
+        assert_eq!(fallback_windir, PathBuf::from("/win_dir/explorer.exe"));
+        let fallback_bare = resolve_windows_explorer_exe(None, None, |_| false);
+        assert_eq!(fallback_bare, PathBuf::from("explorer.exe"));
     }
 }

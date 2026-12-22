@@ -14,6 +14,7 @@ import type {
   LoadConfigData,
   LogEntry,
   LogsAfterData,
+  OpenDiagnosticsDirData,
   ReadinessReport,
   StartTaskData,
   StopReason,
@@ -409,6 +410,32 @@ function MockBridgeHarness() {
       return { ok: true, data: { path: `/mock/${config.diagnostics_dir}` } };
     },
 
+    async openDiagnosticsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>> {
+      const absPath = `/mock/${config.diagnostics_dir}`;
+      record("openDiagnosticsDir", absPath);
+      if (params.ensureDirError) {
+        return {
+          ok: false,
+          error: {
+            code: params.ensureDirError.code,
+            message: params.ensureDirError.message,
+            detail: null,
+          },
+        };
+      }
+      if (openPathError) {
+        return {
+          ok: false,
+          error: {
+            code: "io_error",
+            message: openPathError,
+            detail: { path: absPath, opened: false },
+          },
+        };
+      }
+      return { ok: true, data: { path: absPath, opened: true } };
+    },
+
     stopSync(): BridgeEnvelope<StopTaskData> {
       record("stopSync");
       starting = false;
@@ -641,13 +668,6 @@ function MockBridgeHarness() {
     },
   };
 
-  const openPathFn = async (path: string): Promise<void> => {
-    record("openPath", path);
-    if (openPathError) {
-      throw new Error(openPathError);
-    }
-  };
-
   const writeClipboardText = params.clipboardResult
     ? async (text: string): Promise<"written" | "failed" | "requested"> => {
         record("clipboardWrite", text);
@@ -663,7 +683,6 @@ function MockBridgeHarness() {
       {mounted() && (
         <PetitApp
           bridge={bridge}
-          openPathFn={openPathFn}
           writeClipboardText={writeClipboardText}
           pollIntervalMs={params.pollIntervalMs ?? 50}
         />

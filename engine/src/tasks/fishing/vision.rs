@@ -1965,6 +1965,307 @@ impl FishingVision {
         Self::classify_bobber_ring(f720, score, scale, cx, cy)
     }
 
+    /// Scan a binary red mask in ROI `(ox, oy, rw, rh)` for hollow elliptical red cast reticle
+    /// rings (aligned with MaaPetit `_detect_red_reticle`), returning `(quality_score, RefPoint)`
+    /// candidates sorted descending by geometric quality and whether any oversized component was
+    /// observed (triggering warm-sand top-hat fallback).
+    fn scan_red_reticle_mask(
+        red_mask: &[u8],
+        rw: u32,
+        rh: u32,
+        ox: u32,
+        oy: u32,
+    ) -> (Vec<(f64, RefPoint)>, bool) {
+        const MIN_RED_PX: usize = 90;
+        const MAX_RED_PX: usize = 2200;
+        const MIN_RED_FILL: f64 = 0.032;
+        const MAX_RED_FILL: f64 = 0.34;
+        const MIN_W: u32 = 42;
+        const MAX_W: u32 = 130;
+        const MIN_H: u32 = 32;
+        const MAX_H: u32 = 115;
+        const MIN_ASPECT: f64 = 0.85;
+        const MAX_ASPECT: f64 = 1.68;
+        const ANGLES: usize = 36;
+
+        let total_nz = red_mask.iter().filter(|&&v| v > 0).count();
+        if total_nz < MIN_RED_PX {
+            return (Vec::new(), false);
+        }
+
+        let Ok(k9) = morph_ellipse_kernel(9, 9) else {
+            return (Vec::new(), false);
+        };
+        let Ok(dil) = dilate_u8(red_mask, rw, rh, &k9) else {
+            return (Vec::new(), false);
+        };
+        let Ok(cc) = connected_components_8(&dil, rw, rh) else {
+            return (Vec::new(), false);
+        };
+
+        let mut cos_a = [0.0_f64; ANGLES];
+        let mut sin_a = [0.0_f64; ANGLES];
+        for i in 0..ANGLES {
+            let th = (i as f64) * 2.0 * PI / (ANGLES as f64);
+            cos_a[i] = th.cos();
+            sin_a[i] = th.sin();
+        }
+
+        let rw_u = rw as usize;
+        let rh_u = rh as usize;
+        let mut had_oversized = false;
+        let mut hits: Vec<(f64, RefPoint)> = Vec::new();
+
+        for st in &cc.stats {
+            let bw = st.width;
+            let bh = st.height;
+            if bw > MAX_W || bh > MAX_H {
+                had_oversized = true;
+                continue;
+            }
+            if bw < MIN_W || bh < MIN_H {
+                continue;
+            }
+            let aspect = f64::from(bw) / f64::from(bh.max(1));
+            if !(MIN_ASPECT..=MAX_ASPECT).contains(&aspect) {
+                continue;
+            }
+
+            let mut px = 0usize;
+            for y in st.top..(st.top + bh) {
+                let row = (y as usize) * rw_u;
+                for x in st.left..(st.left + bw) {
+                    if red_mask[row + (x as usize)] > 0 {
+                        px += 1;
+                    }
+                }
+            }
+            if px > MAX_RED_PX {
+                had_oversized = true;
+                continue;
+            }
+            let fill_ratio = (px as f64) / (f64::from(bw) * f64::from(bh));
+            if px < MIN_RED_PX || !(MIN_RED_FILL..=MAX_RED_FILL).contains(&fill_ratio) {
+                continue;
+            }
+
+            let rcx = f64::from(st.left) + f64::from(bw) * 0.5;
+            let rcy = f64::from(st.top) + f64::from(bh) * 0.5;
+            let rx_e = f64::from(bw) * 0.40;
+            let ry_e = f64::from(bh) * 0.40;
+            let mut ring_hits = 0usize;
+            let mut mid_hits = 0usize;
+
+            for i in 0..ANGLES {
+                let px1 = (rcx + rx_e * cos_a[i]).round() as i32;
+                let py1 = (rcy + ry_e * sin_a[i]).round() as i32;
+                if px1 >= 0 && px1 < rw as i32 && py1 >= 0 && py1 < rh as i32 {
+                    let y0 = (py1 - 2).max(0) as usize;
+                    let y1 = (py1 + 3).min(rh as i32) as usize;
+                    let x0 = (px1 - 2).max(0) as usize;
+                    let x1 = (px1 + 3).min(rw as i32) as usize;
+                    'outer_box: for yy in y0..y1 {
+                        let row = yy * rw_u;
+                        for xx in x0..x1 {
+                            if red_mask[row + xx] > 0 {
+                                ring_hits += 1;
+                                break 'outer_box;
+                            }
+                        }
+                    }
+                }
+
+                let px2 = (rcx + rx_e * 0.52 * cos_a[i]).round() as i32;
+                let py2 = (rcy + ry_e * 0.52 * sin_a[i]).round() as i32;
+                if px2 >= 0
+                    && px2 < rw as i32
+                    && py2 >= 0
+                    && py2 < rh as i32
+                    && red_mask[(py2 as usize) * rw_u + (px2 as usize)] > 0
+                {
+                    mid_hits += 1;
+                }
+            }
+
+            let cx_l = rcx.round() as i32;
+            let cy_l = rcy.round() as i32;
+            let cy0 = (cy_l - 10).max(0) as usize;
+            let cy1 = (cy_l + 11).min(rh_u as i32) as usize;
+            let cx0 = (cx_l - 12).max(0) as usize;
+            let cx1 = (cx_l + 13).min(rw_u as i32) as usize;
+            let mut center_px = 0usize;
+            for yy in cy0..cy1 {
+                let row = yy * rw_u;
+                for xx in cx0..cx1 {
+                    if red_mask[row + xx] > 0 {
+                        center_px += 1;
+                    }
+                }
+            }
+
+            if ring_hits >= 11 && mid_hits <= 9 && center_px >= 6 {
+                let cx_i = (ox as i32) + cx_l;
+                let cy_i = (oy as i32) + cy_l;
+                if cx_i >= 0
+                    && cx_i < REF_WIDTH as i32
+                    && cy_i >= 0
+                    && cy_i < REF_HEIGHT as i32
+                {
+                    let quality = (ring_hits as f64) * 4.0
+                        - (mid_hits as f64) * 3.0
+                        + (center_px.min(80) as f64) * 0.1
+                        - (aspect - 1.25).abs() * 2.0;
+                    hits.push((quality, RefPoint::new(cx_i as u32, cy_i as u32)));
+                }
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.y.cmp(&b.1.y))
+                .then_with(|| a.1.x.cmp(&b.1.x))
+        });
+        (hits, had_oversized)
+    }
+
+    fn detect_red_candidates_in_roi(
+        f720: &BgrImage,
+        hud: &[u8],
+        roi: RefRect,
+        allow_warm_fallback: bool,
+    ) -> Vec<RefPoint> {
+        let rw = roi.w;
+        let rh = roi.h;
+        if rw < 42 || rh < 32 {
+            return Vec::new();
+        }
+        let rw_u = rw as usize;
+        let rh_u = rh as usize;
+        let total = rw_u * rh_u;
+        let ox = roi.x as usize;
+        let oy = roi.y as usize;
+        let stride = (f720.width() as usize) * 3;
+        let data = f720.data();
+
+        let mut h_buf = vec![0u8; total];
+        let mut s_buf = vec![0u8; total];
+        let mut v_buf = vec![0u8; total];
+        let mut red_mask = vec![0u8; total];
+
+        for dy in 0..rh_u {
+            let fy = oy + dy;
+            let f_row = fy * stride;
+            let hud_row = fy * (REF_WIDTH as usize);
+            let dst_row = dy * rw_u;
+            for dx in 0..rw_u {
+                let fx = ox + dx;
+                let off = f_row + fx * 3;
+                let (h, s, v) = bgr_to_hsv(data[off], data[off + 1], data[off + 2]);
+                let idx = dst_row + dx;
+                h_buf[idx] = h;
+                s_buf[idx] = s;
+                v_buf[idx] = v;
+                if hud[hud_row + fx] == 0 && (h <= 8 || h >= 172) && s >= 120 && v >= 150 {
+                    red_mask[idx] = 255;
+                }
+            }
+        }
+
+        let (primary_hits, had_oversized) =
+            Self::scan_red_reticle_mask(&red_mask, rw, rh, roi.x, roi.y);
+        if !primary_hits.is_empty() {
+            return primary_hits.into_iter().map(|(_, pt)| pt).collect();
+        }
+
+        // Sunset/warm-sand fallback: isolate thin locally prominent red strokes via 15×15
+        // elliptical morphological top-hat on `max(0, R - max(G, B))`. Callers must verify
+        // returned candidates with `reticle_cls`.
+        if allow_warm_fallback && had_oversized {
+            let mut red_prom = vec![0u8; total];
+            for dy in 0..rh_u {
+                let fy = oy + dy;
+                let f_row = fy * stride;
+                let dst_row = dy * rw_u;
+                for dx in 0..rw_u {
+                    let off = f_row + (ox + dx) * 3;
+                    let b = data[off];
+                    let g = data[off + 1];
+                    let r = data[off + 2];
+                    red_prom[dst_row + dx] = r.saturating_sub(g.max(b));
+                }
+            }
+            if let Ok(k15) = morph_ellipse_kernel(15, 15) {
+                if let Ok(red_th) = morph_tophat_u8(&red_prom, rw, rh, &k15) {
+                    let mut red_local = vec![0u8; total];
+                    for dy in 0..rh_u {
+                        let hud_row = (oy + dy) * (REF_WIDTH as usize);
+                        let dst_row = dy * rw_u;
+                        for dx in 0..rw_u {
+                            let idx = dst_row + dx;
+                            let h = h_buf[idx];
+                            if hud[hud_row + ox + dx] == 0
+                                && red_th[idx] >= 22
+                                && (h <= 10 || h >= 170)
+                                && s_buf[idx] >= 100
+                                && v_buf[idx] >= 130
+                            {
+                                red_local[idx] = 255;
+                            }
+                        }
+                    }
+                    let (fallback_hits, _) =
+                        Self::scan_red_reticle_mask(&red_local, rw, rh, roi.x, roi.y);
+                    return fallback_hits.into_iter().map(|(_, pt)| pt).collect();
+                }
+            }
+        }
+
+        Vec::new()
+    }
+
+    /// Pure-Rust hollow red cast-reticle candidate detector (zero OpenCV), returning candidate
+    /// centers in `1280×720` coordinates sorted descending by geometric quality.
+    ///
+    /// Uses a fast local crop around `hint` when provided, falling back to a full-frame scan.
+    /// Callers confirm candidates via `reticle_cls` (`ReticleClass::Red`, confidence `>= 0.70`).
+    pub fn detect_red_cast_reticle_candidates(
+        &self,
+        view: &FrameView<'_>,
+        hint: Option<RefPoint>,
+    ) -> Vec<RefPoint> {
+        let f720 = view.frame_720();
+        let hud = build_cast_hud_mask(REF_WIDTH, REF_HEIGHT);
+
+        if let Some(hpt) = hint {
+            if hpt.x < REF_WIDTH && hpt.y < REF_HEIGHT {
+                let x0 = hpt.x.saturating_sub(180);
+                let y0 = hpt.y.saturating_sub(140);
+                let x1 = hpt.x.saturating_add(180).min(REF_WIDTH);
+                let y1 = hpt.y.saturating_add(140).min(REF_HEIGHT);
+                let sub_w = x1.saturating_sub(x0);
+                let sub_h = y1.saturating_sub(y0);
+                if sub_w >= 80 && sub_h >= 80 {
+                    let local = Self::detect_red_candidates_in_roi(
+                        f720,
+                        &hud,
+                        RefRect::new(x0, y0, sub_w, sub_h),
+                        true,
+                    );
+                    if !local.is_empty() {
+                        return local;
+                    }
+                }
+            }
+        }
+
+        Self::detect_red_candidates_in_roi(
+            f720,
+            &hud,
+            RefRect::new(0, 0, REF_WIDTH, REF_HEIGHT),
+            true,
+        )
+    }
+
     /// Detect the taut thin red fishing line (anti-snap signal) using 6 HSV red ranges,
     /// optional camera-aligned `ReelBackgroundModel` subtraction, 11×11 ellipse redness Top-Hat,
     /// 3×3 dilation, deterministic Hough line segment detection, and two-sided ridge verification.

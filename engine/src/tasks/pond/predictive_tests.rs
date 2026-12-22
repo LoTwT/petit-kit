@@ -1181,13 +1181,16 @@ fn predictive_flick_clamps_near_land_cancels_on_red_and_fails_closed_when_retrac
                 &textured_pond_scene(0, 0),
             )
             .expect("Red cancel with idle HUD confirmation must return Cancelled");
-        assert_eq!(
-            res,
-            FlickCastOutcome::Cancelled {
-                reason: FlickCancelReason::OutOfRangeRed,
-                on_red: true,
-                steps: 0,
-            }
+        assert!(
+            matches!(
+                res,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    ..
+                }
+            ),
+            "expected OutOfRangeRed on_red=true cancel, got {res:?}"
         );
         assert!(strategy.last_cast_escape_context().is_none());
         assert!(!ro_path.exists(), "ReadOnly mode must NEVER write calibration file");
@@ -2301,13 +2304,16 @@ fn r2_stale_solid_frame_after_slow_inference_does_not_release() {
             &textured_pond_scene(0, 0),
         )
         .expect("stale Solid followed by Red must cancel cleanly");
-    assert_eq!(
-        res,
-        FlickCastOutcome::Cancelled {
-            reason: FlickCancelReason::OutOfRangeRed,
-            on_red: true,
-            steps: 0,
-        }
+    assert!(
+        matches!(
+            res,
+            FlickCastOutcome::Cancelled {
+                reason: FlickCancelReason::OutOfRangeRed,
+                on_red: true,
+                ..
+            }
+        ),
+        "expected OutOfRangeRed on_red=true cancel, got {res:?}"
     );
     assert_eq!(guard.stats().casts, 0, "stale Solid must NOT commit a cast");
     assert_strict_walk_only_zero_move_abs_zero_right_click(&input.recorded());
@@ -5224,4 +5230,623 @@ fn pr9_r1_3_alternating_reliable_translations_preserve_real_escape_streaks() {
         backend.reseg_calls, 3,
         "each alternating ±10 px frame must have re-segmented and preserved escape streak"
     );
+}
+
+fn draw_hollow_red_ring_pred(img: &mut BgrImage, center: RefPoint) {
+    let cx = center.x as f64;
+    let cy = center.y as f64;
+    let rx = 34.0_f64;
+    let ry = 26.0_f64;
+    let red = [20u8, 25u8, 240u8];
+    for deg in 0..360 {
+        let th = (deg as f64).to_radians();
+        let x0 = (cx + rx * th.cos()).round() as i32;
+        let y0 = (cy + ry * th.sin()).round() as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let px = x0 + dx;
+                let py = y0 + dy;
+                if px >= 0 && px < REF_WIDTH as i32 && py >= 0 && py < REF_HEIGHT as i32 {
+                    img.set_pixel(px as u32, py as u32, red);
+                }
+            }
+        }
+    }
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let px = (center.x as i32) + dx;
+            let py = (center.y as i32) + dy;
+            if px >= 0 && px < REF_WIDTH as i32 && py >= 0 && py < REF_HEIGHT as i32 {
+                img.set_pixel(px as u32, py as u32, red);
+            }
+        }
+    }
+}
+
+#[test]
+fn predictive_aim_pushes_red_land_reticle_into_water_and_cancels_when_stalled() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 220, 200, 1060, 440);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    struct RedAwareFrames {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        reticle_xy: Arc<Mutex<(f64, f64)>>,
+        stalled: bool,
+        seq: Mutex<u64>,
+        processed: Mutex<usize>,
+        last_frame: Mutex<Option<Arc<Frame>>>,
+    }
+
+    impl RedAwareFrames {
+        fn build_frame(&self, min_time: Option<Instant>) -> Arc<Frame> {
+            let rec = self.input.recorded();
+            let mut proc = self.processed.lock().unwrap();
+            let lmb = self.input.held_inputs().left_mouse;
+            if !self.stalled {
+                for item in &rec[*proc..] {
+                    if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = item {
+                        let mut pos = self.reticle_xy.lock().unwrap();
+                        pos.0 = (pos.0 + f64::from(*dx) / 1.8).clamp(80.0, 1200.0);
+                        pos.1 = (pos.1 + f64::from(*dy) / 1.8).clamp(110.0, 620.0);
+                    }
+                }
+            }
+            *proc = rec.len();
+
+            if let Some(after) = min_time {
+                if self.clock.now() <= after {
+                    let gap = after.saturating_duration_since(self.clock.now())
+                        + Duration::from_millis(5);
+                    self.clock.advance(gap);
+                }
+            } else {
+                self.clock.advance(Duration::from_millis(5));
+            }
+            let mut img = textured_pond_scene(0, 0);
+            if lmb {
+                let (rx, ry) = *self.reticle_xy.lock().unwrap();
+                let pt = RefPoint::new(rx.round() as u32, ry.round() as u32);
+                if ry > 440.0 {
+                    draw_hollow_red_ring_pred(&mut img, pt);
+                } else {
+                    draw_cast_reticle(&mut img, pt);
+                }
+            } else {
+                draw_idle_hud(&mut img);
+            }
+            let mut seq_g = self.seq.lock().unwrap();
+            *seq_g += 1;
+            let frame = bgr_to_frame(&img, *seq_g, self.clock.now());
+            *self.last_frame.lock().unwrap() = Some(Arc::clone(&frame));
+            frame
+        }
+    }
+
+    impl FrameSource for RedAwareFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.last_frame.lock().unwrap().clone()
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Ok(self.build_frame(None))
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Ok(self.build_frame(Some(after)))
+        }
+    }
+
+    // Case A: Starts on Red dry land (640, 520), fish in water at (640, 340) -> pushes into water
+    // (Red -> Miss -> Solid) and releases cleanly with ZERO MoveAbs!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let reticle_xy = Arc::new(Mutex::new((640.0_f64, 520.0_f64)));
+        let frames: Arc<dyn FrameSource> = Arc::new(RedAwareFrames {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            reticle_xy: Arc::clone(&reticle_xy),
+            stalled: false,
+            seq: Mutex::new(0),
+            processed: Mutex::new(0),
+            last_frame: Mutex::new(None),
+        });
+        let (ctx, _tmp) =
+            make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "pred_red_push");
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let r_cls = Arc::clone(&reticle_xy);
+        let mut cls = move |_: &BgrImage, cx: i32, cy: i32| {
+            let (rx, ry) = *r_cls.lock().unwrap();
+            if (f64::from(cx) - rx).hypot(f64::from(cy) - ry) > 25.0 {
+                return Ok(ReticleClassification {
+                    label: ReticleClass::None,
+                    confidence: 0.9,
+                    probs: [0.9, 0.04, 0.03, 0.03],
+                });
+            }
+            if ry > 440.0 {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Red,
+                    confidence: 0.95,
+                    probs: [0.01, 0.02, 0.02, 0.95],
+                })
+            } else if (rx - 640.0).hypot(ry - 340.0) <= 35.0 {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Solid,
+                    confidence: 0.95,
+                    probs: [0.01, 0.02, 0.95, 0.02],
+                })
+            } else {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Miss,
+                    confidence: 0.95,
+                    probs: [0.01, 0.95, 0.02, 0.02],
+                })
+            }
+        };
+        let cast_cfg = FlickCastConfig {
+            initial_hint: None,
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            ..FlickCastConfig::default()
+        };
+        let out = strategy
+            .aim_and_cast(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut cls,
+                &mut tracker,
+                &make_fish(640.0, 340.0, false),
+                &seg,
+                &cast_cfg,
+            )
+            .expect("predictive aim must push Red land reticle into water and cast");
+        assert!(
+            matches!(out, FlickCastOutcome::CastReleased { steps, .. } if steps >= 1),
+            "expected CastReleased after pushing from Red land ring, got {out:?}"
+        );
+        assert_eq!(guard.stats().casts, 1);
+        assert_strict_walk_only_zero_move_abs_zero_right_click(&input.recorded());
+    }
+
+    // Case B: Hollow red ring stuck on dry land (stalled=true) -> cancels cleanly with OutOfRangeRed.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let reticle_xy = Arc::new(Mutex::new((640.0_f64, 520.0_f64)));
+        let frames: Arc<dyn FrameSource> = Arc::new(RedAwareFrames {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            reticle_xy: Arc::clone(&reticle_xy),
+            stalled: true,
+            seq: Mutex::new(0),
+            processed: Mutex::new(0),
+            last_frame: Mutex::new(None),
+        });
+        let (ctx, _tmp) = make_test_ctx(
+            Arc::clone(&clock),
+            frames,
+            Arc::clone(&input),
+            "pred_red_stall",
+        );
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, cx: i32, cy: i32| {
+            if (f64::from(cx) - 640.0).hypot(f64::from(cy) - 520.0) <= 25.0 {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Red,
+                    confidence: 0.95,
+                    probs: [0.01, 0.02, 0.02, 0.95],
+                })
+            } else {
+                Ok(ReticleClassification {
+                    label: ReticleClass::None,
+                    confidence: 0.9,
+                    probs: [0.9, 0.04, 0.03, 0.03],
+                })
+            }
+        };
+        let cast_cfg = FlickCastConfig {
+            initial_hint: None,
+            red_cancel_streak: 2,
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            ..FlickCastConfig::default()
+        };
+        let out = strategy
+            .aim_and_cast(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut cls,
+                &mut tracker,
+                &make_fish(640.0, 340.0, false),
+                &seg,
+                &cast_cfg,
+            )
+            .expect("stalled Red ring must cancel safely");
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    steps,
+                } if steps >= 1
+            ),
+            "expected OutOfRangeRed cancel for stalled hollow red ring, got {out:?}"
+        );
+        assert_eq!(guard.stats().cancelled, 1);
+        assert_strict_walk_only_zero_move_abs_zero_right_click(&input.recorded());
+    }
+}
+
+#[test]
+fn r2_red_push_stalled_accounts_for_bg_shift_counterexamples_a_and_b() {
+    use crate::tasks::fishing::cast::red_push_stalled;
+
+    // Direct Counterexample A: world-stuck at (640, 500) with bg_shift = (0, -10) -> screen (640, 490),
+    // fish (640, 300) -> (640, 290). Aligned prev_red = (640, 490) -> moved=0, progress=0 -> STALLED!
+    assert!(
+        red_push_stalled((640.0 + 0.0, 500.0 - 10.0), RefPoint::new(640, 490), (640.0, 290.0)),
+        "world-stuck reticle drifting only with bg_shift must be classified as stalled"
+    );
+
+    // Direct Counterexample B: world progress 8 px toward water with bg_shift = (0, +7) ->
+    // screen (640, 499), fish (640, 307). Aligned prev_red = (640, 507) -> moved=8, progress=8 -> NOT stalled!
+    assert!(
+        !red_push_stalled((640.0 + 0.0, 500.0 + 7.0), RefPoint::new(640, 499), (640.0, 307.0)),
+        "reticle making real 8px world progress masked by opposite bg_shift must NOT be classified as stalled"
+    );
+
+    // End-to-end PredictiveFlickAimStrategy with real phase-correlation camera background translation!
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 220, 180, 1060, 420);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    struct BgShiftRedWorld {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        /// World-space coordinates (before cumulative bg shift).
+        world_reticle_xy: Mutex<(f64, f64)>,
+        world_fish_xy: (f64, f64),
+        bg_offset_y: Mutex<i32>,
+        bg_step_dy: i32,
+        world_push_dy_per_move: f64,
+        seq: Mutex<u64>,
+        processed: Mutex<usize>,
+        last_frame: Mutex<Option<Arc<Frame>>>,
+    }
+
+    impl BgShiftRedWorld {
+        fn screen_reticle_xy(&self) -> (f64, f64) {
+            let (wx, wy) = *self.world_reticle_xy.lock().unwrap();
+            let off_y = *self.bg_offset_y.lock().unwrap();
+            (wx, (wy + f64::from(off_y)).clamp(110.0, 620.0))
+        }
+
+        fn screen_fish_xy(&self) -> (f64, f64) {
+            let off_y = *self.bg_offset_y.lock().unwrap();
+            (
+                self.world_fish_xy.0,
+                (self.world_fish_xy.1 + f64::from(off_y)).clamp(120.0, 600.0),
+            )
+        }
+
+        fn build_frame(&self, min_time: Option<Instant>) -> Arc<Frame> {
+            let rec = self.input.recorded();
+            let mut proc = self.processed.lock().unwrap();
+            let lmb = self.input.held_inputs().left_mouse;
+            let mut saw_move = false;
+            for item in &rec[*proc..] {
+                if let RecordedInput::Action(InputAction::MoveRel3d { .. }) = item {
+                    saw_move = true;
+                }
+            }
+            *proc = rec.len();
+
+            if lmb && saw_move {
+                *self.bg_offset_y.lock().unwrap() += self.bg_step_dy;
+                let mut pos = self.world_reticle_xy.lock().unwrap();
+                pos.1 = (pos.1 + self.world_push_dy_per_move).clamp(150.0, 600.0);
+            }
+
+            if let Some(after) = min_time {
+                if self.clock.now() <= after {
+                    let gap = after.saturating_duration_since(self.clock.now())
+                        + Duration::from_millis(5);
+                    self.clock.advance(gap);
+                }
+            } else {
+                self.clock.advance(Duration::from_millis(5));
+            }
+
+            let off_y = *self.bg_offset_y.lock().unwrap();
+            let mut img = aperiodic_pond_scene(0, off_y);
+            if lmb {
+                let (rx, ry) = self.screen_reticle_xy();
+                let (_, wy) = *self.world_reticle_xy.lock().unwrap();
+                let pt = RefPoint::new(rx.round() as u32, ry.round() as u32);
+                if wy > 410.0 {
+                    draw_hollow_red_ring_pred(&mut img, pt);
+                } else {
+                    draw_cast_reticle(&mut img, pt);
+                }
+            } else {
+                draw_idle_hud(&mut img);
+            }
+            let mut seq_g = self.seq.lock().unwrap();
+            *seq_g += 1;
+            let frame = bgr_to_frame(&img, *seq_g, self.clock.now());
+            *self.last_frame.lock().unwrap() = Some(Arc::clone(&frame));
+            frame
+        }
+    }
+
+    impl FrameSource for BgShiftRedWorld {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.last_frame.lock().unwrap().clone()
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Ok(self.build_frame(None))
+        }
+        fn capture_fresh_after(
+            &self,
+            after: Instant,
+            _timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            Ok(self.build_frame(Some(after)))
+        }
+    }
+
+    struct BgShiftBackend {
+        world: Arc<BgShiftRedWorld>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+
+    impl PondAiBackend for BgShiftBackend {
+        fn segment_inland(&mut self, _bgr_720: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let off_y = *self.world.bg_offset_y.lock().unwrap();
+            let y0 = (180 + off_y).clamp(0, REF_HEIGHT as i32) as u32;
+            let y1 = (420 + off_y).clamp(0, REF_HEIGHT as i32) as u32;
+            let mut shifted_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            if y1 > y0 {
+                fill_mask_rect(&mut shifted_water, 220, y0, 1060, y1);
+            }
+            Ok(make_seg(
+                vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize],
+                shifted_water,
+            ))
+        }
+        fn detect_fish(
+            &mut self,
+            _bgr_720: &BgrImage,
+            _opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            let (fx, fy) = self.world.screen_fish_xy();
+            Ok(vec![make_fish(fx, fy, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    // E2E Counterexample A: world-stuck (`world_push_dy_per_move = 0.0`) while camera shifts
+    // `bg_step_dy = -10` per move -> must detect stall after 2 pushes and cancel as OutOfRangeRed
+    // (NOT burn all max_steps = 10!).
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(BgShiftRedWorld {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            world_reticle_xy: Mutex::new((640.0, 500.0)),
+            world_fish_xy: (640.0, 300.0),
+            bg_offset_y: Mutex::new(0),
+            bg_step_dy: -10,
+            world_push_dy_per_move: 0.0,
+            seq: Mutex::new(0),
+            processed: Mutex::new(0),
+            last_frame: Mutex::new(None),
+        });
+        let frames: Arc<dyn FrameSource> = Arc::clone(&world) as Arc<dyn FrameSource>;
+        let (ctx, _tmp) =
+            make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "r2_bg_stall");
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let w_cls = Arc::clone(&world);
+        let mut backend = BgShiftBackend {
+            world: Arc::clone(&world),
+            reticle: Box::new(move |_: &BgrImage, cx: i32, cy: i32| {
+                let (rx, ry) = w_cls.screen_reticle_xy();
+                if (f64::from(cx) - rx).hypot(f64::from(cy) - ry) <= 25.0 {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Red,
+                        confidence: 0.95,
+                        probs: [0.01, 0.02, 0.02, 0.95],
+                    })
+                } else {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::None,
+                        confidence: 0.9,
+                        probs: [0.9, 0.04, 0.03, 0.03],
+                    })
+                }
+            }),
+        };
+        let cast_cfg = FlickCastConfig {
+            max_steps: 10,
+            red_cancel_streak: 2,
+            initial_hint: None,
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            ..FlickCastConfig::default()
+        };
+        let out = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &make_fish(640.0, 300.0, false),
+                &seg,
+                &cast_cfg,
+                TargetFishQuality::All,
+                &aperiodic_pond_scene(0, 0),
+            )
+            .expect("world-stuck Red with bg_shift must cancel safely");
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    steps,
+                } if steps <= 3
+            ),
+            "world-stuck Red drifting with bg_shift must cancel early as OutOfRangeRed (<= 3 steps), got {out:?}"
+        );
+    }
+
+    // E2E Counterexample B: world advances -8 px/move toward water while camera shifts +7 px/move
+    // (screen-space delta is only -1 px/move) -> must NOT false-stall, pushes into water and casts!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(BgShiftRedWorld {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            world_reticle_xy: Mutex::new((640.0, 444.0)), // 3 moves * -8 px -> 420 px (enters water!)
+            world_fish_xy: (640.0, 385.0),
+            bg_offset_y: Mutex::new(0),
+            bg_step_dy: 7,
+            world_push_dy_per_move: -8.0,
+            seq: Mutex::new(0),
+            processed: Mutex::new(0),
+            last_frame: Mutex::new(None),
+        });
+        let frames: Arc<dyn FrameSource> = Arc::clone(&world) as Arc<dyn FrameSource>;
+        let (ctx, _tmp) =
+            make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "r2_bg_push");
+        let mut strategy = PredictiveFlickAimStrategy::default();
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let w_cls = Arc::clone(&world);
+        let mut backend = BgShiftBackend {
+            world: Arc::clone(&world),
+            reticle: Box::new(move |_: &BgrImage, cx: i32, cy: i32| {
+                let (rx, ry) = w_cls.screen_reticle_xy();
+                if (f64::from(cx) - rx).hypot(f64::from(cy) - ry) > 25.0 {
+                    return Ok(ReticleClassification {
+                        label: ReticleClass::None,
+                        confidence: 0.9,
+                        probs: [0.9, 0.04, 0.03, 0.03],
+                    });
+                }
+                let (_, wy) = *w_cls.world_reticle_xy.lock().unwrap();
+                let (fx, fy) = w_cls.screen_fish_xy();
+                if wy > 410.0 {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Red,
+                        confidence: 0.95,
+                        probs: [0.01, 0.02, 0.02, 0.95],
+                    })
+                } else if (rx - fx).hypot(ry - fy) <= 40.0 {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Solid,
+                        confidence: 0.95,
+                        probs: [0.01, 0.02, 0.95, 0.02],
+                    })
+                } else {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Miss,
+                        confidence: 0.95,
+                        probs: [0.01, 0.95, 0.02, 0.02],
+                    })
+                }
+            }),
+        };
+        let cast_cfg = FlickCastConfig {
+            max_steps: 20,
+            red_cancel_streak: 2,
+            initial_hint: None,
+            initial_appear_wait_ms: 40,
+            step_settle_ms: 40,
+            ..FlickCastConfig::default()
+        };
+        let out = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &make_fish(640.0, 385.0, false),
+                &seg,
+                &cast_cfg,
+                TargetFishQuality::All,
+                &aperiodic_pond_scene(0, 0),
+            )
+            .expect("real world push masked by opposite bg_shift must NOT false-stall");
+        assert!(
+            matches!(out, FlickCastOutcome::CastReleased { steps, .. } if steps >= 3),
+            "expected CastReleased after pushing through opposite bg_shift, got {out:?}"
+        );
+    }
 }

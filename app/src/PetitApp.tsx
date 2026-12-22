@@ -1,6 +1,6 @@
 import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
-import { Application, openPath, Window } from "nsh/desktop";
+import { Application, Window } from "nsh/desktop";
 import {
   type BridgeClient,
   canonicalStopReasonKey,
@@ -50,7 +50,6 @@ const DEFAULT_POLL_INTERVAL_MS = 250;
 
 export interface PetitAppProps {
   bridge?: BridgeClient;
-  openPathFn?: (path: string) => Promise<void>;
   writeClipboardText?: ClipboardWriteFn;
   pollIntervalMs?: number;
 }
@@ -97,7 +96,6 @@ function makeStopKey(
 export function PetitApp(props: PetitAppProps) {
   const ownsBridge = !props.bridge;
   const bridge: BridgeClient = props.bridge ?? new NativeBridgeClient();
-  const openDirPath = props.openPathFn ?? openPath;
   const pollMs = props.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 
   const initialStatusRes = bridge.statusSnapshot();
@@ -785,30 +783,40 @@ export function PetitApp(props: PetitAppProps) {
     }
   };
 
+  const extractCopyablePath = (err: BridgeError): string | null => {
+    if (err.code === "path_conflict") return null;
+    const detail = err.detail;
+    if (detail && typeof detail === "object" && "path" in detail) {
+      const candidate = (detail as { path?: unknown }).path;
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
   const handleOpenDiagnosticsDir = async () => {
     if (quitting() || isDiagnosticsDirDirty()) {
       return;
     }
     const gen = ++openDiagGen;
     diagnosticsError.set(null);
-    const dirRes = bridge.ensureDiagnosticsDir();
-    if (!dirRes.ok) {
-      if (!disposed && gen === openDiagGen) {
-        diagnosticsError.set({
-          message: formatErrorSummary(dirRes.error),
-          copyablePath: null,
-        });
-      }
+    const openRes = await bridge.openDiagnosticsDir();
+    if (disposed || gen !== openDiagGen) return;
+    if (!openRes.ok) {
+      const fallbackPath = extractCopyablePath(openRes.error);
+      diagnosticsError.set({
+        message: fallbackPath
+          ? `无法自动打开目录（${fallbackPath}）：${openRes.error.message}`
+          : formatErrorSummary(openRes.error),
+        copyablePath: fallbackPath,
+      });
       return;
     }
-    const absPath = dirRes.data.path;
-    try {
-      await openDirPath(absPath);
-    } catch (err) {
-      if (disposed || gen !== openDiagGen) return;
-      const reason = err instanceof Error ? err.message : String(err);
+    if (!openRes.data.opened) {
+      const absPath = openRes.data.path;
       diagnosticsError.set({
-        message: `无法自动打开目录（${absPath}）：${reason}`,
+        message: `无法自动打开目录（${absPath}）`,
         copyablePath: absPath,
       });
     }

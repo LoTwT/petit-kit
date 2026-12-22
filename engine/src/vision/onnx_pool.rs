@@ -16,33 +16,77 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+fn extract_ort_panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn run_ort_init_guarded<T, F>(dylib_path: Option<&Path>, init_fn: F) -> Result<T, VisionError>
+where
+    F: FnOnce() -> Result<T, VisionError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(init_fn)) {
+        Ok(res) => res,
+        Err(payload) => {
+            let panic_msg = extract_ort_panic_message(&payload);
+            let path_hint = match dylib_path {
+                Some(path) => format!(" (dylib: {})", path.display()),
+                None => String::new(),
+            };
+            Err(VisionError::Ort {
+                model: "ort_init",
+                message: format!(
+                    "ONNX Runtime initialization panicked{path_hint}: {panic_msg}; please check or set PETIT_ORT_DYLIB to point to an onnxruntime dynamic library >= 1.19.x"
+                ),
+            })
+        }
+    }
+}
+
 /// Initialize and return an ONNX Runtime `Environment`.
 ///
 /// If `dylib_path` is provided (when dynamically loading), loads that specific `.dll`/`.dylib`/`.so`;
 /// otherwise `ort` reads `ORT_DYLIB_PATH` or looks beside the executable.
+///
+/// Guards `ort::init()` / `ort::init_from()` and `.build()` with `catch_unwind` so an incompatible
+/// system `onnxruntime.dll` (e.g. Windows System32 1.10.0) returns a structured `VisionError::Ort`
+/// instead of panicking the caller thread.
 pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, VisionError> {
-    let builder = if let Some(path) = dylib_path {
+    if let Some(path) = dylib_path {
         if !path.is_file() {
             return Err(VisionError::ModelMissing(path.to_path_buf()));
         }
-        #[cfg(not(feature = "ort-download"))]
-        {
-            ort::init_from(path).map_err(|e| VisionError::Ort {
-                model: "ort_init",
-                message: format!("failed to load {}: {e}", path.display()),
-            })?
-        }
-        #[cfg(feature = "ort-download")]
-        {
+    }
+    run_ort_init_guarded(dylib_path, || {
+        let builder = if let Some(path) = dylib_path {
+            #[cfg(not(feature = "ort-download"))]
+            {
+                ort::init_from(path).map_err(|e| VisionError::Ort {
+                    model: "ort_init",
+                    message: format!(
+                        "failed to load {}: {e}; please check or set PETIT_ORT_DYLIB to an onnxruntime dynamic library >= 1.19.x",
+                        path.display()
+                    ),
+                })?
+            }
+            #[cfg(feature = "ort-download")]
+            {
+                let _ = path;
+                ort::init()
+            }
+        } else {
             ort::init()
-        }
-    } else {
-        ort::init()
-    };
+        };
 
-    builder.build().map_err(|e| VisionError::Ort {
-        model: "ort_init",
-        message: format!("failed to build ORT environment: {e}"),
+        builder.build().map_err(|e| VisionError::Ort {
+            model: "ort_init",
+            message: format!("failed to build ORT environment: {e}"),
+        })
     })
 }
 
@@ -765,5 +809,44 @@ mod tests {
             TensorOutput::from_raw("reticle_cls", vec![1, 2], vec![0.2, 0.8], dur).unwrap();
         assert_eq!(out_2d.shape, vec![1, 2]);
         assert_eq!(out_2d.data, vec![0.2, 0.8]);
+    }
+
+    #[test]
+    fn ort_init_guarded_converts_str_and_string_panics_into_actionable_vision_error() {
+        // 1. Static str panic (mirrors ort::init() incompatible System32 onnxruntime.dll panic)
+        let err_str = run_ort_init_guarded::<(), _>(None, || {
+            panic!("onnxruntime.dll version 1.10.0 is too old; requires >= 1.19")
+        })
+        .unwrap_err();
+        match err_str {
+            VisionError::Ort { model, message } => {
+                assert_eq!(model, "ort_init");
+                assert!(message.contains("1.10.0"), "got: {message}");
+                assert!(message.contains("PETIT_ORT_DYLIB"), "got: {message}");
+                assert!(message.contains("1.19.x"), "got: {message}");
+            }
+            other => panic!("expected VisionError::Ort, got {other:?}"),
+        }
+
+        // 2. Owned String panic with explicit dylib path hint
+        let fake_dll = Path::new("/custom/onnxruntime.dll");
+        let err_string = run_ort_init_guarded::<(), _>(Some(fake_dll), || {
+            panic!("{}", "ABI mismatch in custom dll".to_string())
+        })
+        .unwrap_err();
+        match err_string {
+            VisionError::Ort { model, message } => {
+                assert_eq!(model, "ort_init");
+                assert!(message.contains("ABI mismatch in custom dll"), "got: {message}");
+                assert!(message.contains("onnxruntime.dll"), "got: {message}");
+                assert!(message.contains("PETIT_ORT_DYLIB"), "got: {message}");
+                assert!(message.contains("1.19.x"), "got: {message}");
+            }
+            other => panic!("expected VisionError::Ort, got {other:?}"),
+        }
+
+        // 3. Normal Ok and Err pass through untouched
+        let ok_val = run_ort_init_guarded(None, || Ok(42usize)).unwrap();
+        assert_eq!(ok_val, 42);
     }
 }

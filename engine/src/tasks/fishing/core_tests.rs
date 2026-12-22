@@ -1094,13 +1094,16 @@ fn flick_cast_red_cancel_and_timeout_cancel_pull_leave_zero_held_and_zero_move_a
             },
         )
         .unwrap();
-        assert_eq!(
-            out,
-            FlickCastOutcome::Cancelled {
-                reason: FlickCancelReason::OutOfRangeRed,
-                on_red: true,
-                steps: 0,
-            }
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    steps,
+                } if steps >= 1
+            ),
+            "stuck Red reticle must attempt relative push then cancel safely with OutOfRangeRed, got {out:?}"
         );
         assert_eq!(guard.stats().cancelled, 1);
         assert!(input.held_inputs().is_empty());
@@ -4892,4 +4895,560 @@ fn followup_unlocked_red_line_detection_respects_custom_red_line_bounds() {
             "run_reel_loop must ignore red lines outside custom red_line_bounds even on unlocked frames"
         );
     }
+}
+
+/// Draw a synthetic hollow red land cast reticle (`rx=34, ry=26`, center dot `5x5`) in BGR24.
+fn draw_hollow_red_cast_reticle(img: &mut BgrImage, center: RefPoint) {
+    let cx = center.x as f64;
+    let cy = center.y as f64;
+    let rx = 34.0_f64;
+    let ry = 26.0_f64;
+    let red = [20u8, 25u8, 240u8];
+    for deg in 0..360 {
+        let th = (deg as f64).to_radians();
+        let x0 = (cx + rx * th.cos()).round() as i32;
+        let y0 = (cy + ry * th.sin()).round() as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let px = x0 + dx;
+                let py = y0 + dy;
+                if px >= 0 && px < REF_WIDTH as i32 && py >= 0 && py < REF_HEIGHT as i32 {
+                    img.set_pixel(px as u32, py as u32, red);
+                }
+            }
+        }
+    }
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let px = (center.x as i32) + dx;
+            let py = (center.y as i32) + dy;
+            if px >= 0 && px < REF_WIDTH as i32 && py >= 0 && py < REF_HEIGHT as i32 {
+                img.set_pixel(px as u32, py as u32, red);
+            }
+        }
+    }
+}
+
+#[test]
+fn detect_red_cast_reticle_candidates_hits_hollow_ring_and_rejects_solid_and_hud() {
+    let vision = FishingVision::new().unwrap();
+    let now = Instant::now();
+
+    // 1. Valid hollow red ring in open playfield -> detected accurately (full-frame & local hint).
+    let mut img = base_water_scene();
+    let target_pt = RefPoint::new(560, 440);
+    draw_hollow_red_cast_reticle(&mut img, target_pt);
+    let f = frame_from_bgr(1, now, &img);
+    let view = FrameView::new(&f).unwrap();
+    assert!(
+        vision.detect_cast_reticle_template_with_hint(&view, None).is_none(),
+        "white bobber template must not match a crimson hollow land ring"
+    );
+    let full_cands = vision.detect_red_cast_reticle_candidates(&view, None);
+    assert!(
+        !full_cands.is_empty(),
+        "expected hollow red ring candidate in full-frame scan"
+    );
+    assert!(
+        full_cands[0].x.abs_diff(target_pt.x) <= 3 && full_cands[0].y.abs_diff(target_pt.y) <= 3,
+        "expected center near {target_pt:?}, got {:?}",
+        full_cands[0]
+    );
+    let hint_cands = vision.detect_red_cast_reticle_candidates(&view, Some(RefPoint::new(600, 460)));
+    assert!(
+        !hint_cands.is_empty()
+            && hint_cands[0].x.abs_diff(target_pt.x) <= 3
+            && hint_cands[0].y.abs_diff(target_pt.y) <= 3,
+        "local hint path must hit hollow red ring, got {hint_cands:?}"
+    );
+
+    // 2. Solid filled red rectangle -> rejected (high fill ratio & filled interior).
+    let mut solid_img = base_water_scene();
+    for y in 400..460 {
+        for x in 520..600 {
+            solid_img.set_pixel(x, y, [20, 25, 240]);
+        }
+    }
+    let f_solid = frame_from_bgr(2, now, &solid_img);
+    let view_solid = FrameView::new(&f_solid).unwrap();
+    assert!(
+        vision
+            .detect_red_cast_reticle_candidates(&view_solid, None)
+            .is_empty(),
+        "solid red block must be rejected"
+    );
+
+    // 3. Hollow red ring inside masked HUD area (top bar y < 90 & bottom-right x >= 1150, y >= 515) -> rejected.
+    let mut hud_img = base_water_scene();
+    draw_hollow_red_cast_reticle(&mut hud_img, RefPoint::new(640, 45));
+    draw_hollow_red_cast_reticle(&mut hud_img, RefPoint::new(1215, 620));
+    let f_hud = frame_from_bgr(3, now, &hud_img);
+    let view_hud = FrameView::new(&f_hud).unwrap();
+    assert!(
+        vision
+            .detect_red_cast_reticle_candidates(&view_hud, None)
+            .is_empty(),
+        "hollow red rings inside HUD mask must be rejected"
+    );
+}
+
+#[test]
+fn flick_cast_pushes_red_land_reticle_into_water_and_casts_with_zero_move_abs() {
+    let vision = FishingVision::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Case A: Starts on dry land (hollow red ring at y=500, water starts at y <= 400, target at (640, 320)).
+    // Pushes via MoveRel3d: Red -> Miss -> Solid -> CastReleased with ZERO MoveAbs!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let reticle_xy = Arc::new(Mutex::new((640.0_f64, 500.0_f64)));
+        let r_obs = Arc::clone(&reticle_xy);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                let mut pos = r_obs.lock().unwrap();
+                pos.0 = (pos.0 + f64::from(*dx) / 1.8).clamp(80.0, 1200.0);
+                pos.1 = (pos.1 + f64::from(*dy) / 1.8).clamp(110.0, 620.0);
+            }
+        }));
+        let r_frame = Arc::clone(&reticle_xy);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let (rx, ry) = *r_frame.lock().unwrap();
+                    let pt = RefPoint::new(rx.round() as u32, ry.round() as u32);
+                    if ry > 400.0 {
+                        // On dry land: only hollow red ring is drawn (NO white bobber template).
+                        draw_hollow_red_cast_reticle(&mut img, pt);
+                    } else {
+                        let solid = (rx - 640.0).hypot(ry - 320.0) <= 30.0;
+                        draw_cast_reticle(&mut img, pt, solid);
+                    }
+                } else {
+                    draw_tool_tab(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let r_cls = Arc::clone(&reticle_xy);
+        let mut cls = move |_: &BgrImage, cx: i32, cy: i32| {
+            let (rx, ry) = *r_cls.lock().unwrap();
+            if (f64::from(cx) - rx).hypot(f64::from(cy) - ry) > 25.0 {
+                return Ok(make_cls(ReticleClass::None));
+            }
+            if ry > 400.0 {
+                Ok(make_cls(ReticleClass::Red))
+            } else if (rx - 640.0).hypot(ry - 320.0) <= 30.0 {
+                Ok(make_cls(ReticleClass::Solid))
+            } else {
+                Ok(make_cls(ReticleClass::Miss))
+            }
+        };
+
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                initial_hint: None,
+                initial_appear_wait_ms: 40,
+                step_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            matches!(out, FlickCastOutcome::CastReleased { steps, .. } if steps >= 1),
+            "starting on Red land ring must push into water and release Solid cast, got {out:?}"
+        );
+        assert_eq!(guard.stats().casts, 1);
+        assert!(input.held_inputs().is_empty());
+        input.assert_zero_move_abs();
+    }
+
+    // Case B: Hollow red ring stuck against land boundary (ignores MoveRel3d) -> cancels safely with OutOfRangeRed.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(|seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    draw_hollow_red_cast_reticle(&mut img, RefPoint::new(640, 500));
+                } else {
+                    draw_tool_tab(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, cx: i32, cy: i32| {
+            if (f64::from(cx) - 640.0).hypot(f64::from(cy) - 500.0) <= 25.0 {
+                Ok(make_cls(ReticleClass::Red))
+            } else {
+                Ok(make_cls(ReticleClass::None))
+            }
+        };
+
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                initial_hint: None,
+                red_cancel_streak: 2,
+                initial_appear_wait_ms: 40,
+                step_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    steps,
+                } if steps >= 1
+            ),
+            "stalled hollow red ring must cancel safely with OutOfRangeRed, got {out:?}"
+        );
+        assert_eq!(guard.stats().cancelled, 1);
+        input.assert_zero_move_abs();
+    }
+}
+
+#[test]
+fn r3_local_hint_clutter_falls_back_to_full_frame_and_post_push_centerless_red_never_skips_water_cancel()
+{
+    use crate::tasks::fishing::cast::probe_cast_reticle;
+
+    let vision = FishingVision::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+    let now = Instant::now();
+
+    // Part A: Local hint window contains red shore clutter that passes geometry but is rejected by
+    // `reticle_cls`; real hollow red reticle is far outside `hint ± (180, 140)`.
+    // `probe_cast_reticle` MUST fall back to full-frame scan and localize the real red ring!
+    {
+        let mut img = base_water_scene();
+        let clutter_pt = RefPoint::new(300, 260);
+        let real_red_pt = RefPoint::new(860, 500);
+        draw_hollow_red_cast_reticle(&mut img, clutter_pt);
+        draw_hollow_red_cast_reticle(&mut img, real_red_pt);
+        let f = frame_from_bgr(1, now, &img);
+        let view = FrameView::new(&f).unwrap();
+
+        let mut cls = |_: &BgrImage, cx: i32, cy: i32| {
+            if (f64::from(cx) - 860.0).hypot(f64::from(cy) - 500.0) <= 20.0 {
+                Ok(make_cls(ReticleClass::Red))
+            } else {
+                Ok(make_cls(ReticleClass::None))
+            }
+        };
+        let probe = probe_cast_reticle(
+            &vision,
+            &view,
+            Some(RefPoint::new(310, 265)),
+            RefPoint::new(640, 320),
+            &mut cls,
+        )
+        .unwrap();
+        assert_eq!(probe.cls.label, ReticleClass::Red);
+        let found = probe
+            .detected_center
+            .expect("full-frame fallback must find real red reticle outside hint window");
+        assert!(
+            found.x.abs_diff(real_red_pt.x) <= 3 && found.y.abs_diff(real_red_pt.y) <= 3,
+            "expected real red ring near {real_red_pt:?}, got {found:?}"
+        );
+    }
+
+    // Part B: Occluded centerless Red between stuck Red frames (`Some(pos) -> None -> Some(pos)`)
+    // preserves `prev_red_center` so stall streak still accumulates and cancels cleanly.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let poll_count = Arc::new(AtomicU64::new(0));
+        let pc_frame = Arc::clone(&poll_count);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let n = pc_frame.fetch_add(1, Ordering::SeqCst);
+                    // Odd frames hide the red ring (simulating occlusion), even frames show it stuck at (640, 500).
+                    if n % 2 == 0 {
+                        draw_hollow_red_cast_reticle(&mut img, RefPoint::new(640, 500));
+                    }
+                } else {
+                    draw_tool_tab(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        // Low-confidence 0.30 fallback on occluded frames must NOT reset `prev_red_center`.
+        let mut cls = |bgr: &BgrImage, cx: i32, cy: i32| {
+            let is_red_px = bgr
+                .pixel(cx as u32, cy as u32)
+                .is_some_and(|px| px[2] > 200 && px[0] < 60);
+            if is_red_px {
+                Ok(make_cls(ReticleClass::Red))
+            } else {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Red,
+                    confidence: 0.30,
+                    probs: [0.25, 0.22, 0.23, 0.30],
+                })
+            }
+        };
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                red_cancel_streak: 2,
+                missing_cancel_streak: 6,
+                max_steps: 10,
+                initial_appear_wait_ms: 40,
+                step_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    steps,
+                } if steps <= 3
+            ),
+            "occluded frames must not reset prev_red_center; stuck ring must cancel early as OutOfRangeRed, got {out:?}"
+        );
+    }
+
+    // Part C: After pushing Red toward water, if the next frames lose the reticle center and
+    // fallback classifies stale pre-push land `hint` as Red, MUST NOT trust `already_on_red=true`
+    // (must run cancel_pull_steps and water_cancel_settle_ms / retract, returning `on_red: false`).
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let pushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p_obs = Arc::clone(&pushed);
+        let pull_moves = Arc::new(AtomicU64::new(0));
+        let pm_obs = Arc::clone(&pull_moves);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx: _, dy }) = rec {
+                if *dy < 0 {
+                    p_obs.store(true, Ordering::SeqCst);
+                } else if *dy >= 200 {
+                    pm_obs.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+        let p_frame = Arc::clone(&pushed);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    // Before push: draw hollow red ring on land. After push: reticle temporarily unseen!
+                    if !p_frame.load(Ordering::SeqCst) {
+                        draw_hollow_red_cast_reticle(&mut img, RefPoint::new(640, 500));
+                    }
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        // Always returns high-confidence Red even on centerless fallback (stale pre-push hint).
+        let mut cls = |_: &BgrImage, _: i32, _: i32| Ok(make_cls(ReticleClass::Red));
+
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                red_cancel_streak: 2,
+                cancel_pull_steps: 2,
+                initial_appear_wait_ms: 40,
+                step_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: false,
+                    steps: 1,
+                }
+            ),
+            "post-push centerless fallback must NOT trust stale hint as on_red=true, got {out:?}"
+        );
+        assert!(
+            pull_moves.load(Ordering::SeqCst) >= 2,
+            "cancel_pull_steps must execute when on_red is false after post-push centerless cancel"
+        );
+    }
+}
+
+#[test]
+fn r4_retract_cast_and_wait_uses_1200ms_frame_timeout_instead_of_600ms() {
+    use crate::tasks::fishing::rod::DEFAULT_FISHING_FRAME_TIMEOUT_MS;
+
+    assert_eq!(DEFAULT_FISHING_FRAME_TIMEOUT_MS, 1200);
+    assert_eq!(RodEquipConfig::default().frame_timeout_ms, 1200);
+    assert_eq!(FlickCastConfig::default().frame_timeout_ms, 1200);
+    assert_eq!(WaitBiteConfig::default().frame_timeout_ms, 1200);
+    assert_eq!(ReelConfig::default().frame_timeout_ms, 1200);
+    assert_eq!(DialogueDismissConfig::default().frame_timeout_ms, 1200);
+
+    struct TimeoutRecordingFrameSource {
+        clock: Arc<MockClock>,
+        observed_timeouts: Arc<Mutex<Vec<Duration>>>,
+        seq: Mutex<u64>,
+    }
+
+    impl FrameSource for TimeoutRecordingFrameSource {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            None
+        }
+        fn wait_frame_after_seq(
+            &self,
+            _prev_seq: u64,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            self.observed_timeouts.lock().unwrap().push(timeout);
+            let mut img = base_water_scene();
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            Ok(Arc::new(frame_from_bgr(*s, self.clock.now(), &img)))
+        }
+        fn capture_fresh_after(
+            &self,
+            _after: Instant,
+            timeout: Duration,
+        ) -> Result<Arc<Frame>, PlatformError> {
+            self.observed_timeouts.lock().unwrap().push(timeout);
+            let mut img = base_water_scene();
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            Ok(Arc::new(frame_from_bgr(*s, self.clock.now(), &img)))
+        }
+    }
+
+    let vision = FishingVision::new().unwrap();
+    let clock = Arc::new(MockClock::new());
+    let input = TimedMockInput::new(Arc::clone(&clock));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let frames: Arc<dyn FrameSource> = Arc::new(TimeoutRecordingFrameSource {
+        clock: Arc::clone(&clock),
+        observed_timeouts: Arc::clone(&observed),
+        seq: Mutex::new(0),
+    });
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+
+    let ok = retract_cast_and_wait_with_guard(
+        &ctx,
+        &vision,
+        None,
+        None,
+        Duration::from_millis(2400),
+        2,
+    )
+    .expect("retract should confirm idle HUD");
+    assert!(ok);
+    let recorded = observed.lock().unwrap().clone();
+    assert!(
+        !recorded.is_empty() && recorded.iter().all(|&d| d == Duration::from_millis(1200)),
+        "retract_cast_and_wait_with_guard must use 1200ms frame_timeout (not 600ms), got {recorded:?}"
+    );
 }

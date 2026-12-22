@@ -10,6 +10,7 @@ import type {
   LogEntry,
   LogLevelFilter,
   LogsAfterData,
+  OpenDiagnosticsDirData,
   ReadinessReport,
   StartTaskData,
   StopReason,
@@ -26,6 +27,7 @@ export interface BridgeClient {
   logsAfter(afterSeq: number, limit: number): BridgeEnvelope<LogsAfterData>;
   recentLogs(limit: number): BridgeEnvelope<LogsAfterData>;
   ensureDiagnosticsDir(): BridgeEnvelope<EnsureDiagnosticsDirData>;
+  openDiagnosticsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>>;
   stopSync(): BridgeEnvelope<StopTaskData>;
   startTask(
     taskKind: TaskKind,
@@ -134,6 +136,22 @@ export class NativeBridgeClient implements BridgeClient {
     return parseEnvelope<EnsureDiagnosticsDirData>(
       this.inner.ensureDiagnosticsDir(),
     );
+  }
+
+  async openDiagnosticsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>> {
+    try {
+      const raw = await this.inner.openDiagnosticsDir();
+      return parseEnvelope<OpenDiagnosticsDirData>(raw);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          code: "internal",
+          message: err instanceof Error ? err.message : String(err),
+          detail: null,
+        },
+      };
+    }
   }
 
   stopSync(): BridgeEnvelope<StopTaskData> {

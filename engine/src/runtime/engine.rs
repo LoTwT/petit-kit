@@ -894,6 +894,26 @@ impl Engine {
             }
         };
 
+        let finalize_start_panic = |msg: String| -> EngineError {
+            tracing::error!("engine preflight panicked in run_id={run_id}: {msg}");
+            let panic_reason = StopReason::Panic(msg.clone());
+            let won_race = handle.stop.trigger_and_report(panic_reason.clone());
+            let final_reason = handle.stop.reason().unwrap_or(panic_reason);
+            self.state.set_phase_if_current(
+                &handle,
+                EnginePhase::Stopped {
+                    run_id,
+                    reason: final_reason.clone(),
+                },
+            );
+            handle.mark_done(final_reason.clone());
+            if !won_race {
+                EngineError::Stopped(Some(final_reason))
+            } else {
+                EngineError::Internal(format!("preflight panicked: {msg}"))
+            }
+        };
+
         // 0. Capture-independent task configuration pre-start validation BEFORE any OS/backend
         //    side effects (no residual input release, preflight, focus handover, capture, or arming).
         //    Checks `handle.stop` both before and immediately after validation so a concurrent
@@ -914,10 +934,10 @@ impl Engine {
                 h();
             }
         }
-        let preloaded_cooking_vision = match &task {
+        let preloaded_cooking_vision = match catch_unwind(AssertUnwindSafe(|| match &task {
             TaskConfig::Cooking(cooking_cfg) => {
                 match crate::tasks::cooking::validate_prestart(cooking_cfg, &self.asset_paths) {
-                    Ok(vision) => Some(vision),
+                    Ok(vision) => Ok(Some(vision)),
                     Err(err) => {
                         if let RuntimeError::SafetyStop {
                             ref code,
@@ -928,25 +948,27 @@ impl Engine {
                                 "prestart safety stop in run_id={run_id}: safety_stop({code}): {message}"
                             );
                         }
-                        return Err(finalize_start_abort(err));
+                        Err(err)
                     }
                 }
             }
             TaskConfig::PondFishing(pond_cfg) => {
-                if let Err(err) = crate::tasks::pond::validate_prestart(pond_cfg) {
-                    return Err(finalize_start_abort(err));
-                }
-                None
+                crate::tasks::pond::validate_prestart(pond_cfg).map(|()| None)
             }
             TaskConfig::CoastalFishing(coastal_cfg) => {
-                if let Err(err) = crate::tasks::coastal::validate_prestart(coastal_cfg) {
-                    return Err(finalize_start_abort(err));
-                }
-                None
+                crate::tasks::coastal::validate_prestart(coastal_cfg).map(|()| None)
             }
+        })) {
+            Ok(Ok(vision)) => vision,
+            Ok(Err(err)) => return Err(finalize_start_abort(err)),
+            Err(payload) => return Err(finalize_start_panic(extract_panic_message(&payload))),
         };
-        if let Err(err) = self.backend.validate_models_prestart(&task, &self.asset_paths) {
-            return Err(finalize_start_abort(err));
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.backend.validate_models_prestart(&task, &self.asset_paths)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(finalize_start_abort(err)),
+            Err(payload) => return Err(finalize_start_panic(extract_panic_message(&payload))),
         }
         if handle.stop.is_stopped() {
             return Err(finalize_start_abort(RuntimeError::Stopped(
@@ -962,8 +984,10 @@ impl Engine {
         }
 
         // Always release any residual stuck keys before preflight; fail fast if release fails.
-        if let Err(err) = self.backend.release_residual_inputs() {
-            return Err(finalize_start_abort(RuntimeError::Platform(err)));
+        match catch_unwind(AssertUnwindSafe(|| self.backend.release_residual_inputs())) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(finalize_start_abort(RuntimeError::Platform(err))),
+            Err(payload) => return Err(finalize_start_panic(extract_panic_message(&payload))),
         }
         if handle.stop.is_stopped() {
             return Err(finalize_start_abort(RuntimeError::Stopped(
@@ -972,9 +996,10 @@ impl Engine {
         }
 
         // 1. Preflight (window discovery, 16:9, DisplayConfig SDR fail-fast, UIPI fail-fast).
-        let preflight = match self.backend.preflight() {
-            Ok(p) => p,
-            Err(e) => return Err(finalize_start_abort(e)),
+        let preflight = match catch_unwind(AssertUnwindSafe(|| self.backend.preflight())) {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return Err(finalize_start_abort(e)),
+            Err(payload) => return Err(finalize_start_panic(extract_panic_message(&payload))),
         };
         if handle.stop.is_stopped() {
             return Err(finalize_start_abort(RuntimeError::Stopped(
@@ -983,11 +1008,13 @@ impl Engine {
         }
 
         // 2. Focus handover (SetForegroundWindow, wait up to 5s without AttachThreadInput/Alt hack).
-        if let Err(e) =
+        match catch_unwind(AssertUnwindSafe(|| {
             self.backend
                 .ensure_foreground(preflight.hwnd, &handle.stop, FOREGROUND_WAIT_TIMEOUT)
-        {
-            return Err(finalize_start_abort(e));
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(finalize_start_abort(e)),
+            Err(payload) => return Err(finalize_start_panic(extract_panic_message(&payload))),
         }
         if handle.stop.is_stopped() {
             return Err(finalize_start_abort(RuntimeError::Stopped(
@@ -996,14 +1023,17 @@ impl Engine {
         }
 
         // 3. After foreground confirmed: start SafetyGuard + WgcFrameSource and arm InputController.
-        let prepared = match self.backend.start_capture_and_safety(
-            &preflight,
-            run_id,
-            &self.config,
-            Arc::clone(&handle.stop),
-        ) {
-            Ok(p) => p,
-            Err(e) => return Err(finalize_start_abort(e)),
+        let prepared = match catch_unwind(AssertUnwindSafe(|| {
+            self.backend.start_capture_and_safety(
+                &preflight,
+                run_id,
+                &self.config,
+                Arc::clone(&handle.stop),
+            )
+        })) {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return Err(finalize_start_abort(e)),
+            Err(payload) => return Err(finalize_start_panic(extract_panic_message(&payload))),
         };
 
         // Attach active input & frame source to this `RunHandle` and optionally register the
@@ -1032,15 +1062,33 @@ impl Engine {
         }
 
         // 4. Task-scoped model load (Cooking = zero load; Pond/Coastal = intra=4, inter=1 warmup).
-        let mut model_pool = match self.backend.load_models_for_task(&task, &self.asset_paths) {
-            Ok(pool) => pool,
-            Err(e) => {
+        //    Guarded with `catch_unwind` so a panic (e.g. incompatible ORT runtime) always releases
+        //    inputs, shuts down WGC/SafetyGuard, marks `RunHandle` done with `StopReason::Panic`,
+        //    and returns a structured `EngineError::Internal` instead of wedging the engine.
+        let mut model_pool = match catch_unwind(AssertUnwindSafe(|| {
+            self.backend.load_models_for_task(&task, &self.asset_paths)
+        })) {
+            Ok(Ok(pool)) => pool,
+            Ok(Err(e)) => {
                 prepared.input.emergency_release_all();
                 drop(emergency_reg);
                 if let Some(guards) = prepared.guards {
                     guards.shutdown();
                 }
                 return Err(finalize_start_abort(e));
+            }
+            Err(payload) => {
+                let msg = extract_panic_message(&payload);
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    prepared.input.emergency_release_all();
+                }));
+                drop(emergency_reg);
+                if let Some(guards) = prepared.guards {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        guards.shutdown();
+                    }));
+                }
+                return Err(finalize_start_panic(msg));
             }
         };
 

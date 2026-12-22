@@ -3860,3 +3860,186 @@ fn auto_max_batch_false_skips_slider_and_plus_actions() {
     );
     assert_eq!(frames.snapshot_counters().0, 1);
 }
+
+#[test]
+fn start_click_and_retry_click_wait_pre_park_before_moving_cursor_and_post_park_before_polling() {
+    struct TimestampedInput {
+        inner: Arc<MockInputController>,
+        clock: Arc<MockClock>,
+        log: Mutex<Vec<(Instant, InputAction)>>,
+    }
+
+    impl InputController for TimestampedInput {
+        fn arm(&self, run_id: u64) -> Result<(), PlatformError> {
+            self.inner.arm(run_id)
+        }
+        fn disarm(&self) {
+            self.inner.disarm();
+        }
+        fn is_armed(&self) -> bool {
+            self.inner.is_armed()
+        }
+        fn active_run_id(&self) -> u64 {
+            self.inner.active_run_id()
+        }
+        fn live_window_state(&self) -> Result<WindowState, PlatformError> {
+            self.inner.live_window_state()
+        }
+        fn execute_intent(&self, intent: &crate::platform::InputIntent) -> Result<(), PlatformError> {
+            let res = self.inner.execute_intent(intent);
+            if res.is_ok() {
+                self.log.lock().unwrap().push((self.clock.now(), intent.action));
+            }
+            res
+        }
+        fn set_held_inputs(
+            &self,
+            run_id: u64,
+            geometry_epoch: u64,
+            desired: &crate::platform::HeldInputs,
+        ) -> Result<(), PlatformError> {
+            self.inner.set_held_inputs(run_id, geometry_epoch, desired)
+        }
+        fn release_held_inputs_not_in(
+            &self,
+            run_id: u64,
+            geometry_epoch: u64,
+            keep: &crate::platform::HeldInputs,
+        ) -> Result<(), PlatformError> {
+            self.inner
+                .release_held_inputs_not_in(run_id, geometry_epoch, keep)
+        }
+        fn held_inputs(&self) -> crate::platform::HeldInputs {
+            self.inner.held_inputs()
+        }
+        fn emergency_release_all(&self) {
+            self.inner.emergency_release_all();
+        }
+    }
+
+    assert_eq!(POST_CLICK_PRE_PARK, Duration::from_millis(65));
+    assert_eq!(POST_CLICK_POST_PARK, Duration::from_millis(55));
+    assert_eq!(QUANTITY_PRE_PARK_DELAY, Duration::from_millis(50));
+    assert_eq!(QUANTITY_REMAINING_DELAY, Duration::from_millis(70));
+
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let inner_input = make_input(1280, 720);
+    let timed_input = Arc::new(TimestampedInput {
+        inner: Arc::clone(&inner_input),
+        clock: Arc::clone(&clock),
+        log: Mutex::new(Vec::new()),
+    });
+    let frame_times: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let ft_clone = Arc::clone(&frame_times);
+    let clk_clone = Arc::clone(&clock);
+
+    // 1st click on `开始烹饪` stays on menu -> triggers 1.8 s retry click -> 2nd click enters Skip -> Stage2 -> Reward -> Menu.
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&inner_input),
+        1280,
+        720,
+        Scene::menu_active(&[SWATCH_NORMAL, SWATCH_BLUE]),
+        Box::new(|sim, act| match act {
+            InputAction::MouseLeftDown(cp) if is_click_in_start_btn(*cp, sim.width, sim.height) => {
+                sim.custom_counter += 1;
+                if sim.custom_counter >= 2 {
+                    sim.scene = Scene::Skip {
+                        with_bag_full_toast: false,
+                    };
+                }
+            }
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+            }
+            InputAction::MouseLeftDown(cp)
+                if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                match sim.scene {
+                    Scene::Stage2 => sim.scene = Scene::Reward,
+                    Scene::Reward => {
+                        sim.scene = Scene::menu_active(&[SWATCH_NORMAL, SWATCH_BLUE]);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }),
+        Some(Box::new(move |_sim, _fresh| {
+            ft_clone.lock().unwrap().push(clk_clone.now());
+        })),
+    );
+
+    timed_input.arm(77).unwrap();
+    let ctx = TaskContext::new(
+        77,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        Arc::clone(&timed_input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+    let vision = CookingVision::from_embedded_only().unwrap();
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    run_with_vision(&cfg, &ctx, Arc::new(vision)).expect("1 round completes after 1.8s retry");
+
+    let log = timed_input.log.lock().unwrap().clone();
+    let ftimes = frame_times.lock().unwrap().clone();
+
+    let mut verified_clicks = 0usize;
+    for i in 0..log.len() {
+        let InputAction::MouseLeftDown(cp) = log[i].1 else {
+            continue;
+        };
+        if !is_click_in_start_btn(cp, 1280, 720) {
+            continue;
+        }
+        // Immediately followed by MouseLeftUp then MoveAbs(SAFE_CONTINUE_CLICK).
+        let (up_time, up_act) = log
+            .get(i + 1)
+            .copied()
+            .expect("start click MouseLeftDown must be followed by MouseLeftUp");
+        assert_eq!(up_act, InputAction::MouseLeftUp);
+        let (park_time, park_act) = log
+            .get(i + 2)
+            .copied()
+            .expect("start click MouseLeftUp must be followed by cursor park MoveAbs");
+        assert!(
+            matches!(
+                park_act,
+                InputAction::MoveAbs(p) if is_click_near_ref(p, SAFE_CONTINUE_CLICK, 1280, 720, 2)
+            ),
+            "expected MoveAbs(SAFE_CONTINUE_CLICK) after MouseLeftUp, got {park_act:?}"
+        );
+        let pre_park_gap = park_time.saturating_duration_since(up_time);
+        assert!(
+            pre_park_gap >= POST_CLICK_PRE_PARK,
+            "click #{verified_clicks}: MoveAbs(SAFE_CONTINUE_CLICK) must wait >= {POST_CLICK_PRE_PARK:?} after MouseLeftUp, got {pre_park_gap:?}"
+        );
+        let next_frame_after_park = ftimes
+            .iter()
+            .copied()
+            .find(|&t| t >= park_time)
+            .expect("must capture a post-park frame");
+        let post_park_gap = next_frame_after_park.saturating_duration_since(park_time);
+        assert!(
+            post_park_gap >= POST_CLICK_POST_PARK,
+            "click #{verified_clicks}: next frame poll must wait >= {POST_CLICK_POST_PARK:?} after cursor park, got {post_park_gap:?}"
+        );
+        verified_clicks += 1;
+    }
+
+    assert_eq!(
+        verified_clicks, 2,
+        "must verify BOTH initial click and 1.8 s retry click"
+    );
+}

@@ -4829,4 +4829,221 @@ mod tests {
         // Release second barrier so the worker finishes Engine teardown cleanly.
         drop(_release_runner_guard);
     }
+
+    #[test]
+    fn start_preflight_and_model_load_panics_cleanup_guards_never_wedge_and_allow_next_run() {
+        struct CountingGuards(Arc<AtomicUsize>);
+        impl ActiveSessionGuards for CountingGuards {
+            fn shutdown(self: Box<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct PanicStageBackend {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            guards_shutdown: Arc<AtomicUsize>,
+            panic_in_preflight: AtomicBool,
+            panic_in_load_models: AtomicBool,
+        }
+
+        impl EngineBackend for PanicStageBackend {
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+            fn release_residual_inputs(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn preflight(&self) -> Result<PreflightResult, RuntimeError> {
+                if self.panic_in_preflight.swap(false, Ordering::SeqCst) {
+                    panic!("simulated preflight panic");
+                }
+                Ok(PreflightResult {
+                    hwnd: 1,
+                    client_size: [1280, 720],
+                    hdr: HdrStatus {
+                        is_hdr: false,
+                        is_acm_only: false,
+                        white_nits: 203.0,
+                    },
+                })
+            }
+            fn ensure_foreground(
+                &self,
+                _hwnd: isize,
+                _stop: &StopSignal,
+                _timeout: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn start_capture_and_safety(
+                &self,
+                _preflight: &PreflightResult,
+                run_id: u64,
+                _config: &AppConfig,
+                _stop: Arc<StopSignal>,
+            ) -> Result<PreparedRun, RuntimeError> {
+                self.input.arm(run_id).map_err(RuntimeError::Platform)?;
+                Ok(PreparedRun {
+                    frames: Arc::new(ReplayFrameSource::from_frames(Vec::new())),
+                    input: Arc::clone(&self.input) as Arc<dyn InputController>,
+                    guards: Some(Box::new(CountingGuards(Arc::clone(&self.guards_shutdown)))),
+                })
+            }
+            fn register_process_emergency_hook(&self) -> bool {
+                false
+            }
+            fn load_models_for_task(
+                &self,
+                _task: &TaskConfig,
+                _asset_paths: &AssetPaths,
+            ) -> Result<crate::vision::onnx_pool::TaskModels, RuntimeError> {
+                if self.panic_in_load_models.swap(false, Ordering::SeqCst) {
+                    panic!("simulated ORT init panic in load_models_for_task");
+                }
+                Ok(crate::vision::onnx_pool::TaskModels::None)
+            }
+        }
+
+        // Case A: Panic in `load_models_for_task` (after step 3 armed input & started guards).
+        {
+            let input = Arc::new(MockInputController::new());
+            let guards_shutdown = Arc::new(AtomicUsize::new(0));
+            let backend = Arc::new(PanicStageBackend {
+                clock: Arc::new(MockClock::new()),
+                input: Arc::clone(&input),
+                guards_shutdown: Arc::clone(&guards_shutdown),
+                panic_in_preflight: AtomicBool::new(false),
+                panic_in_load_models: AtomicBool::new(true),
+            });
+            let engine = Engine::with_backend(
+                AppConfig::default(),
+                AssetPaths::default(),
+                backend,
+                LogRing::new(32),
+                Arc::new(|_, _, _| Ok(())),
+            );
+
+            let err = engine
+                .start_with_stop_signal(dummy_cooking_task(), Arc::new(StopSignal::new()))
+                .expect_err("panic in load_models_for_task must become structured Err");
+            assert!(
+                matches!(err, EngineError::Internal(ref msg) if msg.contains("simulated ORT init panic")),
+                "expected EngineError::Internal with panic message, got {err:?}"
+            );
+            assert!(!input.is_armed(), "input must be disarmed after preflight panic");
+            assert!(
+                input.emergency_release_count() >= 1,
+                "emergency_release_all must be invoked after load_models_for_task panic"
+            );
+            assert_eq!(
+                guards_shutdown.load(Ordering::SeqCst),
+                1,
+                "ActiveSessionGuards::shutdown must be called on load_models_for_task panic"
+            );
+            assert!(
+                matches!(
+                    engine.status_snapshot().phase,
+                    EnginePhase::Stopped {
+                        run_id: 1,
+                        reason: StopReason::Panic(ref m)
+                    } if m.contains("simulated ORT init panic")
+                ),
+                "phase must transition to Stopped {{ run_id: 1, reason: Panic }}: {:?}",
+                engine.status_snapshot().phase
+            );
+
+            // `stop_with_outcome` must return immediately as Completed (never TimedOut / wedged).
+            let t0 = Instant::now();
+            let stop_outcome = engine.stop_with_outcome(Duration::from_millis(100));
+            assert!(
+                matches!(
+                    stop_outcome,
+                    EngineStopOutcome::Completed {
+                        run_id: 1,
+                        reason: StopReason::Panic(_)
+                    }
+                ),
+                "stop_with_outcome must complete immediately without timing out, got {stop_outcome:?}"
+            );
+            assert!(t0.elapsed() < Duration::from_millis(80));
+
+            // Subsequent run starts cleanly with run_id == 2.
+            let next_run_id = engine
+                .start_with_stop_signal(dummy_cooking_task(), Arc::new(StopSignal::new()))
+                .expect("subsequent start after preflight panic must succeed");
+            assert_eq!(next_run_id, 2);
+            let done = engine
+                .wait_until_stopped(Duration::from_secs(2))
+                .expect("run 2 completes");
+            assert_eq!(
+                done.phase,
+                EnginePhase::Stopped {
+                    run_id: 2,
+                    reason: StopReason::Completed
+                }
+            );
+        }
+
+        // Case B: Panic in `preflight` (before step 3).
+        {
+            let input = Arc::new(MockInputController::new());
+            let guards_shutdown = Arc::new(AtomicUsize::new(0));
+            let backend = Arc::new(PanicStageBackend {
+                clock: Arc::new(MockClock::new()),
+                input: Arc::clone(&input),
+                guards_shutdown: Arc::clone(&guards_shutdown),
+                panic_in_preflight: AtomicBool::new(true),
+                panic_in_load_models: AtomicBool::new(false),
+            });
+            let engine = Engine::with_backend(
+                AppConfig::default(),
+                AssetPaths::default(),
+                backend,
+                LogRing::new(32),
+                Arc::new(|_, _, _| Ok(())),
+            );
+
+            let err = engine
+                .start_with_stop_signal(dummy_cooking_task(), Arc::new(StopSignal::new()))
+                .expect_err("panic in preflight must become structured Err");
+            assert!(
+                matches!(err, EngineError::Internal(ref msg) if msg.contains("simulated preflight panic")),
+                "expected EngineError::Internal, got {err:?}"
+            );
+            assert!(
+                matches!(
+                    engine.status_snapshot().phase,
+                    EnginePhase::Stopped {
+                        run_id: 1,
+                        reason: StopReason::Panic(ref m)
+                    } if m.contains("simulated preflight panic")
+                ),
+                "phase must be Stopped {{ run_id: 1, reason: Panic }}: {:?}",
+                engine.status_snapshot().phase
+            );
+            assert!(matches!(
+                engine.stop_with_outcome(Duration::from_millis(100)),
+                EngineStopOutcome::Completed {
+                    run_id: 1,
+                    reason: StopReason::Panic(_)
+                }
+            ));
+
+            let next_run_id = engine
+                .start_with_stop_signal(dummy_cooking_task(), Arc::new(StopSignal::new()))
+                .expect("subsequent start after preflight panic must succeed");
+            assert_eq!(next_run_id, 2);
+            let done = engine
+                .wait_until_stopped(Duration::from_secs(2))
+                .expect("run 2 completes");
+            assert_eq!(
+                done.phase,
+                EnginePhase::Stopped {
+                    run_id: 2,
+                    reason: StopReason::Completed
+                }
+            );
+        }
+    }
 }
