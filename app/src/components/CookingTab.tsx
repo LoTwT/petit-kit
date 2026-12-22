@@ -9,6 +9,7 @@ import {
   NumberField,
   SegmentedRadioField,
   SwitchField,
+  U32_MAX,
   ValidationIssuesList,
 } from "./FormPrimitives";
 
@@ -41,10 +42,15 @@ export function CookingTab(props: CookingTabProps) {
     const r = props.readiness();
     if (!r) return "资源就绪状态检测中…";
     const tplCount = r.templates.embedded_core_count;
-    const bagStatus = r.templates.bag_full_present
-      ? "cook_bag_full.png 已就绪"
-      : "cook_bag_full.png 未提供";
-    return `内置 ${tplCount} 模板 · ${bagStatus}`;
+    const embeddedLabel = r.templates.embedded_ready
+      ? `内置 ${tplCount} 模板已就绪`
+      : `内置 ${tplCount} 模板未就绪`;
+    const bagStatus = r.templates.bag_full_error
+      ? "cook_bag_full.png 加载失败"
+      : r.templates.bag_full_present
+        ? "cook_bag_full.png 已就绪"
+        : "cook_bag_full.png 未提供";
+    return `${embeddedLabel} · ${bagStatus}`;
   };
 
   return (
@@ -60,6 +66,7 @@ export function CookingTab(props: CookingTabProps) {
               : props.config().max_rounds
           }
           min={0}
+          max={U32_MAX}
           step={1}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("cooking.max_rounds")}
@@ -99,6 +106,16 @@ export function CookingTab(props: CookingTabProps) {
             {readinessSummary()}
           </Text>
         )}
+        {props.readinessError() === null &&
+          props.readiness()?.templates.bag_full_error && (
+            <Text
+              testID="cooking-bag-full-error"
+              class="text-[12px] font-medium text-destructive"
+            >
+              cook_bag_full.png 损坏或无法解码：
+              {props.readiness()!.templates.bag_full_error}
+            </Text>
+          )}
         <ValidationIssuesList
           validation={props.validation}
           loading={props.validationLoading}

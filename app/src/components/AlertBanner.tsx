@@ -38,7 +38,7 @@ export function AlertBanner(props: AlertBannerProps) {
               class="px-4 py-3 bg-destructive/15 gap-1"
             >
               <Text class="text-[13px] font-semibold text-destructive">
-                后台线程未在限定时间内退出，物理输入已解除保护，请重启应用。
+                已触发输入急停，后台线程未及时退出，请重启应用。
               </Text>
             </View>
           )}

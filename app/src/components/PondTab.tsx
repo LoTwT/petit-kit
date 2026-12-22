@@ -12,6 +12,7 @@ import {
   formatOrtSummary,
   NumberField,
   SegmentedRadioField,
+  U32_MAX,
   ValidationIssuesList,
 } from "./FormPrimitives";
 
@@ -101,6 +102,7 @@ export function PondTab(props: PondTabProps) {
               : props.config().max_catches
           }
           min={0}
+          max={U32_MAX}
           step={1}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("pond.max_catches")}
@@ -115,6 +117,7 @@ export function PondTab(props: PondTabProps) {
               : props.config().max_duration_min
           }
           min={0}
+          max={U32_MAX}
           step={5}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("pond.max_duration_min")}
@@ -129,6 +132,7 @@ export function PondTab(props: PondTabProps) {
               : props.config().no_catch_timeout_min
           }
           min={0}
+          max={U32_MAX}
           step={1}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("pond.no_catch_timeout_min")}

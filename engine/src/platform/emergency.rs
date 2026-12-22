@@ -89,8 +89,11 @@ pub fn registered_emergency_callback_count() -> usize {
         .len()
 }
 
-/// Invoke registered process-level emergency release callbacks ONLY, without sending any raw
-/// OS physical key/mouse release events (`SendInput`).
+/// Invoke registered process-level emergency release callbacks ONLY, without directly executing
+/// raw OS `send_raw_whitelist_release()`.
+///
+/// Note: already-registered live callbacks themselves (e.g. a live `WinInputController` registered
+/// by an active run) may still trigger OS whitelist release when invoked.
 ///
 /// Uses `try_lock` so it never deadlocks; returns the number of callbacks invoked.
 pub fn trigger_registered_emergency_callbacks_only() -> usize {

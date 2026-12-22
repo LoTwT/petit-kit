@@ -428,19 +428,40 @@ impl CookingVision {
         })
     }
 
+    /// Construct a `CookingVision` using ONLY the 10 compile-time embedded Chinese core templates,
+    /// without touching the filesystem for optional `cook_bag_full.png`.
+    pub fn from_embedded_only() -> Result<Self, VisionError> {
+        Self::new()
+    }
+
+    /// Independently probe and decode optional `<templates_dir>/cooking/cook_bag_full.png`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when the file is absent (or larger than `BACKPACK_TOAST_ROI`),
+    /// - `Ok(Some(img))` when decoded cleanly within `BACKPACK_TOAST_ROI`,
+    /// - `Err(VisionError)` when the file exists on disk yet is unreadable or corrupt.
+    pub fn load_optional_bag_full_template(
+        templates_dir: &Path,
+    ) -> Result<Option<GrayImage>, VisionError> {
+        let bag_path = templates_dir.join("cooking").join("cook_bag_full.png");
+        if !bag_path.is_file() {
+            return Ok(None);
+        }
+        let tpl = load_template_gray(&bag_path)?;
+        if tpl.width() <= BACKPACK_TOAST_ROI.w && tpl.height() <= BACKPACK_TOAST_ROI.h {
+            Ok(Some(tpl))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Construct a `CookingVision` with the 10 embedded core templates plus the optional
     /// `<templates_dir>/cooking/cook_bag_full.png` template when present on disk.
     ///
     /// Missing directory or missing `cook_bag_full.png` does NOT fail initialization.
     pub fn from_templates_dir(templates_dir: &Path) -> Result<Self, VisionError> {
-        let mut vision = Self::new()?;
-        let bag_path = templates_dir.join("cooking").join("cook_bag_full.png");
-        if bag_path.is_file() {
-            let tpl = load_template_gray(&bag_path)?;
-            if tpl.width() <= BACKPACK_TOAST_ROI.w && tpl.height() <= BACKPACK_TOAST_ROI.h {
-                vision.bag_full = Some(tpl);
-            }
-        }
+        let mut vision = Self::from_embedded_only()?;
+        vision.bag_full = Self::load_optional_bag_full_template(templates_dir)?;
         Ok(vision)
     }
 

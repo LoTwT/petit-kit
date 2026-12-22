@@ -55,12 +55,12 @@ petit-kit/
 | `petit-estop-hotkey` | `SafetyGuard`（`platform/win_focus.rs`） | 注册系统全局热键（默认 `VK_F10 = 0x79`）并运行 `GetMessageW` 循环。收到 `WM_HOTKEY` 后在热键线程上直接调用 `InputController::emergency_release_all_timed()` 并触发 `StopReason::Hotkey`，不等待任务循环或 ONNX 推理。`Drop` 时通过 `PostThreadMessageW(..., WM_QUIT, ...)` 退出并 `join`。 |
 | `petit-focus-watcher` | `SafetyGuard`（`platform/win_focus.rs`） | 以 5 ms 周期轮询目标 `HWND` 的 `IsWindow` / `GetForegroundWindow` / `IsIconic`。一旦窗口关闭、失焦或最小化，立即调用 `emergency_release_all()` 并触发 `StopReason::WindowClosed` 或 `StopReason::FocusLost`。 |
 | `petit-task-<run_id>` | `Engine::start`（`runtime/engine.rs`） | 单一受监管同步工作线程，持有 `OwnedRunGuard`、`EmergencyReleaseGuard`、`TaskContext` 与按任务区分的 `TaskModels`，在 `catch_unwind` 内执行 `TaskRunnerFn`。退出时执行统一收尾：`EnginePhase::Stopping` → `emergency_release_all()` → `drop(ctx)` → `ActiveSessionGuards::shutdown()` → 发布 `EnginePhase::Stopped` → `RunHandle::mark_done()` → 释放 `OwnedRunGuard`。 |
-| `petit-diag-writer` | `DiagnosticWriter`（`runtime/diagnostics.rs`） | 消费容量为 `DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY`（8）的有界 `sync_channel`：先画叠加框，再强制遮黑 UID 并校验 0 非零字节，再以 `create_new(true)` 防符号链接写入 PNG，最后按 `petit_diag_*.png` 前缀裁剪至 `diagnostic_max_files`（默认 50）。满队即丢弃，绝不阻塞控制循环。 |
+| `petit-diag-writer` | `DiagnosticWriter`（`runtime/diagnostics.rs`） | 消费容量为 `DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY`（8）的有界 `sync_channel`：先画叠加框，再强制遮黑 UID 并校验 0 非零字节，写盘前复核目标 `diagnostics_dir`（及已存在祖先）非符号链接/Windows Reparse Point 并以 `create_new(true)` 防符号链接写入 PNG，最后按 `petit_diag_*.png` 前缀裁剪至 `diagnostic_max_files`（默认 50）。满队即丢弃，绝不阻塞控制循环。 |
 
 ### 每代隔离（`Arc<RunHandle>`）与无死锁设计
 
 - `Engine::start()` 为每次运行分配独立的 `Arc<RunHandle>`，物理隔离该代的 `StopSignal`、`done_reason` / `done_cv`、`worker_tid` 与 `JoinHandle`。
-- `Engine::stop()` 在持 `lifecycle` 锁期间先触发 `handle.stop.trigger(StopReason::UserRequested)`，随后释放锁、调用 `emergency_release_all()` 与 `FrameSource::close()`，再通过 `handle.is_current_thread_worker()` 防止工作线程自停死锁，最后仅等待**该代** `RunHandle` 完成。
+- `Engine::stop()` 与有界按代停止接口 `Engine::stop_run_with_outcome_until(expected_run_id, deadline)`（返回结构化 `EngineStopOutcome::{NoRun, SelfStop, Completed, TimedOut}`）在持 `lifecycle` 锁期间先触发 `handle.stop.trigger(StopReason::UserRequested)`，随后释放锁、先调用 `FrameSource::close()` 唤醒阻塞抓帧线程再执行输入急停排空（`emergency_release_all()` 或有界 `emergency_release_until(deadline)`，超时由后台 `petit-emergency-drain` 线程接力完成尾部白名单释放，若线程 `spawn` 失败则即时非阻塞有界尝试并保留脏清理标记待 sender 退出 syscall 时兜底），再通过 `handle.is_current_thread_worker()` 防止工作线程自停死锁，最后仅等待**该代** `RunHandle` 完成及 OS 工作线程（含 TLS 析构）退出。
 - 物理输入队列所有权通过无锁原子仲裁器 `InputOwnership`（`active_gen` + `in_flight_ops`）按代递增，确保已被新代替代或因超时分离的旧代线程既不能再发按下事件，也不会错误释放新代正在使用的按键。
 
 ---
@@ -174,9 +174,9 @@ impl Engine {
 Stage 3 在 `app/ext/petit-native/` 落地独立的 NSH 0.10.0 `nshm` 原生桥接 crate（`petit-native`，完整契约见 [specs/stage3-bridge.md](specs/stage3-bridge.md)），在不向 `engine/` 泄漏任何 NSH 依赖、不破坏 `Engine` 4 个全 `serde` 窄接口的前提下，将 `petit-engine` 安全接入极薄 TSX 桌面壳：
 
 - **独立 Workspace 与零 UI 耦合**：`app/ext/petit-native/Cargo.toml` 保留独立 `[workspace]`，仅依赖 `nsh-core = "0.10.0"` 与 `petit-engine`（**不依赖 `nsh-base`**），且显式关闭 `tracing-subscriber` 的 `tracing-log` 默认 feature，避免与 NSH 宿主的 `log::set_logger` 冲突；根 `Cargo.toml` 将 `ort` 精确锁定为 `"=2.0.0-rc.15"` 保障两个 workspace 的锁文件解析一致。
-- **跨代共享 `LogRing` 与进程级互斥**：`Engine::new_with_log_ring` 复用共享 `process_run_lock()` 与进程级唯一 `OnceLock<Arc<LogRing>>`，使空闲态配置保存重建 `Engine` 后日志 `seq` 连续不断流，并通过 `LogRing::since_with_latest` 支持增量日志拉取（`logsAfter`）；`AppConfig::save()` 升级为同目录独占临时文件 + `sync_all` + 关闭句柄 + 有界重试 `fs::rename` 原子替换。
+- **跨代共享 `LogRing` 与进程级互斥**：`Engine::new_with_log_ring` 复用共享 `process_run_lock()` 与进程级唯一 `OnceLock` `LogRing`（若宿主已注册全局 tracing subscriber 导致 `try_init()` 失败，显式写入 `WARN` 日志并在 `statusSnapshot()` 暴露 `tracing_degraded: true`），使空闲态配置保存重建 `Engine` 后日志 `seq` 连续不断流，并通过 `LogRing::since_with_latest` 支持增量日志拉取（`logsAfter`）；`AppConfig::load_or_default()` 仅在 `ErrorKind::NotFound` 时回退默认配置，`AppConfig::save()` 采用同目录 `create_new(true)` 独占临时文件 → `sync_all` → 关闭句柄 → `fs::rename`（Windows 瞬态 `PermissionDenied` 最多 5 次尝试 / 4 次 15 ms 退避）原子替换。
 - **线程与锁模型**：
-  - **NSH Core 线程**：仅执行极轻量的同步调用（`statusSnapshot`、`loadConfig`、`logsAfter`、`recentLogs`、`saveConfig`、`resetConfig`、`ensureDiagnosticsDir`）以及退出钩子专用的 `stopSync()`（100 ms 有界等待 + 无锁进程级急停释放，确保在 NSH `Application.on("quit")` 200 ms 预算内返回）。
+  - **NSH Core 线程**：仅执行极轻量的同步调用（`statusSnapshot`、`loadConfig`、`logsAfter`、`recentLogs`、`saveConfig`、`resetConfig`、`ensureDiagnosticsDir`）以及退出钩子专用的 `stopSync()`（单 100 ms deadline + 按后端隔离的无锁急停释放 + `Engine::stop_run_with_outcome_until`，返回结构化 `EngineStopOutcome` 确保在 NSH `Application.on("quit")` 200 ms 预算内返回）。
   - **`nsh_core::blocking` 线程池**：承接所有可能阻塞或访问磁盘的异步操作（`startTask`、`stopTask`、`refreshReadiness`、`validateTask`），在释放 `BridgeState` 互斥锁后执行 `Engine::start_with_stop_signal` / `Engine::stop_run_with_outcome_until`（3 s 有界 deadline）或只读文件系统探测，绝不阻塞 UI 渲染与状态轮询。
   - **状态机与 `wedged` 保护**：`BridgeState` 串行化启动态与配置修改（`starting || wedged || phase ∉ {Idle, Stopped}` 一律拒绝并返回 `engine_busy` / `engine_wedged`）；活跃运行在 `stopTask` / `stopSync` 超时后未停机即置 `wedged = true` 并 fail-closed，防止在失控工作线程存活时重建或覆盖引擎。
 - **极薄 TSX 桌面控制面板（`app/src/`）**：

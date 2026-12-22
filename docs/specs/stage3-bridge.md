@@ -50,7 +50,7 @@
 | `engine_busy` | 桥接层 | `starting == true`、配置更新进行中或 `phase` 不在 `{idle, stopped}` 时调用 `startTask` / `saveConfig` / `resetConfig`。 |
 | `engine_wedged` | 桥接层 | 活跃任务在 `stopTask` / `stopSync` 超时未退出（含发布 `Stopped` 后 OS 线程/TLS 析构卡死或在途输入排空超时），或配置重建前 `try_reclaim_exited_worker` 超时，已标记 `wedged = true`；拒绝后续启动与配置修改，需重启应用。 |
 | `config_io` | 桥接层 | 已有 `petit-kit.json` 启动加载失败（fail-closed，`loadConfig` 与无论是否传参的 `startTask` 均返回此码，仅显式 `saveConfig` 或 `resetConfig` 可恢复），或 `AppConfig::save()` 原子写盘失败（原有 `petit-kit.json` 保持完整）。 |
-| `path_conflict` | 桥接层 | `config_path` 与同级 `fishing_calibration.json` 实时解析为同一文件（含大小写与符号链接冲突），或 `diagnostics_dir` 为空/纯空白、包含符号链接 / Windows Reparse Point 或非目录路径段。 |
+| `path_conflict` | 桥接层 | `config_path` 与同级 `fishing_calibration.json` 实时解析为同一文件（含大小写与符号链接冲突），或 `diagnostics_dir` 为空/纯空白、为 Windows 盘符相对路径（如 `C:foo` / `D:sub\dir`）或仅前导反斜杠无盘符路径（`\foo`）、包含符号链接 / Windows Reparse Point 或非目录路径段。 |
 | `io_error` | 桥接层 | `ensureDiagnosticsDir()` 创建目录失败等文件系统 I/O 错误。 |
 | `internal` | 桥接层 / `EngineError` | 阻塞任务线程 panic/取消或其他未归类内部错误。 |
 | `task_already_running` / `preflight_failed` / `window_unavailable` / `window_closed` / `hdr_unsupported` / `invalid_aspect_ratio` / `model_load` / `stopped` / `platform` / `unsupported_os` | `EngineError` 透传 | 原样保留 `EngineError` 的 `snake_case` `code`、`Display` `message` 与结构化 `detail`（如 `{"white_nits": 400.0}` 或 `StopReason`）。 |
@@ -91,6 +91,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
     "freeze_threshold_ms": 1500,
     "starting": false,
     "wedged": false,
+    "tracing_degraded": false,
     "backend": "live",
     "config_path": "/abs/path/to/petit-kit.json",
     "base_dir": "/abs/path/to",
@@ -99,6 +100,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 }
 ```
 - `phase` 对应 `EnginePhase`：`idle` | `preflight` | `running { run_id, task_name, phase_label, started_ms }` | `stopping` | `stopped { run_id, reason }`。
+- `tracing_degraded`：若进程内已存在其他全局 `tracing` subscriber 导致 `tracing_subscriber::try_init()` 失败且 `LogRingLayer` 未挂上，桥接层会立即向 `LogRing` 写入一条 `WARN` 日志并将该字段置为 `true`。
 - `backend`：`"live" | "mock"`。
 
 ### `loadConfig()` / `saveConfig()` / `resetConfig()`
@@ -165,7 +167,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
       "embedded_core_count": 10,
       "embedded_ready": true,
       "bag_full_path": "/abs/path/to/assets/templates/cooking/cook_bag_full.png",
-      "bag_full_present": false
+      "bag_full_present": false,
+      "bag_full_error": null
     },
     "pond_models": {
       "dir": "/abs/path/to/assets/models",
@@ -187,6 +190,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
   }
 }
 ```
+- `templates.embedded_ready` 通过 `CookingVision::from_embedded_only()` 独立校验 10 张编译期内嵌核心模板；外部可选 `cook_bag_full.png` 通过 `CookingVision::load_optional_bag_full_template()` 独立探测解码，损坏或不可读时仅将 `bag_full_present` 置为 `false` 并在 `bag_full_error` 报告原因，绝不误将 `embedded_ready` 置为 `false`。
 - `ort_dylib.status` 取值：`"system_default"`（`ort_dylib == null`，`ready: true`，绝不误报缺失）、`"custom_ready"`（已配置路径且文件存在）、`"custom_missing"`（已配置路径但文件不存在）。
 
 ### `validateTask(taskKind, configJson?)`
@@ -211,7 +215,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 ## 5. 跨线程并发状态机与 200 ms 退出预算
 
 1. **进程级全局日志与急停初始化**：
-   - `PetitBridgeCore::new()` 通过 `OnceLock` 仅初始化一次 `tracing_subscriber` + `LogRingLayer`，并将同一个 `Arc<LogRing>` 通过 `Engine::new_with_log_ring` 传入每一代重建的空闲 `Engine`，保证日志 `seq` 跨代连续不断流。
+   - `PetitBridgeCore::new()` 通过 `OnceLock` 仅初始化一次 `tracing_subscriber` + `LogRingLayer`，若 `try_init()` 因宿主已安装全局 subscriber 返回 `Err`，立即向 `LogRing` 写入 `WARN` 记录并在 `statusSnapshot()` 中暴露 `tracing_degraded: true`；同一 `Arc<LogRing>` 通过 `Engine::new_with_log_ring` 传入每一代重建的空闲 `Engine`，保证日志 `seq` 跨代连续不断流。
    - 初始化时立即安装 `install_panic_emergency_hook()` 与 `install_console_ctrl_emergency_handler()`。
 2. **串行化、零取消空窗与零 UI 线程磁盘 I/O（C1 / C2 / R1 / R5 / R6）**：
    - `BridgeState` 互斥锁保护 `engine`、`config`、`config_load_error`、`assets`、`pending_start`（含单调 `launch_gen` 与预创建 `Arc<StopSignal>`）、`config_op_in_flight`、`wedged`。
@@ -233,8 +237,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    3. 回退 `current_dir()`（开发期 `nsh run app` / `nsh test app` 若 `cwd` 为 `<repo>/app` 且自身无 `assets/` 而父目录同时含 `assets/` 与 `engine/`，自动识别仓库根目录为 `base_dir`）。
 2. **相对路径不反向污染磁盘与安全校验（C4 / R7 / R8 / R10）**：
    - `AssetPaths`（`templates_dir` / `models_dir` / `ort_dylib`）与传给 `Engine` 的 `diagnostics_dir` 均按 `base_dir` 解析为绝对路径；所有启动、校验、保存与就绪探测均**实时**校验 `config_path` 与同级 `fishing_calibration.json` 冲突（R8，零过期缓存），冲突返回 `path_conflict`。
-   - `diagnostics_dir` 统一拒绝空/纯空白字符串及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）与 `ensureDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接。
-   - 已有 `petit-kit.json` 读取或解析失败时（含废弃字段或未知顶层字段），启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与无论是否传参的 `startTask` 均返回 `config_io`，`validateTask` 同步报 `config_load_error` blocker），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7 / R7.1）。
+   - `diagnostics_dir` 统一拒绝空/纯空白字符串、Windows 盘符相对路径（`C:` / `C:foo` / `D:sub\dir`）、仅前导反斜杠无盘符路径（`\` / `\foo`）及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）与 `ensureDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接，且 `DiagnosticWriter` 工作线程写 PNG 前亦会再次复核目录及已存在祖先非符号链接/Reparse Point。
+   - `AppConfig::load_or_default()` 仅在 `ErrorKind::NotFound` 时回退默认配置；已有 `petit-kit.json` 读取或解析失败（含权限拒绝、目录占位、废弃字段或未知顶层字段）时，启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与无论是否传参的 `startTask` 均返回 `config_io`，`validateTask` 同步报 `config_load_error` blocker），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7 / R7.1）。
    - 写回 `petit-kit.json` 始终保存用户原始 `AppConfig`（例如 `"diagnostics_dir": "diagnostics"`），绝不把展开后的绝对路径反向写回配置文件。
    - `AppConfig::save()` 采用与 `fishing_calibration.json` 一致的原子写盘协议：同目录 `create_new(true)` 独占临时文件 → 写入完整 JSON → `sync_all()` → 关闭句柄 → `fs::rename`（Windows 对瞬态 `PermissionDenied` 最多 5 次尝试 / 4 次 15 ms 退避），失败时 Drop 清理临时文件且保持原文件完好。
 

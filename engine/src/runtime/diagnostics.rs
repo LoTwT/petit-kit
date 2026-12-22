@@ -10,7 +10,7 @@
 
 use crate::game::{mask_uid_bgr24, ClientRect, RefRect};
 use crate::platform::Frame;
-use crate::runtime::config::DEFAULT_DIAGNOSTIC_MAX_FILES;
+use crate::runtime::config::{validate_diagnostics_dir_syntax, DEFAULT_DIAGNOSTIC_MAX_FILES};
 use crate::runtime::RuntimeError;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use std::fs::{self, File, OpenOptions};
@@ -343,6 +343,157 @@ fn create_diagnostic_file_exclusive(
     )))
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// On macOS, OS-owned root symlinks (`/var -> private/var`, `/tmp -> private/tmp`,
+/// `/etc -> private/etc`) exist above temp workspaces and are not user-controlled traversal.
+fn is_macos_os_root_symlink(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(prefix.to_str(), Some("/var" | "/tmp" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prefix;
+        false
+    }
+}
+
+fn check_existing_output_dir_segment(path: &Path) -> Result<(), RuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(path) {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "refusing to write diagnostic into symlink or reparse point '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(path)) {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "diagnostic output path component '{}' exists and is not a directory",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(RuntimeError::DiagnosticIo(format!(
+            "inspect diagnostic output component '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Re-verify right before writing a PNG that `output_dir` and every existing ancestor component
+/// along the path is a real directory (not a symlink or Windows Reparse Point), creating missing
+/// directory segments component-by-component without following symlinks.
+fn ensure_output_dir_safe_for_write(output_dir: &Path) -> Result<(), RuntimeError> {
+    validate_diagnostics_dir_syntax(output_dir).map_err(RuntimeError::DiagnosticIo)?;
+
+    let mut cur = PathBuf::new();
+    let mut checked_any = false;
+    for comp in output_dir.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                cur.push(Component::RootDir.as_os_str());
+                continue;
+            }
+            Component::ParentDir => {
+                cur.push(comp.as_os_str());
+                checked_any = true;
+                check_existing_output_dir_segment(&cur)?;
+                continue;
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                checked_any = true;
+            }
+        }
+
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(&cur) {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "refusing to write diagnostic into symlink or reparse point '{}'",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir()
+                    && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(&cur))
+                {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "diagnostic output path component '{}' exists and is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                    check_existing_output_dir_segment(&cur)?;
+                }
+                Err(create_err) => {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "create_dir {}: {create_err}",
+                        cur.display()
+                    )));
+                }
+            },
+            Err(err) => {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "inspect diagnostic output component '{}': {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+
+    if !checked_any {
+        check_existing_output_dir_segment(output_dir)?;
+    }
+
+    // Final verification on the terminal directory immediately before creating the PNG file.
+    match fs::symlink_metadata(output_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(output_dir) {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "refusing to write diagnostic into symlink or reparse point '{}'",
+                    output_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "diagnostic output path '{}' is not a directory",
+                    output_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(RuntimeError::DiagnosticIo(format!(
+            "verify diagnostic output dir '{}': {err}",
+            output_dir.display()
+        ))),
+    }
+}
+
 fn write_diagnostic_request(
     req: QueuedDiagnostic,
     output_dir: &Path,
@@ -380,15 +531,14 @@ fn write_diagnostic_request(
         )));
     }
 
-    // 3. Convert BGR -> RGB and encode PNG via symlink-safe exclusive open (`create_new`).
+    // 3. Re-verify `output_dir` (and its existing ancestors) is not a symlink/reparse point right
+    //    before writing, then convert BGR -> RGB and encode PNG via exclusive open (`create_new`).
+    ensure_output_dir_safe_for_write(output_dir)?;
+
     for px in bgr_copy.chunks_exact_mut(3) {
         px.swap(0, 2);
     }
 
-    if !output_dir.as_os_str().is_empty() {
-        fs::create_dir_all(output_dir)
-            .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
-    }
     let file = create_diagnostic_file_exclusive(output_dir, &req.safe_name, seq)?;
     let w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, width, height);

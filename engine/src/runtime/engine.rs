@@ -700,6 +700,8 @@ pub struct Engine {
     state: Arc<EngineSharedState>,
     #[cfg(test)]
     prestart_test_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    fail_emergency_drain_spawn: AtomicBool,
 }
 
 pub(crate) fn process_run_lock() -> Arc<RunLock> {
@@ -782,6 +784,8 @@ impl Engine {
             state: Arc::new(EngineSharedState::new()),
             #[cfg(test)]
             prestart_test_hook: Mutex::new(None),
+            #[cfg(test)]
+            fail_emergency_drain_spawn: AtomicBool::new(false),
         }
     }
 
@@ -791,6 +795,12 @@ impl Engine {
             .prestart_test_hook
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_emergency_drain_spawn(&self, fail: bool) {
+        self.fail_emergency_drain_spawn
+            .store(fail, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -1241,29 +1251,21 @@ impl Engine {
                     true
                 }
                 Some(dl) => {
-                    if inp.emergency_release_until(dl) {
-                        true
-                    } else {
-                        // Preserve Invariant 1: never abandon the trailing whitelist release.
-                        // Hand off blocking drain + trailing release to a background thread so
-                        // once the stuck syscall exits, the trailing release still runs.
-                        let bg_inp = Arc::clone(&inp);
-                        let run_id = handle.run_id;
-                        if let Err(err) = thread::Builder::new()
-                            .name(format!("petit-emergency-drain-{run_id}"))
-                            .spawn(move || {
-                                bg_inp.emergency_release_all();
-                            })
-                        {
-                            tracing::error!(
-                                run_id,
-                                error = %err,
-                                "failed to spawn background emergency input drain thread; attempting immediate bounded fallback while keeping dirty cleanup flag"
-                            );
-                            let _ = inp.emergency_release_until(Instant::now());
+                    #[cfg(test)]
+                    let inject_spawn_err =
+                        self.fail_emergency_drain_spawn.load(Ordering::Acquire);
+                    #[cfg(not(test))]
+                    let inject_spawn_err = false;
+
+                    drain_input_until_or_handoff(inp, handle.run_id, dl, |name, task| {
+                        if inject_spawn_err {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "simulated emergency drain thread spawn failure",
+                            ));
                         }
-                        false
-                    }
+                        thread::Builder::new().name(name).spawn(task).map(|_| ())
+                    })
                 }
             }
         } else {
@@ -1530,6 +1532,45 @@ impl Drop for Engine {
         }
         let _ = handle.wait_done(None);
     }
+}
+
+/// Bounded emergency input drain with background `petit-emergency-drain-*` handoff.
+///
+/// If the bounded drain times out and spawning the background drain thread fails, performs an
+/// immediate non-blocking bounded fallback (`emergency_release_until(Instant::now())`) without
+/// exceeding the timeout budget while preserving the input controller's dirty cleanup flag so
+/// the sender cleans up once its syscall exits.
+pub(crate) fn drain_input_until_or_handoff<F>(
+    inp: Arc<dyn InputController>,
+    run_id: u64,
+    deadline: Instant,
+    spawn_drain: F,
+) -> bool
+where
+    F: FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    if inp.emergency_release_until(deadline) {
+        return true;
+    }
+    // Preserve Invariant 1: never abandon the trailing whitelist release.
+    // Hand off blocking drain + trailing release to a background thread so
+    // once the stuck syscall exits, the trailing release still runs.
+    let bg_inp = Arc::clone(&inp);
+    let thread_name = format!("petit-emergency-drain-{run_id}");
+    if let Err(err) = spawn_drain(
+        thread_name,
+        Box::new(move || {
+            bg_inp.emergency_release_all();
+        }),
+    ) {
+        tracing::error!(
+            run_id,
+            error = %err,
+            "failed to spawn background emergency input drain thread; attempting immediate bounded fallback while keeping dirty cleanup flag"
+        );
+        let _ = inp.emergency_release_until(Instant::now());
+    }
+    false
 }
 
 fn task_name_for(task: &TaskConfig) -> &'static str {
