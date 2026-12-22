@@ -12,7 +12,7 @@
     },
     "windows": {},
     "process": {
-      "env": ["PETIT_BRIDGE_MOCK", "PETIT_ORT_DYLIB", "ORT_DYLIB_PATH"]
+      "env": ["PETIT_BRIDGE_MOCK", "PETIT_MODELS_DIR", "PETIT_ORT_DYLIB", "ORT_DYLIB_PATH"]
     }
   },
   "dependencies": {

@@ -18,6 +18,20 @@ function readMockCalls(storage: Record<string, string>): RecordedCall[] {
   return JSON.parse(raw) as RecordedCall[];
 }
 
+function normalizePathForMatch(p: string): string {
+  const slashed = p.replace(/\\/g, "/");
+  return slashed.length > 1 ? slashed.replace(/\/+$/, "") : slashed;
+}
+
+function matchesModelsDirOverride(actualDir: string, overrideDir: string): boolean {
+  const actual = normalizePathForMatch(actualDir);
+  const expected = normalizePathForMatch(overrideDir);
+  if (expected === "/") {
+    return actual === "/";
+  }
+  return actual === expected || actual.endsWith(`/${expected}`);
+}
+
 // ============================================================================
 // 1. Real Native Bridge End-to-End Tests (`App.tsx` + `PetitBridge`)
 // ============================================================================
@@ -26,6 +40,11 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   const rawMockEnv = (process.env.PETIT_BRIDGE_MOCK ?? "").trim().toLowerCase();
   const expectMock = rawMockEnv === "1" || rawMockEnv === "true";
   const expectedBackend: "live" | "mock" = expectMock ? "mock" : "live";
+  const customModelsDir = process.env.PETIT_MODELS_DIR?.trim() || "";
+  const customOrtDylib =
+    process.env.PETIT_ORT_DYLIB?.trim() ||
+    process.env.ORT_DYLIB_PATH?.trim() ||
+    "";
 
   const app = await open("./App.tsx", WIN_DEFAULT);
   await app.wait(120);
@@ -45,23 +64,35 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   const cookReadiness = app.texts().find((t) => t.includes("内置 10 模板"));
   expect(cookReadiness).toBeDefined();
 
-  // Tab 2: 池塘钓鱼 (real repo-root bundled models ready)
+  // Tab 2: 池塘钓鱼 (default repo-root bundled models ready; custom PETIT_MODELS_DIR checked against readiness)
   await app.press("tab-pond");
   await app.wait(80);
   expect(app.shows("panel-pond")).toBe(true);
   expect(app.shows("pond-max-catches")).toBe(true);
   expect(app.shows("pond-max-duration")).toBe(true);
   expect(app.shows("pond-no-catch-timeout")).toBe(true);
-  expect(app.texts()).toContain("开始 · 池塘钓鱼");
-  expect(app.texts().some((t) => t.includes("池塘模型已就绪 (3/3)"))).toBe(true);
+  expect(app.shows("pond-readiness-summary")).toBe(true);
+  const pondTabTexts = app.texts();
+  expect(pondTabTexts).toContain("开始 · 池塘钓鱼");
+  if (customModelsDir === "") {
+    expect(pondTabTexts.some((t) => t.includes("池塘模型已就绪 (3/3)"))).toBe(
+      true,
+    );
+  }
 
-  // Tab 3: 海钓 (real repo-root bundled models ready)
+  // Tab 3: 海钓 (default repo-root bundled models ready; custom PETIT_MODELS_DIR checked against readiness)
   await app.press("tab-coastal");
   await app.wait(80);
   expect(app.shows("panel-coastal")).toBe(true);
   expect(app.shows("coastal-pier-bypass")).toBe(true);
-  expect(app.texts()).toContain("开始 · 海钓");
-  expect(app.texts().some((t) => t.includes("海钓模型已就绪 (3/3)"))).toBe(true);
+  expect(app.shows("coastal-readiness-summary")).toBe(true);
+  const coastalTabTexts = app.texts();
+  expect(coastalTabTexts).toContain("开始 · 海钓");
+  if (customModelsDir === "") {
+    expect(
+      coastalTabTexts.some((t) => t.includes("海钓模型已就绪 (3/3)")),
+    ).toBe(true);
+  }
 
   // Tab 4: 设置 (primary button remembers last selected task "海钓")
   await app.press("tab-settings");
@@ -106,32 +137,60 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   ) as BridgeEnvelope<{
     templates: { embedded_core_count: number };
     pond_models: {
+      dir: string;
       ready: boolean;
       files: Array<{ name: string; exists: boolean; non_empty: boolean }>;
     };
     coastal_models: {
+      dir: string;
       ready: boolean;
       files: Array<{ name: string; exists: boolean; non_empty: boolean }>;
     };
     ort_dylib: { status: string; path: string | null; ready: boolean };
   }>;
   expect(readiness.ok).toBe(true);
+  let pondModelsReady = false;
+  let coastalModelsReady = false;
   if (readiness.ok) {
     expect(readiness.data.templates.embedded_core_count).toBe(10);
-    expect(readiness.data.pond_models.ready).toBe(true);
     expect(readiness.data.pond_models.files.length).toBe(3);
-    expect(
-      readiness.data.pond_models.files.every((f) => f.exists && f.non_empty),
-    ).toBe(true);
-    expect(readiness.data.coastal_models.ready).toBe(true);
     expect(readiness.data.coastal_models.files.length).toBe(3);
-    expect(
+    pondModelsReady = readiness.data.pond_models.ready;
+    coastalModelsReady = readiness.data.coastal_models.ready;
+    expect(pondModelsReady).toBe(
+      readiness.data.pond_models.files.every((f) => f.exists && f.non_empty),
+    );
+    expect(coastalModelsReady).toBe(
       readiness.data.coastal_models.files.every((f) => f.exists && f.non_empty),
-    ).toBe(true);
-    const customOrtDylib =
-      process.env.PETIT_ORT_DYLIB?.trim() ||
-      process.env.ORT_DYLIB_PATH?.trim() ||
-      "";
+    );
+
+    if (customModelsDir === "") {
+      expect(pondModelsReady).toBe(true);
+      expect(coastalModelsReady).toBe(true);
+    } else {
+      expect(
+        matchesModelsDirOverride(
+          readiness.data.pond_models.dir,
+          customModelsDir,
+        ),
+      ).toBe(true);
+      expect(
+        normalizePathForMatch(readiness.data.coastal_models.dir),
+      ).toBe(normalizePathForMatch(readiness.data.pond_models.dir));
+      expect(
+        pondTabTexts.some((t) =>
+          t.includes(pondModelsReady ? "池塘模型已就绪 (3/3)" : "池塘模型缺失"),
+        ),
+      ).toBe(true);
+      expect(
+        coastalTabTexts.some((t) =>
+          t.includes(
+            coastalModelsReady ? "海钓模型已就绪 (3/3)" : "海钓模型缺失",
+          ),
+        ),
+      ).toBe(true);
+    }
+
     if (customOrtDylib === "") {
       expect(readiness.data.ort_dylib.status).toBe("system_default");
       expect(readiness.data.ort_dylib.ready).toBe(true);
@@ -153,16 +212,17 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
     }>;
     expect(val.ok).toBe(true);
     if (val.ok) {
-      expect(
-        val.data.blockers.some((b) => b.code === "model_files_missing"),
-      ).toBe(false);
-      const customOrtDylib =
-        process.env.PETIT_ORT_DYLIB?.trim() ||
-        process.env.ORT_DYLIB_PATH?.trim() ||
-        "";
-      if (customOrtDylib === "") {
+      const poolReady =
+        taskKind === "pond" ? pondModelsReady : coastalModelsReady;
+      const hasMissingModelBlocker = val.data.blockers.some(
+        (b) => b.code === "model_files_missing",
+      );
+      expect(hasMissingModelBlocker).toBe(!poolReady);
+      if (poolReady && customOrtDylib === "") {
         expect(val.data.valid).toBe(true);
         expect(val.data.blockers.length).toBe(0);
+      } else if (!poolReady) {
+        expect(val.data.valid).toBe(false);
       }
     }
   }
@@ -186,6 +246,26 @@ test("PETIT_BRIDGE_MOCK=1 real bridge E2E: start -> Running + controls locked + 
     return;
   }
 
+  const customModelsDir = process.env.PETIT_MODELS_DIR?.trim() || "";
+  const customOrtDylib =
+    process.env.PETIT_ORT_DYLIB?.trim() ||
+    process.env.ORT_DYLIB_PATH?.trim() ||
+    "";
+
+  const probe = new PetitBridge();
+  const pondVal = JSON.parse(
+    await probe.validateTask("pond", null),
+  ) as BridgeEnvelope<{
+    valid: boolean;
+    blockers: Array<{ code: string; message: string }>;
+  }>;
+  probe.dispose();
+  expect(pondVal.ok).toBe(true);
+  const pondCanStart = pondVal.ok && pondVal.data.valid;
+  if (customModelsDir === "" && customOrtDylib === "") {
+    expect(pondCanStart).toBe(true);
+  }
+
   const app = await open("./src/testing/RealMockBridgeHarness.tsx", WIN_DEFAULT);
   await app.wait(100);
   expect(app.shows("mock-backend-badge")).toBe(true);
@@ -193,6 +273,15 @@ test("PETIT_BRIDGE_MOCK=1 real bridge E2E: start -> Running + controls locked + 
   // Switch to 池塘钓鱼 (`pond` with null config override -> zero disk writes).
   await app.press("tab-pond");
   await app.wait(100);
+
+  if (!pondCanStart) {
+    // External PETIT_MODELS_DIR / PETIT_ORT_DYLIB override points to missing assets:
+    // verify UI faithfully surfaces blockers and disables Start without false failure.
+    expect(app.enabled("primary-action-btn")).toBe(false);
+    expect(app.shows("validation-blockers")).toBe(true);
+    return;
+  }
+
   expect(app.enabled("primary-action-btn")).toBe(true);
 
   await app.press("primary-action-btn");
