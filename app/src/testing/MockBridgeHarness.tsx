@@ -26,11 +26,15 @@ import type {
 export interface MockScenarioParams {
   backend?: "live" | "mock";
   wedged?: boolean;
+  tracingDegraded?: boolean;
+  bagFullError?: string | null;
   configLoadError?: string | null;
   loadConfigError?: { code: string; message: string } | null;
   readinessError?: { code: string; message: string } | null;
   validationBlockers?: ValidationIssue[];
+  validationBlockersByTask?: Partial<Record<TaskKind, ValidationIssue[]>>;
   validationWarnings?: ValidationIssue[];
+  validateDelayMs?: number;
   startError?: {
     code: string;
     message: string;
@@ -58,14 +62,18 @@ interface RecordedCall {
   args: unknown[];
 }
 
-function makeDefaultReadiness(cfg: AppConfig): ReadinessReport {
+function makeDefaultReadiness(
+  cfg: AppConfig,
+  bagFullError: string | null = null,
+): ReadinessReport {
   return {
     templates: {
       dir: "/mock/assets/templates",
       embedded_core_count: 10,
       embedded_ready: true,
       bag_full_path: "/mock/assets/templates/cooking/cook_bag_full.png",
-      bag_full_present: true,
+      bag_full_present: bagFullError === null,
+      bag_full_error: bagFullError,
     },
     pond_models: {
       dir: "/mock/assets/models",
@@ -132,7 +140,10 @@ function MockBridgeHarness() {
   const logEntries: LogEntry[] = [];
   const calls: RecordedCall[] = [];
   let validationBlockers: ValidationIssue[] = params.validationBlockers ?? [];
+  const validationBlockersByTask = params.validationBlockersByTask ?? {};
   let validationWarnings: ValidationIssue[] = params.validationWarnings ?? [];
+  let validateDelayMs = params.validateDelayMs ?? 0;
+  let openPathError = params.openPathError ?? null;
   let startError = params.startError ?? null;
   let preflightHold = Boolean(params.preflightHold);
   let startPrePublishHold = Boolean(params.startPrePublishHold);
@@ -190,6 +201,7 @@ function MockBridgeHarness() {
     freeze_threshold_ms: config.freeze_threshold_ms,
     starting,
     wedged,
+    tracing_degraded: Boolean(params.tracingDegraded),
     backend: params.backend ?? "mock",
     config_path: "/mock/petit-kit.json",
     base_dir: "/mock",
@@ -214,6 +226,8 @@ function MockBridgeHarness() {
     immediateStopOnStart?: StopReason | null;
     startPrePublishHold?: boolean;
     resolvePrePublish?: BridgeEnvelope<StartTaskData>;
+    openPathError?: string | null;
+    validateDelayMs?: number;
   }>("mock_cmd", (cmd) => {
     if (!cmd) return;
     if (cmd.type === "set_stopped" && cmd.reason) {
@@ -253,6 +267,10 @@ function MockBridgeHarness() {
       if (resolve) {
         resolve(cmd.resolvePrePublish);
       }
+    } else if (cmd.type === "set_open_path_error") {
+      openPathError = cmd.openPathError ?? null;
+    } else if (cmd.type === "set_validate_delay") {
+      validateDelayMs = cmd.validateDelayMs ?? 0;
     } else if (cmd.type === "unmount") {
       mounted.set(false);
     }
@@ -577,7 +595,10 @@ function MockBridgeHarness() {
           },
         };
       }
-      return { ok: true, data: makeDefaultReadiness(config) };
+      return {
+        ok: true,
+        data: makeDefaultReadiness(config, params.bagFullError ?? null),
+      };
     },
 
     async validateTask(
@@ -585,6 +606,11 @@ function MockBridgeHarness() {
       configJson?: string | null,
     ): Promise<BridgeEnvelope<ValidationReport>> {
       record("validateTask", taskKind, configJson ?? null);
+      if (validateDelayMs > 0) {
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, validateDelayMs),
+        );
+      }
       const blockers: ValidationIssue[] = [];
       if (wedged) {
         blockers.push({ code: "engine_wedged", message: "engine wedged" });
@@ -596,6 +622,10 @@ function MockBridgeHarness() {
         });
       }
       blockers.push(...validationBlockers);
+      const taskSpecific = validationBlockersByTask[taskKind];
+      if (taskSpecific) {
+        blockers.push(...taskSpecific);
+      }
       return {
         ok: true,
         data: {
@@ -613,8 +643,8 @@ function MockBridgeHarness() {
 
   const openPathFn = async (path: string): Promise<void> => {
     record("openPath", path);
-    if (params.openPathError) {
-      throw new Error(params.openPathError);
+    if (openPathError) {
+      throw new Error(openPathError);
     }
   };
 

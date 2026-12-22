@@ -377,11 +377,11 @@ test("wedged state shows non-dismissible restart banner and locks Start and Save
   expect(
     app
       .texts()
-      .some(
-        (t) =>
-          t.includes("后台线程未在限定时间内退出") && t.includes("请重启应用"),
-      ),
+      .some((t) => t.includes("已触发输入急停，后台线程未及时退出，请重启应用。")),
   ).toBe(true);
+  expect(
+    app.texts().some((t) => t.includes("物理输入已解除保护")),
+  ).toBe(false);
   expect(app.enabled("primary-action-btn")).toBe(false);
 
   await app.press("tab-settings");
@@ -725,15 +725,8 @@ test("R6: parseEnvelope rejects missing data, loadConfig failure locks Start wit
   expect(app.shows("poll-error-banner")).toBe(false);
 });
 
-test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn and openPath error offers copy-path recovery", async () => {
-  const app = await open("./src/testing/MockBridgeHarness.tsx", {
-    ...WIN_DEFAULT,
-    host: {
-      params: {
-        openPathError: "ERR_ACCESS_DENIED: outside granted root",
-      },
-    },
-  });
+test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn, saved openPath receives exact abs path, and error offers copy-path recovery", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
   await app.wait(80);
   await app.press("tab-settings");
   await app.wait(60);
@@ -751,11 +744,26 @@ test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn and openPath error
     ),
   ).toBe(false);
 
-  // Save config -> button enabled -> clicking triggers ensureDiagnosticsDir + openPath -> ERR_ACCESS_DENIED -> copy path recovery!
+  // Save config -> button enabled -> normal openPath succeeds with exact absolute path argument!
   await app.press("save-config-btn");
   await app.wait(80);
   expect(app.enabled("open-diagnostics-btn")).toBe(true);
 
+  await app.press("open-diagnostics-btn");
+  await app.wait(80);
+  expect(app.shows("diagnostics-dir-error")).toBe(false);
+  const successOpenCalls = readMockCalls(app.storage()).filter(
+    (c) => c.method === "openPath",
+  );
+  expect(successOpenCalls).toEqual([
+    { method: "openPath", args: ["/mock/custom_diag"] },
+  ]);
+
+  // Inject openPath error -> shows error + copy-path recovery!
+  await app.host.send("mock_cmd", {
+    type: "set_open_path_error",
+    openPathError: "ERR_ACCESS_DENIED: outside granted root",
+  });
   await app.press("open-diagnostics-btn");
   await app.wait(80);
   expect(app.shows("diagnostics-dir-error")).toBe(true);
@@ -881,29 +889,44 @@ test("R9: LogPanel shows failure feedback when Clipboard.writeText returns faile
 // 4. Astra Round 2 Regression Tests (RR1–RR5)
 // ============================================================================
 
-test("RR1: quitRequest engages synchronous quit lock blocking Start during delayed stopTask and never skips stopSync on concurrent preflight start", async () => {
-  // Part A: Idle state + delayed stopTask -> quitRequest immediately locks Start so clicking Start is rejected.
+test("RR1: quitRequest engages synchronous quit lock blocking Start/Save/Reset/editing and controls exact stopSync call count", async () => {
+  // Part A: Idle state + delayed stopTask -> quitRequest immediately locks Start, editing, Save, and Reset.
   const appIdle = await open("./src/testing/MockBridgeHarness.tsx", {
     ...WIN_DEFAULT,
-    host: { params: { stopTaskDelayMs: 180 } },
+    host: { params: { stopTaskDelayMs: 220 } },
   });
   await appIdle.wait(80);
   expect(appIdle.enabled("primary-action-btn")).toBe(true);
+  expect(appIdle.enabled("cooking-max-rounds")).toBe(true);
+  expect(appIdle.enabled("cooking-quality-purple")).toBe(true);
 
   const quitPromise = appIdle.quitRequest();
   await appIdle.wait(30);
   expect(appIdle.enabled("primary-action-btn")).toBe(false);
+  expect(appIdle.enabled("cooking-max-rounds")).toBe(false);
+  expect(appIdle.enabled("cooking-quality-purple")).toBe(false);
   await expect(appIdle.press("primary-action-btn")).rejects.toMatchObject({
     code: "ERR_NSH_TEST_DISABLED",
   });
 
+  // Switch to Settings tab while quitRequest is still awaiting stopTask -> Save & Reset must be disabled.
+  await appIdle.press("tab-settings");
+  await appIdle.wait(20);
+  expect(appIdle.enabled("save-config-btn")).toBe(false);
+  expect(appIdle.enabled("reset-config-btn")).toBe(false);
+  expect(appIdle.enabled("settings-estop-f11")).toBe(false);
+
   await quitPromise;
+  await appIdle.host.send("mock_cmd", { type: "unmount" });
+  await appIdle.wait(40);
   const idleCalls = readMockCalls(appIdle.storage());
   expect(idleCalls.some((c) => c.method === "startTask")).toBe(false);
-  expect(idleCalls.some((c) => c.method === "stopTask")).toBe(true);
+  expect(idleCalls.filter((c) => c.method === "stopTask").length).toBe(1);
+  // Clean idle stopTask completed with stopped=true -> exitStopDone=true -> stopSync called 0 times.
+  expect(idleCalls.filter((c) => c.method === "stopSync").length).toBe(0);
 
   // Part B: Concurrent in-flight preflight start when stopTask returns stale stopped=true ->
-  // quitRequest must NOT set exitStopDone=true, so quit/cleanup still invokes stopSync().
+  // quitRequest must NOT set exitStopDone=true, so quit/cleanup invokes stopSync() exactly once.
   const appPreflight = await open("./src/testing/MockBridgeHarness.tsx", {
     ...WIN_DEFAULT,
     host: {
@@ -922,8 +945,8 @@ test("RR1: quitRequest engages synchronous quit lock blocking Start during delay
   await appPreflight.wait(60);
 
   const preflightCalls = readMockCalls(appPreflight.storage());
-  expect(preflightCalls.some((c) => c.method === "stopTask")).toBe(true);
-  expect(preflightCalls.some((c) => c.method === "stopSync")).toBe(true);
+  expect(preflightCalls.filter((c) => c.method === "stopTask").length).toBe(1);
+  expect(preflightCalls.filter((c) => c.method === "stopSync").length).toBe(1);
 });
 
 test("RR2: statusPollError locks Start/Save when idle, and keeps Stop clickable after confirmed startTask ok", async () => {
@@ -1321,4 +1344,169 @@ test("R5-1: SafetyStop dismissed during in-flight startTask stays dismissed even
   // Poll error banner is visible, while the already-dismissed SafetyStop banner NEVER re-pops.
   expect(app.shows("poll-error-banner")).toBe(true);
   expect(app.shows("alert-banner")).toBe(false);
+});
+
+// ============================================================================
+// 8. Stage 3 Follow-up Hardening Regression Tests (F-UI-1..5)
+// ============================================================================
+
+test("F-UI-1: logsError alone shows poll-error-banner without locking Start, Save, Reset, or editing, and clears on recovery", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
+  await app.wait(80);
+
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: null,
+    logsError: { code: "internal", message: "log ring read failed" },
+  });
+  await app.wait(90);
+
+  expect(app.shows("poll-error-banner")).toBe(true);
+  expect(app.texts().some((t) => t.includes("log ring read failed"))).toBe(true);
+  // Start and cooking editing controls remain enabled!
+  expect(app.enabled("primary-action-btn")).toBe(true);
+  expect(app.enabled("cooking-max-rounds")).toBe(true);
+  expect(app.enabled("cooking-quality-purple")).toBe(true);
+
+  // Settings tab Save, Reset, and editing controls also remain enabled!
+  await app.press("tab-settings");
+  await app.wait(40);
+  expect(app.enabled("save-config-btn")).toBe(true);
+  expect(app.enabled("reset-config-btn")).toBe(true);
+  expect(app.enabled("settings-estop-f11")).toBe(true);
+  await app.press("settings-estop-f11");
+  await app.wait(40);
+  expect(app.shows("dirty-indicator")).toBe(true);
+
+  // Recovery clears poll-error-banner automatically.
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: null,
+    logsError: null,
+  });
+  await app.wait(90);
+  expect(app.shows("poll-error-banner")).toBe(false);
+});
+
+test("F-UI-2: Clipboard.writeText returning requested displays 已提交复制 feedback", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        clipboardResult: "requested",
+        initialLogs: [{ level: "INFO", message: "clip-requested-entry" }],
+      },
+    },
+  });
+  await app.wait(80);
+
+  await app.press("log-copy-btn");
+  await app.wait(50);
+  expect(app.texts()).toContain("已提交复制");
+  expect(app.texts()).not.toContain("已复制");
+  expect(app.texts()).not.toContain("复制失败");
+});
+
+test("F-UI-3: single 512-log burst loses zero entries within native 512 capacity", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        initialLogs: [],
+      },
+    },
+  });
+  await app.wait(80);
+  expect(app.shows("log-empty-text")).toBe(true);
+
+  // Single burst of exactly 512 logs (seq 1..512) -> fits inside 512 native ring with zero gap!
+  await app.host.send("mock_cmd", {
+    type: "push_log_burst",
+    count: 512,
+    startSeq: 1,
+  });
+  await app.wait(100);
+
+  // Zero overflow notice (entries[0].seq === 1 === prevSeq + 1 -> zero dropped in native ring).
+  expect(app.shows("log-overflow-notice")).toBe(false);
+  // UI retains latest 500 entries (seq 13..512) cleanly.
+  expect(app.texts()).toContain("500");
+  expect(app.texts()).toContain("burst-msg-13");
+  expect(app.texts()).toContain("burst-msg-512");
+});
+
+test("F-UI-4: clearing NumberInput invalidates in-flight validateTask and prevents stale blockers across tab switches", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        validationBlockersByTask: {
+          cooking: [
+            {
+              code: "cooking_only_blocker",
+              message: "仅做菜页签的旧阻断",
+            },
+          ],
+          pond: [],
+        },
+      },
+    },
+  });
+  await app.wait(100);
+
+  // Cooking tab shows its blocker initially.
+  expect(app.shows("validation-blockers")).toBe(true);
+  expect(app.texts().some((t) => t.includes("cooking_only_blocker"))).toBe(true);
+
+  // Clear NumberInput on cooking tab -> clears validation immediately.
+  await app.clear("cooking-max-rounds");
+  await app.wait(40);
+  expect(app.shows("validation-blockers")).toBe(false);
+  expect(app.enabled("primary-action-btn")).toBe(false);
+
+  // Switch to pond tab while cooking-max-rounds is still empty -> stale cooking blocker MUST NOT appear!
+  await app.press("tab-pond");
+  await app.wait(80);
+  expect(app.shows("panel-pond")).toBe(true);
+  expect(app.shows("validation-blockers")).toBe(false);
+  expect(app.texts().some((t) => t.includes("cooking_only_blocker"))).toBe(
+    false,
+  );
+
+  // Switch back to cooking, fill a valid value with delayed validateTask, then immediately clear
+  // BEFORE the delayed validateTask settles -> stale in-flight response must be invalidated!
+  await app.press("tab-cooking");
+  await app.host.send("mock_cmd", {
+    type: "set_validate_delay",
+    validateDelayMs: 120,
+  });
+  await app.type("cooking-max-rounds", "3");
+  await app.submit("cooking-max-rounds");
+  await app.wait(20);
+  await app.clear("cooking-max-rounds");
+  await app.wait(180);
+  expect(app.shows("validation-blockers")).toBe(false);
+  expect(app.texts().some((t) => t.includes("cooking_only_blocker"))).toBe(
+    false,
+  );
+});
+
+test("F-UI-5: CookingTab displays 内置 10 模板已就绪 alongside bag_full_error when cook_bag_full.png is corrupt", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        bagFullError: "decode png: invalid signature",
+      },
+    },
+  });
+  await app.wait(100);
+
+  expect(
+    app.texts().some((t) => t.includes("内置 10 模板已就绪")),
+  ).toBe(true);
+  expect(app.shows("cooking-bag-full-error")).toBe(true);
+  expect(
+    app.texts().some((t) => t.includes("decode png: invalid signature")),
+  ).toBe(true);
 });

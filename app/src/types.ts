@@ -88,6 +88,7 @@ export interface EngineStatusSnapshot {
   freeze_threshold_ms: number;
   starting: boolean;
   wedged: boolean;
+  tracing_degraded: boolean;
   backend: BackendKind;
   config_path: string;
   base_dir: string;
@@ -158,6 +159,7 @@ export interface TemplatesReadiness {
   embedded_ready: boolean;
   bag_full_path: string;
   bag_full_present: boolean;
+  bag_full_error: string | null;
 }
 
 export type OrtDylibStatus =

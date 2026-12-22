@@ -56,14 +56,20 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Load `AppConfig` from `path`, returning `AppConfig::default()` if the file does not exist.
+    /// Load `AppConfig` from `path`, returning `AppConfig::default()` ONLY when the file does not
+    /// exist (`ErrorKind::NotFound`). Any other I/O error (such as permission denied, directory
+    /// occupying the path, or read failure) is returned as `Err(RuntimeError::ConfigIo(...))`.
     pub fn load_or_default(path: &Path) -> Result<Self, RuntimeError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path).map_err(|e| {
-            RuntimeError::ConfigIo(format!("read {}: {e}", path.display()))
-        })?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(RuntimeError::ConfigIo(format!(
+                    "read {}: {err}",
+                    path.display()
+                )));
+            }
+        };
         serde_json::from_str(&raw).map_err(|e| {
             RuntimeError::ConfigIo(format!("parse {}: {e}", path.display()))
         })
@@ -283,6 +289,21 @@ impl AssetPaths {
         }
     }
 
+    /// Resolve a configured `diagnostics_dir` against `base_dir`, rejecting empty/whitespace
+    /// values as well as Windows drive-relative (`C:foo`, `D:sub\dir`) and drive-less
+    /// single-leading-backslash (`\foo`) paths so they are never silently joined onto `base_dir`.
+    pub fn resolve_diagnostics_dir(
+        base_dir: &Path,
+        raw_diag: &Path,
+    ) -> Result<PathBuf, RuntimeError> {
+        validate_diagnostics_dir_syntax(raw_diag).map_err(RuntimeError::PreflightFailed)?;
+        if raw_diag.is_absolute() {
+            Ok(raw_diag.to_path_buf())
+        } else {
+            Ok(base_dir.join(raw_diag))
+        }
+    }
+
     /// Resolve asset locations using `CLI > env > default` precedence relative to `base_dir`.
     ///
     /// Environment variables consulted:
@@ -362,6 +383,58 @@ fn normalize_path_components(path: &Path) -> Vec<String> {
         }
     }
     parts
+}
+
+/// Returns `true` for Windows drive-relative paths (`C:`, `C:foo`, `D:sub\dir`) and drive-less
+/// root-relative paths:
+/// - single leading backslash (`\`, `\foo`, `\sub\dir`) on ALL platforms (while permitting UNC /
+///   verbatim prefixes `\\server\share`, `\\?\...`, `\\.\...`);
+/// - when `target_windows == true`, also single leading forward slash (`/`, `/logs`, `/sub/dir`)
+///   which on Windows is drive-less root-relative (`has_root() && !is_absolute()`), while still
+///   permitting Windows UNC forward-slash (`//server/share`) and drive-absolute (`C:/...`, `C:\...`)
+///   paths, and permitting Unix absolute paths (`/tmp/...`) when `target_windows == false`.
+pub fn is_windows_drive_or_root_relative_for_platform(raw: &str, target_windows: bool) -> bool {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return bytes.len() == 2 || (bytes[2] != b'\\' && bytes[2] != b'/');
+    }
+    if s.starts_with('\\') && !s.starts_with("\\\\") {
+        return true;
+    }
+    if target_windows && s.starts_with('/') && !s.starts_with("//") {
+        return true;
+    }
+    false
+}
+
+/// Platform-aware wrapper over [`is_windows_drive_or_root_relative_for_platform`] using
+/// `cfg!(windows)` for the active host OS.
+pub fn is_windows_drive_or_root_relative(raw: &str) -> bool {
+    is_windows_drive_or_root_relative_for_platform(raw, cfg!(windows))
+}
+
+/// Validate that a `diagnostics_dir` path is non-empty/non-whitespace and is neither a Windows
+/// drive-relative path (`C:foo`, `D:sub\dir`) nor a drive-less root-relative path (`\foo`, and on
+/// Windows also `/foo` / `has_root() && !is_absolute()`).
+pub fn validate_diagnostics_dir_syntax(raw_diag: &Path) -> Result<(), String> {
+    let raw_str = raw_diag.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err("diagnostics_dir must not be empty or whitespace-only".into());
+    }
+    if is_windows_drive_or_root_relative(trimmed) {
+        return Err(format!(
+            "diagnostics_dir refuses Windows drive-relative or root-relative path '{trimmed}'"
+        ));
+    }
+    #[cfg(windows)]
+    if raw_diag.has_root() && !raw_diag.is_absolute() {
+        return Err(format!(
+            "diagnostics_dir refuses Windows drive-less root-relative path '{trimmed}'"
+        ));
+    }
+    Ok(())
 }
 
 /// Returns `true` if `config_path` and `calibration_path` could refer to the same file on either
@@ -491,5 +564,136 @@ mod tests {
             err.to_string().contains("unknown field"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn app_config_load_or_default_only_falls_back_on_not_found() {
+        let dir = unique_temp_dir("load_or_default_errors");
+
+        // 1. Missing file -> default config.
+        let missing = dir.join("does_not_exist.json");
+        assert_eq!(
+            AppConfig::load_or_default(&missing).expect("missing file should return default"),
+            AppConfig::default()
+        );
+
+        // 2. Directory occupying config path -> MUST return ConfigIo (never default).
+        let dir_as_cfg = dir.join("dir_config.json");
+        fs::create_dir(&dir_as_cfg).unwrap();
+        let dir_err = AppConfig::load_or_default(&dir_as_cfg).unwrap_err();
+        assert!(
+            matches!(dir_err, RuntimeError::ConfigIo(_)),
+            "directory at config path must return ConfigIo, got {dir_err:?}"
+        );
+
+        // 3. Unreadable parent directory or file on Unix -> MUST return ConfigIo (never folded
+        //    into NotFound by `path.exists()`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let locked_dir = dir.join("locked_parent");
+            fs::create_dir(&locked_dir).unwrap();
+            let locked_cfg = locked_dir.join("petit-kit.json");
+            fs::write(&locked_cfg, "{}").unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+            // When running as a non-root user, reading inside a 000 directory fails with
+            // PermissionDenied; confirm load_or_default surfaces ConfigIo rather than Default.
+            let probe = fs::read_to_string(&locked_cfg);
+            let res = AppConfig::load_or_default(&locked_cfg);
+
+            // Restore permissions before assertions/cleanup so temp_dir removal always succeeds.
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+            if probe.is_err() {
+                assert!(
+                    matches!(res, Err(RuntimeError::ConfigIo(_))),
+                    "unreadable config path must return ConfigIo rather than default, got {res:?}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_drive_or_root_relative_paths_detected_cross_platform() {
+        // Drive-relative & single-backslash root-relative paths are rejected on ALL platforms.
+        for rejected in [
+            "C:",
+            "C:foo",
+            "c:foo/bar",
+            "D:sub\\dir",
+            "\\",
+            "\\foo",
+            "\\sub\\dir",
+            "  E:rel ",
+        ] {
+            assert!(
+                is_windows_drive_or_root_relative_for_platform(rejected, true),
+                "Windows semantics must reject '{rejected}'"
+            );
+            assert!(
+                is_windows_drive_or_root_relative_for_platform(rejected, false),
+                "Unix semantics must reject '{rejected}'"
+            );
+            assert!(is_windows_drive_or_root_relative(rejected));
+            let err = AssetPaths::resolve_diagnostics_dir(Path::new("/base"), Path::new(rejected))
+                .unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::PreflightFailed(_)),
+                "expected PreflightFailed for '{rejected}', got {err:?}"
+            );
+        }
+
+        // Single-leading forward slash (`/` / `/logs`) is drive-less root-relative on Windows,
+        // while remaining a valid absolute path on Unix.
+        for slash_root in ["/", "/logs", "/abs/diagnostics", "  /logs/sub "] {
+            assert!(
+                is_windows_drive_or_root_relative_for_platform(slash_root, true),
+                "Windows semantics must reject forward-slash root-relative path '{slash_root}'"
+            );
+            assert!(
+                !is_windows_drive_or_root_relative_for_platform(slash_root, false),
+                "Unix semantics must allow Unix absolute path '{slash_root}'"
+            );
+            #[cfg(windows)]
+            assert!(
+                validate_diagnostics_dir_syntax(Path::new(slash_root)).is_err(),
+                "native Windows validation must reject '{slash_root}'"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                validate_diagnostics_dir_syntax(Path::new(slash_root)).is_ok(),
+                "native Unix validation must allow '{slash_root}'"
+            );
+        }
+
+        // Relative, Windows drive-absolute, UNC (both `\\` and `//`), and verbatim (`\\?\`) paths
+        // are allowed under both Windows and Unix semantics.
+        for allowed in [
+            "diagnostics",
+            "sub/diagnostics",
+            "./diagnostics",
+            "C:\\diagnostics",
+            "C:/diagnostics",
+            "\\\\server\\share\\diag",
+            "//server/share/diag",
+            "\\\\?\\C:\\diagnostics",
+        ] {
+            assert!(
+                !is_windows_drive_or_root_relative_for_platform(allowed, true),
+                "Windows semantics must allow '{allowed}'"
+            );
+            assert!(
+                !is_windows_drive_or_root_relative_for_platform(allowed, false),
+                "Unix semantics must allow '{allowed}'"
+            );
+            assert!(
+                validate_diagnostics_dir_syntax(Path::new(allowed)).is_ok(),
+                "expected '{allowed}' to pass diagnostics syntax validation"
+            );
+        }
     }
 }

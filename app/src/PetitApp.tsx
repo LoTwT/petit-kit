@@ -18,6 +18,7 @@ import { AlertBanner, type DismissibleAlert } from "./components/AlertBanner";
 import { CoastalTab } from "./components/CoastalTab";
 import { ControlHeader } from "./components/ControlHeader";
 import { CookingTab } from "./components/CookingTab";
+import { U32_MAX } from "./components/FormPrimitives";
 import { type ClipboardWriteFn, LogPanel } from "./components/LogPanel";
 import { PondTab } from "./components/PondTab";
 import {
@@ -60,6 +61,7 @@ const FALLBACK_STATUS: EngineStatusSnapshot = {
   freeze_threshold_ms: 1500,
   starting: false,
   wedged: false,
+  tracing_degraded: false,
   backend: "live",
   config_path: "petit-kit.json",
   base_dir: ".",
@@ -175,6 +177,7 @@ export function PetitApp(props: PetitAppProps) {
 
   let readinessReqId = 0;
   let validateReqId = 0;
+  let openDiagGen = 0;
   let activeStartGen = 0;
   let preemptedStartGen = 0;
   // RR3: Only advance uiEpoch / clear handledStopKey on authoritative new-run proof
@@ -349,6 +352,7 @@ export function PetitApp(props: PetitAppProps) {
     const reqId = ++validateReqId;
     if (hasEmptyFields()) {
       validationLoading.set(false);
+      validation.set(null);
       return;
     }
     validationLoading.set(true);
@@ -517,7 +521,10 @@ export function PetitApp(props: PetitAppProps) {
     apply: (cfg: AppConfig, value: number) => void,
   ) => {
     if (raw === null || !Number.isFinite(raw)) {
+      validateReqId += 1;
       setFieldEmpty(fieldKey, true);
+      validationLoading.set(false);
+      validation.set(null);
       return;
     }
     let val = Math.round(raw);
@@ -705,6 +712,7 @@ export function PetitApp(props: PetitAppProps) {
 
   const handleSaveConfig = () => {
     if (quitting() || !canSave()) return;
+    openDiagGen += 1;
     diagnosticsError.set(null);
     const res = bridge.saveConfig(JSON.stringify(draftConfig()));
     syncStatusAndLogs();
@@ -732,6 +740,7 @@ export function PetitApp(props: PetitAppProps) {
     ) {
       return;
     }
+    openDiagGen += 1;
     diagnosticsError.set(null);
     const res = bridge.resetConfig();
     syncStatusAndLogs();
@@ -780,19 +789,23 @@ export function PetitApp(props: PetitAppProps) {
     if (quitting() || isDiagnosticsDirDirty()) {
       return;
     }
+    const gen = ++openDiagGen;
     diagnosticsError.set(null);
     const dirRes = bridge.ensureDiagnosticsDir();
     if (!dirRes.ok) {
-      diagnosticsError.set({
-        message: formatErrorSummary(dirRes.error),
-        copyablePath: null,
-      });
+      if (!disposed && gen === openDiagGen) {
+        diagnosticsError.set({
+          message: formatErrorSummary(dirRes.error),
+          copyablePath: null,
+        });
+      }
       return;
     }
     const absPath = dirRes.data.path;
     try {
       await openDirPath(absPath);
     } catch (err) {
+      if (disposed || gen !== openDiagGen) return;
       const reason = err instanceof Error ? err.message : String(err);
       diagnosticsError.set({
         message: `无法自动打开目录（${absPath}）：${reason}`,
@@ -871,8 +884,9 @@ export function PetitApp(props: PetitAppProps) {
     // Ignore in environments without Application.on("quit").
   }
 
+  // NSH desktop.d.ts: register quitRequest listener BEFORE calling setQuitRequestOptions({ system: true }),
+  // keeping each step in its own try/catch so a failure in one never swallows the other.
   try {
-    Application.setQuitRequestOptions({ system: true });
     unsubHooks.push(
       Application.on("quitRequest", async () => {
         // RR1: Immediately engage synchronous quit lock so no new start/config mutation can slip
@@ -899,6 +913,12 @@ export function PetitApp(props: PetitAppProps) {
         }
       }),
     );
+  } catch {
+    // Ignore in headless/non-standalone environments without Application.on("quitRequest").
+  }
+
+  try {
+    Application.setQuitRequestOptions({ system: true });
   } catch {
     // Ignore in headless/non-standalone environments without quitRequest options.
   }
@@ -1017,7 +1037,7 @@ export function PetitApp(props: PetitAppProps) {
                   `cooking.${field}`,
                   value,
                   0,
-                  null,
+                  U32_MAX,
                   (cfg, v) => {
                     cfg.cooking[field] = v;
                   },
@@ -1052,7 +1072,7 @@ export function PetitApp(props: PetitAppProps) {
                   `pond.${field}`,
                   value,
                   0,
-                  null,
+                  U32_MAX,
                   (cfg, v) => {
                     cfg.pond[field] = v;
                   },
@@ -1099,7 +1119,7 @@ export function PetitApp(props: PetitAppProps) {
                   `coastal.${field}`,
                   value,
                   0,
-                  null,
+                  U32_MAX,
                   (cfg, v) => {
                     cfg.coastal[field] = v;
                   },
@@ -1165,6 +1185,7 @@ export function PetitApp(props: PetitAppProps) {
                 );
               }}
               onDiagnosticsDirChange={(value: string) => {
+                openDiagGen += 1;
                 diagnosticsError.set(null);
                 updateDraft((cfg) => {
                   cfg.diagnostics_dir = value;

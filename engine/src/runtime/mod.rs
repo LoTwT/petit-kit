@@ -30,7 +30,10 @@ use tracing::Subscriber;
 use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::Layer;
 
-pub use config::{AppConfig, AssetPathOverrides, AssetPaths};
+pub use config::{
+    is_windows_drive_or_root_relative, is_windows_drive_or_root_relative_for_platform,
+    validate_diagnostics_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths,
+};
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
     DEFAULT_ACTION_SKIP_FRAMES, DEFAULT_INTENT_TTL, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY,
@@ -2285,6 +2288,124 @@ mod tests {
             b"untouched-external-content",
             "DiagnosticWriter must never follow or truncate symlink target outside diagnostics_dir"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_writer_refuses_write_when_diagnostics_dir_replaced_by_symlink_at_runtime() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_runtime_dir_symlink_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let diag_dir = base.join("diags");
+        let outside_dir = base.join("outside_target");
+        fs::create_dir_all(&diag_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let frame = Arc::new(make_frame(1, Instant::now(), 1280, 720, 128));
+        let writer = DiagnosticWriter::new(diag_dir.clone(), 4, 10);
+
+        // First write succeeds while `diag_dir` is a genuine directory.
+        assert!(writer.enqueue(DiagnosticRequest {
+            filename: "before_swap.png".into(),
+            frame: Arc::clone(&frame),
+            boxes: vec![],
+            draw: None,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.written_count() < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(writer.written_count(), 1);
+
+        // Replace `diag_dir` at runtime with a symlink pointing to `outside_dir`.
+        fs::remove_dir_all(&diag_dir).unwrap();
+        symlink(&outside_dir, &diag_dir).unwrap();
+
+        let ring = LogRing::new(32);
+        let subscriber = tracing_subscriber::registry().with(LogRingLayer::new(Arc::clone(&ring)));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(writer.enqueue(DiagnosticRequest {
+                filename: "after_swap.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+            }));
+            // Wait for the worker to process the rejected write before exiting subscriber scope.
+            let wait_dl = Instant::now() + Duration::from_secs(2);
+            while writer.error_count() < 1 && Instant::now() < wait_dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        writer.flush_and_shutdown();
+
+        assert_eq!(writer.written_count(), 1);
+        assert!(
+            writer.error_count() >= 1,
+            "runtime symlink swap of diagnostics_dir must be rejected"
+        );
+        let outside_entries: Vec<_> = fs::read_dir(&outside_dir).unwrap().flatten().collect();
+        assert!(
+            outside_entries.is_empty(),
+            "no diagnostic PNG may be written into symlink target outside_dir: {outside_entries:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_prune_skips_when_dir_is_symlink_and_never_deletes_symlink_files() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_prune_symlink_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let real_dir = base.join("real_diags");
+        let outside_dir = base.join("outside_diags");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // 1. Symlinked directory passed to `prune_owned_diagnostic_pngs` must NOT delete any
+        //    `petit_diag_*.png` inside `outside_dir`.
+        for i in 1..=3 {
+            fs::write(
+                outside_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}ext_{i}.png")),
+                b"external",
+            )
+            .unwrap();
+        }
+        let sym_dir = base.join("linked_diags");
+        symlink(&outside_dir, &sym_dir).unwrap();
+        crate::runtime::diagnostics::prune_owned_diagnostic_pngs(&sym_dir, 1);
+        let outside_count = fs::read_dir(&outside_dir).unwrap().flatten().count();
+        assert_eq!(
+            outside_count, 3,
+            "prune_owned_diagnostic_pngs must refuse to prune through a symlinked directory"
+        );
+
+        // 2. Inside a real directory, symlinked `petit_diag_*.png` entries are never counted or
+        //    deleted while regular owned files beyond `max_files` are pruned normally.
+        let outside_file = base.join("outside_secret.png");
+        fs::write(&outside_file, b"keep").unwrap();
+        let sym_file = real_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}00_link.png"));
+        symlink(&outside_file, &sym_file).unwrap();
+        fs::write(real_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}01.png")), b"a").unwrap();
+        fs::write(real_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}02.png")), b"b").unwrap();
+
+        crate::runtime::diagnostics::prune_owned_diagnostic_pngs(&real_dir, 1);
+        assert!(
+            fs::symlink_metadata(&sym_file).is_ok(),
+            "symlinked diagnostic entry must never be removed by pruning"
+        );
+        assert_eq!(fs::read(&outside_file).unwrap(), b"keep");
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4576,5 +4697,136 @@ mod tests {
             elapsed < Duration::from_millis(150),
             "stop_with_outcome must not block on frames Mutex during slow FrameSource drop, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn emergency_drain_thread_spawn_failure_stays_bounded_keeps_dirty_flag_and_cleans_up_on_syscall_exit()
+    {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let _unblock_guard = UnblockOnDrop::new(unblock_tx);
+
+        // Second synchronization barrier strictly AFTER `ctx.emit()` returns and BEFORE the runner
+        // exits into `Engine`'s unified teardown (`input.emergency_release_all()`), proving the
+        // sender's own post-syscall path performs final cleanup independently.
+        let (post_emit_tx, post_emit_rx) = std::sync::mpsc::channel::<()>();
+        let (release_runner_tx, release_runner_rx) = std::sync::mpsc::channel::<()>();
+        let _release_runner_guard = UnblockOnDrop::new(release_runner_tx);
+
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let unblock_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+        let post_emit_slot = Arc::new(Mutex::new(Some(post_emit_tx)));
+        let release_runner_slot = Arc::new(Mutex::new(Some(release_runner_rx)));
+
+        let input = Arc::new(MockInputController::new());
+        let entered_hook = Arc::clone(&entered_slot);
+        let unblock_hook = Arc::clone(&unblock_slot);
+        input.set_during_syscall_hook(Some(Arc::new(move || {
+            if let Some(tx) = entered_hook.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = unblock_hook.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        })));
+
+        let clock = Arc::new(MockClock::new());
+        let frame = make_frame(1, clock.now(), 1280, 720, 42);
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![frame]));
+        let backend = Arc::new(TestBackend {
+            clock: Arc::clone(&clock),
+            frames,
+            input: Arc::clone(&input),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let engine = Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(32),
+            Arc::new(move |_task, ctx, _models| {
+                let f = ctx.latest_frame().expect("frame");
+                // Enters `during_syscall_hook` inside `MockInputController::execute_intent`,
+                // blocking inside the in-flight syscall window.
+                let _ = ctx.emit(
+                    InputAction::KeyDown(LogicalKey::MoveForward),
+                    &f,
+                    DEFAULT_INTENT_TTL,
+                );
+                // Pause BEFORE runner returns so Engine's unified teardown has NOT started yet.
+                if let Some(tx) = post_emit_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_runner_slot.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(())
+            }),
+        );
+        engine.set_fail_emergency_drain_spawn(true);
+
+        let run_id = engine.start(dummy_cooking_task()).expect("start engine");
+        recv_bounded(&entered_rx, "worker entering blocked input syscall");
+
+        let rel_before_stop = input.emergency_release_count();
+        let t0 = Instant::now();
+        let outcome = engine.stop_with_outcome(Duration::from_millis(40));
+        let elapsed = t0.elapsed();
+
+        assert_eq!(outcome, EngineStopOutcome::TimedOut { run_id });
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "spawn failure fallback must not block past stop timeout budget, took {elapsed:?}"
+        );
+        assert!(
+            !input.is_armed(),
+            "input controller must be disarmed even when drain thread spawn fails"
+        );
+        assert!(
+            input.has_pending_cleanup(),
+            "LinearizedGate::needs_cleanup dirty flag MUST remain set while syscall is still blocked and drain thread failed to spawn"
+        );
+        assert!(
+            !input.is_released_cleanly(),
+            "needs_release_on_drop must remain set while syscall is still blocked"
+        );
+        // Both initial emergency_release_until(dl) AND immediate fallback emergency_release_until(now)
+        // emit lock-free whitelist release attempts without blocking.
+        let rel_after_stop = input.emergency_release_count();
+        assert!(
+            rel_after_stop >= rel_before_stop + 2,
+            "expected initial + immediate bounded fallback release attempts, before={rel_before_stop}, after={rel_after_stop}"
+        );
+
+        // Unblock the syscall and wait for `ctx.emit()` to return, WHILE the runner is STILL
+        // paused before exiting into Engine's unified teardown!
+        drop(_unblock_guard);
+        recv_bounded(
+            &post_emit_rx,
+            "runner paused right after ctx.emit() and strictly before Engine unified teardown",
+        );
+
+        assert!(
+            !input.has_pending_cleanup(),
+            "sender post-syscall path must clear LinearizedGate::needs_cleanup before Engine teardown runs"
+        );
+        assert!(
+            input.is_released_cleanly(),
+            "sender post-syscall path must mark controller cleanly released before Engine teardown runs"
+        );
+        assert!(
+            input.emergency_release_count() > rel_after_stop,
+            "sender post-syscall path must emit trailing whitelist release before Engine teardown runs"
+        );
+        assert_eq!(
+            input.held_inputs(),
+            HeldInputs::empty(),
+            "sender post-syscall path must clear held inputs before Engine teardown runs"
+        );
+
+        // Release second barrier so the worker finishes Engine teardown cleanly.
+        drop(_release_runner_guard);
     }
 }

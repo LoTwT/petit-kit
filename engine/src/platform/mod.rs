@@ -307,6 +307,12 @@ impl LinearizedGate {
         self.needs_cleanup.store(false, Ordering::SeqCst);
     }
 
+    /// Read-only inspection of the `needs_cleanup` dirty flag without consuming it.
+    #[cfg(test)]
+    pub(crate) fn has_pending_cleanup(&self) -> bool {
+        self.needs_cleanup.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn is_armed(&self) -> bool {
         (self.state.load(Ordering::SeqCst) & ARMED_BIT) != 0
     }
@@ -1496,6 +1502,12 @@ impl MockInputController {
     /// Returns `true` if this controller has completed a clean release (or was never armed).
     pub fn is_released_cleanly(&self) -> bool {
         !self.gate.needs_release_on_drop()
+    }
+
+    /// Test helper: inspect `LinearizedGate::needs_cleanup` without consuming it.
+    #[cfg(test)]
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.gate.has_pending_cleanup()
     }
 
     pub fn set_window_state(&self, window: WindowState) {

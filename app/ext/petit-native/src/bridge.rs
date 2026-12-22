@@ -29,7 +29,8 @@ use petit_engine::platform::emergency::{
     trigger_raw_whitelist_release_nonblocking,
 };
 use petit_engine::runtime::config::{
-    DEFAULT_CONFIG_FILENAME, paths_conflict_for_calibration,
+    DEFAULT_CONFIG_FILENAME, is_windows_drive_or_root_relative, paths_conflict_for_calibration,
+    validate_diagnostics_dir_syntax,
 };
 use petit_engine::runtime::{
     AppConfig, AssetPathOverrides, AssetPaths, DEFAULT_LOG_RING_CAPACITY, Engine, EngineError,
@@ -72,19 +73,59 @@ fn default_env_lookup() -> EnvLookupFn {
     Arc::new(|key| std::env::var(key).ok())
 }
 
+struct GlobalLogRingState {
+    ring: Arc<LogRing>,
+    tracing_degraded: bool,
+}
+
+/// Record the outcome of `tracing_subscriber::try_init()` into `ring`.
+///
+/// Returns `true` when tracing is degraded (another global subscriber was already installed so
+/// `LogRingLayer` could not attach), writing an explicit `WARN` entry into `ring` instead of
+/// silently discarding the failure.
+pub(crate) fn record_tracing_init_result<E: std::fmt::Display>(
+    ring: &LogRing,
+    init_result: Result<(), E>,
+) -> bool {
+    match init_result {
+        Ok(()) => false,
+        Err(err) => {
+            ring.push(
+                "WARN",
+                format!(
+                    "tracing_subscriber::try_init() failed ({err}); LogRingLayer could not attach to global tracing subscriber (tracing_degraded=true)"
+                ),
+            );
+            true
+        }
+    }
+}
+
 /// Global process-wide `LogRing` wired once to `tracing_subscriber` + `LogRingLayer` (without
-/// `tracing-log`, avoiding any conflict with NSH's host `log::set_logger`).
-pub fn global_log_ring() -> Arc<LogRing> {
-    static GLOBAL_RING: OnceLock<Arc<LogRing>> = OnceLock::new();
-    Arc::clone(GLOBAL_RING.get_or_init(|| {
+/// `tracing-log`, avoiding any conflict with NSH's host `log::set_logger`), along with whether
+/// global tracing initialization degraded.
+pub fn init_global_log_ring() -> (Arc<LogRing>, bool) {
+    static GLOBAL_RING: OnceLock<GlobalLogRingState> = OnceLock::new();
+    let state = GLOBAL_RING.get_or_init(|| {
         let ring = LogRing::new(DEFAULT_LOG_RING_CAPACITY);
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let _ = tracing_subscriber::registry()
+        let init_res = tracing_subscriber::registry()
             .with(filter)
             .with(LogRingLayer::new(Arc::clone(&ring)))
             .try_init();
-        ring
-    }))
+        let tracing_degraded = record_tracing_init_result(&ring, init_res);
+        GlobalLogRingState {
+            ring,
+            tracing_degraded,
+        }
+    });
+    (Arc::clone(&state.ring), state.tracing_degraded)
+}
+
+/// Global process-wide `LogRing` accessor.
+#[allow(dead_code)]
+pub fn global_log_ring() -> Arc<LogRing> {
+    init_global_log_ring().0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +258,7 @@ pub struct StatusSnapshotDto {
     pub freeze_threshold_ms: u64,
     pub starting: bool,
     pub wedged: bool,
+    pub tracing_degraded: bool,
     pub backend: BackendKind,
     pub config_path: String,
     pub base_dir: String,
@@ -289,6 +331,7 @@ pub struct TemplatesReadinessDto {
     pub embedded_ready: bool,
     pub bag_full_path: String,
     pub bag_full_present: bool,
+    pub bag_full_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,7 +409,15 @@ pub fn resolve_base_paths(
     }
 
     if let Some(dir) = exe_dir {
-        if dir.join(DEFAULT_CONFIG_FILENAME).is_file() || dir.join("assets").is_dir() {
+        // R2: Probe `exe_dir/petit-kit.json` with `symlink_metadata` so a directory placeholder,
+        // symlink, or permission/I/O error is NOT folded into "missing" and bypassed to `cwd`.
+        // Only fall through on explicit `ErrorKind::NotFound`.
+        let exe_cfg_present_or_error = match fs::symlink_metadata(dir.join(DEFAULT_CONFIG_FILENAME))
+        {
+            Ok(_) => true,
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        };
+        if exe_cfg_present_or_error || dir.join("assets").is_dir() {
             let abs_dir = if dir.is_absolute() {
                 dir.to_path_buf()
             } else {
@@ -480,15 +531,13 @@ fn is_macos_os_root_symlink(prefix: &Path) -> bool {
 
 /// R10 / R10.1: Validate `diagnostics_dir` across the ENTIRE absolute path chain (including
 /// `base_dir` itself and its ancestors up to the filesystem root, rejecting empty/whitespace
+/// paths, Windows drive-relative (`C:foo`, `D:sub\dir`) and single-leading-backslash (`\foo`)
 /// paths, symlink/Windows reparse-point traversal, and non-directory files).
 fn validate_and_resolve_diagnostics_dir(
     base_dir: &Path,
     raw_diag: &Path,
 ) -> Result<PathBuf, String> {
-    let raw_str = raw_diag.to_string_lossy();
-    if raw_str.trim().is_empty() {
-        return Err("diagnostics_dir must not be empty or whitespace-only".into());
-    }
+    validate_diagnostics_dir_syntax(raw_diag)?;
 
     let resolved = resolve_path_against_base(base_dir, raw_diag);
 
@@ -714,6 +763,7 @@ struct BridgeState {
     /// R6: Serializes `saveConfig` / `resetConfig` while reclaiming a previous worker off-lock.
     config_op_in_flight: bool,
     wedged: bool,
+    tracing_degraded: bool,
     backend_kind: BackendKind,
     #[cfg(test)]
     physical_release_count: Arc<AtomicU64>,
@@ -913,24 +963,38 @@ impl PetitBridgeCore {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        Self::new_with_env(
+        let (log_ring, tracing_degraded) = init_global_log_ring();
+        Self::new_with_env_and_tracing(
             exe_dir.as_deref(),
             &cwd,
             default_env_lookup(),
             AssetPathOverrides::default(),
-            global_log_ring(),
+            log_ring,
+            tracing_degraded,
         )
     }
 
     /// Production environment-resolution entry point accepting an explicit `env_lookup` closure
     /// (enables deterministic testing of `PETIT_BRIDGE_MOCK`, `PETIT_CONFIG_PATH`, and asset env
     /// vars without mutating global process environment).
+    #[cfg(test)]
     pub(crate) fn new_with_env(
         exe_dir: Option<&Path>,
         cwd: &Path,
         env_lookup: EnvLookupFn,
         asset_overrides: AssetPathOverrides,
         log_ring: Arc<LogRing>,
+    ) -> Self {
+        Self::new_with_env_and_tracing(exe_dir, cwd, env_lookup, asset_overrides, log_ring, false)
+    }
+
+    fn new_with_env_and_tracing(
+        exe_dir: Option<&Path>,
+        cwd: &Path,
+        env_lookup: EnvLookupFn,
+        asset_overrides: AssetPathOverrides,
+        log_ring: Arc<LogRing>,
+        tracing_degraded: bool,
     ) -> Self {
         let env_cfg = env_lookup("PETIT_CONFIG_PATH");
         let resolved = resolve_base_paths(env_cfg.as_deref(), exe_dir, cwd);
@@ -946,6 +1010,7 @@ impl PetitBridgeCore {
                 asset_overrides,
                 env_lookup,
                 log_ring,
+                tracing_degraded,
                 BackendKind::Mock,
                 Some(control),
             );
@@ -960,6 +1025,7 @@ impl PetitBridgeCore {
             asset_overrides,
             env_lookup,
             log_ring,
+            tracing_degraded,
             BackendKind::Live,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             None,
@@ -973,6 +1039,17 @@ impl PetitBridgeCore {
         overrides: AssetPathOverrides,
         log_ring: Arc<LogRing>,
     ) -> Self {
+        Self::new_live_for_test_with_tracing(base_dir, config_path, overrides, log_ring, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_live_for_test_with_tracing(
+        base_dir: PathBuf,
+        config_path: PathBuf,
+        overrides: AssetPathOverrides,
+        log_ring: Arc<LogRing>,
+        tracing_degraded: bool,
+    ) -> Self {
         Self::build_internal(
             ResolvedBasePaths {
                 base_dir,
@@ -981,6 +1058,7 @@ impl PetitBridgeCore {
             overrides,
             Arc::new(|_| None),
             log_ring,
+            tracing_degraded,
             BackendKind::Live,
             None,
         )
@@ -1002,6 +1080,7 @@ impl PetitBridgeCore {
             overrides,
             Arc::new(|_| None),
             log_ring,
+            false,
             BackendKind::Mock,
             Some(control),
         )
@@ -1021,6 +1100,7 @@ impl PetitBridgeCore {
         asset_overrides: AssetPathOverrides,
         env_lookup: EnvLookupFn,
         log_ring: Arc<LogRing>,
+        tracing_degraded: bool,
         backend_kind: BackendKind,
         #[cfg(any(test, debug_assertions, feature = "mock"))] mock_control: Option<Arc<MockControl>>,
     ) -> Self {
@@ -1070,6 +1150,7 @@ impl PetitBridgeCore {
                 pending_start: None,
                 config_op_in_flight: false,
                 wedged: false,
+                tracing_degraded,
                 backend_kind,
                 #[cfg(test)]
                 physical_release_count: Arc::new(AtomicU64::new(0)),
@@ -1092,6 +1173,7 @@ impl PetitBridgeCore {
             freeze_threshold_ms: snap.freeze_threshold_ms,
             starting: guard.pending_start.is_some(),
             wedged: guard.wedged,
+            tracing_degraded: guard.tracing_degraded,
             backend: guard.backend_kind,
             config_path: guard.config_path.to_string_lossy().into_owned(),
             base_dir: guard.base_dir.to_string_lossy().into_owned(),
@@ -1857,10 +1939,15 @@ impl PetitBridgeCore {
             .templates_dir
             .join("cooking")
             .join("cook_bag_full.png");
-        let (embedded_core_count, embedded_ready, bag_full_present) =
-            match CookingVision::from_templates_dir(&assets.templates_dir) {
-                Ok(v) => (v.embedded_template_count(), true, v.has_bag_full_template()),
-                Err(_) => (10, false, bag_full_path.is_file()),
+        let (embedded_core_count, embedded_ready) = match CookingVision::from_embedded_only() {
+            Ok(v) => (v.embedded_template_count(), true),
+            Err(_) => (10, false),
+        };
+        let (bag_full_present, bag_full_error) =
+            match CookingVision::load_optional_bag_full_template(&assets.templates_dir) {
+                Ok(Some(_)) => (true, None),
+                Ok(None) => (false, None),
+                Err(err) => (false, Some(err.to_string())),
             };
 
         let pond_models = probe_model_pool(
@@ -1923,14 +2010,12 @@ impl PetitBridgeCore {
                     conflict: None,
                 },
                 Err(msg) => {
-                    let raw_empty = ctx
-                        .config
-                        .diagnostics_dir
-                        .to_string_lossy()
-                        .trim()
-                        .is_empty();
-                    let display_path = if raw_empty {
+                    let raw_str = ctx.config.diagnostics_dir.to_string_lossy();
+                    let raw_trimmed = raw_str.trim();
+                    let display_path = if raw_trimmed.is_empty() {
                         None
+                    } else if is_windows_drive_or_root_relative(raw_trimmed) {
+                        Some(raw_trimmed.to_string())
                     } else {
                         Some(
                             resolve_path_against_base(&ctx.base_dir, &ctx.config.diagnostics_dir)
@@ -1953,6 +2038,7 @@ impl PetitBridgeCore {
                 embedded_ready,
                 bag_full_path: bag_full_path.to_string_lossy().into_owned(),
                 bag_full_present,
+                bag_full_error,
             },
             pond_models,
             coastal_models,
@@ -3900,5 +3986,368 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn f1_directory_config_path_fails_closed_instead_of_defaulting() {
+        let dir = temp_workspace("f1_dir_cfg");
+        let cfg_dir = dir.join("petit-kit.json");
+        fs::create_dir(&cfg_dir).unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_dir.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+
+        let snap = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap["ok"], true);
+        assert!(
+            snap["data"]["config_load_error"].as_str().is_some(),
+            "directory at config_path must record config_load_error rather than defaulting"
+        );
+
+        let load_res = parse_json(&core.load_config_json());
+        assert_eq!(load_res["ok"], false);
+        assert_eq!(load_res["error"]["code"], "config_io");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_exe_dir_directory_config_does_not_fallback_to_cwd_default() {
+        let ws = temp_workspace("r2_exe_dir_cfg");
+        let exe_dir = ws.join("exe_dir");
+        let cwd_dir = ws.join("cwd_dir");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+
+        // Directory placeholder at `exe_dir/petit-kit.json` (no `exe_dir/assets/`, and `cwd != exe_dir`).
+        let exe_cfg_dir = exe_dir.join(DEFAULT_CONFIG_FILENAME);
+        fs::create_dir(&exe_cfg_dir).unwrap();
+
+        let resolved = resolve_base_paths(None, Some(&exe_dir), &cwd_dir);
+        assert_eq!(resolved.base_dir, exe_dir);
+        assert_eq!(resolved.config_path, exe_cfg_dir);
+
+        // Production startup path-resolution entry (`new_with_env`) MUST fail closed with
+        // `config_load_error` instead of falling back to `cwd_dir` default config.
+        let core = PetitBridgeCore::new_with_env(
+            Some(&exe_dir),
+            &cwd_dir,
+            Arc::new(|_| None),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        let snap = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap["ok"], true);
+        assert_eq!(
+            snap["data"]["base_dir"].as_str(),
+            Some(exe_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            snap["data"]["config_load_error"].as_str().is_some(),
+            "exe_dir/petit-kit.json directory must surface config_load_error instead of falling back to cwd"
+        );
+
+        let load_res = parse_json(&core.load_config_json());
+        assert_eq!(load_res["ok"], false);
+        assert_eq!(load_res["error"]["code"], "config_io");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn f2_corrupt_bag_full_template_keeps_embedded_ready_true_and_reports_bag_full_error() {
+        let dir = temp_workspace("f2_corrupt_bag_full");
+        let tpl_dir = dir.join("assets").join("templates");
+        let cooking_tpl_dir = tpl_dir.join("cooking");
+        fs::create_dir_all(&cooking_tpl_dir).unwrap();
+        fs::write(
+            cooking_tpl_dir.join("cook_bag_full.png"),
+            b"definitely-not-a-valid-png",
+        )
+        .unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(tpl_dir),
+                models_dir: None,
+                ort_dylib: None,
+            },
+            LogRing::new(16),
+        );
+
+        let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert_eq!(readiness["ok"], true);
+        assert_eq!(readiness["data"]["templates"]["embedded_core_count"], 10);
+        assert_eq!(readiness["data"]["templates"]["embedded_ready"], true);
+        assert_eq!(readiness["data"]["templates"]["bag_full_present"], false);
+        let err_msg = readiness["data"]["templates"]["bag_full_error"]
+            .as_str()
+            .expect("corrupt cook_bag_full.png must populate bag_full_error");
+        assert!(!err_msg.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_directory_bag_full_template_keeps_embedded_ready_true_and_reports_bag_full_error() {
+        let dir = temp_workspace("r6_dir_bag_full");
+        let tpl_dir = dir.join("assets").join("templates");
+        let bag_as_dir = tpl_dir.join("cooking").join("cook_bag_full.png");
+        fs::create_dir_all(&bag_as_dir).unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(tpl_dir),
+                models_dir: None,
+                ort_dylib: None,
+            },
+            LogRing::new(16),
+        );
+
+        let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert_eq!(readiness["ok"], true);
+        assert_eq!(readiness["data"]["templates"]["embedded_core_count"], 10);
+        assert_eq!(readiness["data"]["templates"]["embedded_ready"], true);
+        assert_eq!(readiness["data"]["templates"]["bag_full_present"], false);
+        let err_msg = readiness["data"]["templates"]["bag_full_error"]
+            .as_str()
+            .expect("directory at cook_bag_full.png must populate bag_full_error rather than reporting absent");
+        assert!(!err_msg.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_oversized_bag_full_template_keeps_embedded_ready_true_and_reports_size_error() {
+        let dir = temp_workspace("r6_oversized_bag_full");
+        let tpl_dir = dir.join("assets").join("templates");
+        let cooking_tpl_dir = tpl_dir.join("cooking");
+        fs::create_dir_all(&cooking_tpl_dir).unwrap();
+
+        // Write a valid grayscale 551x135 PNG (> BACKPACK_TOAST_ROI 550x135) with zero extra deps.
+        let bag_path = cooking_tpl_dir.join("cook_bag_full.png");
+        let png_bytes = encode_valid_gray_png(551, 135);
+        fs::write(&bag_path, &png_bytes).unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(tpl_dir),
+                models_dir: None,
+                ort_dylib: None,
+            },
+            LogRing::new(16),
+        );
+
+        let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert_eq!(readiness["ok"], true);
+        assert_eq!(readiness["data"]["templates"]["embedded_core_count"], 10);
+        assert_eq!(readiness["data"]["templates"]["embedded_ready"], true);
+        assert_eq!(readiness["data"]["templates"]["bag_full_present"], false);
+        let err_msg = readiness["data"]["templates"]["bag_full_error"]
+            .as_str()
+            .expect("oversized cook_bag_full.png must populate bag_full_error rather than reporting absent");
+        assert!(
+            err_msg.contains("551x135") && err_msg.contains("550x135"),
+            "bag_full_error must include actual (551x135) and max ROI (550x135) dimensions, got: {err_msg}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_valid_gray_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn adler32(bytes: &[u8]) -> u32 {
+            let mut a: u32 = 1;
+            let mut b: u32 = 0;
+            for &x in bytes {
+                a = (a + u32::from(x)) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        }
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(data);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut raw = Vec::with_capacity((height as usize) * (width as usize + 1));
+        for _ in 0..height {
+            raw.push(0u8); // filter type 0 (None)
+            raw.resize(raw.len() + width as usize, 128u8);
+        }
+        // Uncompressed zlib stream (stored deflate blocks, max 65535 bytes per block).
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(chunk);
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn f3_tracing_init_degradation_logs_warn_and_sets_status_snapshot_flag() {
+        let ok_ring = LogRing::new(16);
+        assert!(!record_tracing_init_result::<&str>(&ok_ring, Ok(())));
+        assert!(ok_ring.recent(10).is_empty());
+
+        let degraded_ring = LogRing::new(16);
+        assert!(record_tracing_init_result(
+            &degraded_ring,
+            Err("a global default trace dispatcher has already been set"),
+        ));
+        let entries = degraded_ring.recent(10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, "WARN");
+        assert!(entries[0].message.contains("tracing_degraded=true"));
+
+        let dir = temp_workspace("f3_tracing_degraded");
+        let core = PetitBridgeCore::new_live_for_test_with_tracing(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            Arc::clone(&degraded_ring),
+            true,
+        );
+        let snap = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["data"]["tracing_degraded"], true);
+
+        let logs = parse_json(&core.logs_after_json(0, 10));
+        assert_eq!(logs["ok"], true);
+        assert_eq!(logs["data"]["entries"][0]["level"], "WARN");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f4_windows_drive_and_root_relative_diagnostics_dir_rejected_cross_platform() {
+        let dir = temp_workspace("f4_drive_relative");
+        let cfg_path = dir.join("petit-kit.json");
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+
+        for bad_diag in ["C:foo", "D:sub\\dir", "c:rel/path", "\\foo", "\\"] {
+            let mut cfg = AppConfig::default();
+            cfg.diagnostics_dir = PathBuf::from(bad_diag);
+            cfg.cooking.max_rounds = 3;
+            let cfg_json = serde_json::to_string(&cfg).unwrap();
+
+            // saveConfig rejects with path_conflict (never joins onto base_dir).
+            let save_res = parse_json(&core.save_config_json(&cfg_json));
+            assert_eq!(save_res["ok"], false, "saveConfig must reject '{bad_diag}'");
+            assert_eq!(save_res["error"]["code"], "path_conflict");
+
+            // validateTask surfaces diagnostics_dir_invalid blocker.
+            let val_res = parse_json(&PetitBridgeCore::compute_validate_task_json(
+                core.probe_context(),
+                "cooking",
+                Some(&cfg_json),
+            ));
+            assert_eq!(val_res["data"]["valid"], false);
+            assert!(
+                val_res["data"]["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["code"] == "diagnostics_dir_invalid"),
+                "validateTask must block '{bad_diag}', got {val_res}"
+            );
+
+            // Persisted config with bad_diag -> ensureDiagnosticsDir rejects and refreshReadiness
+            // reports diagnostics_dir.conflict without mutating `dir` contents (Windows-safe:
+            // never calls `dir.join("\\").exists()` which resolves to drive root on Windows).
+            cfg.save(&cfg_path).unwrap();
+            let list_dir_entries = |root: &Path| -> Vec<String> {
+                let mut names: Vec<String> = fs::read_dir(root)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+            let entries_before = list_dir_entries(&dir);
+            let loaded_core = PetitBridgeCore::new_live_for_test(
+                dir.clone(),
+                cfg_path.clone(),
+                AssetPathOverrides::default(),
+                LogRing::new(16),
+            );
+            let ensured = parse_json(&loaded_core.ensure_diagnostics_dir_json());
+            assert_eq!(ensured["ok"], false);
+            assert_eq!(ensured["error"]["code"], "path_conflict");
+            assert_eq!(
+                list_dir_entries(&dir),
+                entries_before,
+                "rejected ensureDiagnosticsDir('{bad_diag}') must leave workspace directory unchanged"
+            );
+
+            let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+                loaded_core.probe_context(),
+            ));
+            assert!(
+                readiness["data"]["diagnostics_dir"]["conflict"].is_string(),
+                "refreshReadiness must report conflict for '{bad_diag}'"
+            );
+            assert_eq!(
+                readiness["data"]["diagnostics_dir"]["path"].as_str(),
+                Some(bad_diag)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,8 @@ import { Text, View } from "nsh";
 import { NumberInput, Radio, RadioGroup, Switch } from "nsh/base";
 import type { OrtDylibReadiness, ValidationReport } from "../types";
 
+export const U32_MAX = 4294967295;
+
 export interface SegmentedOption<T extends string | number> {
   value: T;
   label: string;

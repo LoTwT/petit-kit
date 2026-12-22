@@ -428,19 +428,62 @@ impl CookingVision {
         })
     }
 
+    /// Construct a `CookingVision` using ONLY the 10 compile-time embedded Chinese core templates,
+    /// without touching the filesystem for optional `cook_bag_full.png`.
+    pub fn from_embedded_only() -> Result<Self, VisionError> {
+        Self::new()
+    }
+
+    /// Independently probe and decode optional `<templates_dir>/cooking/cook_bag_full.png`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` ONLY when the file does not exist (`ErrorKind::NotFound`),
+    /// - `Ok(Some(img))` when decoded cleanly within `BACKPACK_TOAST_ROI` (`550x135`),
+    /// - `Err(VisionError)` when the path is a non-file entry (e.g. directory), unreadable
+    ///   (permission/I/O error), corrupt PNG, or oversized (`> 550x135`, returning
+    ///   `VisionError::TemplateTooLarge`).
+    pub fn load_optional_bag_full_template(
+        templates_dir: &Path,
+    ) -> Result<Option<GrayImage>, VisionError> {
+        let bag_path = templates_dir.join("cooking").join("cook_bag_full.png");
+        let meta = match std::fs::metadata(&bag_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(VisionError::Io {
+                    path: bag_path,
+                    source: err,
+                });
+            }
+        };
+        if !meta.is_file() {
+            return Err(VisionError::Io {
+                path: bag_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expected a regular PNG file, found a non-file entry (e.g. directory)",
+                ),
+            });
+        }
+        let tpl = load_template_gray(&bag_path)?;
+        if tpl.width() > BACKPACK_TOAST_ROI.w || tpl.height() > BACKPACK_TOAST_ROI.h {
+            return Err(VisionError::TemplateTooLarge {
+                template_w: tpl.width(),
+                template_h: tpl.height(),
+                roi_w: BACKPACK_TOAST_ROI.w,
+                roi_h: BACKPACK_TOAST_ROI.h,
+            });
+        }
+        Ok(Some(tpl))
+    }
+
     /// Construct a `CookingVision` with the 10 embedded core templates plus the optional
     /// `<templates_dir>/cooking/cook_bag_full.png` template when present on disk.
     ///
     /// Missing directory or missing `cook_bag_full.png` does NOT fail initialization.
     pub fn from_templates_dir(templates_dir: &Path) -> Result<Self, VisionError> {
-        let mut vision = Self::new()?;
-        let bag_path = templates_dir.join("cooking").join("cook_bag_full.png");
-        if bag_path.is_file() {
-            let tpl = load_template_gray(&bag_path)?;
-            if tpl.width() <= BACKPACK_TOAST_ROI.w && tpl.height() <= BACKPACK_TOAST_ROI.h {
-                vision.bag_full = Some(tpl);
-            }
-        }
+        let mut vision = Self::from_embedded_only()?;
+        vision.bag_full = Self::load_optional_bag_full_template(templates_dir)?;
         Ok(vision)
     }
 

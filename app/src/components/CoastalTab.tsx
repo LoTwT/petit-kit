@@ -10,6 +10,7 @@ import {
   NumberField,
   SegmentedRadioField,
   SwitchField,
+  U32_MAX,
   ValidationIssuesList,
 } from "./FormPrimitives";
 
@@ -69,6 +70,7 @@ export function CoastalTab(props: CoastalTabProps) {
               : props.config().max_catches
           }
           min={0}
+          max={U32_MAX}
           step={1}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("coastal.max_catches")}
@@ -83,6 +85,7 @@ export function CoastalTab(props: CoastalTabProps) {
               : props.config().max_duration_min
           }
           min={0}
+          max={U32_MAX}
           step={5}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("coastal.max_duration_min")}
@@ -97,6 +100,7 @@ export function CoastalTab(props: CoastalTabProps) {
               : props.config().no_catch_timeout_min
           }
           min={0}
+          max={U32_MAX}
           step={1}
           disabled={props.disabled}
           invalid={() => props.isEmptyField("coastal.no_catch_timeout_min")}

@@ -2811,7 +2811,8 @@ fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
     }
 
     // Part B: valid `cook_bag_full.png` replaced with oversized (> BACKPACK_TOAST_ROI 550x135) PNG
-    // before direct `cooking::run` -> `run` sees `!has_bag_full_template()` and fails closed.
+    // before direct `cooking::run` -> `run` fails closed with TemplateTooLarge error (not silently
+    // treated as absent) and emits zero inputs.
     {
         let tpl_dir = make_temp_dir("r2_1_oversized");
         assets.write_bag_full_template_to(&tpl_dir.0);
@@ -2856,10 +2857,10 @@ fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
         assert!(
             matches!(
                 err,
-                RuntimeError::SafetyStop { ref code, .. }
-                    if code == "bag_full_template_missing_unlimited_rounds"
+                RuntimeError::Internal(ref msg)
+                    if msg.contains("600x160") && msg.contains("550x135")
             ),
-            "expected SafetyStop when bag_full template replaced with oversized PNG, got {err:?}"
+            "expected TemplateTooLarge error mentioning 600x160 and 550x135, got {err:?}"
         );
         assert!(input.recorded().is_empty());
     }

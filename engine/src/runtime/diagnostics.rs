@@ -7,10 +7,17 @@
 //!   the bottom-right player UID region and verifies zero non-zero bytes remain before PNG encoding.
 //! - Enforces a rolling retention cap (default 50 PNGs) strictly over `petit_diag_*.png` files
 //!   owned by this writer, never deleting unrelated screenshots in the same directory.
+//! - Security boundary (v1): re-verifies `output_dir` and its existing ancestors are not symlinks
+//!   or Windows Reparse Points right before PNG creation AND again right before rolling cleanup,
+//!   combined with `create_new(true)` (`O_CREAT | O_EXCL`) to prevent overwriting terminal file
+//!   symlinks and per-file `symlink_metadata` checks during pruning. v1 does NOT claim to defend
+//!   against a local privileged/concurrent attacker atomically swapping a parent directory mid-write
+//!   or mid-prune (kernel directory-handle TOCTOU mitigation would require `openat`/`O_NOFOLLOW` or
+//!   Win32 directory-handle relative opens).
 
 use crate::game::{mask_uid_bgr24, ClientRect, RefRect};
 use crate::platform::Frame;
-use crate::runtime::config::DEFAULT_DIAGNOSTIC_MAX_FILES;
+use crate::runtime::config::{validate_diagnostics_dir_syntax, DEFAULT_DIAGNOSTIC_MAX_FILES};
 use crate::runtime::RuntimeError;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use std::fs::{self, File, OpenOptions};
@@ -343,6 +350,161 @@ fn create_diagnostic_file_exclusive(
     )))
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// On macOS, OS-owned root symlinks (`/var -> private/var`, `/tmp -> private/tmp`,
+/// `/etc -> private/etc`) exist above temp workspaces and are not user-controlled traversal.
+fn is_macos_os_root_symlink(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(prefix.to_str(), Some("/var" | "/tmp" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prefix;
+        false
+    }
+}
+
+fn check_existing_output_dir_segment(path: &Path) -> Result<(), RuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(path) {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "refusing to write diagnostic into symlink or reparse point '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(path)) {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "diagnostic output path component '{}' exists and is not a directory",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(RuntimeError::DiagnosticIo(format!(
+            "inspect diagnostic output component '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Re-verify right before writing or pruning that `output_dir` and every existing ancestor
+/// component along the path is a real directory (not a symlink or Windows Reparse Point), creating
+/// missing directory segments component-by-component without following symlinks.
+///
+/// Note (v1 boundary): this is a path-level pre-write / pre-prune check paired with
+/// `create_new(true)` for terminal files; it does not eliminate kernel-level parent-directory
+/// swap TOCTOU against a concurrent local attacker.
+fn ensure_output_dir_safe_for_write(output_dir: &Path) -> Result<(), RuntimeError> {
+    validate_diagnostics_dir_syntax(output_dir).map_err(RuntimeError::DiagnosticIo)?;
+
+    let mut cur = PathBuf::new();
+    let mut checked_any = false;
+    for comp in output_dir.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                cur.push(Component::RootDir.as_os_str());
+                continue;
+            }
+            Component::ParentDir => {
+                cur.push(comp.as_os_str());
+                checked_any = true;
+                check_existing_output_dir_segment(&cur)?;
+                continue;
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                checked_any = true;
+            }
+        }
+
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(&cur) {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "refusing to write diagnostic into symlink or reparse point '{}'",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir()
+                    && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(&cur))
+                {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "diagnostic output path component '{}' exists and is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                    check_existing_output_dir_segment(&cur)?;
+                }
+                Err(create_err) => {
+                    return Err(RuntimeError::DiagnosticIo(format!(
+                        "create_dir {}: {create_err}",
+                        cur.display()
+                    )));
+                }
+            },
+            Err(err) => {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "inspect diagnostic output component '{}': {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+
+    if !checked_any {
+        check_existing_output_dir_segment(output_dir)?;
+    }
+
+    // Final verification on the terminal directory immediately before creating the PNG file.
+    match fs::symlink_metadata(output_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(output_dir) {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "refusing to write diagnostic into symlink or reparse point '{}'",
+                    output_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(RuntimeError::DiagnosticIo(format!(
+                    "diagnostic output path '{}' is not a directory",
+                    output_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(RuntimeError::DiagnosticIo(format!(
+            "verify diagnostic output dir '{}': {err}",
+            output_dir.display()
+        ))),
+    }
+}
+
 fn write_diagnostic_request(
     req: QueuedDiagnostic,
     output_dir: &Path,
@@ -380,15 +542,14 @@ fn write_diagnostic_request(
         )));
     }
 
-    // 3. Convert BGR -> RGB and encode PNG via symlink-safe exclusive open (`create_new`).
+    // 3. Convert BGR -> RGB first, then re-verify `output_dir` (and its existing ancestors) is not
+    //    a symlink/reparse point right before creating the PNG via exclusive open (`create_new`).
     for px in bgr_copy.chunks_exact_mut(3) {
         px.swap(0, 2);
     }
 
-    if !output_dir.as_os_str().is_empty() {
-        fs::create_dir_all(output_dir)
-            .map_err(|e| RuntimeError::DiagnosticIo(format!("create_dir_all: {e}")))?;
-    }
+    ensure_output_dir_safe_for_write(output_dir)?;
+
     let file = create_diagnostic_file_exclusive(output_dir, &req.safe_name, seq)?;
     let w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, width, height);
@@ -400,16 +561,33 @@ fn write_diagnostic_request(
     writer
         .write_image_data(&bgr_copy)
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png write: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| RuntimeError::DiagnosticIo(format!("png finish: {e}")))?;
 
-    // 4. Enforce rolling file retention cap strictly on writer-owned regular `petit_diag_*.png` files.
-    prune_owned_diagnostic_pngs(output_dir, max_files);
+    // 4. Re-verify `output_dir` safety again right before rolling cleanup so a directory swapped
+    //    to a symlink after PNG creation cannot cause `prune_owned_diagnostic_pngs` to delete
+    //    files in an external target directory.
+    if let Err(err) = ensure_output_dir_safe_for_write(output_dir) {
+        tracing::warn!(
+            "skipping diagnostic prune after directory safety recheck failed: {err}"
+        );
+    } else {
+        prune_owned_diagnostic_pngs(output_dir, max_files);
+    }
 
     Ok(masked_rect)
 }
 
 /// Remove the oldest writer-owned regular `petit_diag_*.png` files in `dir` until at most
-/// `max_files` remain. Unrelated `.png` files and symlinks in `dir` are never counted or removed.
+/// `max_files` remain. Re-verifies `dir` is not a symlink/reparse point before reading entries
+/// and re-checks each candidate via `symlink_metadata` immediately before `remove_file`;
+/// unrelated `.png` files and symlinks in `dir` are never counted or removed.
 pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
+    if let Err(err) = ensure_output_dir_safe_for_write(dir) {
+        tracing::warn!("refusing to prune diagnostic directory '{}': {err}", dir.display());
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -418,7 +596,7 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
         .filter_map(|entry| {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).ok()?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -440,6 +618,12 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
     pngs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let excess = pngs.len() - max_files;
     for (_, _, path) in pngs.into_iter().take(excess) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
         let _ = fs::remove_file(path);
     }
 }
