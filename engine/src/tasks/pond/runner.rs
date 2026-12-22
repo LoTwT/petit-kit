@@ -37,6 +37,7 @@ use crate::tasks::fishing::reel::{
 use crate::tasks::fishing::rod::{
     ensure_fishing_rod_equipped_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
     retract_cast_and_wait_with_guard, PitchConfig, RodEquipConfig,
+    DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
 use crate::tasks::fishing::vision::{FishingVision, FishingVisionBundle, StaminaVision};
 use crate::tasks::pond::patrol::{
@@ -316,7 +317,7 @@ impl PondRuntimeConfig {
             return_done_line_dist_px: 55.0,
             bobber_escape_grace_ms: 2_600,
             bobber_escape_missing_frames: 4,
-            frame_timeout_ms: 1200,
+            frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
             max_patrol_ticks: None,
             save_safety_diagnostics: true,
         }

@@ -23,6 +23,7 @@ use crate::tasks::fishing::guard::{
 };
 use crate::tasks::fishing::rod::{
     current_or_fresh_frame, is_idle_hud, retract_cast_and_wait_with_guard,
+    DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
 use crate::tasks::fishing::vision::{
     BiteHit, DialogueDetector, DialogueHit, DialogueKind, FishingVision, ReelBackgroundModel,
@@ -84,7 +85,7 @@ impl Default for WaitBiteConfig {
             tab_return_confirm_frames: 3,
             retract_timeout_ms: 2_400,
             retract_retries: 2,
-            frame_timeout_ms: 1200,
+            frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
         }
     }
 }
@@ -352,7 +353,7 @@ impl Default for DialogueDismissConfig {
             advance_settle_ms: 250,
             waiting_poll_ms: 120,
             clear_confirm_ms: 200,
-            frame_timeout_ms: 1200,
+            frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
         }
     }
 }
@@ -613,7 +614,7 @@ impl Default for ReelConfig {
             red_clear_confirm_frames: DEFAULT_RED_CLEAR_CONFIRM_FRAMES,
             poll_interval_ms: 22,
             red_line_bounds: RED_LINE_ROI,
-            frame_timeout_ms: 1200,
+            frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
             dialogue: DialogueDismissConfig::default(),
         }
     }

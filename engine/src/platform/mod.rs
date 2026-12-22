@@ -947,7 +947,7 @@ impl FrameSlot {
     ) -> Result<Arc<Frame>, PlatformError> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.lock().expect("FrameSlot poisoned");
-        let log_frozen = |latest: &Option<Arc<Frame>>, closed: bool| {
+        let log_frozen = |latest: Option<(u64, bool, Instant)>, closed: bool| {
             let now = Instant::now();
             let signed_age_ms = |ts: Instant| -> i64 {
                 if now >= ts {
@@ -959,9 +959,9 @@ impl FrameSlot {
             tracing::warn!(
                 timeout_ms = timeout.as_millis() as u64,
                 slot_closed = closed,
-                latest_seq = latest.as_ref().map(|f| f.seq),
-                latest_reliable = latest.as_ref().map(|f| f.captured_at_reliable),
-                latest_age_ms = latest.as_ref().map(|f| signed_age_ms(f.captured_at)),
+                latest_seq = latest.map(|(seq, _, _)| seq),
+                latest_reliable = latest.map(|(_, reliable, _)| reliable),
+                latest_age_ms = latest.map(|(_, _, ts)| signed_age_ms(ts)),
                 after_age_ms = signed_age_ms(after),
                 "FrameSlot::capture_fresh_after returning FrozenFrame"
             );
@@ -973,12 +973,20 @@ impl FrameSlot {
                 }
             }
             if self.closed.load(Ordering::SeqCst) {
-                log_frozen(&guard, true);
+                let snap = guard
+                    .as_ref()
+                    .map(|f| (f.seq, f.captured_at_reliable, f.captured_at));
+                drop(guard);
+                log_frozen(snap, true);
                 return Err(PlatformError::FrozenFrame(timeout));
             }
             let now = Instant::now();
             if now >= deadline {
-                log_frozen(&guard, false);
+                let snap = guard
+                    .as_ref()
+                    .map(|f| (f.seq, f.captured_at_reliable, f.captured_at));
+                drop(guard);
+                log_frozen(snap, false);
                 return Err(PlatformError::FrozenFrame(timeout));
             }
             let remain = deadline.saturating_duration_since(now);
@@ -993,7 +1001,12 @@ impl FrameSlot {
                         return Ok(Arc::clone(f));
                     }
                 }
-                log_frozen(&guard, self.closed.load(Ordering::SeqCst));
+                let snap = guard
+                    .as_ref()
+                    .map(|f| (f.seq, f.captured_at_reliable, f.captured_at));
+                let closed = self.closed.load(Ordering::SeqCst);
+                drop(guard);
+                log_frozen(snap, closed);
                 return Err(PlatformError::FrozenFrame(timeout));
             }
         }
@@ -3325,5 +3338,65 @@ mod tests {
         assert!(matches!(res_pre, Err(PlatformError::ReplayCancelled)));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r4_frame_slot_capture_fresh_after_logs_frozen_outside_lock_without_reentrant_deadlock() {
+        struct ReentrantSlotSubscriber {
+            slot: Arc<FrameSlot>,
+            events_seen: Arc<AtomicUsize>,
+        }
+
+        impl tracing::Subscriber for ReentrantSlotSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(
+                &self,
+                _span: &tracing::span::Id,
+                _follows: &tracing::span::Id,
+            ) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {
+                // Re-acquires `slot.inner.lock()` synchronously inside `tracing::warn!`.
+                // If `capture_fresh_after` held `FrameSlot.inner` while logging, this would deadlock.
+                let _ = self.slot.latest();
+                self.events_seen.fetch_add(1, Ordering::SeqCst);
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let slot = Arc::new(FrameSlot::new());
+        let events_seen = Arc::new(AtomicUsize::new(0));
+        let sub = ReentrantSlotSubscriber {
+            slot: Arc::clone(&slot),
+            events_seen: Arc::clone(&events_seen),
+        };
+
+        tracing::subscriber::with_default(sub, || {
+            let anchor = Instant::now();
+            // 1. Timeout path must drop lock before `tracing::warn!`.
+            let err_timeout = slot
+                .capture_fresh_after(anchor, Duration::from_millis(10))
+                .expect_err("empty slot must time out");
+            assert!(matches!(err_timeout, PlatformError::FrozenFrame(_)));
+
+            // 2. Closed-slot path must also drop lock before `tracing::warn!`.
+            slot.close();
+            let err_closed = slot
+                .capture_fresh_after(anchor, Duration::from_millis(10))
+                .expect_err("closed slot must return FrozenFrame");
+            assert!(matches!(err_closed, PlatformError::FrozenFrame(_)));
+        });
+
+        assert!(
+            events_seen.load(Ordering::SeqCst) >= 2,
+            "expected re-entrant subscriber to observe both FrozenFrame warnings without deadlocking"
+        );
     }
 }

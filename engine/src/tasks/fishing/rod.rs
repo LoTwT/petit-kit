@@ -25,6 +25,10 @@ pub const WHEEL_CENTER_XY: RefPoint = RefPoint::new(640, 360);
 /// Default `1280×720` fishing-rod slot position on the radial tool wheel.
 pub const WHEEL_ROD_DEFAULT_XY: RefPoint = RefPoint::new(642, 206);
 
+/// Default per-frame capture wait timeout shared across fishing modules (`1200 ms`, strictly
+/// below the `1500 ms` global freeze watchdog so brief inference/frame spikes do not abort tasks).
+pub const DEFAULT_FISHING_FRAME_TIMEOUT_MS: u64 = 1200;
+
 /// Default maximum attempts to switch to the fishing rod via the `Tab` tool wheel.
 pub const DEFAULT_ROD_EQUIP_MAX_ATTEMPTS: usize = 3;
 
@@ -67,7 +71,7 @@ impl Default for RodEquipConfig {
             retry_cooldown_ms: 200,
             retract_timeout_ms: 2400,
             retract_retries: 2,
-            frame_timeout_ms: 1200,
+            frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
         }
     }
 }
@@ -199,7 +203,8 @@ pub fn retract_cast_and_wait_with_guard(
 ) -> Result<bool, RuntimeError> {
     let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
     let attempts = retries.max(1);
-    let frame_timeout = Duration::from_millis(600).min(timeout.max(Duration::from_millis(100)));
+    let frame_timeout = Duration::from_millis(DEFAULT_FISHING_FRAME_TIMEOUT_MS)
+        .min(timeout.max(Duration::from_millis(100)));
 
     for _attempt in 0..attempts {
         if ctx.is_stopped() {

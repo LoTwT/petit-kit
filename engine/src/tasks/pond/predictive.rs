@@ -23,7 +23,7 @@ use crate::tasks::fishing::ai::{
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::cast::{
     probe_cast_reticle, red_push_stalled, FlickCancelReason, FlickCastConfig, FlickCastOutcome,
-    ReticleClassifier,
+    ReticleClassifier, RED_RETICLE_MIN_CONFIDENCE,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -585,7 +585,8 @@ impl PredictiveFlickAimStrategy {
                 let mut prev_center: Option<RefPoint> = None;
                 let mut last_sent: Option<(i32, i32)> = None;
                 let mut last_sent_packet: Option<f64> = None;
-                let mut prev_red_center: Option<RefPoint> = None;
+                let mut prev_red_center: Option<(f64, f64)> = None;
+                let mut moved_since_red_center = false;
                 let mut first_latency = FirstMoveLatencyState::Idle;
 
                 let mut motion = PondMotionPredictor::with_default_delay(cfg.default_response_delay_s);
@@ -862,13 +863,25 @@ impl PredictiveFlickAimStrategy {
                     }?;
                     let cls = probe.cls;
 
+                    // R2: Keep `prev_red_center` aligned to the current frame's screen coordinates
+                    // across camera background translations (including occluded intermediate frames).
+                    if let (Some(prev_red), Some((sx, sy))) =
+                        (&mut prev_red_center, bg_shift)
+                    {
+                        prev_red.0 += sx;
+                        prev_red.1 += sy;
+                    }
+
                     // Re-check stop, deadline, and decision frame freshness AFTER inference.
                     if ctx.is_stopped() {
                         return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
                     let decision_now = ctx.now();
+                    let trustworthy_red_for_release = cls.label == ReticleClass::Red
+                        && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
+                        && (probe.detected_center.is_some() || !moved_since_red_center);
                     if decision_now >= deadline {
-                        if cls.label == ReticleClass::Red {
+                        if trustworthy_red_for_release {
                             already_on_red = true;
                         }
                         break FlickCancelReason::Timeout;
@@ -881,6 +894,7 @@ impl PredictiveFlickAimStrategy {
                     {
                         prev_center = None;
                         prev_red_center = None;
+                        moved_since_red_center = false;
                         last_sent = None;
                         last_sent_packet = None;
                         if matches!(first_latency, FirstMoveLatencyState::AwaitingFeedback { .. }) {
@@ -906,18 +920,19 @@ impl PredictiveFlickAimStrategy {
                             ) {
                                 first_latency = FirstMoveLatencyState::Invalidated;
                             }
-                            missing_streak = 0;
                             on_target_miss_streak = 0;
 
                             // Cancel cleanly if the fish target itself is not in safe water.
                             if !predicted_target_safe && unsafe_target_streak >= red_limit {
-                                already_on_red = true;
+                                already_on_red = trustworthy_red_for_release;
                                 break FlickCancelReason::OutOfRangeRed;
                             }
 
                             if let Some(center) = probe.detected_center {
-                                if let Some(prev_red) = prev_red_center {
-                                    if red_push_stalled(prev_red, center, predicted_xy) {
+                                missing_streak = 0;
+                                moved_since_red_center = false;
+                                if let Some(prev_red_aligned) = prev_red_center {
+                                    if red_push_stalled(prev_red_aligned, center, predicted_xy) {
                                         red_streak += 1;
                                     } else {
                                         red_streak = 0;
@@ -953,7 +968,8 @@ impl PredictiveFlickAimStrategy {
                                 if cmd_dx == 0 && cmd_dy == 0 {
                                     red_streak += 1;
                                     hint = Some(center);
-                                    prev_red_center = Some(center);
+                                    prev_red_center =
+                                        Some((f64::from(center.x), f64::from(center.y)));
                                     if red_streak >= red_limit {
                                         already_on_red = true;
                                         break FlickCancelReason::OutOfRangeRed;
@@ -975,17 +991,34 @@ impl PredictiveFlickAimStrategy {
                                 let after_move_at = ctx.now();
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);
                                 min_fresh_after = after_move_at + settle;
-                                prev_red_center = Some(center);
+                                prev_red_center =
+                                    Some((f64::from(center.x), f64::from(center.y)));
+                                moved_since_red_center = true;
                                 hint = Some(center);
                                 steps += 1;
                                 if !settle.is_zero() {
                                     ctx.sleep_interruptible(settle)?;
                                 }
+                            } else if cls.confidence < RED_RETICLE_MIN_CONFIDENCE {
+                                // R3: Low-confidence centerless fallback is not trusted as Red;
+                                // preserve `prev_red_center` across occlusion and treat as missing.
+                                missing_streak += 1;
+                                if missing_streak >= missing_limit {
+                                    break FlickCancelReason::ReticleLost;
+                                }
+                                if cast_cfg.step_settle_ms > 0 {
+                                    let settle = Duration::from_millis(cast_cfg.step_settle_ms);
+                                    min_fresh_after = ctx.now() + settle;
+                                    ctx.sleep_interruptible(settle)?;
+                                }
                             } else {
-                                prev_red_center = None;
+                                // R3: High-confidence centerless Red keeps `prev_red_center`
+                                // intact across occlusions and refuses to trust stale pre-push
+                                // `hint` as `already_on_red = true`.
+                                missing_streak = 0;
                                 red_streak += 1;
                                 if red_streak >= red_limit {
-                                    already_on_red = true;
+                                    already_on_red = !moved_since_red_center;
                                     break FlickCancelReason::OutOfRangeRed;
                                 }
                                 if cast_cfg.step_settle_ms > 0 {
@@ -998,6 +1031,7 @@ impl PredictiveFlickAimStrategy {
                         ReticleClass::Solid | ReticleClass::Miss => {
                             red_streak = 0;
                             prev_red_center = None;
+                            moved_since_red_center = false;
                             // R1 / RR1: Cancel cleanly when no decision-frame-verified safe water
                             // landing target can be obtained.
                             if !predicted_target_safe && unsafe_target_streak >= red_limit {
@@ -1270,6 +1304,7 @@ impl PredictiveFlickAimStrategy {
                         ReticleClass::None => {
                             prev_center = None;
                             prev_red_center = None;
+                            moved_since_red_center = false;
                             last_sent = None;
                             last_sent_packet = None;
                             if matches!(
@@ -1296,6 +1331,7 @@ impl PredictiveFlickAimStrategy {
                 let mut on_red = already_on_red;
                 if !on_red && cast_cfg.cancel_pull_steps > 0 {
                     let pull_dy = cast_cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
+                    let mut pull_hint = hint;
                     for _ in 0..cast_cfg.cancel_pull_steps {
                         if ctx.is_stopped() {
                             return Err(RuntimeError::Stopped(ctx.stop_reason()));
@@ -1319,12 +1355,12 @@ impl PredictiveFlickAimStrategy {
                             (Some(b), _) => probe_cast_reticle(
                                 vision,
                                 &chk_view,
-                                hint,
+                                pull_hint,
                                 pull_fallback,
                                 b.reticle_classifier(),
                             ),
                             (None, Some(c)) => {
-                                probe_cast_reticle(vision, &chk_view, hint, pull_fallback, *c)
+                                probe_cast_reticle(vision, &chk_view, pull_hint, pull_fallback, *c)
                             }
                             (None, None) => {
                                 return Err(RuntimeError::Internal(
@@ -1332,7 +1368,11 @@ impl PredictiveFlickAimStrategy {
                                 ));
                             }
                         }?;
-                        if pull_probe.cls.label == ReticleClass::Red {
+                        pull_hint = pull_probe.detected_center;
+                        if pull_probe.detected_center.is_some()
+                            && pull_probe.cls.label == ReticleClass::Red
+                            && pull_probe.cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
+                        {
                             on_red = true;
                             break;
                         }

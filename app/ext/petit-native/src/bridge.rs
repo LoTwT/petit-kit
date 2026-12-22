@@ -46,6 +46,9 @@ use petit_engine::vision::onnx_pool::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -716,44 +719,168 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
     Ok(resolved)
 }
 
-/// Normalize a verified diagnostics directory path for OS file manager launch.
+/// Purely lexical normalization of an already-verified diagnostics directory path for OS file
+/// manager launch — NEVER invokes `fs::canonicalize` (eliminating post-check symlink-following
+/// TOCTOU and silent error fallback).
 ///
-/// Resolves `..` segments when present (and canonicalizes on Windows while stripping the
-/// `\\?\` verbatim drive prefix, which `explorer.exe` does not handle reliably).
+/// Folds `.` / `..` segments, preserves non-UTF-8 `OsStr` path segments losslessly, and on
+/// Windows strips `\\?\` (`Prefix::VerbatimDisk`) and `\\?\UNC\` (`Prefix::VerbatimUNC`)
+/// prefixes into standard `D:\...` / `\\server\share\...` paths that `explorer.exe` accepts.
 fn normalize_dir_for_file_manager(abs_dir: &Path) -> PathBuf {
-    let has_parent_dir = abs_dir
-        .components()
-        .any(|c| matches!(c, Component::ParentDir));
-    #[cfg(windows)]
-    let candidate = fs::canonicalize(abs_dir).unwrap_or_else(|_| abs_dir.to_path_buf());
-    #[cfg(not(windows))]
-    let candidate = if has_parent_dir {
-        fs::canonicalize(abs_dir).unwrap_or_else(|_| abs_dir.to_path_buf())
-    } else {
-        abs_dir.to_path_buf()
-    };
+    let mut prefix_os: Option<OsString> = None;
+    let mut has_root = false;
+    let mut segments: Vec<OsString> = Vec::new();
 
-    #[cfg(windows)]
-    {
-        if let Some(s) = candidate.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if rest.as_bytes().get(1) == Some(&b':') {
-                    return PathBuf::from(rest);
-                }
+    for comp in abs_dir.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_os = Some(normalize_windows_prefix_component(p));
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segments.pop();
+            }
+            Component::Normal(seg) => {
+                segments.push(seg.to_os_string());
             }
         }
     }
-    let _ = has_parent_dir;
-    candidate
+
+    let mut out = PathBuf::new();
+    if let Some(pref) = prefix_os {
+        out.push(pref);
+    }
+    if has_root {
+        out.push(Component::RootDir.as_os_str());
+    }
+    for seg in segments {
+        out.push(seg);
+    }
+    out
+}
+
+fn normalize_windows_prefix_component(prefix: std::path::PrefixComponent<'_>) -> OsString {
+    use std::path::Prefix;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+            let mut s = OsString::with_capacity(2);
+            s.push(format!("{}:", char::from(drive)));
+            s
+        }
+        Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+            let mut s = OsString::with_capacity(3 + server.len() + share.len());
+            s.push(r"\\");
+            s.push(server);
+            s.push(r"\");
+            s.push(share);
+            s
+        }
+        _ => prefix.as_os_str().to_os_string(),
+    }
+}
+
+/// Cross-platform pure lexical normalizer for Windows verbatim path strings (`\\?\C:\...` and
+/// `\\?\UNC\server\share\...`), used alongside `normalize_windows_prefix_component` and directly
+/// unit-tested on non-Windows hosts as well.
+#[cfg(test)]
+fn normalize_windows_verbatim_os_str(raw: &OsStr) -> OsString {
+    if let Some(s) = raw.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return OsString::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return OsString::from(rest);
+            }
+        }
+    }
+    raw.to_os_string()
+}
+
+/// Resolve `<SystemRoot>\explorer.exe` (falling back to `WINDIR`, then bare `explorer.exe`)
+/// so `CreateProcessW` does not search the app directory or CWD before SystemRoot.
+#[cfg(any(windows, test))]
+fn resolve_windows_explorer_exe(
+    system_root: Option<&OsStr>,
+    windir: Option<&OsStr>,
+    is_file: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    for root in [system_root, windir].into_iter().flatten() {
+        if !root.is_empty() {
+            let candidate = Path::new(root).join("explorer.exe");
+            if is_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("explorer.exe")
+}
+
+/// Validate that a Windows directory path contains no quotes (`"`) or ASCII control characters
+/// (`< 0x20`) and wrap it unconditionally in double quotes (`"<path>"`) for `CommandExt::raw_arg`.
+///
+/// Unconditional quoting is required because Windows `explorer.exe` uses a custom command-line
+/// parser that splits unquoted `,` and `=` tokens (for `/e,/root,...`, `/select,...`), unlike
+/// CRT `CommandLineToArgvW` / `Command::arg()`.
+#[cfg(any(windows, test))]
+fn build_windows_explorer_quoted_arg(dir: &Path) -> io::Result<OsString> {
+    let os = dir.as_os_str();
+    if os.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "diagnostics_dir path is empty",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for unit in os.encode_wide() {
+            if unit == u16::from(b'"') || unit < 0x20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "diagnostics_dir path contains forbidden quote or control character",
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for &b in os.as_bytes() {
+            if b == b'"' || b < 0x20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "diagnostics_dir path contains forbidden quote or control character",
+                ));
+            }
+        }
+    }
+    let mut quoted = OsString::with_capacity(os.len() + 2);
+    quoted.push("\"");
+    quoted.push(os);
+    quoted.push("\"");
+    Ok(quoted)
 }
 
 /// Spawn the OS native file manager for an already-validated diagnostics directory without
-/// blocking on child exit and passing the path strictly via `.arg()` (no shell interpolation).
+/// blocking on child exit (on Windows: `<SystemRoot>\explorer.exe` with unconditionally quoted
+/// `raw_arg` to prevent `,`/`=` token splitting; on Unix: direct `.arg()` with no shell).
 fn spawn_system_file_manager(dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(dir)
+        use std::os::windows::process::CommandExt;
+        let quoted = build_windows_explorer_quoted_arg(dir)?;
+        let explorer = resolve_windows_explorer_exe(
+            std::env::var_os("SystemRoot").as_deref(),
+            std::env::var_os("WINDIR").as_deref(),
+            |p| p.is_file(),
+        );
+        std::process::Command::new(explorer)
+            .raw_arg(quoted)
             .spawn()?;
         Ok(())
     }
@@ -4573,5 +4700,69 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&mock_dir);
+    }
+
+    #[test]
+    fn r1_normalize_dir_is_purely_lexical_strips_verbatim_unc_and_quotes_explorer_args() {
+        // 1. Lexical `.` / `..` folding NEVER follows symlinks (zero `fs::canonicalize` TOCTOU).
+        let dir = temp_workspace("r1_lexical_norm");
+        let real_target = dir.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link_sub");
+            std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+            let with_dotdot = link_path.join("nested").join("..").join(".");
+            let normalized = normalize_dir_for_file_manager(&with_dotdot);
+            assert_eq!(
+                normalized, link_path,
+                "normalize_dir_for_file_manager must fold lexically without calling fs::canonicalize into symlink target"
+            );
+            assert_ne!(normalized, real_target);
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Verbatim disk and Verbatim UNC prefix stripping.
+        assert_eq!(
+            normalize_windows_verbatim_os_str(OsStr::new(r"\\?\C:\lo\petit-kit\diagnostics")),
+            OsString::from(r"C:\lo\petit-kit\diagnostics")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_os_str(OsStr::new(
+                r"\\?\UNC\server\share\petit-kit\diagnostics"
+            )),
+            OsString::from(r"\\server\share\petit-kit\diagnostics")
+        );
+
+        // 3. Unconditional quoting for explorer.exe raw_arg protects `,` and `=` paths.
+        for path_str in [
+            r"C:\Work\2026,Q4\petit-kit\diagnostics",
+            r"C:\Games\petit-kit\diag,calc.exe",
+            r"C:\Users\run=1\diagnostics",
+        ] {
+            let quoted = build_windows_explorer_quoted_arg(Path::new(path_str)).unwrap();
+            assert_eq!(quoted, OsString::from(format!("\"{path_str}\"")));
+        }
+        // Reject empty, quote, and control characters.
+        assert!(build_windows_explorer_quoted_arg(Path::new("")).is_err());
+        assert!(build_windows_explorer_quoted_arg(Path::new(r#"C:\bad"dir"#)).is_err());
+        assert!(build_windows_explorer_quoted_arg(Path::new("C:\\bad\ndir")).is_err());
+        assert!(build_windows_explorer_quoted_arg(Path::new("C:\\bad\tdir")).is_err());
+
+        // 4. `<SystemRoot>\explorer.exe` preferred over bare `explorer.exe`.
+        let resolved = resolve_windows_explorer_exe(
+            Some(OsStr::new("/win_root")),
+            Some(OsStr::new("/win_dir")),
+            |p| p == Path::new("/win_root/explorer.exe"),
+        );
+        assert_eq!(resolved, PathBuf::from("/win_root/explorer.exe"));
+        let fallback_windir = resolve_windows_explorer_exe(
+            Some(OsStr::new("/missing_root")),
+            Some(OsStr::new("/win_dir")),
+            |p| p == Path::new("/win_dir/explorer.exe"),
+        );
+        assert_eq!(fallback_windir, PathBuf::from("/win_dir/explorer.exe"));
+        let fallback_bare = resolve_windows_explorer_exe(None, None, |_| false);
+        assert_eq!(fallback_bare, PathBuf::from("explorer.exe"));
     }
 }
