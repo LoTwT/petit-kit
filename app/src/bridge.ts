@@ -260,6 +260,19 @@ export function isNormalStopReason(reason: StopReason): boolean {
   );
 }
 
+export function canonicalStopReasonKey(reason: StopReason): string {
+  switch (reason.kind) {
+    case "safety_stop":
+      return `safety_stop:${reason.detail.code}:${reason.detail.message}`;
+    case "task_error":
+      return `task_error:${reason.detail}`;
+    case "panic":
+      return `panic:${reason.detail}`;
+    default:
+      return reason.kind;
+  }
+}
+
 export function parseStopReasonDetail(detail: unknown): StopReason | null {
   if (!detail || typeof detail !== "object") return null;
   const obj = detail as { kind?: unknown; detail?: unknown };

@@ -3,6 +3,7 @@ import { Tab, Tabs } from "nsh/base";
 import { Application, openPath, Window } from "nsh/desktop";
 import {
   type BridgeClient,
+  canonicalStopReasonKey,
   cloneAppConfig,
   configsEqual,
   createFallbackConfig,
@@ -88,7 +89,7 @@ function makeStopKey(
   runId: number,
   reason: StopReason,
 ): string {
-  return `${epoch}:${runId}:${JSON.stringify(reason)}`;
+  return `${epoch}:${runId}:${canonicalStopReasonKey(reason)}`;
 }
 
 export function PetitApp(props: PetitAppProps) {
@@ -184,6 +185,9 @@ export function PetitApp(props: PetitAppProps) {
     initialStatus.phase.kind === "stopped"
       ? makeStopKey(0, initialStatus.phase.run_id, initialStatus.phase.reason)
       : null;
+  // R3-2: Track a structured StopReason already surfaced from a failed startTask while status
+  // polling was degraded, so subsequent poll recovery with that same StopReason does not re-pop.
+  let shownStartFailureReasonJson: string | null = null;
   // RR4: Preserve user draft when retrying a failed loadConfig() after a dirty start.
   let preserveDraftOnRetry = false;
   let exitStopDone = false;
@@ -379,6 +383,36 @@ export function PetitApp(props: PetitAppProps) {
     });
   };
 
+  const reconcilePhaseStopBanner = (phase: EngineStatusSnapshot["phase"]) => {
+    // RR3: Only unlock a new Stopped epoch once we have authoritatively left a prior Stopped
+    // phase (observed idle/preflight/running/stopping) or received startTask ok:true.
+    if (phase.kind !== "stopped") {
+      leftPreviousStopped = true;
+      shownStartFailureReasonJson = null;
+      return;
+    }
+    if (leftPreviousStopped) {
+      uiEpoch += 1;
+      handledStopKey = null;
+      leftPreviousStopped = false;
+    }
+    const stopKey = makeStopKey(uiEpoch, phase.run_id, phase.reason);
+    if (handledStopKey !== stopKey) {
+      handledStopKey = stopKey;
+      const reasonKey = canonicalStopReasonKey(phase.reason);
+      if (
+        shownStartFailureReasonJson !== null &&
+        shownStartFailureReasonJson === reasonKey
+      ) {
+        // R3-2: Already surfaced from startTask error while status polling was degraded.
+        shownStartFailureReasonJson = null;
+        return;
+      }
+      shownStartFailureReasonJson = null;
+      showStopReasonBanner(phase.reason, `${uiEpoch}-${phase.run_id}`);
+    }
+  };
+
   const syncStatusAndLogs = () => {
     if (disposed) return;
 
@@ -411,22 +445,7 @@ export function PetitApp(props: PetitAppProps) {
         }
       }
 
-      // RR3: Only unlock a new Stopped epoch once we have authoritatively left a prior Stopped
-      // phase (observed idle/preflight/running/stopping) or received startTask ok:true.
-      if (next.phase.kind !== "stopped") {
-        leftPreviousStopped = true;
-      } else {
-        if (leftPreviousStopped) {
-          uiEpoch += 1;
-          handledStopKey = null;
-          leftPreviousStopped = false;
-        }
-        const stopKey = makeStopKey(uiEpoch, next.phase.run_id, next.phase.reason);
-        if (handledStopKey !== stopKey) {
-          handledStopKey = stopKey;
-          showStopReasonBanner(next.phase.reason, `${uiEpoch}-${next.phase.run_id}`);
-        }
-      }
+      reconcilePhaseStopBanner(next.phase);
     } else {
       const nextErr = formatErrorSummary(snapRes.error);
       if (statusPollError() !== nextErr) {
@@ -517,6 +536,7 @@ export function PetitApp(props: PetitAppProps) {
   const handleStartFailureError = (
     err: BridgeError,
     wasPreempted: boolean,
+    syncedNewStop: boolean,
   ) => {
     if (err.code === "engine_wedged") {
       return;
@@ -527,13 +547,20 @@ export function PetitApp(props: PetitAppProps) {
         if (isNormalStopReason(reason)) {
           return;
         }
+        const reasonKey = canonicalStopReasonKey(reason);
         const currentPhase = status().phase;
+        // R3-2: Skip only if this exact start attempt's fresh statusSnapshot() just surfaced the
+        // identical StopReason; never let a stale historical Stopped snapshot swallow a new reason.
         const alreadyShown =
+          syncedNewStop &&
+          statusPollError() === null &&
           currentPhase.kind === "stopped" &&
+          canonicalStopReasonKey(currentPhase.reason) === reasonKey &&
           handledStopKey ===
             makeStopKey(uiEpoch, currentPhase.run_id, currentPhase.reason);
         if (!alreadyShown) {
-          showStopReasonBanner(reason, `start-${uiEpoch}`);
+          shownStartFailureReasonJson = reasonKey;
+          showStopReasonBanner(reason, `start-${uiEpoch}-${activeStartGen}`);
         }
         return;
       }
@@ -542,6 +569,8 @@ export function PetitApp(props: PetitAppProps) {
       }
       const currentPhase = status().phase;
       if (
+        syncedNewStop &&
+        statusPollError() === null &&
         currentPhase.kind === "stopped" &&
         isNormalStopReason(currentPhase.reason)
       ) {
@@ -558,6 +587,7 @@ export function PetitApp(props: PetitAppProps) {
     if (quitting() || !canStart() || startInFlight() || stopInFlight()) return;
     const gen = ++activeStartGen;
     exitStopDone = false;
+    shownStartFailureReasonJson = null;
 
     startInFlight.set(true);
     alert.set(null);
@@ -597,16 +627,23 @@ export function PetitApp(props: PetitAppProps) {
       uiEpoch += 1;
       handledStopKey = null;
       leftPreviousStopped = false;
+      shownStartFailureReasonJson = null;
     }
 
     if (gen === activeStartGen) {
       startInFlight.set(false);
     }
 
+    const prevHandledStopKey = handledStopKey;
     syncStatusAndLogs();
+    const syncedNewStop = handledStopKey !== prevHandledStopKey;
 
     if (!res.ok) {
-      handleStartFailureError(res.error, preemptedStartGen >= gen);
+      handleStartFailureError(
+        res.error,
+        preemptedStartGen >= gen,
+        syncedNewStop,
+      );
     }
   };
 
@@ -619,12 +656,28 @@ export function PetitApp(props: PetitAppProps) {
     const res = await bridge.stopTask();
     if (disposed) return;
 
-    if (
-      res.ok &&
-      res.data.stopped &&
-      (res.data.phase.kind === "idle" || res.data.phase.kind === "stopped")
-    ) {
-      confirmedRunningRunId.set(null);
+    if (res.ok) {
+      const stopData = res.data;
+      const isTerminal =
+        stopData.phase.kind === "idle" || stopData.phase.kind === "stopped";
+      if (stopData.stopped && isTerminal) {
+        confirmedRunningRunId.set(null);
+      }
+      // R3-1: Reconcile cached status from authoritative stopTask response so UI leaves
+      // `running`/`stopping` even when subsequent statusSnapshot() polling continues to fail.
+      const prev = status();
+      const reconciled: EngineStatusSnapshot = {
+        ...prev,
+        phase: stopData.phase,
+        wedged: prev.wedged || stopData.wedged,
+        starting: stopData.stopped && isTerminal ? false : prev.starting,
+      };
+      const nextJson = JSON.stringify(reconciled);
+      if (nextJson !== lastStatusJson) {
+        lastStatusJson = nextJson;
+        status.set(reconciled);
+      }
+      reconcilePhaseStopBanner(reconciled.phase);
     }
 
     stopInFlight.set(false);

@@ -1108,3 +1108,107 @@ test("RR5: first ring-buffer overflow starting from empty logs (latest_seq=0) di
   ).toBe(true);
   expect(app.texts()).toContain("burst-msg-600");
 });
+
+// ============================================================================
+// 5. Astra Round 3 Regression Tests (R3-1, R3-2)
+// ============================================================================
+
+test("R3-1: authoritative stopTask response reconciles cached running status when statusSnapshot keeps failing", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
+  await app.wait(80);
+
+  // Start task and let polling observe cached `running` state.
+  await app.press("primary-action-btn");
+  await app.wait(90);
+  expect(app.texts().some((t) => t.startsWith("运行中"))).toBe(true);
+  expect(app.texts()).toContain("立即停止");
+
+  // Inject persistent statusSnapshot failures while running.
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: { code: "internal", message: "status poll broken" },
+    logsError: null,
+  });
+  await app.wait(90);
+  expect(app.shows("poll-error-banner")).toBe(true);
+  expect(app.enabled("primary-action-btn")).toBe(true);
+
+  // Stop succeeds with authoritative phase={kind:"stopped", reason:{kind:"user_requested"}} while
+  // subsequent statusSnapshot() calls continue failing.
+  await app.press("primary-action-btn");
+  await app.wait(120);
+
+  // Header must leave `运行中` and `立即停止` immediately, showing `已停止 · 手动停止`.
+  expect(app.texts()).toContain("已停止 · 手动停止");
+  expect(app.texts()).not.toContain("立即停止");
+  expect(app.texts().some((t) => t.startsWith("运行中"))).toBe(false);
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Start & Save must remain disabled while statusError is active, preventing duplicate stopTask calls.
+  expect(app.enabled("primary-action-btn")).toBe(false);
+  await expect(app.press("primary-action-btn")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_DISABLED",
+  });
+  await app.press("tab-settings");
+  await app.wait(40);
+  expect(app.enabled("save-config-btn")).toBe(false);
+
+  const stopCalls = readMockCalls(app.storage()).filter(
+    (c) => c.method === "stopTask",
+  );
+  expect(stopCalls.length).toBe(1);
+});
+
+test("R3-2: stale historical Stopped(UserRequested) snapshot never swallows a new startTask SafetyStop and recovery poll does not re-pop it", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
+  await app.wait(80);
+
+  // Seed historical Stopped(UserRequested) and let poll record its handledStopKey.
+  await app.host.send("mock_cmd", {
+    type: "set_stopped",
+    reason: { kind: "user_requested" },
+  });
+  await app.wait(90);
+  expect(app.texts()).toContain("已停止 · 手动停止");
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Next launch fails with code="stopped" carrying a NEW SafetyStop("no_stamina") while
+  // statusSnapshot starts failing simultaneously (so cached status stays historical UserRequested).
+  const staminaReason = {
+    kind: "safety_stop" as const,
+    detail: { code: "no_stamina", message: "体力耗尽" },
+  };
+  await app.host.send("mock_cmd", {
+    type: "set_start_error",
+    startError: {
+      code: "stopped",
+      message: "startup cancelled (safety_stop)",
+      detail: staminaReason,
+      backendStoppedReason: staminaReason,
+      triggerStatusError: { code: "internal", message: "snapshot temporarily unavailable" },
+    },
+  });
+
+  await app.press("primary-action-btn");
+  await app.wait(90);
+
+  // New SafetyStop banner MUST appear (never swallowed by stale historical UserRequested!).
+  expect(app.shows("alert-banner")).toBe(true);
+  expect(app.texts().some((t) => t.includes("no_stamina"))).toBe(true);
+  expect(app.texts().some((t) => t.includes("体力耗尽"))).toBe(true);
+
+  // Dismiss banner, then recover statusSnapshot returning the same SafetyStop -> must NOT re-pop!
+  await app.press("dismiss-alert-btn");
+  await app.wait(40);
+  expect(app.shows("alert-banner")).toBe(false);
+
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: null,
+    logsError: null,
+  });
+  await app.wait(120);
+  expect(app.shows("poll-error-banner")).toBe(false);
+  expect(app.texts()).toContain("已停止 · 安全停机");
+  expect(app.shows("alert-banner")).toBe(false);
+});

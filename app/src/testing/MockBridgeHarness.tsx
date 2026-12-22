@@ -36,6 +36,8 @@ export interface MockScenarioParams {
     message: string;
     detail?: unknown;
     persistBeforeFail?: boolean;
+    triggerStatusError?: { code: string; message: string } | null;
+    backendStoppedReason?: StopReason | null;
   } | null;
   preflightHold?: boolean;
   startPrePublishHold?: boolean;
@@ -460,6 +462,17 @@ function MockBridgeHarness() {
         if (configJson && startError.persistBeforeFail) {
           config = JSON.parse(configJson) as AppConfig;
           configLoadError = null;
+        }
+        if (startError.backendStoppedReason) {
+          runSeq += 1;
+          phase = {
+            kind: "stopped",
+            run_id: runSeq,
+            reason: startError.backendStoppedReason,
+          };
+        }
+        if (startError.triggerStatusError) {
+          statusError = startError.triggerStatusError;
         }
         return {
           ok: false,
