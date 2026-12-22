@@ -45,7 +45,7 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   const cookReadiness = app.texts().find((t) => t.includes("内置 10 模板"));
   expect(cookReadiness).toBeDefined();
 
-  // Tab 2: 池塘钓鱼
+  // Tab 2: 池塘钓鱼 (real repo-root bundled models ready)
   await app.press("tab-pond");
   await app.wait(80);
   expect(app.shows("panel-pond")).toBe(true);
@@ -53,13 +53,15 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   expect(app.shows("pond-max-duration")).toBe(true);
   expect(app.shows("pond-no-catch-timeout")).toBe(true);
   expect(app.texts()).toContain("开始 · 池塘钓鱼");
+  expect(app.texts().some((t) => t.includes("池塘模型已就绪 (3/3)"))).toBe(true);
 
-  // Tab 3: 海钓
+  // Tab 3: 海钓 (real repo-root bundled models ready)
   await app.press("tab-coastal");
   await app.wait(80);
   expect(app.shows("panel-coastal")).toBe(true);
   expect(app.shows("coastal-pier-bypass")).toBe(true);
   expect(app.texts()).toContain("开始 · 海钓");
+  expect(app.texts().some((t) => t.includes("海钓模型已就绪 (3/3)"))).toBe(true);
 
   // Tab 4: 设置 (primary button remembers last selected task "海钓")
   await app.press("tab-settings");
@@ -103,11 +105,29 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
     await bridge.refreshReadiness(),
   ) as BridgeEnvelope<{
     templates: { embedded_core_count: number };
+    pond_models: {
+      ready: boolean;
+      files: Array<{ name: string; exists: boolean; non_empty: boolean }>;
+    };
+    coastal_models: {
+      ready: boolean;
+      files: Array<{ name: string; exists: boolean; non_empty: boolean }>;
+    };
     ort_dylib: { status: string; path: string | null; ready: boolean };
   }>;
   expect(readiness.ok).toBe(true);
   if (readiness.ok) {
     expect(readiness.data.templates.embedded_core_count).toBe(10);
+    expect(readiness.data.pond_models.ready).toBe(true);
+    expect(readiness.data.pond_models.files.length).toBe(3);
+    expect(
+      readiness.data.pond_models.files.every((f) => f.exists && f.non_empty),
+    ).toBe(true);
+    expect(readiness.data.coastal_models.ready).toBe(true);
+    expect(readiness.data.coastal_models.files.length).toBe(3);
+    expect(
+      readiness.data.coastal_models.files.every((f) => f.exists && f.non_empty),
+    ).toBe(true);
     const customOrtDylib =
       process.env.PETIT_ORT_DYLIB?.trim() ||
       process.env.ORT_DYLIB_PATH?.trim() ||
@@ -121,6 +141,29 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
         readiness.data.ort_dylib.status === "custom_ready" ||
           readiness.data.ort_dylib.status === "custom_missing",
       ).toBe(true);
+    }
+  }
+
+  for (const taskKind of ["pond", "coastal"] as const) {
+    const val = JSON.parse(
+      await bridge.validateTask(taskKind, null),
+    ) as BridgeEnvelope<{
+      valid: boolean;
+      blockers: Array<{ code: string; message: string }>;
+    }>;
+    expect(val.ok).toBe(true);
+    if (val.ok) {
+      expect(
+        val.data.blockers.some((b) => b.code === "model_files_missing"),
+      ).toBe(false);
+      const customOrtDylib =
+        process.env.PETIT_ORT_DYLIB?.trim() ||
+        process.env.ORT_DYLIB_PATH?.trim() ||
+        "";
+      if (customOrtDylib === "") {
+        expect(val.data.valid).toBe(true);
+        expect(val.data.blockers.length).toBe(0);
+      }
     }
   }
 
