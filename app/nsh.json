@@ -7,6 +7,9 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "fs": {
+      "read": ["${pluginDir}", "${dataDir}"]
+    },
     "windows": {},
     "process": {
       "env": ["PETIT_BRIDGE_MOCK", "PETIT_ORT_DYLIB", "ORT_DYLIB_PATH"]

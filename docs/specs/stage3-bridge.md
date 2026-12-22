@@ -20,7 +20,7 @@
 - **路径**：`app/ext/petit-native`（独立 `[workspace]`，不将 `nsh-core` 引入根 `Cargo.toml`）。
 - **依赖边界**：
   - `engine/` 严禁引入任何 NSH 依赖；根 `Cargo.toml` 精确锁定 `ort = "=2.0.0-rc.15"`，确保根 workspace 与 `app/ext/petit-native` 解析同一 `ort` 版本。
-  - `app/ext/petit-native` 仅依赖 `nsh-core = "0.10.0"` 与 `petit-engine`，**不依赖 `nsh-base`**（Rust 侧零 UI 组件）。
+  - `app/ext/petit-native` 仅依赖 `nsh-core = "0.10.0"`（锁文件当前解析版本 `nsh-core 0.10.1`，对应 NSH CLI `nsh 0.10.0`）与 `petit-engine`，**不依赖 `nsh-base`**（Rust 侧零 UI 组件）。
   - `tracing-subscriber` 显式配置 `default-features = false, features = ["registry", "env-filter", "fmt"]`，禁用 `tracing-log` feature，避免与 NSH 宿主 `log::set_logger` 冲突。
 - **内部拆分**：
   - `src/bridge.rs`：纯 Rust `PetitBridgeCore`（零 `nsh-core` 依赖，可直接 `cargo test` 完整单测）。
@@ -73,7 +73,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 | `ensureDiagnosticsDir(): string` | 同步 | NSH core | 读路径后释放锁 → 校验非空与逐级防符号链接/Reparse Point 建目录 | 返回绝对路径供 `openPath` / `revealPath` 使用；空路径或符号链接穿透返回 `path_conflict`。 |
 | `stopSync(): string` | 同步 | NSH core | 短锁触发代次 `StopSignal` 并 clone `Arc<Engine>` 后释锁 | **专供 `Application.on("quit")` / 窗口关闭**：入口单 deadline（100 ms）覆盖急停与退出，按后端隔离急停释放（详见第 5 节）。 |
 | `startTask(taskKind: string, configJson?: string \| null): Promise<string>` | 异步 | `nsh_core::blocking` | core 线程零磁盘 I/O（仅严格解析入参并预留启动代次与 `StopSignal`）；落盘、冲突校验、worker 回收、重建与 `Engine::start_with_stop_signal` 全在阻塞线程池执行 | `taskKind` 接受 `"cooking"` / `"pond"` / `"coastal"`；`configJson` 传入空/空白串严格返回 `invalid_json`；`config_load_error` 未恢复时拒绝 `null` 启动。 |
-| `stopTask(): Promise<string>` | 异步 | `nsh_core::blocking` | 锁内 clone `Arc<Engine>` 后释锁 → `stop_with_timeout(3s)` | 活跃态超时未停机时标记 `wedged = true`。 |
+| `stopTask(): Promise<string>` | 异步 | `nsh_core::blocking` | core 线程同步快照目标 `StopTarget`、锚定 3 s deadline 并取消 `pending_start` 后释锁 → 阻塞线程池调用 `Engine::stop_run_with_outcome_until(expected_run_id, deadline)` | 活跃态超时未停机（含工作线程卡死在 TLS 析构）时标记 `wedged = true`。 |
 | `refreshReadiness(): Promise<string>` | 异步 | `nsh_core::blocking` | 锁内拷贝只读上下文后释锁 | 纯只读文件系统探测，**绝不初始化 ONNX Runtime 或写盘**。 |
 | `validateTask(taskKind: string, configJson?: string \| null): Promise<string>` | 异步 | `nsh_core::blocking` | 锁内拷贝只读上下文后释锁 | 直接复用 `engine` 的 `validate_prestart` 与模型文件校验，TSX 零业务规则重复。 |
 
@@ -219,8 +219,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    - 只要 `pending_start.is_some() || config_op_in_flight || wedged || phase ∉ {Idle, Stopped}`，`saveConfig`、`resetConfig` 与并发 `startTask` 一律以 `engine_busy` / `engine_wedged` 拒绝。
 3. **单 deadline 200 ms 退出预算、后端隔离急停与 `wedged` 保护（C3 / M5 / R2 / R3 / R4）**：
    - NSH `Application.on("quit")` 总异步等待预算为 200 ms；`stopSync()` 在入口处即建立统一 `deadline = Instant::now() + 100ms`（R2）。
-   - 锁内立即触发任何 `pending_start.stop`（R1），随后释放锁并按后端隔离执行急停释放（R4）：Mock 模式仅更新模拟计数与 `MockInputController`、**绝不**调用 `trigger_process_emergency_release()` 或物理 `SendInput`；Live 模式在 `Preflight` 活跃态执行无锁 `trigger_raw_whitelist_release_nonblocking()`（零阻塞回调），并调用 `Engine::stop_with_outcome_until(deadline)`。
-   - `Engine::stop_with_outcome_until(deadline)` 立即触发 `StopSignal`、关闭 `FrameSource`、无锁 disarm 并执行首轮白名单释放，然后在同一 `deadline` 内排空在途输入 syscall 与等待 OS 工作线程（含 TLS 析构）退出；若输入排空超时则交由后台 `petit-emergency-drain` 线程完成尾部补释（完整保留不变量 1），绝不阻塞退出预算。
+   - 锁内立即触发任何 `pending_start.stop`（R1），随后释放锁并按后端隔离执行急停释放（R4）：Mock 模式仅更新模拟计数与 `MockInputController`、**绝不**调用 `trigger_process_emergency_release()` 或物理 `SendInput`；Live 模式在 `Preflight` 活跃态执行无锁 `trigger_raw_whitelist_release_nonblocking()`（零阻塞回调），并调用 `Engine::stop_run_with_outcome_until(expected_run_id, deadline)`。
+   - `Engine::stop_run_with_outcome_until(expected_run_id, deadline)` 立即触发 `StopSignal`、关闭 `FrameSource`、无锁 disarm 并执行首轮白名单释放，然后在同一 `deadline` 内排空在途输入 syscall 与等待 OS 工作线程（含 TLS 析构）退出；若输入排空超时则交由后台 `petit-emergency-drain` 线程完成尾部补释（完整保留不变量 1），绝不阻塞退出预算。
    - `EngineStopOutcome` 显式区分 `NoRun` / `SelfStop` / `Completed` / `TimedOut`（R3）：即便工作线程已发布 `Stopped` 但在 TLS 析构中卡死，仍精确返回 `TimedOut`，桥接层据此返回 `stopped: false, timed_out: true, wedged: true` 并置 `wedged = true`（保守 fail-closed，需重启应用恢复）。
 
 ---
@@ -236,7 +236,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    - `diagnostics_dir` 统一拒绝空/纯空白字符串及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）与 `ensureDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接。
    - 已有 `petit-kit.json` 读取或解析失败时（含废弃字段或未知顶层字段），启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与无论是否传参的 `startTask` 均返回 `config_io`，`validateTask` 同步报 `config_load_error` blocker），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7 / R7.1）。
    - 写回 `petit-kit.json` 始终保存用户原始 `AppConfig`（例如 `"diagnostics_dir": "diagnostics"`），绝不把展开后的绝对路径反向写回配置文件。
-   - `AppConfig::save()` 采用与 `fishing_calibration.json` 一致的原子写盘协议：同目录 `create_new(true)` 独占临时文件 → 写入完整 JSON → `sync_all()` → 关闭句柄 → `fs::rename`（Windows 对瞬态 `PermissionDenied` 至多重试 5 次 × 15 ms），失败时 Drop 清理临时文件且保持原文件完好。
+   - `AppConfig::save()` 采用与 `fishing_calibration.json` 一致的原子写盘协议：同目录 `create_new(true)` 独占临时文件 → 写入完整 JSON → `sync_all()` → 关闭句柄 → `fs::rename`（Windows 对瞬态 `PermissionDenied` 最多 5 次尝试 / 4 次 15 ms 退避），失败时 Drop 清理临时文件且保持原文件完好。
 
 ---
 

@@ -39,9 +39,10 @@ cargo check --target x86_64-pc-windows-msvc --features directml --workspace
 cargo test --manifest-path app/ext/petit-native/Cargo.toml
 cargo check --manifest-path app/ext/petit-native/Cargo.toml --target x86_64-pc-windows-msvc
 
-# 4. NSH 类型检查与无头 TSX 冒烟测试
+# 4. NSH 类型检查与无头 TSX 控制面板测试（live 与离线 mock 双模式）
 nsh check app
 nsh test app
+PETIT_BRIDGE_MOCK=1 nsh test app
 
 # 5. 格式与空白检查
 git diff --check
@@ -56,6 +57,9 @@ git diff --check
   - 设置环境变量 `PETIT_BRIDGE_MOCK=1` 可在非 Windows 宿主机或无游戏窗口环境下驱动 `PetitBridge` 的确定性状态机；配合 `PETIT_BRIDGE_MOCK_SCENARIO` 可切换场景（`running_hold` / `preflight_hold` / `safety_stop` / `wedged` / `quick_complete` / `preflight_error`）。已实测确认 `PETIT_BRIDGE_MOCK=1 nsh test app` 可将该环境变量透传至 NSH 0.10.0 无头测试宿主（默认 `backend = "live"`，`PETIT_BRIDGE_MOCK=1` 下 `backend = "mock"`）。
   - Release 构建（未开启 `mock` feature）完全剔除 `src/mock.rs`，永不进入 Mock 模式。
 - **配置路径覆盖**：可通过 `PETIT_CONFIG_PATH=/abs/or/rel/petit-kit.json` 指定自定义配置文件与基准目录；详细解析顺序见 [stage3-bridge.md](specs/stage3-bridge.md)。
+- **无头 UI 测试套件（`app/App.test.tsx`）**：
+  - 在 Windows 视口（`760×620` 与最小窗口 `640×520`）下分层覆盖：默认 `live` 模式执行初始化状态、后端标识（`live`）、4 页签渲染与只读原生契约检查（`statusSnapshot` / `validateTask` / `refreshReadiness` / 空闲 `stopSync`）；`PETIT_BRIDGE_MOCK=1` 模式额外执行真实 `PetitBridge` 启停闭环（运行中锁控件、增量 `LogRing`、正常停机不弹错误横幅）；可注入 `BridgeClient` 用例覆盖配置脏状态、保存与脏启动重同步、预检急停抢占、退出幂等 `stopSync`、Rust `validateTask` 阻断、`SafetyStop`/异常横幅 vs 正常停机无弹窗、`wedged` 锁定、损坏/不可用配置恢复、诊断目录脏路径防护与路径复制恢复、512 批量日志/溢出提示与剪贴板返回态。
+  - 所有无头测试用例保持零仓库落盘残留（不产生 `petit-kit.json` 或 `diagnostics/`）。
 
 ---
 
