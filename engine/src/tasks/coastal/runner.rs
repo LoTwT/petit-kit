@@ -579,15 +579,22 @@ fn detect_coastal_fishes(
     detect_coastal_fishes_with_reticle_mask(backend, bgr_720, seg, min_conf, None)
 }
 
+#[inline]
+fn point_in_reticle_exclude_ellipse(pt_xy: (f64, f64), reticle_center: RefPoint) -> bool {
+    let dx = (pt_xy.0 - f64::from(reticle_center.x)) / FISH_EXCLUDE_ELLIPSE_RX;
+    let dy = (pt_xy.1 - f64::from(reticle_center.y)) / FISH_EXCLUDE_ELLIPSE_RY;
+    dx * dx + dy * dy <= 1.0
+}
+
 /// Live coastal aiming provider pairing `reticle_cls` with per-frame `coastal_seg` + `fish_det`
 /// target tracking (masking the bright reticle glow halo so the bobber ring is never self-detected
 /// as a moving fish, while following swimming fish and compensating the 70–190 px LMB camera pan).
-struct CoastalAimVisionProvider<'a> {
-    backend: &'a mut dyn CoastalAiBackend,
-    min_fish_confidence: f32,
-    target_quality: TargetFishQuality,
-    target_is_gold: bool,
-    first_snap: bool,
+pub(crate) struct CoastalAimVisionProvider<'a> {
+    pub(crate) backend: &'a mut dyn CoastalAiBackend,
+    pub(crate) min_fish_confidence: f32,
+    pub(crate) target_quality: TargetFishQuality,
+    pub(crate) target_is_gold: bool,
+    pub(crate) first_snap: bool,
 }
 
 impl ReticleClassifier for CoastalAimVisionProvider<'_> {
@@ -608,6 +615,18 @@ impl AimVisionProvider for CoastalAimVisionProvider<'_> {
         reticle_center: Option<RefPoint>,
         anchor_xy: (f64, f64),
     ) -> Result<Option<RefPoint>, RuntimeError> {
+        // After the initial post-LMB-pan re-acquisition (`!self.first_snap`), if the current
+        // target anchor itself lies inside the reticle's 78×54 glow-exclusion ellipse, the
+        // reticle is self-occluding our locked target fish. Keep the bg_shift-compensated
+        // `anchor_xy` so we finish converging on it instead of jumping onto a neighboring fish.
+        if !self.first_snap {
+            if let Some(rc) = reticle_center {
+                if point_in_reticle_exclude_ellipse(anchor_xy, rc) {
+                    return Ok(None);
+                }
+            }
+        }
+
         let seg = self
             .backend
             .segment_coastal(view.frame_720())
@@ -634,9 +653,7 @@ impl AimVisionProvider for CoastalAimVisionProvider<'_> {
                     return false;
                 }
                 if let Some(rc) = reticle_center {
-                    let dx = (f.cx - f64::from(rc.x)) / FISH_EXCLUDE_ELLIPSE_RX;
-                    let dy = (f.cy - f64::from(rc.y)) / FISH_EXCLUDE_ELLIPSE_RY;
-                    if dx * dx + dy * dy <= 1.0 {
+                    if point_in_reticle_exclude_ellipse((f.cx, f.cy), rc) {
                         return false;
                     }
                 }

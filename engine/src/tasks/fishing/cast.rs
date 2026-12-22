@@ -623,11 +623,25 @@ pub fn flick_cast_with_provider(
                 let cls = probe.cls;
                 let effective_label = effective_reticle_label(&probe, cfg.min_solid_confidence);
 
+                // When the white bobber reticle has already locked `Solid` within `cfg.tolerance_px`
+                // of the current target anchor, skip `provider.track_target` so masking the reticle
+                // glow around `center` cannot hide the locked fish and hijack `target_xy` onto an
+                // adjacent fish before release.
+                let locked_solid_on_target = probe.from_white_template
+                    && probe.detected_center.is_some_and(|center| {
+                        is_reticle_solid_lock(&probe, cfg.min_solid_confidence)
+                            && (target_xy.0 - f64::from(center.x))
+                                .hypot(target_xy.1 - f64::from(center.y))
+                                <= cfg.tolerance_px
+                    });
+
                 // Live target tracking (e.g. coastal fish re-detection masking reticle glow).
-                if let Some(updated_target) =
-                    provider.track_target(&view, probe.detected_center, target_xy)?
-                {
-                    target_xy = (f64::from(updated_target.x), f64::from(updated_target.y));
+                if !locked_solid_on_target {
+                    if let Some(updated_target) =
+                        provider.track_target(&view, probe.detected_center, target_xy)?
+                    {
+                        target_xy = (f64::from(updated_target.x), f64::from(updated_target.y));
+                    }
                 }
 
                 // Re-check stop & deadline AFTER capture + vision + classification before
