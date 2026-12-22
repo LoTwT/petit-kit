@@ -28,9 +28,14 @@ probe-out/
 /*.webp
 !assets/templates/**/*.png
 
-# Local model weights (copied or referenced from MaaPetit during dev; avoid bloating git history)
+# Local/temporary model weights (track only the 4 version-locked bundled fishing ONNX models under assets/models/)
 models/
-assets/models/*.onnx
+!assets/models/
+assets/models/**/*.onnx
+!assets/models/inland/inland_seg.onnx
+!assets/models/coastal/coastal_seg.onnx
+!assets/models/fish/fish_det.onnx
+!assets/models/coastal/reticle_cls.onnx
 
 # OS / editor noise
 .DS_Store

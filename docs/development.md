@@ -39,10 +39,11 @@ cargo check --target x86_64-pc-windows-msvc --features directml --workspace
 cargo test --manifest-path app/ext/petit-native/Cargo.toml
 cargo check --manifest-path app/ext/petit-native/Cargo.toml --target x86_64-pc-windows-msvc
 
-# 4. NSH 类型检查与无头 TSX 控制面板测试（live 与离线 mock 双模式）
+# 4. NSH 类型检查与无头 TSX 控制面板测试（live、离线 mock 与外部模型目录覆盖模式）
 nsh check app
 nsh test app
 PETIT_BRIDGE_MOCK=1 nsh test app
+PETIT_MODELS_DIR=/tmp/petit-empty-models-test nsh test app
 
 # 5. 格式与空白检查
 git diff --check
