@@ -64,7 +64,7 @@ pub const COASTAL_SEARCH_SWEEP_DX: i32 = 240;
 /// Bounded incremental 180° turnaround constants.
 pub const COASTAL_TURNAROUND_STEP_DX: i32 = 180;
 pub const COASTAL_TURNAROUND_MIN_DX: i32 = 900;
-pub const COASTAL_TURNAROUND_MAX_DX: i32 = 3_800;
+pub const COASTAL_TURNAROUND_MAX_DX: i32 = 6_000;
 pub const COASTAL_TURNAROUND_LOCK_BEARING_DEG: f64 = 35.0;
 pub const COASTAL_TURNAROUND_LOCK_REACH_PX: f64 = 80.0;
 pub const COASTAL_TURNAROUND_MIN_OCEAN_RATIO: f64 = 0.06;
@@ -1707,11 +1707,13 @@ impl CoastalPatrolController {
         self.next_search_sweep(base_sign)
     }
 
-    /// Build a bounded turnaround command turning inland from `side`.
+    /// Build a bounded turnaround command sweeping seaward across open water (`side.seaward_sign()`,
+    /// aligned with MaaPetit `coastal_fishing.py:2676`: `-1` when ocean is on the left, `+1` when
+    /// on the right) until the opposite coastline locks, avoiding inland cliff/wall camera wedges.
     /// Does NOT mutate `ocean_side` or `turnaround_count` until [`Self::commit_turnaround`]`(true)`.
     pub fn make_turnaround_command(&self, side: OceanSide) -> CoastalPatrolCommand {
         CoastalPatrolCommand::Turnaround {
-            turn_sign: side.inland_sign(),
+            turn_sign: side.seaward_sign(),
             step_dx: self.cfg.turnaround_step_dx,
             min_total_dx: self.cfg.turnaround_min_dx,
             max_total_dx: self.cfg.turnaround_max_dx,

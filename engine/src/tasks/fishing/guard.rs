@@ -65,7 +65,10 @@ pub struct StaminaGuardPolicy {
     pub stop_on_zero_hunger: bool,
     /// Trigger `SafetyStop` when top-center `"没有力气"` toast icon is detected (default `true`).
     pub stop_on_no_stamina_icon: bool,
-    /// Trigger `SafetyStop` on language-agnostic top-center dark toast pill (default `true`).
+    /// Trigger `SafetyStop` on language-agnostic top-center dark toast pill (default `false`;
+    /// explicit opt-in only, because dark farmland + white patrol lines can pass through the top
+    /// toast ROI. Default authoritative zero-OCR signals are `stop_on_no_stamina_icon` and
+    /// `stop_on_zero_hunger`).
     pub stop_on_center_toast_pill: bool,
     /// Trigger `SafetyStop` when the quick-eat food slot displays the empty placeholder icon alone
     /// without zero hunger (default `false` so players with full stamina and no equipped quick-food
@@ -78,7 +81,7 @@ impl Default for StaminaGuardPolicy {
         Self {
             stop_on_zero_hunger: true,
             stop_on_no_stamina_icon: true,
-            stop_on_center_toast_pill: true,
+            stop_on_center_toast_pill: false,
             stop_on_empty_food_slot: false,
         }
     }

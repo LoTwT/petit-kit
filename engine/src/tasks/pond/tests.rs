@@ -4364,3 +4364,118 @@ fn rrr2_preexisting_off_route_blocked_unconfirmed_pulses_do_not_drift_away() {
         assert_walk_only_and_zero_move_abs(&rec);
     }
 }
+
+#[test]
+fn pr14_pond_fish_detection_thresholds_and_player_sprite_hud_mask() {
+    use crate::tasks::fishing::ai::build_player_sprite_mask;
+    use crate::tasks::pond::runner::{
+        build_pond_fish_hud_mask, POND_FISH_CONF_THRESHOLD, POND_GOLD_CONF_THRESHOLD,
+    };
+
+    assert!((POND_FISH_CONF_THRESHOLD - 0.35).abs() < 1e-6);
+    assert!((POND_GOLD_CONF_THRESHOLD - 0.36).abs() < 1e-6);
+
+    // Verify `build_pond_fish_hud_mask` merges `build_player_sprite_mask` into `hud_mask`.
+    let img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [80, 90, 70]).unwrap();
+    let hud = build_pond_fish_hud_mask(&img);
+    let sprite = build_player_sprite_mask(REF_WIDTH, REF_HEIGHT);
+    let mut sprite_px = 0usize;
+    for (&h_px, &s_px) in hud.iter().zip(sprite.iter()) {
+        if s_px > 0 {
+            sprite_px += 1;
+            assert_eq!(
+                h_px, 255,
+                "every player sprite pixel must be masked inside pond hud_mask"
+            );
+        }
+    }
+    assert!(sprite_px > 1000, "player sprite mask must be non-trivial");
+
+    // Verify `run_pond_fishing_with_backend` passes conf_fish=0.35, conf_gold=0.36 and
+    // player-masked `hud_mask` into `PondAiBackend::detect_fish`.
+    let observed_opts = Arc::new(Mutex::new(Vec::<(f32, f32, bool)>::new()));
+    let obs_c = Arc::clone(&observed_opts);
+    struct InspectFishOptsBackend {
+        obs: Arc<Mutex<Vec<(f32, f32, bool)>>>,
+        seg: InlandSegResult,
+        reticle: DummyReticleClassifier,
+    }
+    struct DummyReticleClassifier;
+    impl ReticleClassifier for DummyReticleClassifier {
+        fn classify(
+            &mut self,
+            _: &BgrImage,
+            _: i32,
+            _: i32,
+        ) -> Result<ReticleClassification, VisionError> {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 1.0,
+                probs: [1.0, 0.0, 0.0, 0.0],
+            })
+        }
+    }
+    impl PondAiBackend for InspectFishOptsBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(self.seg.clone())
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            // Player feet center (640, 420) must be masked in `hud_mask`.
+            let feet_masked = opts
+                .hud_mask
+                .is_some_and(|m| m[(420 * REF_WIDTH + 640) as usize] > 0);
+            self.obs
+                .lock()
+                .unwrap()
+                .push((opts.conf_fish, opts.conf_gold, feet_masked));
+            Ok(Vec::new())
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let (ctx, _input, _clock, _stop, _world, _tmp) = build_test_harness(|_| {});
+    let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut wl, 634, 120, 646, 640);
+    fill_mask_rect(&mut water, 120, 140, 480, 620);
+    let mut backend = InspectFishOptsBackend {
+        obs: obs_c,
+        seg: make_seg(wl, water),
+        reticle: DummyReticleClassifier,
+    };
+    let mut aim = DirectFlickAimStrategy;
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..PondFishingConfig::default()
+    };
+    let mut rt_cfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.max_patrol_ticks = Some(1);
+
+    let _ = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut aim,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("pond inspect run must succeed");
+
+    let calls = observed_opts.lock().unwrap().clone();
+    assert!(!calls.is_empty(), "detect_fish must be called during pond patrol");
+    for (cf, cg, feet_masked) in calls {
+        assert!((cf - 0.35).abs() < 1e-6, "expected conf_fish=0.35, got {cf}");
+        assert!((cg - 0.36).abs() < 1e-6, "expected conf_gold=0.36, got {cg}");
+        assert!(feet_masked, "player sprite feet (640, 420) must be masked in hud_mask");
+    }
+}

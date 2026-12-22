@@ -3839,3 +3839,438 @@ fn pr9_r2_2_isolated_stalled_frame_does_not_clear_post_sidestep_unmeasurable_gua
     assert!(input.held_inputs().is_empty());
     assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
 }
+
+#[test]
+fn pr14_coastal_turnaround_budget_6000_and_seaward_direction() {
+    assert_eq!(
+        COASTAL_TURNAROUND_MAX_DX, 6_000,
+        "coastal turnaround max yaw budget must be 6000 to avoid 3800 exhaustion"
+    );
+    let ctrl = CoastalPatrolController::new(CoastalPatrolConfig::default());
+    assert_eq!(ctrl.config().turnaround_max_dx, 6_000);
+
+    match ctrl.make_turnaround_command(OceanSide::Left) {
+        CoastalPatrolCommand::Turnaround {
+            turn_sign,
+            max_total_dx,
+            ..
+        } => {
+            assert_eq!(
+                turn_sign,
+                OceanSide::Left.seaward_sign(),
+                "Left ocean must sweep seaward (-1) across open ocean"
+            );
+            assert_eq!(turn_sign, -1);
+            assert_eq!(max_total_dx, 6_000);
+        }
+        other => panic!("expected Turnaround, got {other:?}"),
+    }
+
+    match ctrl.make_turnaround_command(OceanSide::Right) {
+        CoastalPatrolCommand::Turnaround {
+            turn_sign,
+            max_total_dx,
+            ..
+        } => {
+            assert_eq!(
+                turn_sign,
+                OceanSide::Right.seaward_sign(),
+                "Right ocean must sweep seaward (+1) across open ocean"
+            );
+            assert_eq!(turn_sign, 1);
+            assert_eq!(max_total_dx, 6_000);
+        }
+        other => panic!("expected Turnaround, got {other:?}"),
+    }
+}
+
+#[test]
+fn pr14_coastal_aim_sets_inland_cancel_pull_dx_for_right_ocean() {
+    // Verify that CoastalPhase::Aim configures `cancel_pull_dx = ocean_side.inland_sign() * 240`
+    // (-240 when ocean is on the Right) so cancelled coastal casts pull shoreward onto dry sand.
+    let tmp = make_temp_dir("pr14_coastal_cancel_pull_dx");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(32),
+        move |_seq| {
+            let mut img = textured_coastal_scene(0, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let right_seg = make_straight_ocean_seg(OceanSide::Right);
+    let fish = make_fish(940.0, 360.0, 0.90, false);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| right_seg.clone()),
+        fish_fn: Box::new(move |_, _| vec![fish.clone()]),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.95,
+            probs: [0.95, 0.02, 0.02, 0.01],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.max_approach_pulses = 0;
+    rt_cfg.cast.missing_cancel_streak = 2;
+    rt_cfg.cast.initial_appear_wait_ms = 10;
+    rt_cfg.cast.step_settle_ms = 10;
+    rt_cfg.cast.water_cancel_settle_ms = 30;
+    rt_cfg.max_patrol_ticks = Some(1);
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("cancelled coastal aim must exit cleanly");
+
+    assert_eq!(summary.ocean_side, Some(OceanSide::Right));
+    assert!(summary.phases_visited.contains(&CoastalPhase::Aim));
+    let recorded = input.recorded();
+    let shoreward_pulls = recorded
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                RecordedInput::Action(InputAction::MoveRel3d { dx: -240, dy: 240 })
+            )
+        })
+        .count();
+    assert_eq!(
+        shoreward_pulls, 5,
+        "Right-ocean coastal cancel must emit 5 shoreward (-240, 240) cancel pull moves"
+    );
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&recorded);
+}
+
+#[test]
+fn pr14_r1_dual_fish_school_never_ping_pongs_in_transition_zone_or_vetoes_solid_release() {
+    use crate::tasks::coastal::runner::CoastalAimVisionProvider;
+    use crate::tasks::fishing::calibration::{AdaptiveFlickTracker, DEFAULT_PX_PER_MICKEY};
+    use crate::tasks::fishing::cast::{
+        flick_cast_with_provider, FlickCastConfig, FlickCastOutcome,
+    };
+    use crate::tasks::fishing::guard::{FishingStopGuard, FishingStopPolicy};
+    use crate::tasks::fishing::vision::FishingVisionBundle;
+
+    // Two same-quality coastal fish 80 px apart (`80 > FISH_EXCLUDE_ELLIPSE_RY (54)` and
+    // `80 <= COASTAL_AIM_TRACK_SNAP_RADIUS_PX (150)`):
+    //   Fish A (target): (920, 340)
+    //   Fish B (neighbor): (920, 420)
+    let fish_a = make_fish(920.0, 340.0, 0.92, false);
+    let fish_b = make_fish(920.0, 420.0, 0.90, false);
+    let right_seg = make_straight_ocean_seg(OceanSide::Right);
+    let bundle = FishingVisionBundle::new().expect("load embedded fishing vision bundle");
+
+    // -----------------------------------------------------------------------
+    // Path A: Reticle starts far -> first_snap locks Fish A (`first_snap = false`) ->
+    // enters the 29..54 px self-occlusion transition zone above Fish A at (920, 300)
+    // (hiding Fish A inside 78×54 while Fish B at (920, 420) stays visible 120 px away
+    // from reticle and 80 px from anchor_xy) -> converges onto Fish A (920, 340) and
+    // releases `CastReleased` with ZERO A <-> B ping-pong!
+    // -----------------------------------------------------------------------
+    {
+        let tmp = make_temp_dir("pr14_r1_dual_fish_transition");
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = make_mock_input();
+        let reticle_pos = Arc::new(Mutex::new((760.0_f64, 300.0_f64)));
+        let rpos_frame = Arc::clone(&reticle_pos);
+        let applied_moves = Arc::new(Mutex::new(0usize));
+        let input_frame = Arc::clone(&input);
+        let entered_transition = Arc::new(AtomicBool::new(false));
+        let entered_transition_f = Arc::clone(&entered_transition);
+        let move_history = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
+        let move_hist_f = Arc::clone(&move_history);
+
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(32),
+            move |_seq| {
+                let rec = input_frame.recorded();
+                let mut seen = applied_moves.lock().unwrap();
+                let mut pos = rpos_frame.lock().unwrap();
+                for item in rec.iter().skip(*seen) {
+                    if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = item {
+                        move_hist_f.lock().unwrap().push((*dx, *dy));
+                        if !entered_transition_f.load(Ordering::SeqCst) {
+                            // Step 1: place reticle in the 29..54 px self-occlusion transition
+                            // zone above Fish A: (920, 300) is 40 px from Fish A (<= 54 masked,
+                            // > 28 tolerance) while Fish B (920, 420) is 120 px away (unmasked!).
+                            *pos = (920.0, 300.0);
+                            entered_transition_f.store(true, Ordering::SeqCst);
+                        } else {
+                            pos.0 = (pos.0 + f64::from(*dx) * DEFAULT_PX_PER_MICKEY)
+                                .clamp(160.0, 1120.0);
+                            pos.1 = (pos.1 + f64::from(*dy) * DEFAULT_PX_PER_MICKEY)
+                                .clamp(120.0, 600.0);
+                        }
+                    }
+                }
+                *seen = rec.len();
+
+                let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [95, 72, 32]).unwrap();
+                if input_frame.held_inputs().left_mouse {
+                    // `detect_cast_reticle_template_with_hint` returns `cy + 8` as `center.y`;
+                    // offset draw center by -8 so detected center lands on exact `pos`.
+                    let draw_pt = RefPoint::new(
+                        pos.0.round() as u32,
+                        (pos.1.round() as u32).saturating_sub(8),
+                    );
+                    draw_reticle_template(&mut img, draw_pt);
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                img
+            },
+        );
+        let (ctx, _diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+
+        let seg_a = right_seg.clone();
+        let fa = fish_a.clone();
+        let fb = fish_b.clone();
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| seg_a.clone()),
+            // Respect `hud_mask` just like real `run_fish_det_with_lighting_norm` so Fish A
+            // actually gets masked when covered by reticle's 78×54 ellipse while Fish B remains!
+            fish_fn: Box::new(move |_, opts| {
+                [fa.clone(), fb.clone()]
+                    .into_iter()
+                    .filter(|f| {
+                        opts.hud_mask.is_none_or(|m| {
+                            let idx = (f.cy.round() as usize) * (REF_WIDTH as usize)
+                                + (f.cx.round() as usize);
+                            m.get(idx).copied().unwrap_or(0) == 0
+                        })
+                    })
+                    .collect()
+            }),
+            reticle_fn: Box::new(|_, cx, cy| {
+                // Solid when within 26 px of either Fish A (920, 340) or Fish B (920, 420);
+                // Miss (conf 0.95 >= 0.50 veto) in the transition zone (920, 300).
+                let da = (f64::from(cx) - 920.0).hypot(f64::from(cy) - 340.0);
+                let db = (f64::from(cx) - 920.0).hypot(f64::from(cy) - 420.0);
+                if da <= 26.0 || db <= 26.0 {
+                    ReticleClassification {
+                        label: ReticleClass::Solid,
+                        confidence: 0.95,
+                        probs: [0.01, 0.02, 0.95, 0.02],
+                    }
+                } else {
+                    ReticleClassification {
+                        label: ReticleClass::Miss,
+                        confidence: 0.95,
+                        probs: [0.01, 0.95, 0.02, 0.02],
+                    }
+                }
+            }),
+        };
+
+        let mut provider = CoastalAimVisionProvider {
+            backend: &mut backend,
+            min_fish_confidence: 0.36,
+            target_quality: TargetFishQuality::All,
+            target_is_gold: false,
+            first_snap: true,
+        };
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cfg = FlickCastConfig {
+            target: RefPoint::new(920, 340),
+            tolerance_px: 28.0,
+            max_steps: 12,
+            initial_appear_wait_ms: 20,
+            step_settle_ms: 20,
+            ..Default::default()
+        };
+
+        let outcome = flick_cast_with_provider(
+            &ctx,
+            &bundle.fishing,
+            &bundle.stamina,
+            &mut guard,
+            &mut provider,
+            &mut tracker,
+            &cfg,
+        )
+        .expect("dual-fish transition-zone aim must succeed");
+
+        assert!(
+            entered_transition.load(Ordering::SeqCst),
+            "test must exercise the 29..54 px self-occlusion transition zone above Fish A"
+        );
+        match outcome {
+            FlickCastOutcome::CastReleased { drop_xy, steps, .. } => {
+                let err_a = (f64::from(drop_xy.x) - 920.0).hypot(f64::from(drop_xy.y) - 340.0);
+                let err_b = (f64::from(drop_xy.x) - 920.0).hypot(f64::from(drop_xy.y) - 420.0);
+                assert!(
+                    err_a <= 28.0 && err_a < err_b,
+                    "must release on Fish A (920,340) instead of hijacking to Fish B (920,420); got drop={drop_xy:?} (err_a={err_a:.1}, err_b={err_b:.1})"
+                );
+                assert!(
+                    steps <= 3,
+                    "must converge cleanly without A <-> B ping-pong (steps={steps}, moves={:?})",
+                    *move_history.lock().unwrap()
+                );
+            }
+            other => panic!("expected CastReleased on Fish A, got {other:?}"),
+        }
+        assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+    }
+
+    // -----------------------------------------------------------------------
+    // Path B: Direct `Solid` lock on Fish A (920, 340) on frame 0 while `first_snap == true`
+    // and Fish B sits 80 px away at (920, 420). `cast.rs`'s `locked_solid_on_target` guard
+    // MUST skip `provider.track_target` and release immediately in 0 steering steps without
+    // hijacking `target_xy` to Fish B or vetoing `Solid`!
+    // -----------------------------------------------------------------------
+    {
+        let tmp = make_temp_dir("pr14_r1_dual_fish_direct_solid");
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = make_mock_input();
+        let input_frame = Arc::clone(&input);
+
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(32),
+            move |_seq| {
+                let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [95, 72, 32]).unwrap();
+                if input_frame.held_inputs().left_mouse {
+                    draw_reticle_template(&mut img, RefPoint::new(920, 332));
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                img
+            },
+        );
+        let (ctx, _diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+
+        let seg_b = right_seg;
+        let fa = fish_a;
+        let fb = fish_b;
+        let track_fish_calls = Arc::new(AtomicUsize::new(0));
+        let track_fish_calls_c = Arc::clone(&track_fish_calls);
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| seg_b.clone()),
+            fish_fn: Box::new(move |_, opts| {
+                track_fish_calls_c.fetch_add(1, Ordering::SeqCst);
+                [fa.clone(), fb.clone()]
+                    .into_iter()
+                    .filter(|f| {
+                        opts.hud_mask.is_none_or(|m| {
+                            let idx = (f.cy.round() as usize) * (REF_WIDTH as usize)
+                                + (f.cx.round() as usize);
+                            m.get(idx).copied().unwrap_or(0) == 0
+                        })
+                    })
+                    .collect()
+            }),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.95, 0.02],
+            }),
+        };
+
+        let mut provider = CoastalAimVisionProvider {
+            backend: &mut backend,
+            min_fish_confidence: 0.36,
+            target_quality: TargetFishQuality::All,
+            target_is_gold: false,
+            first_snap: true,
+        };
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cfg = FlickCastConfig {
+            target: RefPoint::new(920, 340),
+            tolerance_px: 28.0,
+            max_steps: 12,
+            initial_appear_wait_ms: 20,
+            step_settle_ms: 20,
+            ..Default::default()
+        };
+
+        let outcome = flick_cast_with_provider(
+            &ctx,
+            &bundle.fishing,
+            &bundle.stamina,
+            &mut guard,
+            &mut provider,
+            &mut tracker,
+            &cfg,
+        )
+        .expect("direct Solid lock on Fish A must release immediately");
+
+        match outcome {
+            FlickCastOutcome::CastReleased { drop_xy, steps, .. } => {
+                let err_a = (f64::from(drop_xy.x) - 920.0).hypot(f64::from(drop_xy.y) - 340.0);
+                assert!(
+                    err_a <= 28.0,
+                    "must release on Fish A (920,340), got drop={drop_xy:?} (err_a={err_a:.1})"
+                );
+                assert_eq!(steps, 0, "direct Solid lock on target must release in 0 steps");
+            }
+            other => panic!("expected immediate CastReleased on Fish A, got {other:?}"),
+        }
+        assert_eq!(
+            track_fish_calls.load(Ordering::SeqCst),
+            0,
+            "locked_solid_on_target must skip provider.track_target so locked Fish A cannot be hijacked to Fish B"
+        );
+        assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+    }
+}

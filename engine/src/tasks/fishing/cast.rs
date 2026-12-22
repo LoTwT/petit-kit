@@ -7,7 +7,7 @@
 //! the RAII guard naturally releases the left mouse button to cast (when `Solid` is within
 //! tolerance) or cancel safely (on `Red` land or after shoreward pull).
 
-use crate::game::RefPoint;
+use crate::game::{RefPoint, REF_HEIGHT, REF_WIDTH};
 use crate::platform::PlatformError;
 use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY};
 use crate::tasks::fishing::ai::{run_reticle_cls, ReticleClass, ReticleClassification};
@@ -17,7 +17,8 @@ use crate::tasks::fishing::rod::{
     current_or_fresh_frame, is_settled_idle_hud, retract_cast_and_wait_with_guard,
     sleep_and_capture_settled_after, DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
-use crate::tasks::fishing::vision::{FishingVision, StaminaVision};
+use crate::tasks::fishing::vision::{FishingVision, ReticleTemplateHit, StaminaVision};
+use crate::tasks::pond::tracker::{estimate_scene_translation_px, HalfGrayScene};
 use crate::vision::cv::{BgrImage, FrameView};
 use crate::vision::onnx_pool::LoadedModel;
 use crate::vision::VisionError;
@@ -27,6 +28,13 @@ use std::time::Duration;
 /// Minimum classifier confidence to accept a red-ring candidate from
 /// `detect_red_cast_reticle_candidates`.
 pub(crate) const RED_RETICLE_MIN_CONFIDENCE: f32 = 0.70;
+/// `reticle_cls` veto thresholds when white bobber template ring continuity is present
+/// (aligned with MaaPetit `coastal_vision.py:4005-4053`).
+pub(crate) const RETICLE_VETO_MISS_CONF: f32 = 0.50;
+pub(crate) const RETICLE_VETO_NONE_CONF: f32 = 0.80;
+pub(crate) const RETICLE_VETO_RED_CONF: f32 = 0.78;
+/// Minimum `Solid` confidence when no white bobber template hit is present.
+pub(crate) const RETICLE_NO_TEMPLATE_SOLID_CONF: f32 = 0.85;
 /// Minimum observed reticle movement (720p px) after a red-push step to avoid counting as stalled.
 pub(crate) const RED_STALL_MIN_MOVE_PX: f64 = 4.0;
 /// Minimum distance reduction toward target (720p px) after a red-push step to avoid stall streak.
@@ -38,18 +46,82 @@ pub(crate) struct ReticleProbeResult {
     pub detected_center: Option<RefPoint>,
     /// True when `detected_center` came from `detect_cast_reticle_template_with_hint`.
     pub from_white_template: bool,
+    /// White bobber template hit carrying elliptical ring continuity (`is_solid()`), if any.
+    pub tpl_hit: Option<ReticleTemplateHit>,
+}
+
+/// Evaluate whether `probe` represents a valid `Solid` lock by combining `reticle_cls` confidence
+/// with white bobber template ring continuity (`ReticleTemplateHit::is_solid`, aligned with
+/// MaaPetit `coastal_vision.py:4005-4053`).
+pub(crate) fn is_reticle_solid_lock(
+    probe: &ReticleProbeResult,
+    min_solid_confidence: f32,
+) -> bool {
+    let cls = probe.cls;
+    match probe.tpl_hit {
+        Some(hit) => {
+            if cls.label == ReticleClass::Solid && cls.confidence >= min_solid_confidence {
+                return true;
+            }
+            if !hit.is_solid() {
+                return false;
+            }
+            let vetoed_miss =
+                cls.label == ReticleClass::Miss && cls.confidence >= RETICLE_VETO_MISS_CONF;
+            let vetoed_none =
+                cls.label == ReticleClass::None && cls.confidence >= RETICLE_VETO_NONE_CONF;
+            let vetoed_red =
+                cls.label == ReticleClass::Red && cls.confidence >= RETICLE_VETO_RED_CONF;
+            !vetoed_miss && !vetoed_none && !vetoed_red
+        }
+        None => {
+            cls.label == ReticleClass::Solid
+                && cls.confidence >= min_solid_confidence.max(RETICLE_NO_TEMPLATE_SOLID_CONF)
+        }
+    }
+}
+
+/// Resolve the effective [`ReticleClass`] for state-machine dispatch by combining `reticle_cls`
+/// with white bobber template ring continuity (`ReticleTemplateHit::is_solid`).
+pub(crate) fn effective_reticle_label(
+    probe: &ReticleProbeResult,
+    min_solid_confidence: f32,
+) -> ReticleClass {
+    let cls = probe.cls;
+    match probe.tpl_hit {
+        Some(hit) => {
+            if cls.label == ReticleClass::None && cls.confidence >= RETICLE_VETO_NONE_CONF {
+                return ReticleClass::None;
+            }
+            if cls.label == ReticleClass::Solid && cls.confidence >= min_solid_confidence {
+                return ReticleClass::Solid;
+            }
+            if cls.label == ReticleClass::Miss && cls.confidence >= RETICLE_VETO_MISS_CONF {
+                return ReticleClass::Miss;
+            }
+            if cls.label == ReticleClass::Red && cls.confidence >= RETICLE_VETO_RED_CONF {
+                return ReticleClass::Red;
+            }
+            if hit.is_solid() {
+                ReticleClass::Solid
+            } else {
+                ReticleClass::Miss
+            }
+        }
+        None => cls.label,
+    }
 }
 
 /// Probe the cast reticle on `view`: first try the white bobber template detector; if absent,
 /// scan hollow red land-reticle candidates (falling back to a full-frame scan if local `hint`
 /// geometric candidates are all rejected by `reticle_cls`) and verify with `reticle_cls`
 /// (`Red`, conf >= 0.70); finally fall back to classifying `hint.unwrap_or(fallback_target)`.
-pub(crate) fn probe_cast_reticle(
+pub(crate) fn probe_cast_reticle<C: ReticleClassifier + ?Sized>(
     vision: &FishingVision,
     view: &FrameView<'_>,
     hint: Option<RefPoint>,
     fallback_target: RefPoint,
-    classifier: &mut dyn ReticleClassifier,
+    classifier: &mut C,
 ) -> Result<ReticleProbeResult, RuntimeError> {
     if let Some(hit) = vision.detect_cast_reticle_template_with_hint(view, hint) {
         let cls = classifier
@@ -59,6 +131,7 @@ pub(crate) fn probe_cast_reticle(
             cls,
             detected_center: Some(hit.center),
             from_white_template: true,
+            tpl_hit: Some(hit),
         });
     }
 
@@ -74,6 +147,7 @@ pub(crate) fn probe_cast_reticle(
                 cls,
                 detected_center: Some(cand),
                 from_white_template: false,
+                tpl_hit: None,
             });
         }
     }
@@ -100,6 +174,7 @@ pub(crate) fn probe_cast_reticle(
                     cls,
                     detected_center: Some(cand),
                     from_white_template: false,
+                    tpl_hit: None,
                 });
             }
             full_tested += 1;
@@ -117,6 +192,7 @@ pub(crate) fn probe_cast_reticle(
         cls,
         detected_center: None,
         from_white_template: false,
+        tpl_hit: None,
     })
 }
 
@@ -216,6 +292,10 @@ pub struct FlickCastConfig {
     pub missing_cancel_streak: usize,
     /// Number of downward/shoreward pull steps when cancelling from water/timeout.
     pub cancel_pull_steps: usize,
+    /// Relative horizontal shoreward pull delta per cancel-pull step (`0` = vertical only;
+    /// coastal sets `ocean_side.inland_sign() * 240` to pull onto dry shore before release).
+    #[serde(default)]
+    pub cancel_pull_dx: i32,
     /// Relative vertical pull delta per cancel-pull step (`dy > 0` pulls toward player).
     pub cancel_pull_dy: i32,
     /// Post-release settle wait after cancelling directly on `Red` dry land.
@@ -223,7 +303,7 @@ pub struct FlickCastConfig {
     /// Post-release settle window when cancelling without confirmed `Red` (allows an accidental
     /// water cast bobber to finish flying so retraction succeeds, aligned with ~1.05 s reference).
     pub water_cancel_settle_ms: u64,
-    /// Minimum classifier confidence for `ReticleClass::Solid`.
+    /// Minimum classifier confidence for `ReticleClass::Solid` (aligned with MaaPetit `0.72`).
     pub min_solid_confidence: f32,
     /// Timeout waiting for each fresh post-move frame.
     pub frame_timeout_ms: u64,
@@ -247,15 +327,80 @@ impl Default for FlickCastConfig {
             max_dy_per_step: 260,
             red_cancel_streak: 2,
             missing_cancel_streak: 4,
-            cancel_pull_steps: 4,
+            cancel_pull_steps: 5,
+            cancel_pull_dx: 0,
             cancel_pull_dy: 240,
             cancel_settle_ms: 150,
             water_cancel_settle_ms: 1050,
-            min_solid_confidence: 0.45,
+            min_solid_confidence: 0.72,
             frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
             initial_hint: None,
             retract_timeout_ms: 2200,
         }
+    }
+}
+
+/// Combined reticle classifier and optional live target tracker used by [`flick_cast_with_provider`].
+///
+/// Allows backends that own both `reticle_cls` and `fish_det` / segmentation (such as
+/// `CoastalAiBackend`) to update the aiming target on every aiming frame without split-borrow
+/// conflicts.
+pub trait AimVisionProvider: ReticleClassifier {
+    /// Optionally snap the aiming target onto a live detected fish on `view`, given the current
+    /// detected reticle center (to mask bright bobber glow from fish detection) and the
+    /// background-shift-compensated target anchor `anchor_xy`.
+    fn track_target(
+        &mut self,
+        _view: &FrameView<'_>,
+        _reticle_center: Option<RefPoint>,
+        _anchor_xy: (f64, f64),
+    ) -> Result<Option<RefPoint>, RuntimeError> {
+        Ok(None)
+    }
+}
+
+struct ClassifierOnlyProvider<'a>(&'a mut dyn ReticleClassifier);
+
+impl ReticleClassifier for ClassifierOnlyProvider<'_> {
+    fn classify(
+        &mut self,
+        bgr_720: &BgrImage,
+        cx: i32,
+        cy: i32,
+    ) -> Result<ReticleClassification, VisionError> {
+        self.0.classify(bgr_720, cx, cy)
+    }
+}
+
+impl AimVisionProvider for ClassifierOnlyProvider<'_> {}
+
+struct ClosureAimProvider<'a, F> {
+    classifier: &'a mut dyn ReticleClassifier,
+    tracker_fn: F,
+}
+
+impl<F> ReticleClassifier for ClosureAimProvider<'_, F> {
+    fn classify(
+        &mut self,
+        bgr_720: &BgrImage,
+        cx: i32,
+        cy: i32,
+    ) -> Result<ReticleClassification, VisionError> {
+        self.classifier.classify(bgr_720, cx, cy)
+    }
+}
+
+impl<F> AimVisionProvider for ClosureAimProvider<'_, F>
+where
+    F: FnMut(&FrameView<'_>, Option<RefPoint>, (f64, f64)) -> Result<Option<RefPoint>, RuntimeError>,
+{
+    fn track_target(
+        &mut self,
+        view: &FrameView<'_>,
+        reticle_center: Option<RefPoint>,
+        anchor_xy: (f64, f64),
+    ) -> Result<Option<RefPoint>, RuntimeError> {
+        (self.tracker_fn)(view, reticle_center, anchor_xy)
     }
 }
 
@@ -328,6 +473,45 @@ pub fn flick_cast(
     tracker: &mut AdaptiveFlickTracker,
     cfg: &FlickCastConfig,
 ) -> Result<FlickCastOutcome, RuntimeError> {
+    let mut provider = ClassifierOnlyProvider(classifier);
+    flick_cast_with_provider(ctx, vision, stamina, guard, &mut provider, tracker, cfg)
+}
+
+/// Variant of [`flick_cast`] accepting a live per-frame target-tracking callback
+/// `FnMut(&FrameView<'_>, Option<RefPoint>, (f64, f64)) -> Result<Option<RefPoint>, RuntimeError>`.
+#[allow(clippy::too_many_arguments)]
+pub fn flick_cast_with_tracker<F>(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    stamina: &StaminaVision,
+    guard: &mut FishingStopGuard,
+    classifier: &mut dyn ReticleClassifier,
+    tracker: &mut AdaptiveFlickTracker,
+    cfg: &FlickCastConfig,
+    target_tracker: F,
+) -> Result<FlickCastOutcome, RuntimeError>
+where
+    F: FnMut(&FrameView<'_>, Option<RefPoint>, (f64, f64)) -> Result<Option<RefPoint>, RuntimeError>,
+{
+    let mut provider = ClosureAimProvider {
+        classifier,
+        tracker_fn: target_tracker,
+    };
+    flick_cast_with_provider(ctx, vision, stamina, guard, &mut provider, tracker, cfg)
+}
+
+/// Full 3D `flick_cast` aiming servo backed by an [`AimVisionProvider`] with pure-Rust background
+/// camera translation compensation (`HalfGrayScene` + `estimate_scene_translation_px`), live
+/// target re-acquisition, ring-continuity-aware `Solid` locking, and shoreward cancel pull.
+pub fn flick_cast_with_provider(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    stamina: &StaminaVision,
+    guard: &mut FishingStopGuard,
+    provider: &mut dyn AimVisionProvider,
+    tracker: &mut AdaptiveFlickTracker,
+    cfg: &FlickCastConfig,
+) -> Result<FlickCastOutcome, RuntimeError> {
     if ctx.is_stopped() {
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
@@ -339,6 +523,7 @@ pub fn flick_cast(
     let start_view = FrameView::new(&start_frame)
         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
     guard.check_stamina(ctx, stamina, &start_frame, &start_view)?;
+    let start_scene = HalfGrayScene::from_bgr_720(start_view.frame_720());
 
     let max_dx = cfg.max_dx_per_step.abs().clamp(1, MAX_MOVE_REL_DX);
     let max_dy = cfg.max_dy_per_step.abs().clamp(1, MAX_MOVE_REL_DY);
@@ -358,9 +543,11 @@ pub fn flick_cast(
 
             let deadline = ctx.now() + Duration::from_millis(cfg.timeout_ms.max(1));
             let mut last_frame = start_frame.clone();
+            let mut prev_aim_scene = start_scene;
+            let mut target_xy = (f64::from(cfg.target.x), f64::from(cfg.target.y));
             let mut hint: Option<RefPoint> = cfg.initial_hint;
             let mut prev_center: Option<RefPoint> = None;
-            let mut prev_red_center: Option<RefPoint> = None;
+            let mut prev_red_center: Option<(f64, f64)> = None;
             let mut moved_since_red_center = false;
             let mut last_sent: Option<(i32, i32)> = None;
             let mut steps = 0usize;
@@ -403,15 +590,66 @@ pub fn flick_cast(
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                 guard.check_stamina(ctx, stamina, &frame, &view)?;
 
-                let probe = probe_cast_reticle(vision, &view, hint, cfg.target, classifier)?;
+                // Measure pure-Rust frame-to-frame camera translation (compensates the 70-190 px
+                // LMB-hold camera pan and subsequent reticle-follow camera motion).
+                let cur_scene = HalfGrayScene::from_bgr_720(view.frame_720());
+                let mut excl = [target_xy; 2];
+                let excl_slice: &[(f64, f64)] = if let Some(h) = hint {
+                    excl[1] = (f64::from(h.x), f64::from(h.y));
+                    &excl[..]
+                } else {
+                    &excl[..1]
+                };
+                let bg_shift =
+                    estimate_scene_translation_px(&prev_aim_scene, &cur_scene, excl_slice, false);
+                prev_aim_scene = cur_scene;
+
+                if let Some((sx, sy)) = bg_shift {
+                    target_xy = (
+                        (target_xy.0 + sx).clamp(0.0, f64::from(REF_WIDTH - 1)),
+                        (target_xy.1 + sy).clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                    );
+                    if let Some(prev_red) = &mut prev_red_center {
+                        prev_red.0 += sx;
+                        prev_red.1 += sy;
+                    }
+                }
+
+                let fallback_target = RefPoint::new(
+                    target_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                    target_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                );
+                let probe = probe_cast_reticle(vision, &view, hint, fallback_target, provider)?;
                 let cls = probe.cls;
+                let effective_label = effective_reticle_label(&probe, cfg.min_solid_confidence);
+
+                // When the white bobber reticle has already locked `Solid` within `cfg.tolerance_px`
+                // of the current target anchor, skip `provider.track_target` so masking the reticle
+                // glow around `center` cannot hide the locked fish and hijack `target_xy` onto an
+                // adjacent fish before release.
+                let locked_solid_on_target = probe.from_white_template
+                    && probe.detected_center.is_some_and(|center| {
+                        is_reticle_solid_lock(&probe, cfg.min_solid_confidence)
+                            && (target_xy.0 - f64::from(center.x))
+                                .hypot(target_xy.1 - f64::from(center.y))
+                                <= cfg.tolerance_px
+                    });
+
+                // Live target tracking (e.g. coastal fish re-detection masking reticle glow).
+                if !locked_solid_on_target {
+                    if let Some(updated_target) =
+                        provider.track_target(&view, probe.detected_center, target_xy)?
+                    {
+                        target_xy = (f64::from(updated_target.x), f64::from(updated_target.y));
+                    }
+                }
 
                 // Re-check stop & deadline AFTER capture + vision + classification before
                 // acting on the result or committing a cast release.
                 if ctx.is_stopped() {
                     return Err(RuntimeError::Stopped(ctx.stop_reason()));
                 }
-                let trustworthy_red_for_release = cls.label == ReticleClass::Red
+                let trustworthy_red_for_release = effective_label == ReticleClass::Red
                     && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
                     && (probe.detected_center.is_some() || !moved_since_red_center);
                 if ctx.now() >= deadline {
@@ -421,7 +659,7 @@ pub fn flick_cast(
                     break FlickCancelReason::Timeout;
                 }
 
-                match cls.label {
+                match effective_label {
                     ReticleClass::Red => {
                         prev_center = None;
                         last_sent = None;
@@ -430,13 +668,8 @@ pub fn flick_cast(
                         if let Some(center) = probe.detected_center {
                             missing_streak = 0;
                             moved_since_red_center = false;
-                            let target_xy = (f64::from(cfg.target.x), f64::from(cfg.target.y));
-                            if let Some(prev_red) = prev_red_center {
-                                if red_push_stalled(
-                                    (f64::from(prev_red.x), f64::from(prev_red.y)),
-                                    center,
-                                    target_xy,
-                                ) {
+                            if let Some(prev_red_aligned) = prev_red_center {
+                                if red_push_stalled(prev_red_aligned, center, target_xy) {
                                     red_streak += 1;
                                 } else {
                                     red_streak = 0;
@@ -457,7 +690,8 @@ pub fn flick_cast(
                             if dx == 0 && dy == 0 {
                                 red_streak += 1;
                                 hint = Some(center);
-                                prev_red_center = Some(center);
+                                prev_red_center =
+                                    Some((f64::from(center.x), f64::from(center.y)));
                                 if red_streak >= red_limit {
                                     already_on_red = true;
                                     break FlickCancelReason::OutOfRangeRed;
@@ -476,7 +710,7 @@ pub fn flick_cast(
                             let move_at = ctx.now();
                             let settle = Duration::from_millis(cfg.step_settle_ms);
                             min_fresh_after = move_at + settle;
-                            prev_red_center = Some(center);
+                            prev_red_center = Some((f64::from(center.x), f64::from(center.y)));
                             moved_since_red_center = true;
                             hint = Some(center);
                             steps += 1;
@@ -533,20 +767,21 @@ pub fn flick_cast(
 
                         missing_streak = 0;
                         // Consume each emitted move AT MOST ONCE so stationary re-polls
-                        // (e.g. `Miss -> Solid`) never double-count the same mouse delta.
+                        // (e.g. `Miss -> Solid`) never double-count the same mouse delta,
+                        // deducting background camera pan `bg_shift` from observed travel.
                         if let (Some(prev), Some((sdx, sdy))) =
                             (prev_center.take(), last_sent.take())
                         {
-                            let travel_x = f64::from(center.x) - f64::from(prev.x);
-                            let travel_y = f64::from(center.y) - f64::from(prev.y);
+                            let shift = bg_shift.unwrap_or((0.0, 0.0));
+                            let travel_x = f64::from(center.x) - f64::from(prev.x) - shift.0;
+                            let travel_y = f64::from(center.y) - f64::from(prev.y) - shift.1;
                             let _ = tracker.observe_move(sdx, sdy, travel_x, travel_y);
                         }
 
-                        let err_x = f64::from(cfg.target.x) - f64::from(center.x);
-                        let err_y = f64::from(cfg.target.y) - f64::from(center.y);
+                        let err_x = target_xy.0 - f64::from(center.x);
+                        let err_y = target_xy.1 - f64::from(center.y);
                         let dist = err_x.hypot(err_y);
-                        let solid_ok = cls.label == ReticleClass::Solid
-                            && cls.confidence >= cfg.min_solid_confidence;
+                        let solid_ok = is_reticle_solid_lock(&probe, cfg.min_solid_confidence);
 
                         if solid_ok && dist <= cfg.tolerance_px {
                             return Ok(InternalAimExit::CastReleased {
@@ -615,16 +850,22 @@ pub fn flick_cast(
             let mut on_red = already_on_red;
 
             // If cancelling while still over water (not yet `Red`), pull reticle back toward
-            // player/dry land via `move_rel` and require a settled causal frame captured strictly
-            // AFTER `pull_at + step_settle_ms` before accepting `Red`.
+            // player/dry land (including optional shoreward `cancel_pull_dx`) via `move_rel` and
+            // require a settled causal frame captured strictly AFTER `pull_at + step_settle_ms`
+            // before accepting `Red`.
             if !on_red && cfg.cancel_pull_steps > 0 {
+                let pull_dx = cfg.cancel_pull_dx.clamp(-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX);
                 let pull_dy = cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
                 let mut pull_hint = hint;
+                let pull_fallback = RefPoint::new(
+                    target_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                    target_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                );
                 for _ in 0..cfg.cancel_pull_steps {
                     if ctx.is_stopped() {
                         return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
-                    ctx.move_rel(0, pull_dy, &last_frame)?;
+                    ctx.move_rel(pull_dx, pull_dy, &last_frame)?;
                     let pull_at = ctx.now();
                     let chk = sleep_and_capture_settled_after(
                         ctx,
@@ -636,10 +877,11 @@ pub fn flick_cast(
                     let chk_view = FrameView::new(&chk)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                     let pull_probe =
-                        probe_cast_reticle(vision, &chk_view, pull_hint, cfg.target, classifier)?;
+                        probe_cast_reticle(vision, &chk_view, pull_hint, pull_fallback, provider)?;
                     pull_hint = pull_probe.detected_center;
                     if pull_probe.detected_center.is_some()
-                        && pull_probe.cls.label == ReticleClass::Red
+                        && effective_reticle_label(&pull_probe, cfg.min_solid_confidence)
+                            == ReticleClass::Red
                         && pull_probe.cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
                     {
                         on_red = true;

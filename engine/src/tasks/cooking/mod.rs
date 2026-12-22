@@ -73,8 +73,10 @@ pub const REWARD_COOLDOWN_SEC: f64 = 0.40;
 /// Backpack-full toast polling cadence and watch window after clicking `开始烹饪`.
 pub const BACKPACK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const BACKPACK_WATCH_WINDOW: Duration = Duration::from_secs(2);
-/// Consecutive rounds without observing Stage 3 reward before safety-stopping when
-/// `cook_bag_full.png` is unavailable.
+/// Consecutive rounds without observing any cutscene skip/Stage 2 activity OR Stage 3 reward
+/// before safety-stopping when `cook_bag_full.png` is unavailable (catches abnormal rapid
+/// menu leave-and-return without falsely halting healthy rounds whose Stage 2 clicks dismissed
+/// the reward popup before a readable frame).
 pub const CONSECUTIVE_NO_REWARD_LIMIT: u32 = 2;
 
 /// Maximum quantity-adjustment actions (slider drag + fallback `+` clicks) per cooking round.
@@ -1234,7 +1236,7 @@ pub fn run_with_vision(
     // 3. Decision #1C warning when optional `cook_bag_full.png` is missing.
     if !vision.has_bag_full_template() {
         tracing::warn!(
-            "未检测到 cook_bag_full.png 模板，存在背包满时继续播放过场动画的风险；已启用无奖励兜底保护（连续 {} 轮未见 Stage 3 奖励即停机），且禁止不限轮数运行。",
+            "未检测到 cook_bag_full.png 模板，存在背包满时继续播放过场动画的风险；已启用异常瞬回兜底保护（连续 {} 轮既未见烹饪过场也未见 Stage 3 奖励即停机），且禁止不限轮数运行。",
             CONSECUTIVE_NO_REWARD_LIMIT
         );
     }
@@ -1504,6 +1506,7 @@ pub fn run_with_vision(
         // R8: Require cutscene/reward evidence or >= 2 consecutive missing-button frames.
         let mut missing_btn_streak: u32 = 0;
         let mut left_main_screen = false;
+        let mut saw_cutscene_stage = false;
         let mut saw_reward_this_round = false;
         let mut next_backpack_check = click_started;
 
@@ -1667,7 +1670,12 @@ pub fn run_with_vision(
             // Returned to cooking menu after confirmed departure -> round complete.
             if returned {
                 rounds += 1;
-                if saw_reward_this_round {
+                // Stage 2 rapid clicks can dismiss the Stage 3 reward banner before a readable
+                // frame arrives (aligned with MaaPetit cooking.py:660). Reset the abnormal-return
+                // counter whenever this round observed either Stage 3 reward OR genuine cutscene
+                // skip/Stage 2 activity; only trigger `consecutive_no_reward` when consecutive
+                // rounds leave and return with neither cutscene nor reward evidence.
+                if saw_reward_this_round || saw_cutscene_stage {
                     consecutive_no_reward_rounds = 0;
                 } else {
                     consecutive_no_reward_rounds += 1;
@@ -1677,13 +1685,13 @@ pub fn run_with_vision(
                         return Err(safety_stop(
                             "consecutive_no_reward",
                             format!(
-                                "未加载 cook_bag_full.png 且连续 {consecutive_no_reward_rounds} 轮未观察到 Stage 3 奖励界面（疑似背包已满，已完成 {rounds} 轮），自动做菜已安全停机。"
+                                "未加载 cook_bag_full.png 且连续 {consecutive_no_reward_rounds} 轮既未观察到烹饪过场也未观察到 Stage 3 奖励界面（疑似异常瞬回或背包已满，已完成 {rounds} 轮），自动做菜已安全停机。"
                             ),
                         ));
                     }
                 }
                 tracing::info!(
-                    "已完成第 {rounds} 轮烹饪（saw_reward={saw_reward_this_round}）。"
+                    "已完成第 {rounds} 轮烹饪（saw_reward={saw_reward_this_round}, saw_cutscene={saw_cutscene_stage}）。"
                 );
                 ctx.sleep_interruptible(POST_RETURN_SETTLE)?;
                 break;
@@ -1727,6 +1735,12 @@ pub fn run_with_vision(
                 {
                     left_main_screen = true;
                     ctx.set_phase_label("cooking_cutscene");
+                }
+                if matches!(
+                    decision.kind,
+                    SkipDecisionKind::Skip | SkipDecisionKind::Stage2
+                ) {
+                    saw_cutscene_stage = true;
                 }
                 if matches!(
                     decision.kind,

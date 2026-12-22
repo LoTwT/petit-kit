@@ -1543,12 +1543,16 @@ fn bag_full_decision_1c_all_three_branches() {
         assert!(input.recorded().is_empty());
     }
 
-    // Branch B: No cook_bag_full.png + max_rounds = 5 + 2 consecutive rounds with no Stage 3 reward
+    // Branch B: No cook_bag_full.png + max_rounds = 5 + 2 consecutive abnormal rounds that leave
+    //           the menu briefly and return WITHOUT any cutscene Skip/Stage2 OR Stage 3 reward
     //           -> SafetyStop("consecutive_no_reward").
     {
         let assets = SynthAssets::shared();
         let clock = Arc::new(MockClock::new());
         let input = make_input(1280, 720);
+        let blank_frames_left = Arc::new(AtomicUsize::new(0));
+        let blank_on_act = Arc::clone(&blank_frames_left);
+        let blank_on_frame = Arc::clone(&blank_frames_left);
         let frames = ResponsiveFrameSource::new(
             assets,
             Arc::clone(&clock),
@@ -1556,23 +1560,29 @@ fn bag_full_decision_1c_all_three_branches() {
             1280,
             720,
             Scene::menu_active(&[SWATCH_NORMAL]),
-            Box::new(|sim, act| match act {
+            Box::new(move |sim, act| match act {
                 InputAction::MouseLeftDown(cp)
                     if is_click_in_start_btn(*cp, sim.width, sim.height) =>
                 {
-                    sim.scene = Scene::Skip {
-                        with_bag_full_toast: false,
-                    };
-                }
-                InputAction::KeyDown(LogicalKey::Cancel)
-                    if matches!(sim.scene, Scene::Skip { .. }) =>
-                {
-                    // Return straight to menu WITHOUT Stage 3 Reward (simulating full backpack).
-                    sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                    // Simulate abnormal transient menu disappearance (2+ neutral frames with ZERO
+                    // Skip prompt, ZERO Stage2 activity, and ZERO Reward) followed by menu return.
+                    // `on_frame` decrements before rendering, so `3` renders 2 blank frames and
+                    // returns to the menu on the 3rd frame.
+                    sim.scene = Scene::Stage2;
+                    blank_on_act.store(3, Ordering::SeqCst);
                 }
                 _ => {}
             }),
-            None,
+            Some(Box::new(move |sim, _seq| {
+                let rem = blank_on_frame.load(Ordering::SeqCst);
+                if rem > 0 {
+                    let next = rem - 1;
+                    blank_on_frame.store(next, Ordering::SeqCst);
+                    if next == 0 {
+                        sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+                    }
+                }
+            })),
         );
         let missing_dir = make_temp_dir("no_bag_tpl_no_reward");
         let asset_paths = AssetPaths {
@@ -1600,7 +1610,7 @@ fn bag_full_decision_1c_all_three_branches() {
         assert_eq!(
             frames.snapshot_counters().0,
             2,
-            "should stop right after 2 consecutive no-reward rounds"
+            "should stop right after 2 consecutive abnormal no-cutscene/no-reward rounds"
         );
     }
 
@@ -4041,5 +4051,80 @@ fn start_click_and_retry_click_wait_pre_park_before_moving_cursor_and_post_park_
     assert_eq!(
         verified_clicks, 2,
         "must verify BOTH initial click and 1.8 s retry click"
+    );
+}
+
+#[test]
+fn stage2_dismissing_reward_in_flash_runs_multiple_rounds_without_false_no_reward_stop() {
+    // Regression for PR-14 #3: without cook_bag_full.png loaded, when a healthy cooking round
+    // enters Skip -> Stage2 and rapid Stage2 continue clicks dismiss the Stage 3 reward banner
+    // before a readable frame arrives (`saw_reward=false`, `saw_cutscene=true`), consecutive
+    // rounds MUST NOT falsely halt with `consecutive_no_reward`.
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+    let stage2_clicks = Arc::new(AtomicUsize::new(0));
+    let stage2_clicks_act = Arc::clone(&stage2_clicks);
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_active(&[SWATCH_NORMAL]),
+        Box::new(move |sim, act| match act {
+            InputAction::MouseLeftDown(cp)
+                if is_click_in_start_btn(*cp, sim.width, sim.height) =>
+            {
+                sim.scene = Scene::Skip {
+                    with_bag_full_toast: false,
+                };
+            }
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+            }
+            InputAction::MouseLeftDown(cp)
+                if matches!(sim.scene, Scene::Stage2)
+                    && is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 8) =>
+            {
+                stage2_clicks_act.fetch_add(1, Ordering::SeqCst);
+                // Stage 2 click immediately dismisses reward banner straight back to menu
+                // (`saw_reward=false`, `saw_cutscene=true`).
+                sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+            }
+            _ => {}
+        }),
+        None,
+    );
+    let missing_dir = make_temp_dir("stage2_flash_reward_no_false_stop");
+    let asset_paths = AssetPaths {
+        templates_dir: missing_dir.0.clone(),
+        ..AssetPaths::default()
+    };
+    let cfg = CookingConfig {
+        max_rounds: 4,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        asset_paths,
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert_eq!(
+        reason,
+        StopReason::Completed,
+        "healthy Skip->Stage2 rounds with flashed reward must complete all 4 rounds, got {reason:?}"
+    );
+    assert_eq!(frames.snapshot_counters().0, 4, "must fire all 4 cooking rounds");
+    assert!(
+        stage2_clicks.load(Ordering::SeqCst) >= 4,
+        "must observe Stage 2 continue clicks on each round"
     );
 }

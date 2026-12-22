@@ -17,13 +17,12 @@ use crate::platform::PlatformError;
 use crate::runtime::{
     RuntimeError, TaskContext, DEFAULT_INTENT_TTL, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY,
 };
-use crate::tasks::fishing::ai::{
-    build_fish_hud_mask, FishDetOptions, FishDetection, InlandSegResult, ReticleClass,
-};
+use crate::tasks::fishing::ai::{FishDetOptions, FishDetection, InlandSegResult, ReticleClass};
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::cast::{
-    probe_cast_reticle, red_push_stalled, FlickCancelReason, FlickCastConfig, FlickCastOutcome,
-    ReticleClassifier, RED_RETICLE_MIN_CONFIDENCE,
+    effective_reticle_label, is_reticle_solid_lock, probe_cast_reticle, red_push_stalled,
+    FlickCancelReason, FlickCastConfig, FlickCastOutcome, ReticleClassifier,
+    RED_RETICLE_MIN_CONFIDENCE,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -34,7 +33,10 @@ use crate::tasks::fishing::rod::{
 };
 use crate::tasks::fishing::vision::{FishingVision, StaminaVision};
 use crate::tasks::pond::response::{PondResponseModel, DEFAULT_RESPONSE_DELAY_S};
-use crate::tasks::pond::runner::{PondAiBackend, PondAimStrategy};
+use crate::tasks::pond::runner::{
+    build_pond_fish_hud_mask, PondAiBackend, PondAimStrategy, POND_FISH_CONF_THRESHOLD,
+    POND_GOLD_CONF_THRESHOLD,
+};
 use crate::tasks::pond::target::{
     bank_offset, clamp_point_to_pond_cast_reach, safe_lead_in_water, within_pond_cast_reach,
     SAFE_LEAD_WATER_MARGIN_PX,
@@ -429,13 +431,15 @@ fn detect_aim_fishes(
     bgr_720: &BgrImage,
     seg: &InlandSegResult,
 ) -> Result<Vec<FishDetection>, RuntimeError> {
-    let hud = build_fish_hud_mask(bgr_720);
+    let hud = build_pond_fish_hud_mask(bgr_720);
     let water_opt = if seg.water_px > 0 {
         Some(seg.water_mask.as_slice())
     } else {
         None
     };
     let opts = FishDetOptions {
+        conf_fish: POND_FISH_CONF_THRESHOLD,
+        conf_gold: POND_GOLD_CONF_THRESHOLD,
         hud_mask: Some(&hud),
         water_mask: water_opt,
         max_water_dist_px: water_opt.map(|_| 28.0),
@@ -862,6 +866,8 @@ impl PredictiveFlickAimStrategy {
                         }
                     }?;
                     let cls = probe.cls;
+                    let effective_label =
+                        effective_reticle_label(&probe, cast_cfg.min_solid_confidence);
 
                     // R2: Keep `prev_red_center` aligned to the current frame's screen coordinates
                     // across camera background translations (including occluded intermediate frames).
@@ -877,7 +883,7 @@ impl PredictiveFlickAimStrategy {
                         return Err(RuntimeError::Stopped(ctx.stop_reason()));
                     }
                     let decision_now = ctx.now();
-                    let trustworthy_red_for_release = cls.label == ReticleClass::Red
+                    let trustworthy_red_for_release = effective_label == ReticleClass::Red
                         && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
                         && (probe.detected_center.is_some() || !moved_since_red_center);
                     if decision_now >= deadline {
@@ -890,7 +896,7 @@ impl PredictiveFlickAimStrategy {
                     // observation age exceeded MAX_RELEASE_DECISION_FRAME_AGE during slow inference.
                     let frame_age = decision_now.saturating_duration_since(frame.captured_at);
                     if frame_age > MAX_RELEASE_DECISION_FRAME_AGE
-                        && cls.label != ReticleClass::Red
+                        && effective_label != ReticleClass::Red
                     {
                         prev_center = None;
                         prev_red_center = None;
@@ -909,7 +915,7 @@ impl PredictiveFlickAimStrategy {
                     }
                     stale_frame_streak = 0;
 
-                    match cls.label {
+                    match effective_label {
                         ReticleClass::Red => {
                             prev_center = None;
                             last_sent = None;
@@ -1098,21 +1104,22 @@ impl PredictiveFlickAimStrategy {
                                 last_sent_packet = None;
                             }
 
+                            let solid_ok =
+                                is_reticle_solid_lock(&probe, cast_cfg.min_solid_confidence);
+
                             // RR2: Only record lock-radius evidence when a real target fish was
                             // associated on this decision frame (or in standalone mode).
                             if fish_associated_this_frame || backend_opt.is_none() {
                                 let _ = working_response.record_lock(
                                     f64::from(center.x) - active_fish_xy.0,
                                     f64::from(center.y) - active_fish_xy.1,
-                                    cls.label == ReticleClass::Solid,
+                                    solid_ok,
                                 );
                             }
 
                             let err_x = predicted_xy.0 - f64::from(center.x);
                             let err_y = predicted_xy.1 - f64::from(center.y);
                             let dist_pred = err_x.hypot(err_y);
-                            let solid_ok = cls.label == ReticleClass::Solid
-                                && cls.confidence >= cast_cfg.min_solid_confidence;
                             let reach_ok = !cfg.require_reach_on_release
                                 || within_pond_cast_reach(
                                     f64::from(center.x),
@@ -1330,13 +1337,16 @@ impl PredictiveFlickAimStrategy {
 
                 let mut on_red = already_on_red;
                 if !on_red && cast_cfg.cancel_pull_steps > 0 {
+                    let pull_dx = cast_cfg
+                        .cancel_pull_dx
+                        .clamp(-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX);
                     let pull_dy = cast_cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
                     let mut pull_hint = hint;
                     for _ in 0..cast_cfg.cancel_pull_steps {
                         if ctx.is_stopped() {
                             return Err(RuntimeError::Stopped(ctx.stop_reason()));
                         }
-                        ctx.move_rel(0, pull_dy, &last_frame)?;
+                        ctx.move_rel(pull_dx, pull_dy, &last_frame)?;
                         let pull_at = ctx.now();
                         let chk = sleep_and_capture_settled_after(
                             ctx,
@@ -1370,7 +1380,8 @@ impl PredictiveFlickAimStrategy {
                         }?;
                         pull_hint = pull_probe.detected_center;
                         if pull_probe.detected_center.is_some()
-                            && pull_probe.cls.label == ReticleClass::Red
+                            && effective_reticle_label(&pull_probe, cast_cfg.min_solid_confidence)
+                                == ReticleClass::Red
                             && pull_probe.cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
                         {
                             on_red = true;

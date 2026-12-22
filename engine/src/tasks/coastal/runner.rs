@@ -40,18 +40,19 @@ use crate::tasks::coastal::target::{
 use crate::tasks::coastal::{CoastalFishingConfig, CoastalPhase};
 use crate::tasks::fishing::ai::{
     build_fish_hud_mask, run_coastal_seg, run_fish_det_with_lighting_norm, CoastalSegOptions,
-    CoastalSegResult, FishDetOptions, FishDetection, DEFAULT_PLAYER_XY,
+    CoastalSegResult, FishDetOptions, FishDetection, ReticleClassification, DEFAULT_PLAYER_XY,
+    FISH_EXCLUDE_ELLIPSE_RX, FISH_EXCLUDE_ELLIPSE_RY,
 };
 use crate::tasks::fishing::calibration::{
     AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
 };
 use crate::tasks::fishing::cast::{
-    flick_cast, FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier,
-    ReticleClassifier,
+    flick_cast_with_provider, AimVisionProvider, FlickCancelReason, FlickCastConfig,
+    FlickCastOutcome, OnnxReticleClassifier, ReticleClassifier,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingCoreOutcome, FishingPreEmitGuard, FishingStopGuard,
-    FishingStopPolicy, FishingStopTrigger,
+    FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
 };
 use crate::tasks::fishing::reel::{
     dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
@@ -83,6 +84,15 @@ pub const DEFAULT_COASTAL_MAX_APPROACH_DISPLACEMENT_PX: f64 = 220.0;
 
 /// Default radius around bobber drop point checked by coastal bite-escape monitor (720p px).
 pub const COASTAL_ESCAPE_FISH_RADIUS_PX: f64 = 185.0;
+
+/// Initial snap radius (720p px) to re-acquire the target coastal fish after holding LMB triggers
+/// a 70–190 px aiming camera pan (aligned with MaaPetit `coastal_vision.py:8061`).
+const COASTAL_AIM_INITIAL_SNAP_RADIUS_PX: f64 = 220.0;
+/// Frame-to-frame snap radius (720p px) for tracking a swimming coastal fish during aiming.
+const COASTAL_AIM_TRACK_SNAP_RADIUS_PX: f64 = 150.0;
+/// Shoreward horizontal pull magnitude per cancel-pull step (`ocean_side.inland_sign() * 240`,
+/// aligned with MaaPetit `coastal_vision.py:6302-6315`).
+const COASTAL_CANCEL_PULL_DX_MAG: i32 = 240;
 
 // ===========================================================================
 // 1. Injectable AI Backend (`CoastalAiBackend` / `OnnxCoastalAiBackend`)
@@ -484,13 +494,56 @@ fn execute_walk_pulse(
     Ok(WalkPulseOutcome::Completed(settled_at))
 }
 
-fn detect_coastal_fishes(
+fn mask_ellipse_in_hud(
+    hud: &mut [u8],
+    width: u32,
+    height: u32,
+    center: RefPoint,
+    rx: f64,
+    ry: f64,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || hud.len() != w * h || rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    let cx = f64::from(center.x);
+    let cy = f64::from(center.y);
+    let x0 = ((cx - rx).floor() as isize).clamp(0, (w - 1) as isize) as usize;
+    let x1 = ((cx + rx).ceil() as isize).clamp(0, (w - 1) as isize) as usize;
+    let y0 = ((cy - ry).floor() as isize).clamp(0, (h - 1) as isize) as usize;
+    let y1 = ((cy + ry).ceil() as isize).clamp(0, (h - 1) as isize) as usize;
+    for y in y0..=y1 {
+        let dy = (y as f64 - cy) / ry;
+        let dy2 = dy * dy;
+        let row = &mut hud[y * w..(y + 1) * w];
+        for x in x0..=x1 {
+            let dx = (x as f64 - cx) / rx;
+            if dx * dx + dy2 <= 1.0 {
+                row[x] = 255;
+            }
+        }
+    }
+}
+
+fn detect_coastal_fishes_with_reticle_mask(
     backend: &mut dyn CoastalAiBackend,
     bgr_720: &BgrImage,
     seg: &CoastalSegResult,
     min_conf: f32,
+    reticle_center: Option<RefPoint>,
 ) -> Result<Vec<FishDetection>, RuntimeError> {
-    let hud = build_fish_hud_mask(bgr_720);
+    let mut hud = build_fish_hud_mask(bgr_720);
+    if let Some(rc) = reticle_center {
+        mask_ellipse_in_hud(
+            &mut hud,
+            bgr_720.width(),
+            bgr_720.height(),
+            rc,
+            FISH_EXCLUDE_ELLIPSE_RX,
+            FISH_EXCLUDE_ELLIPSE_RY,
+        );
+    }
     let water_opt = if seg.ocean_px > 0 {
         Some(seg.ocean_mask.as_slice())
     } else {
@@ -515,6 +568,112 @@ fn detect_coastal_fishes(
     backend
         .detect_fish(bgr_720, &opts)
         .map_err(|e| RuntimeError::Internal(format!("fish_det failed: {e}")))
+}
+
+fn detect_coastal_fishes(
+    backend: &mut dyn CoastalAiBackend,
+    bgr_720: &BgrImage,
+    seg: &CoastalSegResult,
+    min_conf: f32,
+) -> Result<Vec<FishDetection>, RuntimeError> {
+    detect_coastal_fishes_with_reticle_mask(backend, bgr_720, seg, min_conf, None)
+}
+
+#[inline]
+fn point_in_reticle_exclude_ellipse(pt_xy: (f64, f64), reticle_center: RefPoint) -> bool {
+    let dx = (pt_xy.0 - f64::from(reticle_center.x)) / FISH_EXCLUDE_ELLIPSE_RX;
+    let dy = (pt_xy.1 - f64::from(reticle_center.y)) / FISH_EXCLUDE_ELLIPSE_RY;
+    dx * dx + dy * dy <= 1.0
+}
+
+/// Live coastal aiming provider pairing `reticle_cls` with per-frame `coastal_seg` + `fish_det`
+/// target tracking (masking the bright reticle glow halo so the bobber ring is never self-detected
+/// as a moving fish, while following swimming fish and compensating the 70–190 px LMB camera pan).
+pub(crate) struct CoastalAimVisionProvider<'a> {
+    pub(crate) backend: &'a mut dyn CoastalAiBackend,
+    pub(crate) min_fish_confidence: f32,
+    pub(crate) target_quality: TargetFishQuality,
+    pub(crate) target_is_gold: bool,
+    pub(crate) first_snap: bool,
+}
+
+impl ReticleClassifier for CoastalAimVisionProvider<'_> {
+    fn classify(
+        &mut self,
+        bgr_720: &BgrImage,
+        cx: i32,
+        cy: i32,
+    ) -> Result<ReticleClassification, VisionError> {
+        self.backend.reticle_classifier().classify(bgr_720, cx, cy)
+    }
+}
+
+impl AimVisionProvider for CoastalAimVisionProvider<'_> {
+    fn track_target(
+        &mut self,
+        view: &FrameView<'_>,
+        reticle_center: Option<RefPoint>,
+        anchor_xy: (f64, f64),
+    ) -> Result<Option<RefPoint>, RuntimeError> {
+        // After the initial post-LMB-pan re-acquisition (`!self.first_snap`), if the current
+        // target anchor itself lies inside the reticle's 78×54 glow-exclusion ellipse, the
+        // reticle is self-occluding our locked target fish. Keep the bg_shift-compensated
+        // `anchor_xy` so we finish converging on it instead of jumping onto a neighboring fish.
+        if !self.first_snap {
+            if let Some(rc) = reticle_center {
+                if point_in_reticle_exclude_ellipse(anchor_xy, rc) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let seg = self
+            .backend
+            .segment_coastal(view.frame_720())
+            .map_err(|e| RuntimeError::Internal(format!("aim coastal_seg failed: {e}")))?;
+        let fishes = detect_coastal_fishes_with_reticle_mask(
+            self.backend,
+            view.frame_720(),
+            &seg,
+            self.min_fish_confidence,
+            reticle_center,
+        )?;
+        let snap_radius = if self.first_snap {
+            COASTAL_AIM_INITIAL_SNAP_RADIUS_PX
+        } else {
+            COASTAL_AIM_TRACK_SNAP_RADIUS_PX
+        };
+        let matched = fishes
+            .iter()
+            .filter(|f| {
+                if !(f.cx.is_finite() && f.cy.is_finite()) {
+                    return false;
+                }
+                if !self.target_quality.matches_detection(f) || f.is_gold != self.target_is_gold {
+                    return false;
+                }
+                if let Some(rc) = reticle_center {
+                    if point_in_reticle_exclude_ellipse((f.cx, f.cy), rc) {
+                        return false;
+                    }
+                }
+                (f.cx - anchor_xy.0).hypot(f.cy - anchor_xy.1) <= snap_radius
+            })
+            .min_by(|a, b| {
+                let da = (a.cx - anchor_xy.0).hypot(a.cy - anchor_xy.1);
+                let db = (b.cx - anchor_xy.0).hypot(b.cy - anchor_xy.1);
+                da.total_cmp(&db)
+            });
+
+        if let Some(fish) = matched {
+            self.first_snap = false;
+            return Ok(Some(RefPoint::new(
+                fish.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                fish.cy.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+            )));
+        }
+        Ok(None)
+    }
 }
 
 fn match_nearby_fish(
@@ -1507,19 +1666,30 @@ pub fn run_coastal_fishing_with_policy(
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                 stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
 
-                // Phase: Aim & Cast using PR-6 direct `flick_cast` (NO predictive_flick, NO SIFT).
+                // Phase: Aim & Cast using PR-6 `flick_cast_with_provider` with live coastal fish
+                // tracking, pure-Rust `bg_shift` camera-pan compensation, and shoreward cancel pull.
                 set_phase(ctx, CoastalPhase::Aim, &mut phases_visited);
                 let mut cast_cfg = runtime_cfg.cast;
                 cast_cfg.target = RefPoint::new(
                     target.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
                     target.cy.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
                 );
-                let cast_outcome = flick_cast(
+                if let Some(side) = patrol.ocean_side() {
+                    cast_cfg.cancel_pull_dx = side.inland_sign() * COASTAL_CANCEL_PULL_DX_MAG;
+                }
+                let mut aim_provider = CoastalAimVisionProvider {
+                    backend,
+                    min_fish_confidence: runtime_cfg.min_fish_confidence,
+                    target_quality: cfg.target_quality,
+                    target_is_gold: target.is_gold,
+                    first_snap: true,
+                };
+                let cast_outcome = flick_cast_with_provider(
                     ctx,
                     &fishing_vision,
                     &stamina_arc,
                     &mut stop_guard,
-                    backend.reticle_classifier(),
+                    &mut aim_provider,
                     &mut tracker,
                     &cast_cfg,
                 )?;
