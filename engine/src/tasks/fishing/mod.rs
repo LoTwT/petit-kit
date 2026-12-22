@@ -32,8 +32,8 @@ pub use calibration::{
     DEFAULT_PX_PER_MICKEY, FLICK_CALIBRATION_VERSION, MAX_PX_PER_MICKEY, MIN_PX_PER_MICKEY,
 };
 pub use cast::{
-    flick_cast, FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier,
-    ReticleClassifier,
+    flick_cast, flick_cast_with_provider, flick_cast_with_tracker, AimVisionProvider,
+    FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier, ReticleClassifier,
 };
 pub use guard::{
     resolve_stamina_emit_block, stamina_code_from_emit_block, DialogueDismissPermit,

@@ -76,6 +76,23 @@ pub const DEFAULT_MAX_APPROACH_DISPLACEMENT_PX: f64 = 220.0;
 /// Default maximum lateral distance from patrol white line permitted during shore approach (px).
 pub const DEFAULT_MAX_APPROACH_LINE_DIST_PX: f64 = 290.0;
 
+/// Inland pond fish detection thresholds aligned with MaaPetit `inland_fishing_vision.py:56-57`.
+pub(crate) const POND_FISH_CONF_THRESHOLD: f32 = 0.35;
+pub(crate) const POND_GOLD_CONF_THRESHOLD: f32 = 0.36;
+
+/// Build combined HUD + player-sprite exclusion mask (`1280×720`) so shadows beneath the player's
+/// boots/body are never mis-detected as inland pond fish shadows.
+pub(crate) fn build_pond_fish_hud_mask(bgr_720: &BgrImage) -> Vec<u8> {
+    let mut hud = build_fish_hud_mask(bgr_720);
+    let player = build_player_sprite_mask(bgr_720.width(), bgr_720.height());
+    for (h_px, &p_px) in hud.iter_mut().zip(player.iter()) {
+        if p_px > 0 {
+            *h_px = 255;
+        }
+    }
+    hud
+}
+
 // ===========================================================================
 // 1. Pluggable AI Backend & PR-7b Aim Strategy Traits
 // ===========================================================================
@@ -631,13 +648,15 @@ fn detect_pond_fishes(
     bgr_720: &BgrImage,
     seg: &InlandSegResult,
 ) -> Result<Vec<FishDetection>, RuntimeError> {
-    let hud = build_fish_hud_mask(bgr_720);
+    let hud = build_pond_fish_hud_mask(bgr_720);
     let water_opt = if seg.water_px > 0 {
         Some(seg.water_mask.as_slice())
     } else {
         None
     };
     let opts = FishDetOptions {
+        conf_fish: POND_FISH_CONF_THRESHOLD,
+        conf_gold: POND_GOLD_CONF_THRESHOLD,
         hud_mask: Some(&hud),
         water_mask: water_opt,
         max_water_dist_px: water_opt.map(|_| 28.0),

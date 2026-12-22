@@ -674,6 +674,14 @@ pub struct ReticleTemplateHit {
     pub inner_bright: usize,
 }
 
+impl ReticleTemplateHit {
+    /// Returns `true` when elliptical ring continuity classified the white reticle as a solid
+    /// lock (`ReticleTemplateKind::Hit`).
+    pub const fn is_solid(self) -> bool {
+        matches!(self.kind, ReticleTemplateKind::Hit)
+    }
+}
+
 /// Detected taut thin red fishing line segment in `1280×720` coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RedLineHit {

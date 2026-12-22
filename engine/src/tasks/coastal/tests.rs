@@ -3839,3 +3839,131 @@ fn pr9_r2_2_isolated_stalled_frame_does_not_clear_post_sidestep_unmeasurable_gua
     assert!(input.held_inputs().is_empty());
     assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
 }
+
+#[test]
+fn pr14_coastal_turnaround_budget_6000_and_seaward_direction() {
+    assert_eq!(
+        COASTAL_TURNAROUND_MAX_DX, 6_000,
+        "coastal turnaround max yaw budget must be 6000 to avoid 3800 exhaustion"
+    );
+    let ctrl = CoastalPatrolController::new(CoastalPatrolConfig::default());
+    assert_eq!(ctrl.config().turnaround_max_dx, 6_000);
+
+    match ctrl.make_turnaround_command(OceanSide::Left) {
+        CoastalPatrolCommand::Turnaround {
+            turn_sign,
+            max_total_dx,
+            ..
+        } => {
+            assert_eq!(
+                turn_sign,
+                OceanSide::Left.seaward_sign(),
+                "Left ocean must sweep seaward (-1) across open ocean"
+            );
+            assert_eq!(turn_sign, -1);
+            assert_eq!(max_total_dx, 6_000);
+        }
+        other => panic!("expected Turnaround, got {other:?}"),
+    }
+
+    match ctrl.make_turnaround_command(OceanSide::Right) {
+        CoastalPatrolCommand::Turnaround {
+            turn_sign,
+            max_total_dx,
+            ..
+        } => {
+            assert_eq!(
+                turn_sign,
+                OceanSide::Right.seaward_sign(),
+                "Right ocean must sweep seaward (+1) across open ocean"
+            );
+            assert_eq!(turn_sign, 1);
+            assert_eq!(max_total_dx, 6_000);
+        }
+        other => panic!("expected Turnaround, got {other:?}"),
+    }
+}
+
+#[test]
+fn pr14_coastal_aim_sets_inland_cancel_pull_dx_for_right_ocean() {
+    // Verify that CoastalPhase::Aim configures `cancel_pull_dx = ocean_side.inland_sign() * 240`
+    // (-240 when ocean is on the Right) so cancelled coastal casts pull shoreward onto dry sand.
+    let tmp = make_temp_dir("pr14_coastal_cancel_pull_dx");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(32),
+        move |_seq| {
+            let mut img = textured_coastal_scene(0, 0);
+            draw_tool_tab(&mut img);
+            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            img
+        },
+    );
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let right_seg = make_straight_ocean_seg(OceanSide::Right);
+    let fish = make_fish(940.0, 360.0, 0.90, false);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| right_seg.clone()),
+        fish_fn: Box::new(move |_, _| vec![fish.clone()]),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.95,
+            probs: [0.95, 0.02, 0.02, 0.01],
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.max_approach_pulses = 0;
+    rt_cfg.cast.missing_cancel_streak = 2;
+    rt_cfg.cast.initial_appear_wait_ms = 10;
+    rt_cfg.cast.step_settle_ms = 10;
+    rt_cfg.cast.water_cancel_settle_ms = 30;
+    rt_cfg.max_patrol_ticks = Some(1);
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("cancelled coastal aim must exit cleanly");
+
+    assert_eq!(summary.ocean_side, Some(OceanSide::Right));
+    assert!(summary.phases_visited.contains(&CoastalPhase::Aim));
+    let recorded = input.recorded();
+    let shoreward_pulls = recorded
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                RecordedInput::Action(InputAction::MoveRel3d { dx: -240, dy: 240 })
+            )
+        })
+        .count();
+    assert_eq!(
+        shoreward_pulls, 5,
+        "Right-ocean coastal cancel must emit 5 shoreward (-240, 240) cancel pull moves"
+    );
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&recorded);
+}

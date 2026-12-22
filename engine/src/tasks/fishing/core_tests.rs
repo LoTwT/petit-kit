@@ -1722,8 +1722,34 @@ fn stamina_exhaustion_releases_all_inputs_saves_uid_masked_diag_and_safety_stops
         let mut img_pill = base_water_scene();
         draw_center_toast_pill(&mut img_pill);
         let f_pill = Arc::new(frame_from_bgr(11, clock.now(), &img_pill));
-        let err = default_guard
-            .check_stamina(&ctx, &stamina, &f_pill, &FrameView::new(&f_pill).unwrap())
+        let v_pill = FrameView::new(&f_pill).unwrap();
+        // Default policy does NOT halt solely on top-center dark toast pill (avoids false stops on
+        // brown farmland + white patrol lines passing through LOW_STAMINA_TOAST_ROI).
+        let snap_pill = default_guard
+            .check_stamina(&ctx, &stamina, &f_pill, &v_pill)
+            .unwrap();
+        assert!(snap_pill.center_toast_pill);
+        assert!(!snap_pill.no_stamina_icon);
+        assert!(!snap_pill.zero_hunger);
+        // Explicit opt-in policy (`stop_on_center_toast_pill: true`) still triggers SafetyStop.
+        let opt_in_pill_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                stamina_policy: StaminaGuardPolicy {
+                    stop_on_center_toast_pill: true,
+                    ..Default::default()
+                },
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let err = opt_in_pill_guard
+            .check_stamina(&ctx, &stamina, &f_pill, &v_pill)
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_center_toast"));
+        // Strict all_signals policy also triggers on center_toast_pill.
+        let err = strict_guard
+            .check_stamina(&ctx, &stamina, &f_pill, &v_pill)
             .unwrap_err();
         assert!(matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_center_toast"));
 
@@ -5451,4 +5477,285 @@ fn r4_retract_cast_and_wait_uses_1200ms_frame_timeout_instead_of_600ms() {
         !recorded.is_empty() && recorded.iter().all(|&d| d == Duration::from_millis(1200)),
         "retract_cast_and_wait_with_guard must use 1200ms frame_timeout (not 600ms), got {recorded:?}"
     );
+}
+
+#[test]
+fn pr14_reticle_solid_lock_combines_threshold_072_and_ring_continuity() {
+    use crate::tasks::fishing::cast::{
+        effective_reticle_label, is_reticle_solid_lock, ReticleProbeResult,
+    };
+    use crate::tasks::fishing::vision::{ReticleTemplateHit, ReticleTemplateKind};
+
+    let default_cfg = FlickCastConfig::default();
+    assert!((default_cfg.min_solid_confidence - 0.72).abs() < 1e-6);
+    assert_eq!(default_cfg.cancel_pull_steps, 5);
+    assert_eq!(default_cfg.cancel_pull_dx, 0);
+
+    let make_hit = |kind: ReticleTemplateKind| ReticleTemplateHit {
+        kind,
+        center: RefPoint::new(640, 320),
+        scale: 1.0,
+        score: 0.90,
+        coverage: if kind == ReticleTemplateKind::Hit { 0.80 } else { 0.35 },
+        transitions: if kind == ReticleTemplateKind::Hit { 2 } else { 18 },
+        inner_bright: 200,
+    };
+    let make_probe = |tpl_hit: Option<ReticleTemplateHit>, label: ReticleClass, confidence: f32| {
+        ReticleProbeResult {
+            cls: ReticleClassification {
+                label,
+                confidence,
+                probs: [0.0; 4],
+            },
+            detected_center: tpl_hit.map(|h| h.center),
+            from_white_template: tpl_hit.is_some(),
+            tpl_hit,
+        }
+    };
+
+    let solid_ring = Some(make_hit(ReticleTemplateKind::Hit));
+    let dashed_ring = Some(make_hit(ReticleTemplateKind::Miss));
+    assert!(solid_ring.unwrap().is_solid());
+    assert!(!dashed_ring.unwrap().is_solid());
+
+    // 1. Solid ring (`is_solid == true`): strong Solid or non-vetoed cls -> Solid lock.
+    let p_solid_hi = make_probe(solid_ring, ReticleClass::Solid, 0.72);
+    assert!(is_reticle_solid_lock(&p_solid_hi, 0.72));
+    assert_eq!(effective_reticle_label(&p_solid_hi, 0.72), ReticleClass::Solid);
+
+    let p_solid_lo = make_probe(solid_ring, ReticleClass::Solid, 0.55);
+    assert!(is_reticle_solid_lock(&p_solid_lo, 0.72));
+    assert_eq!(effective_reticle_label(&p_solid_lo, 0.72), ReticleClass::Solid);
+
+    let p_weak_miss = make_probe(solid_ring, ReticleClass::Miss, 0.45);
+    assert!(is_reticle_solid_lock(&p_weak_miss, 0.72));
+    assert_eq!(effective_reticle_label(&p_weak_miss, 0.72), ReticleClass::Solid);
+
+    let p_veto_miss = make_probe(solid_ring, ReticleClass::Miss, 0.50);
+    assert!(!is_reticle_solid_lock(&p_veto_miss, 0.72));
+    assert_eq!(effective_reticle_label(&p_veto_miss, 0.72), ReticleClass::Miss);
+
+    let p_weak_none = make_probe(solid_ring, ReticleClass::None, 0.75);
+    assert!(is_reticle_solid_lock(&p_weak_none, 0.72));
+    assert_eq!(effective_reticle_label(&p_weak_none, 0.72), ReticleClass::Solid);
+
+    let p_veto_none = make_probe(solid_ring, ReticleClass::None, 0.80);
+    assert!(!is_reticle_solid_lock(&p_veto_none, 0.72));
+    assert_eq!(effective_reticle_label(&p_veto_none, 0.72), ReticleClass::None);
+
+    let p_weak_red = make_probe(solid_ring, ReticleClass::Red, 0.75);
+    assert!(is_reticle_solid_lock(&p_weak_red, 0.72));
+    assert_eq!(effective_reticle_label(&p_weak_red, 0.72), ReticleClass::Solid);
+
+    let p_veto_red = make_probe(solid_ring, ReticleClass::Red, 0.78);
+    assert!(!is_reticle_solid_lock(&p_veto_red, 0.72));
+    assert_eq!(effective_reticle_label(&p_veto_red, 0.72), ReticleClass::Red);
+
+    // 2. Dashed ring (`is_solid == false`): weak Solid (< 0.72) must NOT lock!
+    let p_dashed_weak_solid = make_probe(dashed_ring, ReticleClass::Solid, 0.65);
+    assert!(!is_reticle_solid_lock(&p_dashed_weak_solid, 0.72));
+    assert_eq!(
+        effective_reticle_label(&p_dashed_weak_solid, 0.72),
+        ReticleClass::Miss
+    );
+
+    let p_dashed_strong_solid = make_probe(dashed_ring, ReticleClass::Solid, 0.72);
+    assert!(is_reticle_solid_lock(&p_dashed_strong_solid, 0.72));
+    assert_eq!(
+        effective_reticle_label(&p_dashed_strong_solid, 0.72),
+        ReticleClass::Solid
+    );
+
+    // 3. No white template hit: weak Solid (< 0.85) is rejected.
+    let p_notpl_mid = make_probe(None, ReticleClass::Solid, 0.80);
+    assert!(!is_reticle_solid_lock(&p_notpl_mid, 0.72));
+    let p_notpl_hi = make_probe(None, ReticleClass::Solid, 0.85);
+    assert!(is_reticle_solid_lock(&p_notpl_hi, 0.72));
+}
+
+#[test]
+fn pr14_flick_cast_with_tracker_tracks_moving_target_and_applies_lateral_cancel_pull() {
+    use crate::tasks::fishing::cast::flick_cast_with_tracker;
+    use std::sync::atomic::AtomicUsize;
+
+    let vision = FishingVision::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Part A: Live target tracker shifts target from pre-hold (600, 320) to live (740, 300);
+    // servo must steer onto the live (740, 300) target and release there.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let reticle_pos = Arc::new(Mutex::new((520.0_f64, 340.0_f64)));
+        let rpos_obs = Arc::clone(&reticle_pos);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                let mut pos = rpos_obs.lock().unwrap();
+                pos.0 = (pos.0 + f64::from(*dx) * DEFAULT_PX_PER_MICKEY).clamp(160.0, 1120.0);
+                pos.1 = (pos.1 + f64::from(*dy) * DEFAULT_PX_PER_MICKEY).clamp(120.0, 580.0);
+            }
+        }));
+        let rpos_prod = Arc::clone(&reticle_pos);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let pos = *rpos_prod.lock().unwrap();
+                    draw_cast_reticle(
+                        &mut img,
+                        RefPoint::new(pos.0.round() as u32, pos.1.round() as u32),
+                        false,
+                    );
+                } else {
+                    draw_tool_tab(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let live_target = RefPoint::new(740, 300);
+        let mut classifier = move |_bgr: &BgrImage, cx: i32, cy: i32| {
+            let dist = (f64::from(cx) - f64::from(live_target.x))
+                .hypot(f64::from(cy) - f64::from(live_target.y));
+            if dist <= 30.0 {
+                Ok(make_cls(ReticleClass::Solid))
+            } else {
+                Ok(make_cls(ReticleClass::Miss))
+            }
+        };
+        let cfg = FlickCastConfig {
+            target: RefPoint::new(600, 320), // stale pre-hold coordinate
+            tolerance_px: 26.0,
+            max_steps: 10,
+            step_settle_ms: 40,
+            initial_appear_wait_ms: 40,
+            ..Default::default()
+        };
+        let tracker_calls = Arc::new(AtomicUsize::new(0));
+        let tc = Arc::clone(&tracker_calls);
+        let outcome = flick_cast_with_tracker(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut classifier,
+            &mut tracker,
+            &cfg,
+            move |_view, _reticle, _anchor| {
+                tc.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(live_target))
+            },
+        )
+        .expect("live-tracked flick_cast must succeed");
+
+        match outcome {
+            FlickCastOutcome::CastReleased { drop_xy, steps, .. } => {
+                let err = (f64::from(drop_xy.x) - f64::from(live_target.x))
+                    .hypot(f64::from(drop_xy.y) - f64::from(live_target.y));
+                assert!(
+                    err <= 26.0,
+                    "must release on live tracked target (740,300), got drop={drop_xy:?} (err={err:.1})"
+                );
+                assert!(steps >= 1);
+            }
+            other => panic!("expected CastReleased, got {other:?}"),
+        }
+        assert!(tracker_calls.load(Ordering::SeqCst) >= 1);
+        input.assert_zero_move_abs();
+    }
+
+    // Part B: Cancel pull with non-zero `cancel_pull_dx = -240` emits diagonal shoreward
+    // `MoveRel3d { dx: -240, dy: 240 }` steps and respects 5-step default.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let pull_moves = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
+        let pull_moves_obs = Arc::clone(&pull_moves);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                pull_moves_obs.lock().unwrap().push((*dx, *dy));
+            }
+        }));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut always_none = |_: &BgrImage, _: i32, _: i32| Ok(make_cls(ReticleClass::None));
+        let cfg = FlickCastConfig {
+            target: RefPoint::new(820, 300),
+            missing_cancel_streak: 2,
+            cancel_pull_dx: -240,
+            cancel_pull_dy: 240,
+            step_settle_ms: 20,
+            initial_appear_wait_ms: 20,
+            water_cancel_settle_ms: 40,
+            ..Default::default() // default cancel_pull_steps == 5
+        };
+        let outcome = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut always_none,
+            &mut tracker,
+            &cfg,
+        )
+        .expect("cancelled flick_cast must finish cleanly");
+        assert!(matches!(
+            outcome,
+            FlickCastOutcome::Cancelled {
+                reason: FlickCancelReason::ReticleLost,
+                on_red: false,
+                ..
+            }
+        ));
+        let recorded_pulls = pull_moves.lock().unwrap().clone();
+        assert_eq!(
+            recorded_pulls,
+            vec![(-240, 240); 5],
+            "default 5 cancel pull steps must emit exact lateral+downward (-240, 240) moves"
+        );
+        input.assert_zero_move_abs();
+    }
 }

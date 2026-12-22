@@ -13,8 +13,59 @@ use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+struct CachedOrtEnv<T> {
+    value: T,
+    dylib_path: Option<PathBuf>,
+}
+
+/// Process-level cache holding the single `ort::environment::Environment` permitted per process
+/// by `ort = 2.0.0-rc.15` (`CURRENT_ENV` is a single-shot `OnceLock<Weak<EnvironmentInner>>`).
+///
+/// Kept alive only after the first successful fishing model initialization (never touched by
+/// `cooking`), while individual task `Session` pools still drop cleanly at the end of every run.
+static PROCESS_ORT_ENV: Mutex<Option<CachedOrtEnv<Environment>>> = Mutex::new(None);
+
+fn get_or_init_cached_env<T: Clone, F>(
+    slot: &Mutex<Option<CachedOrtEnv<T>>>,
+    dylib_path: Option<&Path>,
+    init_fn: F,
+) -> Result<T, VisionError>
+where
+    F: FnOnce(Option<&Path>) -> Result<T, VisionError>,
+{
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        if let Some(req_path) = dylib_path {
+            if cached.dylib_path.as_deref() != Some(req_path) {
+                tracing::debug!(
+                    requested_dylib = %req_path.display(),
+                    cached_dylib = ?cached.dylib_path,
+                    "reusing already-initialized process-level ORT Environment"
+                );
+            }
+        }
+        return Ok(cached.value.clone());
+    }
+
+    if let Some(path) = dylib_path {
+        if !path.is_file() {
+            return Err(VisionError::ModelMissing(path.to_path_buf()));
+        }
+    }
+
+    let env = init_fn(dylib_path)?;
+    *guard = Some(CachedOrtEnv {
+        value: env.clone(),
+        dylib_path: dylib_path.map(Path::to_path_buf),
+    });
+    Ok(env)
+}
 
 fn extract_ort_panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -48,7 +99,12 @@ where
     }
 }
 
-/// Initialize and return an ONNX Runtime `Environment`.
+/// Initialize (once per process) and return a cached ONNX Runtime `Environment`.
+///
+/// `ort 2.0.0-rc.15` only allows a single `EnvironmentBuilder::build()` per process. On the first
+/// successful initialization the `Environment` is stored in a process-level cache and cloned on
+/// subsequent fishing runs (while per-task `Session` pools are still dropped when each task ends).
+/// Initialization failures never populate the cache, allowing retries after fixing `PETIT_ORT_DYLIB`.
 ///
 /// If `dylib_path` is provided (when dynamically loading), loads that specific `.dll`/`.dylib`/`.so`;
 /// otherwise `ort` reads `ORT_DYLIB_PATH` or looks beside the executable.
@@ -57,35 +113,32 @@ where
 /// system `onnxruntime.dll` (e.g. Windows System32 1.10.0) returns a structured `VisionError::Ort`
 /// instead of panicking the caller thread.
 pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, VisionError> {
-    if let Some(path) = dylib_path {
-        if !path.is_file() {
-            return Err(VisionError::ModelMissing(path.to_path_buf()));
-        }
-    }
-    run_ort_init_guarded(dylib_path, || {
-        let builder = if let Some(path) = dylib_path {
-            #[cfg(not(feature = "ort-download"))]
-            {
-                ort::init_from(path).map_err(|e| VisionError::Ort {
-                    model: "ort_init",
-                    message: format!(
-                        "failed to load {}: {e}; please check or set PETIT_ORT_DYLIB to an onnxruntime dynamic library >= 1.19.x",
-                        path.display()
-                    ),
-                })?
-            }
-            #[cfg(feature = "ort-download")]
-            {
-                let _ = path;
+    get_or_init_cached_env(&PROCESS_ORT_ENV, dylib_path, |path_opt| {
+        run_ort_init_guarded(path_opt, || {
+            let builder = if let Some(path) = path_opt {
+                #[cfg(not(feature = "ort-download"))]
+                {
+                    ort::init_from(path).map_err(|e| VisionError::Ort {
+                        model: "ort_init",
+                        message: format!(
+                            "failed to load {}: {e}; please check or set PETIT_ORT_DYLIB to an onnxruntime dynamic library >= 1.19.x",
+                            path.display()
+                        ),
+                    })?
+                }
+                #[cfg(feature = "ort-download")]
+                {
+                    let _ = path;
+                    ort::init()
+                }
+            } else {
                 ort::init()
-            }
-        } else {
-            ort::init()
-        };
+            };
 
-        builder.build().map_err(|e| VisionError::Ort {
-            model: "ort_init",
-            message: format!("failed to build ORT environment: {e}"),
+            builder.build().map_err(|e| VisionError::Ort {
+                model: "ort_init",
+                message: format!("failed to build ORT environment: {e}"),
+            })
         })
     })
 }
@@ -848,5 +901,84 @@ mod tests {
         // 3. Normal Ok and Err pass through untouched
         let ok_val = run_ort_init_guarded(None, || Ok(42usize)).unwrap();
         assert_eq!(ok_val, 42);
+    }
+
+    #[test]
+    fn ort_env_cache_does_not_poison_on_failure_and_reuses_after_success() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_ort_env_cache_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let missing_dll = root.join("missing_onnxruntime.dll");
+        let valid_dll = root.join("onnxruntime.dll");
+        let other_dll = root.join("other_onnxruntime.dll");
+        fs::write(&valid_dll, b"dummy").unwrap();
+        fs::write(&other_dll, b"dummy").unwrap();
+
+        let slot: Mutex<Option<CachedOrtEnv<u64>>> = Mutex::new(None);
+        let mut init_calls = 0usize;
+
+        // 1. Missing dylib path fails fast and must NOT poison the cache.
+        let err1 = get_or_init_cached_env(&slot, Some(&missing_dll), |_| {
+            init_calls += 1;
+            Ok(1)
+        })
+        .unwrap_err();
+        assert!(matches!(err1, VisionError::ModelMissing(_)));
+        assert_eq!(init_calls, 0);
+        assert!(slot.lock().unwrap().is_none());
+
+        // 2. Init error (or caught panic converted to VisionError::Ort) must NOT poison the cache.
+        let err2 = get_or_init_cached_env(&slot, Some(&valid_dll), |p| {
+            init_calls += 1;
+            run_ort_init_guarded(p, || panic!("incompatible onnxruntime.dll 1.10.0"))
+        })
+        .unwrap_err();
+        assert!(matches!(err2, VisionError::Ort { model: "ort_init", .. }));
+        assert_eq!(init_calls, 1);
+        assert!(slot.lock().unwrap().is_none());
+
+        // 3. Retry after fixing dylib succeeds and populates the cache.
+        let env1 = get_or_init_cached_env(&slot, Some(&valid_dll), |_| {
+            init_calls += 1;
+            Ok(99u64)
+        })
+        .unwrap();
+        assert_eq!(env1, 99);
+        assert_eq!(init_calls, 2);
+
+        // 4. Subsequent calls reuse cached environment (never invoking init_fn again),
+        //    even across None or a different dylib path.
+        let env2 = get_or_init_cached_env(&slot, Some(&valid_dll), |_| {
+            init_calls += 1;
+            Ok(100u64)
+        })
+        .unwrap();
+        let env3 = get_or_init_cached_env(&slot, Some(&other_dll), |_| {
+            init_calls += 1;
+            Ok(101u64)
+        })
+        .unwrap();
+        let env4 = get_or_init_cached_env(&slot, None, |_| {
+            init_calls += 1;
+            Ok(102u64)
+        })
+        .unwrap();
+        assert_eq!(env2, 99);
+        assert_eq!(env3, 99);
+        assert_eq!(env4, 99);
+        assert_eq!(init_calls, 2);
+
+        // 5. Public `create_ort_environment` with a non-existent dylib returns ModelMissing
+        //    without poisoning `PROCESS_ORT_ENV`.
+        let pub_err = create_ort_environment(Some(&missing_dll)).unwrap_err();
+        assert!(matches!(pub_err, VisionError::ModelMissing(_)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
