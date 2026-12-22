@@ -207,7 +207,7 @@ impl CoastalRuntimeConfig {
             escape_grace_ms: 7_500,
             escape_check_interval_ms: 450,
             escape_missing_checks: 3,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
             max_patrol_ticks: None,
             save_safety_diagnostics: true,
         }

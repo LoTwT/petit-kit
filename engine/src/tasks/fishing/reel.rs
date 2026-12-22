@@ -84,7 +84,7 @@ impl Default for WaitBiteConfig {
             tab_return_confirm_frames: 3,
             retract_timeout_ms: 2_400,
             retract_retries: 2,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
         }
     }
 }
@@ -352,7 +352,7 @@ impl Default for DialogueDismissConfig {
             advance_settle_ms: 250,
             waiting_poll_ms: 120,
             clear_confirm_ms: 200,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
         }
     }
 }
@@ -613,7 +613,7 @@ impl Default for ReelConfig {
             red_clear_confirm_frames: DEFAULT_RED_CLEAR_CONFIRM_FRAMES,
             poll_interval_ms: 22,
             red_line_bounds: RED_LINE_ROI,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
             dialogue: DialogueDismissConfig::default(),
         }
     }

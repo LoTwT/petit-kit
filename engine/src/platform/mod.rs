@@ -40,6 +40,11 @@ pub const MIN_KEY_PULSE_MS: u64 = 70;
 /// Maximum compositor-to-dequeue age considered reliable for WGC QPC timestamp conversion.
 pub const MAX_RELIABLE_CAPTURE_AGE: Duration = Duration::from_secs(5);
 
+/// Maximum future skew tolerated when WGC `SystemRelativeTime` (DWM compositor predicted
+/// presentation time) slightly leads `QueryPerformanceCounter` at dequeue (`50 ms` = `500_000`
+/// in 100ns ticks). Larger negative deltas fail closed as unreliable.
+pub const MAX_FUTURE_CAPTURE_SKEW: Duration = Duration::from_millis(50);
+
 /// Default bounded join timeout when tearing down capture threads that may block in OS/GPU drivers.
 pub const DEFAULT_CAPTURE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -58,9 +63,12 @@ pub fn normalize_virtual_screen_coord(px: i32, origin: i32, span: i32) -> i32 {
 /// Convert a WGC `SystemRelativeTime` (100ns QPC ticks) into a monotonic `Instant` aligned to
 /// `dequeued_at` by subtracting the compositor-to-dequeue age `(now_qpc_100ns - system_relative_time_100ns)`.
 ///
-/// Returns `None` if `now_qpc_100ns` or `system_relative_time_100ns` is missing, shows negative
-/// drift (`srt > now_qpc`), or exceeds `MAX_RELIABLE_CAPTURE_AGE`. Callers mark such frames
-/// `captured_at_reliable = false` so `capture_fresh_after` never accepts unverified backlogged frames.
+/// Tolerates slight DWM compositor predicted presentation lead up to [`MAX_FUTURE_CAPTURE_SKEW`]
+/// (`50 ms`, i.e. `-500_000 <= delta_100ns < 0`), clamping age to `Duration::ZERO` so reliable
+/// frames on high-refresh-rate displays are not rejected. Returns `None` if either timestamp is
+/// missing, negative drift exceeds `MAX_FUTURE_CAPTURE_SKEW`, or positive age exceeds
+/// [`MAX_RELIABLE_CAPTURE_AGE`] (`5 s`). Callers mark such frames `captured_at_reliable = false`
+/// so `capture_fresh_after` never accepts unverified backlogged frames.
 pub fn estimate_capture_instant(
     dequeued_at: Instant,
     now_qpc_100ns: Option<i64>,
@@ -70,6 +78,10 @@ pub fn estimate_capture_instant(
     let srt = system_relative_time_100ns?;
     let delta_100ns = now_qpc.checked_sub(srt)?;
     if delta_100ns < 0 {
+        let max_future_100ns = (MAX_FUTURE_CAPTURE_SKEW.as_nanos() / 100) as i64;
+        if delta_100ns >= -max_future_100ns {
+            return Some(dequeued_at);
+        }
         return None;
     }
     let age_ns = (delta_100ns as u64).checked_mul(100)?;
@@ -935,6 +947,25 @@ impl FrameSlot {
     ) -> Result<Arc<Frame>, PlatformError> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.lock().expect("FrameSlot poisoned");
+        let log_frozen = |latest: &Option<Arc<Frame>>, closed: bool| {
+            let now = Instant::now();
+            let signed_age_ms = |ts: Instant| -> i64 {
+                if now >= ts {
+                    now.duration_since(ts).as_millis() as i64
+                } else {
+                    -(ts.duration_since(now).as_millis() as i64)
+                }
+            };
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                slot_closed = closed,
+                latest_seq = latest.as_ref().map(|f| f.seq),
+                latest_reliable = latest.as_ref().map(|f| f.captured_at_reliable),
+                latest_age_ms = latest.as_ref().map(|f| signed_age_ms(f.captured_at)),
+                after_age_ms = signed_age_ms(after),
+                "FrameSlot::capture_fresh_after returning FrozenFrame"
+            );
+        };
         loop {
             if let Some(ref f) = *guard {
                 if f.captured_at_reliable && f.captured_at > after {
@@ -942,10 +973,12 @@ impl FrameSlot {
                 }
             }
             if self.closed.load(Ordering::SeqCst) {
+                log_frozen(&guard, true);
                 return Err(PlatformError::FrozenFrame(timeout));
             }
             let now = Instant::now();
             if now >= deadline {
+                log_frozen(&guard, false);
                 return Err(PlatformError::FrozenFrame(timeout));
             }
             let remain = deadline.saturating_duration_since(now);
@@ -960,6 +993,7 @@ impl FrameSlot {
                         return Ok(Arc::clone(f));
                     }
                 }
+                log_frozen(&guard, self.closed.load(Ordering::SeqCst));
                 return Err(PlatformError::FrozenFrame(timeout));
             }
         }
@@ -2200,14 +2234,25 @@ mod tests {
         let action_time = Instant::now();
         thread::sleep(Duration::from_millis(10));
 
-        // 1. Missing QPC / missing SystemRelativeTime / negative drift / excessive age -> None (unreliable).
+        // 1. Missing QPC / missing SystemRelativeTime / small future skew clamping / excessive
+        //    negative drift / excessive age.
         let dequeued_at = Instant::now();
         assert_eq!(estimate_capture_instant(dequeued_at, None, Some(100_000)), None);
         assert_eq!(estimate_capture_instant(dequeued_at, Some(100_000), None), None);
         assert_eq!(
-            estimate_capture_instant(dequeued_at, Some(100_000), Some(150_000)),
+            estimate_capture_instant(dequeued_at, Some(1_000_000), Some(1_100_000)),
+            Some(dequeued_at),
+            "-10ms compositor future skew must clamp to dequeued_at and remain reliable"
+        );
+        assert_eq!(
+            estimate_capture_instant(dequeued_at, Some(1_000_000), Some(1_500_000)),
+            Some(dequeued_at),
+            "-50ms boundary future skew (MAX_FUTURE_CAPTURE_SKEW) must remain reliable"
+        );
+        assert_eq!(
+            estimate_capture_instant(dequeued_at, Some(1_000_000), Some(1_510_000)),
             None,
-            "negative drift (srt > now_qpc) must be rejected as unreliable"
+            "-51ms future skew exceeding MAX_FUTURE_CAPTURE_SKEW must be rejected as unreliable"
         );
         assert_eq!(
             estimate_capture_instant(dequeued_at, Some(100_000_000), Some(0)),

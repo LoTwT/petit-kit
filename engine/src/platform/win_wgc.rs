@@ -141,6 +141,7 @@ pub struct WgcSdrCapturer {
     next_seq: u64,
     geometry_state: Arc<SharedGeometryState>,
     epoch_frame_size: Option<(u64, [u32; 2])>,
+    last_unreliable_ts_warn: Option<Instant>,
 }
 
 impl WgcSdrCapturer {
@@ -290,6 +291,7 @@ impl WgcSdrCapturer {
             next_seq: 1,
             geometry_state,
             epoch_frame_size: None,
+            last_unreliable_ts_warn: None,
         })
     }
 
@@ -366,7 +368,24 @@ impl WgcSdrCapturer {
         let (captured_at, captured_at_reliable) =
             match estimate_capture_instant(dequeued_at, now_qpc_100ns, system_relative_time_100ns) {
                 Some(ts) => (ts, true),
-                None => (dequeued_at, false),
+                None => {
+                    let should_warn = self
+                        .last_unreliable_ts_warn
+                        .is_none_or(|last| dequeued_at.saturating_duration_since(last) >= Duration::from_secs(2));
+                    if should_warn {
+                        self.last_unreliable_ts_warn = Some(dequeued_at);
+                        let delta_100ns = now_qpc_100ns
+                            .zip(system_relative_time_100ns)
+                            .and_then(|(q, s)| q.checked_sub(s));
+                        tracing::warn!(
+                            now_qpc_100ns,
+                            system_relative_time_100ns,
+                            delta_100ns,
+                            "WGC frame marked captured_at_reliable=false due to missing or out-of-range QPC timestamp"
+                        );
+                    }
+                    (dequeued_at, false)
+                }
             };
 
         // Observe live geometry BEFORE pool recreation or crop extraction so resize / non-16:9

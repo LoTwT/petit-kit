@@ -24,6 +24,85 @@ use crate::vision::VisionError;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Minimum classifier confidence to accept a red-ring candidate from
+/// `detect_red_cast_reticle_candidates`.
+pub(crate) const RED_RETICLE_MIN_CONFIDENCE: f32 = 0.70;
+/// Minimum observed reticle movement (720p px) after a red-push step to avoid counting as stalled.
+pub(crate) const RED_STALL_MIN_MOVE_PX: f64 = 4.0;
+/// Minimum distance reduction toward target (720p px) after a red-push step to avoid stall streak.
+pub(crate) const RED_STALL_MIN_PROGRESS_PX: f64 = 2.0;
+
+pub(crate) struct ReticleProbeResult {
+    pub cls: ReticleClassification,
+    /// Detected reticle center (either from white bobber template or confirmed hollow red ring).
+    pub detected_center: Option<RefPoint>,
+    /// True when `detected_center` came from `detect_cast_reticle_template_with_hint`.
+    pub from_white_template: bool,
+}
+
+/// Probe the cast reticle on `view`: first try the white bobber template detector; if absent,
+/// scan hollow red land-reticle candidates and verify with `reticle_cls` (`Red`, conf >= 0.70);
+/// finally fall back to classifying `hint.unwrap_or(fallback_target)`.
+pub(crate) fn probe_cast_reticle(
+    vision: &FishingVision,
+    view: &FrameView<'_>,
+    hint: Option<RefPoint>,
+    fallback_target: RefPoint,
+    classifier: &mut dyn ReticleClassifier,
+) -> Result<ReticleProbeResult, RuntimeError> {
+    if let Some(hit) = vision.detect_cast_reticle_template_with_hint(view, hint) {
+        let cls = classifier
+            .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
+            .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+        return Ok(ReticleProbeResult {
+            cls,
+            detected_center: Some(hit.center),
+            from_white_template: true,
+        });
+    }
+
+    let red_candidates = vision.detect_red_cast_reticle_candidates(view, hint);
+    for cand in red_candidates.into_iter().take(4) {
+        let cls = classifier
+            .classify(view.frame_720(), cand.x as i32, cand.y as i32)
+            .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+        if cls.label == ReticleClass::Red && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE {
+            return Ok(ReticleProbeResult {
+                cls,
+                detected_center: Some(cand),
+                from_white_template: false,
+            });
+        }
+    }
+
+    let probe_pt = hint.unwrap_or(fallback_target);
+    let cls = classifier
+        .classify(view.frame_720(), probe_pt.x as i32, probe_pt.y as i32)
+        .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+    Ok(ReticleProbeResult {
+        cls,
+        detected_center: None,
+        from_white_template: false,
+    })
+}
+
+/// Evaluate whether a red-reticle push step made meaningful progress toward `target_xy`.
+/// Returns `true` when the reticle appears stuck/stalled at an edge or did not advance toward target.
+pub(crate) fn red_push_stalled(
+    prev_red: RefPoint,
+    cur_red: RefPoint,
+    target_xy: (f64, f64),
+) -> bool {
+    let moved = (f64::from(cur_red.x) - f64::from(prev_red.x))
+        .hypot(f64::from(cur_red.y) - f64::from(prev_red.y));
+    let prev_dist = (target_xy.0 - f64::from(prev_red.x))
+        .hypot(target_xy.1 - f64::from(prev_red.y));
+    let cur_dist = (target_xy.0 - f64::from(cur_red.x))
+        .hypot(target_xy.1 - f64::from(cur_red.y));
+    let progress = prev_dist - cur_dist;
+    moved < RED_STALL_MIN_MOVE_PX || progress < RED_STALL_MIN_PROGRESS_PX
+}
+
 /// Injectable 4-class reticle classifier (`None / Miss / Solid / Red`) around `(cx, cy)` in 720p.
 ///
 /// Production code wraps `LoadedModel` (`reticle_cls.onnx`) via [`OnnxReticleClassifier`];
@@ -136,7 +215,7 @@ impl Default for FlickCastConfig {
             cancel_settle_ms: 150,
             water_cancel_settle_ms: 1050,
             min_solid_confidence: 0.45,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
             initial_hint: None,
             retract_timeout_ms: 2200,
         }
@@ -244,6 +323,7 @@ pub fn flick_cast(
             let mut last_frame = start_frame.clone();
             let mut hint: Option<RefPoint> = cfg.initial_hint;
             let mut prev_center: Option<RefPoint> = None;
+            let mut prev_red_center: Option<RefPoint> = None;
             let mut last_sent: Option<(i32, i32)> = None;
             let mut steps = 0usize;
             let mut red_streak = 0usize;
@@ -285,14 +365,8 @@ pub fn flick_cast(
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                 guard.check_stamina(ctx, stamina, &frame, &view)?;
 
-                let tpl_hit = vision.detect_cast_reticle_template_with_hint(&view, hint);
-                let probe_pt = tpl_hit
-                    .map(|h| h.center)
-                    .or(hint)
-                    .unwrap_or(cfg.target);
-                let cls = classifier
-                    .classify(view.frame_720(), probe_pt.x as i32, probe_pt.y as i32)
-                    .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                let probe = probe_cast_reticle(vision, &view, hint, cfg.target, classifier)?;
+                let cls = probe.cls;
 
                 // Re-check stop & deadline AFTER capture + vision + classification before
                 // acting on the result or committing a cast release.
@@ -300,6 +374,9 @@ pub fn flick_cast(
                     return Err(RuntimeError::Stopped(ctx.stop_reason()));
                 }
                 if ctx.now() >= deadline {
+                    if cls.label == ReticleClass::Red {
+                        already_on_red = true;
+                    }
                     break FlickCancelReason::Timeout;
                 }
 
@@ -307,25 +384,76 @@ pub fn flick_cast(
                     ReticleClass::Red => {
                         prev_center = None;
                         last_sent = None;
-                        red_streak += 1;
                         missing_streak = 0;
                         on_target_miss_streak = 0;
-                        if let Some(hit) = tpl_hit {
-                            hint = Some(hit.center);
-                        }
-                        if red_streak >= red_limit {
-                            already_on_red = true;
-                            break FlickCancelReason::OutOfRangeRed;
-                        }
-                        if cfg.step_settle_ms > 0 {
+
+                        if let Some(center) = probe.detected_center {
+                            let target_xy = (f64::from(cfg.target.x), f64::from(cfg.target.y));
+                            if let Some(prev_red) = prev_red_center {
+                                if red_push_stalled(prev_red, center, target_xy) {
+                                    red_streak += 1;
+                                } else {
+                                    red_streak = 0;
+                                }
+                            }
+                            if red_streak >= red_limit {
+                                already_on_red = true;
+                                break FlickCancelReason::OutOfRangeRed;
+                            }
+                            if steps >= cfg.max_steps {
+                                already_on_red = true;
+                                break FlickCancelReason::StepLimitReached;
+                            }
+
+                            let err_x = target_xy.0 - f64::from(center.x);
+                            let err_y = target_xy.1 - f64::from(center.y);
+                            let (dx, dy) = tracker.plan_move(err_x, err_y, max_dx, max_dy);
+                            if dx == 0 && dy == 0 {
+                                red_streak += 1;
+                                hint = Some(center);
+                                prev_red_center = Some(center);
+                                if red_streak >= red_limit {
+                                    already_on_red = true;
+                                    break FlickCancelReason::OutOfRangeRed;
+                                }
+                                if cfg.step_settle_ms > 0 {
+                                    let settle = Duration::from_millis(cfg.step_settle_ms);
+                                    min_fresh_after = ctx.now() + settle;
+                                    ctx.sleep_interruptible(settle)?;
+                                }
+                                continue;
+                            }
+
+                            // Push red land reticle toward target water via 3D relative move
+                            // (ZERO MoveAbs; never release on Red, never feed into calibration).
+                            ctx.move_rel(dx, dy, &frame)?;
+                            let move_at = ctx.now();
                             let settle = Duration::from_millis(cfg.step_settle_ms);
-                            min_fresh_after = ctx.now() + settle;
-                            ctx.sleep_interruptible(settle)?;
+                            min_fresh_after = move_at + settle;
+                            prev_red_center = Some(center);
+                            hint = Some(center);
+                            steps += 1;
+                            if !settle.is_zero() {
+                                ctx.sleep_interruptible(settle)?;
+                            }
+                        } else {
+                            prev_red_center = None;
+                            red_streak += 1;
+                            if red_streak >= red_limit {
+                                already_on_red = true;
+                                break FlickCancelReason::OutOfRangeRed;
+                            }
+                            if cfg.step_settle_ms > 0 {
+                                let settle = Duration::from_millis(cfg.step_settle_ms);
+                                min_fresh_after = ctx.now() + settle;
+                                ctx.sleep_interruptible(settle)?;
+                            }
                         }
                     }
                     ReticleClass::Solid | ReticleClass::Miss => {
                         red_streak = 0;
-                        let Some(hit) = tpl_hit else {
+                        prev_red_center = None;
+                        let Some(center) = probe.detected_center.filter(|_| probe.from_white_template) else {
                             prev_center = None;
                             last_sent = None;
                             missing_streak += 1;
@@ -341,7 +469,6 @@ pub fn flick_cast(
                         };
 
                         missing_streak = 0;
-                        let center = hit.center;
                         // Consume each emitted move AT MOST ONCE so stationary re-polls
                         // (e.g. `Miss -> Solid`) never double-count the same mouse delta.
                         if let (Some(prev), Some((sdx, sdy))) =
@@ -404,6 +531,7 @@ pub fn flick_cast(
                     }
                     ReticleClass::None => {
                         prev_center = None;
+                        prev_red_center = None;
                         last_sent = None;
                         red_streak = 0;
                         on_target_miss_streak = 0;
@@ -442,15 +570,9 @@ pub fn flick_cast(
                     last_frame = chk.clone();
                     let chk_view = FrameView::new(&chk)
                         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                    let probe = vision
-                        .detect_cast_reticle_template_with_hint(&chk_view, hint)
-                        .map(|h| h.center)
-                        .or(hint)
-                        .unwrap_or(cfg.target);
-                    let cls = classifier
-                        .classify(chk_view.frame_720(), probe.x as i32, probe.y as i32)
-                        .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-                    if cls.label == ReticleClass::Red {
+                    let pull_probe =
+                        probe_cast_reticle(vision, &chk_view, hint, cfg.target, classifier)?;
+                    if pull_probe.cls.label == ReticleClass::Red {
                         on_red = true;
                         break;
                     }

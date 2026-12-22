@@ -51,7 +51,7 @@
 | `engine_wedged` | 桥接层 | 活跃任务在 `stopTask` / `stopSync` 超时未退出（含发布 `Stopped` 后 OS 线程/TLS 析构卡死或在途输入排空超时），或配置重建前 `try_reclaim_exited_worker` 超时，已标记 `wedged = true`；拒绝后续启动与配置修改，需重启应用。 |
 | `config_io` | 桥接层 | 已有 `petit-kit.json` 启动加载失败（fail-closed，`loadConfig` 与无论是否传参的 `startTask` 均返回此码，仅显式 `saveConfig` 或 `resetConfig` 可恢复），或 `AppConfig::save()` 原子写盘失败（原有 `petit-kit.json` 保持完整）。 |
 | `path_conflict` | 桥接层 | `config_path` 与同级 `fishing_calibration.json` 实时解析为同一文件（含大小写与符号链接冲突），或 `diagnostics_dir` 为空/纯空白、为 Windows 盘符相对路径（如 `C:foo` / `D:sub\dir`）或无盘符根相对路径（`\foo` 及 Windows 下的 `/foo`）、包含符号链接 / Windows Reparse Point 或非目录路径段。 |
-| `io_error` | 桥接层 | `ensureDiagnosticsDir()` 创建目录失败等文件系统 I/O 错误。 |
+| `io_error` | 桥接层 | `ensureDiagnosticsDir()` / `openDiagnosticsDir()` 创建目录或拉起系统文件管理器失败等文件系统/进程 I/O 错误（拉起文件管理器失败时在 `detail.path` 返回已校验目录路径供前端降级复制）。 |
 | `internal` | 桥接层 / `EngineError` | 阻塞任务线程 panic/取消或其他未归类内部错误。 |
 | `task_already_running` / `preflight_failed` / `window_unavailable` / `window_closed` / `hdr_unsupported` / `invalid_aspect_ratio` / `model_load` / `stopped` / `platform` / `unsupported_os` | `EngineError` 透传 | 原样保留 `EngineError` 的 `snake_case` `code`、`Display` `message` 与结构化 `detail`（如 `{"white_nits": 400.0}` 或 `StopReason`）。 |
 
@@ -70,7 +70,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 | `resetConfig(): string` | 同步 | NSH core | 同 `saveConfig`，写入 `AppConfig::default()` | 同上；显式恢复损坏/废弃配置文件。 |
 | `logsAfter(afterSeq: number, limit: number): string` | 同步 | NSH core | 仅 clone `Arc<LogRing>` 后释放锁 | 增量拉取 `seq > afterSeq`（升序，超出 `limit` 取最新 `limit` 条，最大 512）。 |
 | `recentLogs(limit: number): string` | 同步 | NSH core | 同上 | 兼容窄接口，等价 `logsAfter(0, limit)`。 |
-| `ensureDiagnosticsDir(): string` | 同步 | NSH core | 读路径后释放锁 → 校验非空与逐级防符号链接/Reparse Point 建目录 | 返回绝对路径供 `openPath` / `revealPath` 使用；空路径或符号链接穿透返回 `path_conflict`。 |
+| `ensureDiagnosticsDir(): string` | 同步 | NSH core | 读路径后释放锁 → 校验非空与逐级防符号链接/Reparse Point 建目录 | 返回绝对路径；空路径、盘符/根相对路径或符号链接穿透返回 `path_conflict`。 |
+| `openDiagnosticsDir(): Promise<string>` | 异步 | `nsh_core::blocking` | 锁内拷贝路径与后端标识后释锁 → 复用 `ensureDiagnosticsDir` 全链校验与建目录 | Live 模式按平台无 shell 拉起系统文件管理器（Windows `explorer.exe` / macOS `open` / Linux `xdg-open`，不放宽 `app/nsh.json` `capabilities.fs.read`）；Mock 模式严禁拉起真实进程。 |
 | `stopSync(): string` | 同步 | NSH core | 短锁触发代次 `StopSignal` 并 clone `Arc<Engine>` 后释锁 | **专供 `Application.on("quit")` / 窗口关闭**：入口单 deadline（100 ms）覆盖急停与退出，按后端隔离急停释放（详见第 5 节）。 |
 | `startTask(taskKind: string, configJson?: string \| null): Promise<string>` | 异步 | `nsh_core::blocking` | core 线程零磁盘 I/O（仅严格解析入参并预留启动代次与 `StopSignal`）；落盘、冲突校验、worker 回收、重建与 `Engine::start_with_stop_signal` 全在阻塞线程池执行 | `taskKind` 接受 `"cooking"` / `"pond"` / `"coastal"`；`configJson` 传入空/空白串严格返回 `invalid_json`；`config_load_error` 未恢复时拒绝 `null` 启动。 |
 | `stopTask(): Promise<string>` | 异步 | `nsh_core::blocking` | core 线程同步快照目标 `StopTarget`、锚定 3 s deadline 并取消 `pending_start` 后释锁 → 阻塞线程池调用 `Engine::stop_run_with_outcome_until(expected_run_id, deadline)` | 活跃态超时未停机（含工作线程卡死在 TLS 析构）时标记 `wedged = true`。 |
@@ -157,6 +158,10 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 ### `ensureDiagnosticsDir()`
 - 成功：`{ "ok": true, "data": { "path": "/abs/path/to/diagnostics" } }`
 
+### `openDiagnosticsDir()`
+- 成功：`{ "ok": true, "data": { "path": "/abs/path/to/diagnostics", "opened": true } }`
+- 失败：路径非法/符号链接穿透返回 `path_conflict`；目录已校验存在但拉起系统文件管理器失败返回 `io_error` 且 `error.detail = { "path": "/abs/path/to/diagnostics", "opened": false }`，供设置页展示降级路径与「复制路径」按钮。
+
 ### `refreshReadiness()`
 ```json
 {
@@ -237,7 +242,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    3. 回退 `current_dir()`（开发期 `nsh run app` / `nsh test app` 若 `cwd` 为 `<repo>/app` 且自身无 `assets/` 而父目录同时含 `assets/` 与 `engine/`，自动识别仓库根目录为 `base_dir`）。
 2. **相对路径不反向污染磁盘与安全校验（C4 / R7 / R8 / R10）**：
    - `AssetPaths`（`templates_dir` / `models_dir` / `ort_dylib`）与传给 `Engine` 的 `diagnostics_dir` 均按 `base_dir` 解析为绝对路径；所有启动、校验、保存与就绪探测均**实时**校验 `config_path` 与同级 `fishing_calibration.json` 冲突（R8，零过期缓存），冲突返回 `path_conflict`。
-   - `diagnostics_dir` 统一拒绝空/纯空白字符串、Windows 盘符相对路径（`C:` / `C:foo` / `D:sub\dir`）、无盘符根相对路径（`\` / `\foo`，以及 Windows 下的 `/` / `/logs`）及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）与 `ensureDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接，`DiagnosticWriter` 工作线程亦会在写 PNG 前与滚动裁剪前均执行路径级非符号链接/Reparse Point 复核（结合末段 `create_new(true)` 与逐文件 `symlink_metadata` 校验；v1 不承诺抵御本地特权/并发攻击者在编码/裁剪窗口中原子替换父目录的内核级目录句柄 TOCTOU）。
+   - `diagnostics_dir` 统一拒绝空/纯空白字符串、Windows 盘符相对路径（`C:` / `C:foo` / `D:sub\dir`）、无盘符根相对路径（`\` / `\foo`，以及 Windows 下的 `/` / `/logs`）及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）、`ensureDiagnosticsDir` 与 `openDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接，`DiagnosticWriter` 工作线程亦会在写 PNG 前与滚动裁剪前均执行路径级非符号链接/Reparse Point 复核（结合末段 `create_new(true)` 与逐文件 `symlink_metadata` 校验；v1 不承诺抵御本地特权/并发攻击者在编码/裁剪窗口中原子替换父目录的内核级目录句柄 TOCTOU）。
    - `AppConfig::load_or_default()` 仅在 `ErrorKind::NotFound` 时回退默认配置；已有 `petit-kit.json` 读取或解析失败（含权限拒绝、目录占位、废弃字段或未知顶层字段）时，启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与无论是否传参的 `startTask` 均返回 `config_io`，`validateTask` 同步报 `config_load_error` blocker），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7 / R7.1）。
    - 写回 `petit-kit.json` 始终保存用户原始 `AppConfig`（例如 `"diagnostics_dir": "diagnostics"`），绝不把展开后的绝对路径反向写回配置文件。
    - `AppConfig::save()` 采用与 `fishing_calibration.json` 一致的原子写盘协议：同目录 `create_new(true)` 独占临时文件 → 写入完整 JSON → `sync_all()` → 关闭句柄 → `fs::rename`（Windows 对瞬态 `PermissionDenied` 最多 5 次尝试 / 4 次 15 ms 退避），失败时 Drop 清理临时文件且保持原文件完好。

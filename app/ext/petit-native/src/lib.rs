@@ -73,6 +73,20 @@ impl PetitBridge {
         self.core.ensure_diagnostics_dir_json()
     }
 
+    /// Validate/create `diagnostics_dir` off the NSH core thread and open it in the OS native
+    /// file manager (Live backend only; Mock backend never spawns an OS process).
+    pub async fn open_diagnostics_dir(this: Instance<Self>) -> String {
+        let ctx = this.with(|bridge| bridge.core.open_diagnostics_context());
+        match blocking(move || PetitBridgeCore::compute_open_diagnostics_dir_json(ctx)).await {
+            Ok(json) => json,
+            Err(join_err) => err_json(BridgeError::new(
+                "internal",
+                format!("openDiagnosticsDir worker panicked or was cancelled: {join_err}"),
+                Value::Null,
+            )),
+        }
+    }
+
     /// Synchronously stop the active run within a single 100 ms bounded deadline (+ immediate
     /// backend-isolated emergency release), fitting safely inside NSH's 200 ms quit budget.
     pub fn stop_sync(&self) -> String {

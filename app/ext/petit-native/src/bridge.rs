@@ -308,6 +308,19 @@ pub struct EnsureDiagnosticsDirDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDiagnosticsDirDto {
+    pub path: String,
+    pub opened: bool,
+}
+
+/// Snapshot of path + backend state for blocking `openDiagnosticsDir()` execution off NSH core.
+pub struct OpenDiagnosticsContext {
+    pub base_dir: PathBuf,
+    pub raw_diag: PathBuf,
+    pub backend_kind: BackendKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelFileProbeDto {
     pub name: String,
     pub path: String,
@@ -701,6 +714,59 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
         )
     })?;
     Ok(resolved)
+}
+
+/// Normalize a verified diagnostics directory path for OS file manager launch.
+///
+/// Resolves `..` segments when present (and canonicalizes on Windows while stripping the
+/// `\\?\` verbatim drive prefix, which `explorer.exe` does not handle reliably).
+fn normalize_dir_for_file_manager(abs_dir: &Path) -> PathBuf {
+    let has_parent_dir = abs_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    #[cfg(windows)]
+    let candidate = fs::canonicalize(abs_dir).unwrap_or_else(|_| abs_dir.to_path_buf());
+    #[cfg(not(windows))]
+    let candidate = if has_parent_dir {
+        fs::canonicalize(abs_dir).unwrap_or_else(|_| abs_dir.to_path_buf())
+    } else {
+        abs_dir.to_path_buf()
+    };
+
+    #[cfg(windows)]
+    {
+        if let Some(s) = candidate.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if rest.as_bytes().get(1) == Some(&b':') {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    let _ = has_parent_dir;
+    candidate
+}
+
+/// Spawn the OS native file manager for an already-validated diagnostics directory without
+/// blocking on child exit and passing the path strictly via `.arg()` (no shell interpolation).
+fn spawn_system_file_manager(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(dir).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        Ok(())
+    }
 }
 
 fn engine_config_with_abs_paths(config: &AppConfig, base_dir: &Path) -> AppConfig {
@@ -1411,6 +1477,66 @@ impl PetitBridgeCore {
                 path: abs_dir.to_string_lossy().into_owned(),
             }),
             Err(err) => err_json(err),
+        }
+    }
+
+    /// Snapshot the diagnostics directory configuration and active backend for blocking
+    /// `openDiagnosticsDir()` execution off the NSH core thread.
+    pub fn open_diagnostics_context(&self) -> OpenDiagnosticsContext {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        OpenDiagnosticsContext {
+            base_dir: guard.base_dir.clone(),
+            raw_diag: guard.config.diagnostics_dir.clone(),
+            backend_kind: guard.backend_kind,
+        }
+    }
+
+    /// Validate/create `diagnostics_dir` via `ensure_diagnostics_dir_no_symlink` and open it in
+    /// the OS file manager (Live backend only; Mock backend never spawns an OS process).
+    pub fn compute_open_diagnostics_dir_json(ctx: OpenDiagnosticsContext) -> String {
+        Self::compute_open_diagnostics_dir_json_with_launcher(ctx, spawn_system_file_manager)
+    }
+
+    fn compute_open_diagnostics_dir_json_with_launcher<F>(
+        ctx: OpenDiagnosticsContext,
+        launch: F,
+    ) -> String
+    where
+        F: FnOnce(&Path) -> io::Result<()>,
+    {
+        let abs_dir = match ensure_diagnostics_dir_no_symlink(&ctx.base_dir, &ctx.raw_diag) {
+            Ok(dir) => dir,
+            Err(err) => return err_json(err),
+        };
+        let open_target = normalize_dir_for_file_manager(&abs_dir);
+        let path_str = open_target.to_string_lossy().into_owned();
+
+        if ctx.backend_kind == BackendKind::Mock {
+            return ok_json(OpenDiagnosticsDirDto {
+                path: path_str,
+                opened: true,
+            });
+        }
+
+        match launch(&open_target) {
+            Ok(()) => ok_json(OpenDiagnosticsDirDto {
+                path: path_str,
+                opened: true,
+            }),
+            Err(err) => err_json(BridgeError::new(
+                "io_error",
+                format!(
+                    "failed to open diagnostics directory '{}': {err}",
+                    open_target.display()
+                ),
+                serde_json::json!({
+                    "path": path_str,
+                    "opened": false
+                }),
+            )),
         }
     }
 
@@ -4349,5 +4475,103 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_diagnostics_dir_live_launches_mock_never_spawns_and_failures_include_path_detail() {
+        let dir = temp_workspace("open_diag_dir");
+        let cfg_path = dir.join("petit-kit.json");
+
+        // 1. Live backend: creates directory, invokes launcher with exact validated path, returns opened=true.
+        let live_core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        let launched_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let lp = Arc::clone(&launched_paths);
+        let ok_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            live_core.open_diagnostics_context(),
+            move |p| {
+                lp.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            },
+        ));
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["data"]["opened"], true);
+        let expected_dir = normalize_dir_for_file_manager(&dir.join("diagnostics"));
+        assert_eq!(
+            ok_res["data"]["path"].as_str(),
+            Some(expected_dir.to_string_lossy().as_ref())
+        );
+        assert!(expected_dir.is_dir());
+        assert_eq!(*launched_paths.lock().unwrap(), vec![expected_dir.clone()]);
+
+        // 2. Live backend launcher failure: returns structured io_error with detail.path for copy fallback.
+        let err_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            live_core.open_diagnostics_context(),
+            |_| Err(io::Error::new(io::ErrorKind::NotFound, "explorer.exe missing")),
+        ));
+        assert_eq!(err_res["ok"], false);
+        assert_eq!(err_res["error"]["code"], "io_error");
+        assert_eq!(
+            err_res["error"]["detail"]["path"].as_str(),
+            Some(expected_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(err_res["error"]["detail"]["opened"], false);
+
+        // 3. Mock backend: validates/creates dir, returns opened=true, and NEVER invokes OS launcher.
+        let mock_dir = temp_workspace("open_diag_dir_mock");
+        let mock_ctrl = MockControl::new(MockScenario::RunningHold);
+        let mock_core = PetitBridgeCore::new_mock_for_test(
+            mock_dir.clone(),
+            mock_dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+            mock_ctrl,
+        );
+        let launcher_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lc = Arc::clone(&launcher_called);
+        let mock_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            mock_core.open_diagnostics_context(),
+            move |_| {
+                lc.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        assert_eq!(mock_res["ok"], true);
+        assert_eq!(mock_res["data"]["opened"], true);
+        assert!(
+            !launcher_called.load(Ordering::SeqCst),
+            "Mock backend must NEVER spawn an OS file manager process"
+        );
+        assert!(mock_dir.join("diagnostics").is_dir());
+
+        // 4. Invalid path (Windows drive-relative) rejected with path_conflict without invoking launcher.
+        let mut bad_cfg = AppConfig::default();
+        bad_cfg.diagnostics_dir = PathBuf::from("C:rel_diag");
+        bad_cfg.save(&cfg_path).unwrap();
+        let bad_core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        let bad_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bc = Arc::clone(&bad_called);
+        let bad_res = parse_json(&PetitBridgeCore::compute_open_diagnostics_dir_json_with_launcher(
+            bad_core.open_diagnostics_context(),
+            move |_| {
+                bc.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        assert_eq!(bad_res["ok"], false);
+        assert_eq!(bad_res["error"]["code"], "path_conflict");
+        assert!(!bad_called.load(Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&mock_dir);
     }
 }

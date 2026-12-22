@@ -138,6 +138,11 @@ export interface EnsureDiagnosticsDirData {
   path: string;
 }
 
+export interface OpenDiagnosticsDirData {
+  path: string;
+  opened: boolean;
+}
+
 export interface ModelFileProbe {
   name: string;
   path: string;

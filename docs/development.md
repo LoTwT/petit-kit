@@ -18,7 +18,7 @@
 | 路径 | 职责 | 隔离规则 |
 |---|---|---|
 | 根目录 `Cargo.toml`（成员 `engine/`） | 核心引擎库 `petit-engine` + `petit-cli` + `petit-probe` | **严禁引入任何 NSH 依赖**；精确锁定 `ort = "=2.0.0-rc.15"`。 |
-| `app/ext/petit-native/Cargo.toml` | NSH 0.10.0 `nshm` 原生桥接 crate（`petit-native`） | 保留独立 `[workspace]`，仅依赖 `nsh-core = "0.10.0"` 与 `petit-engine`，**不依赖 `nsh-base`**，禁用 `tracing-subscriber` 默认 `tracing-log` feature。 |
+| `app/ext/petit-native/Cargo.toml` | NSH 0.10.0 `nshm` 原生桥接 crate（`petit-native`） | 保留独立 `[workspace]`，仅依赖 `nsh-core = "0.10.0"` 与 `petit-engine`，**不依赖 `nsh-base`**，禁用 `tracing-subscriber` 默认 `tracing-log` feature；启用 `[profile.dev.package.petit-engine] opt-level = 3` 以避免 `nsh run app` 开发宿主下视觉/像素循环以 `opt-level = 0` 运行。 |
 
 ---
 
@@ -59,7 +59,7 @@ git diff --check
   - Release 构建（未开启 `mock` feature）完全剔除 `src/mock.rs`，永不进入 Mock 模式。
 - **配置路径覆盖**：可通过 `PETIT_CONFIG_PATH=/abs/or/rel/petit-kit.json` 指定自定义配置文件与基准目录；详细解析顺序见 [stage3-bridge.md](specs/stage3-bridge.md)。
 - **无头 UI 测试套件（`app/App.test.tsx`）**：
-  - 在 Windows 视口（`760×620` 与最小窗口 `640×520`）下分层覆盖：默认 `live` 模式执行初始化状态、后端标识（`live`）、4 页签渲染与只读原生契约检查（`statusSnapshot` / `validateTask` / `refreshReadiness` / 空闲 `stopSync`）；`PETIT_BRIDGE_MOCK=1` 模式额外执行真实 `PetitBridge` 启停闭环（运行中锁控件、增量 `LogRing`、正常停机不弹错误横幅）；可注入 `BridgeClient` 用例覆盖配置脏状态、保存与脏启动重同步、预检急停抢占、退出幂等 `stopSync`、Rust `validateTask` 阻断、`SafetyStop`/异常横幅 vs 正常停机无弹窗、`wedged` 锁定、损坏/不可用配置恢复、诊断目录脏路径防护与路径复制恢复、512 批量日志/溢出提示与剪贴板返回态。
+  - 在 Windows 视口（`760×620` 与最小窗口 `640×520`）下分层覆盖：默认 `live` 模式执行初始化状态、后端标识（`live`）、4 页签渲染与只读原生契约检查（`statusSnapshot` / `validateTask` / `refreshReadiness` / `openDiagnosticsDir` 导出检查 / 空闲 `stopSync`）；`PETIT_BRIDGE_MOCK=1` 模式额外执行真实 `PetitBridge` 启停闭环（运行中锁控件、增量 `LogRing`、正常停机不弹错误横幅）；可注入 `BridgeClient` 用例覆盖配置脏状态、保存与脏启动重同步、预检急停抢占、退出幂等 `stopSync`、Rust `validateTask` 阻断、`SafetyStop`/异常横幅 vs 正常停机无弹窗、`wedged` 锁定、损坏/不可用配置恢复、诊断目录脏路径防护与 `openDiagnosticsDir` 失败路径复制恢复、512 批量日志/溢出提示与剪贴板返回态。
   - 所有无头测试用例保持零仓库落盘残留（不产生 `petit-kit.json` 或 `diagnostics/`）。
 
 ---

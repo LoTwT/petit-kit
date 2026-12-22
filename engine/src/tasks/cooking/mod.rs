@@ -79,10 +79,16 @@ pub const CONSECUTIVE_NO_REWARD_LIMIT: u32 = 2;
 
 /// Maximum quantity-adjustment actions (slider drag + fallback `+` clicks) per cooking round.
 pub const QUANTITY_MAX_ACTIONS: u32 = 6;
-/// Pre-park settle delay before parking the cursor left of `+` (`30 ms` of the `120 ms` step).
-pub const QUANTITY_PRE_PARK_DELAY: Duration = Duration::from_millis(30);
-/// Post-park settle delay before capturing the post-action frame (`90 ms` of the `120 ms` step).
-pub const QUANTITY_REMAINING_DELAY: Duration = Duration::from_millis(90);
+/// Pre-park settle delay before parking the cursor left of `+` (`50 ms` of the `120 ms` step).
+pub const QUANTITY_PRE_PARK_DELAY: Duration = Duration::from_millis(50);
+/// Post-park settle delay before capturing the post-action frame (`70 ms` of the `120 ms` step).
+pub const QUANTITY_REMAINING_DELAY: Duration = Duration::from_millis(70);
+/// Pre-park wait after `MouseLeftUp` on `开始烹饪` before moving the cursor away (`65 ms`),
+/// ensuring Unity UGUI processes `OnPointerUp` -> `OnPointerClick` while the pointer stays on button.
+pub const POST_CLICK_PRE_PARK: Duration = Duration::from_millis(65);
+/// Post-park settle wait after parking cursor at `SAFE_CONTINUE_CLICK` (`55 ms`), allowing button
+/// hover highlight to fade before reading post-click button state (`65 + 55 = 120 ms` total).
+pub const POST_CLICK_POST_PARK: Duration = Duration::from_millis(55);
 /// Horizontal cursor-park offset left of `+` (`park_x = plus_cx - 84`) so hover/cursor never obscures `+`.
 pub const QUANTITY_PLUS_CURSOR_PARK_DX: u32 = 84;
 /// Slider knob drag duration (ms) for fast-path batch maximization.
@@ -94,7 +100,6 @@ pub const QUANTITY_SLIDER_MIN_DRAG_PX: u32 = 12;
 
 const FRAME_WAIT_SLICE: Duration = Duration::from_millis(250);
 const SLOT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
-const POST_CLICK_SETTLE: Duration = Duration::from_millis(110);
 const HQ_DISMISS_SETTLE: Duration = Duration::from_millis(350);
 const HQ_CONFIRM_POST_SETTLE: Duration = Duration::from_millis(180);
 const HQ_RACE_RETRY_BACKOFF: Duration = Duration::from_millis(20);
@@ -789,6 +794,32 @@ fn park_cursor_left_of_plus(
     }
 }
 
+/// Wait `POST_CLICK_PRE_PARK` (65 ms) after `MouseLeftUp` on `开始烹饪` so Unity UGUI commits
+/// `OnPointerClick` before the pointer leaves the button, then park cursor at `SAFE_CONTINUE_CLICK`
+/// and wait `POST_CLICK_POST_PARK` (55 ms) for hover highlight to fade.
+fn park_cursor_after_start_click(
+    ctx: &TaskContext,
+    source_frame: &Arc<Frame>,
+) -> Result<(), RuntimeError> {
+    ctx.sleep_interruptible(POST_CLICK_PRE_PARK)?;
+    let move_frame = match ctx.latest_frame() {
+        Some(latest) if latest.geometry_epoch == source_frame.geometry_epoch => latest,
+        _ => Arc::clone(source_frame),
+    };
+    if ctx.now() <= move_frame.captured_at + DEFAULT_INTENT_TTL {
+        ctx.move_ref(SAFE_CONTINUE_CLICK, &move_frame)?;
+    } else {
+        let cp = SAFE_CONTINUE_CLICK.to_client(move_frame.width, move_frame.height);
+        let elapsed = ctx.now().saturating_duration_since(move_frame.captured_at);
+        ctx.emit(
+            InputAction::MoveAbs(cp),
+            &move_frame,
+            elapsed + DEFAULT_INTENT_TTL,
+        )?;
+    }
+    ctx.sleep_interruptible(POST_CLICK_POST_PARK)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settle_park_and_recheck_qty(
     ctx: &TaskContext,
@@ -1441,14 +1472,13 @@ pub fn run_with_vision(
             DualCheckOutcome::IngredientsExhausted => return Ok(()),
         };
 
-        // Click `开始烹饪` using `frame2` as `source_frame`, then park cursor away from button.
+        // Click `开始烹饪` using `frame2` as `source_frame`, wait `POST_CLICK_PRE_PARK`,
+        // then park cursor away from button and wait `POST_CLICK_POST_PARK`.
         ctx.set_phase_label("cooking_fire");
         let mut use_latest_once = false;
         match ctx.click_left(btn2.click_point, &frame2) {
             Ok(()) => {
-                let move_frame = ctx.latest_frame().unwrap_or_else(|| Arc::clone(&frame2));
-                ctx.move_ref(SAFE_CONTINUE_CLICK, &move_frame)?;
-                ctx.sleep_interruptible(POST_CLICK_SETTLE)?;
+                park_cursor_after_start_click(ctx, &frame2)?;
             }
             Err(RuntimeError::EmitBlocked(EmitBlockReason::HighQualityModal { detail })) => {
                 tracing::info!(
@@ -1835,11 +1865,7 @@ pub fn run_with_vision(
                                     click_retries += 1;
                                     match ctx.click_left(retry_btn.click_point, &retry_frame) {
                                         Ok(()) => {
-                                            let move_frame = ctx
-                                                .latest_frame()
-                                                .unwrap_or_else(|| Arc::clone(&retry_frame));
-                                            ctx.move_ref(SAFE_CONTINUE_CLICK, &move_frame)?;
-                                            ctx.sleep_interruptible(POST_CLICK_SETTLE)?;
+                                            park_cursor_after_start_click(ctx, &retry_frame)?;
                                             let now_done = ctx.now();
                                             click_started = now_done;
                                             next_backpack_check = now_done;

@@ -227,6 +227,8 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
     }
   }
 
+  expect(typeof bridge.openDiagnosticsDir).toBe("function");
+
   const stopSync = JSON.parse(bridge.stopSync()) as BridgeEnvelope<{
     stopped: boolean;
     wedged: boolean;
@@ -857,13 +859,13 @@ test("R6: parseEnvelope rejects missing data, loadConfig failure locks Start wit
   expect(app.shows("poll-error-banner")).toBe(false);
 });
 
-test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn, saved openPath receives exact abs path, and error offers copy-path recovery", async () => {
+test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn, saved openDiagnosticsDir receives exact abs path, and error offers copy-path recovery", async () => {
   const app = await open("./src/testing/MockBridgeHarness.tsx", WIN_DEFAULT);
   await app.wait(80);
   await app.press("tab-settings");
   await app.wait(60);
 
-  // Edit diagnostics_dir without saving -> button disabled + dirty hint shown, ensureDiagnosticsDir NOT called.
+  // Edit diagnostics_dir without saving -> button disabled + dirty hint shown, openDiagnosticsDir NOT called.
   await app.clear("settings-diagnostics-dir");
   await app.type("settings-diagnostics-dir", "custom_diag");
   await app.wait(60);
@@ -872,11 +874,13 @@ test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn, saved openPath re
   expect(app.texts()).toContain("诊断目录尚未保存，请先保存配置后再打开");
   expect(
     readMockCalls(app.storage()).some(
-      (c) => c.method === "ensureDiagnosticsDir",
+      (c) =>
+        c.method === "openDiagnosticsDir" ||
+        c.method === "ensureDiagnosticsDir",
     ),
   ).toBe(false);
 
-  // Save config -> button enabled -> normal openPath succeeds with exact absolute path argument!
+  // Save config -> button enabled -> Rust openDiagnosticsDir succeeds with exact absolute path!
   await app.press("save-config-btn");
   await app.wait(80);
   expect(app.enabled("open-diagnostics-btn")).toBe(true);
@@ -885,16 +889,16 @@ test("R7: unsaved diagnostics_dir blocks open-diagnostics-btn, saved openPath re
   await app.wait(80);
   expect(app.shows("diagnostics-dir-error")).toBe(false);
   const successOpenCalls = readMockCalls(app.storage()).filter(
-    (c) => c.method === "openPath",
+    (c) => c.method === "openDiagnosticsDir",
   );
   expect(successOpenCalls).toEqual([
-    { method: "openPath", args: ["/mock/custom_diag"] },
+    { method: "openDiagnosticsDir", args: ["/mock/custom_diag"] },
   ]);
 
-  // Inject openPath error -> shows error + copy-path recovery!
+  // Inject openDiagnosticsDir launcher error (with detail.path) -> shows error + copy-path recovery!
   await app.host.send("mock_cmd", {
     type: "set_open_path_error",
-    openPathError: "ERR_ACCESS_DENIED: outside granted root",
+    openPathError: "spawn explorer.exe failed: permission denied",
   });
   await app.press("open-diagnostics-btn");
   await app.wait(80);

@@ -67,7 +67,7 @@ impl Default for RodEquipConfig {
             retry_cooldown_ms: 200,
             retract_timeout_ms: 2400,
             retract_retries: 2,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
         }
     }
 }

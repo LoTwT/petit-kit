@@ -316,7 +316,7 @@ impl PondRuntimeConfig {
             return_done_line_dist_px: 55.0,
             bobber_escape_grace_ms: 2_600,
             bobber_escape_missing_frames: 4,
-            frame_timeout_ms: 600,
+            frame_timeout_ms: 1200,
             max_patrol_ticks: None,
             save_safety_diagnostics: true,
         }

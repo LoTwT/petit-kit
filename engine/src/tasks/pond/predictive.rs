@@ -22,7 +22,8 @@ use crate::tasks::fishing::ai::{
 };
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::cast::{
-    FlickCancelReason, FlickCastConfig, FlickCastOutcome, ReticleClassifier,
+    probe_cast_reticle, red_push_stalled, FlickCancelReason, FlickCastConfig, FlickCastOutcome,
+    ReticleClassifier,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -584,6 +585,7 @@ impl PredictiveFlickAimStrategy {
                 let mut prev_center: Option<RefPoint> = None;
                 let mut last_sent: Option<(i32, i32)> = None;
                 let mut last_sent_packet: Option<f64> = None;
+                let mut prev_red_center: Option<RefPoint> = None;
                 let mut first_latency = FirstMoveLatencyState::Idle;
 
                 let mut motion = PondMotionPredictor::with_default_delay(cfg.default_response_delay_s);
@@ -837,27 +839,28 @@ impl PredictiveFlickAimStrategy {
                         }
                     }
 
-                    let tpl_hit = vision.detect_cast_reticle_template_with_hint(&view, hint);
-                    let probe_pt = tpl_hit.map(|h| h.center).or(hint).unwrap_or_else(|| {
-                        RefPoint::new(
-                            predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
-                            predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
-                        )
-                    });
-                    let cls = match (&mut backend_opt, &mut classifier_opt) {
-                        (Some(b), _) => b
-                            .reticle_classifier()
-                            .classify(view.frame_720(), probe_pt.x as i32, probe_pt.y as i32),
+                    let fallback_target = RefPoint::new(
+                        predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                        predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                    );
+                    let probe = match (&mut backend_opt, &mut classifier_opt) {
+                        (Some(b), _) => probe_cast_reticle(
+                            vision,
+                            &view,
+                            hint,
+                            fallback_target,
+                            b.reticle_classifier(),
+                        ),
                         (None, Some(c)) => {
-                            c.classify(view.frame_720(), probe_pt.x as i32, probe_pt.y as i32)
+                            probe_cast_reticle(vision, &view, hint, fallback_target, *c)
                         }
                         (None, None) => {
                             return Err(RuntimeError::Internal(
                                 "predictive aim missing reticle classifier".into(),
                             ));
                         }
-                    }
-                    .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                    }?;
+                    let cls = probe.cls;
 
                     // Re-check stop, deadline, and decision frame freshness AFTER inference.
                     if ctx.is_stopped() {
@@ -865,6 +868,9 @@ impl PredictiveFlickAimStrategy {
                     }
                     let decision_now = ctx.now();
                     if decision_now >= deadline {
+                        if cls.label == ReticleClass::Red {
+                            already_on_red = true;
+                        }
                         break FlickCancelReason::Timeout;
                     }
                     // R2: Never release a cast (or steer/calibrate) from a stale frame whose
@@ -874,6 +880,7 @@ impl PredictiveFlickAimStrategy {
                         && cls.label != ReticleClass::Red
                     {
                         prev_center = None;
+                        prev_red_center = None;
                         last_sent = None;
                         last_sent_packet = None;
                         if matches!(first_latency, FirstMoveLatencyState::AwaitingFeedback { .. }) {
@@ -899,30 +906,106 @@ impl PredictiveFlickAimStrategy {
                             ) {
                                 first_latency = FirstMoveLatencyState::Invalidated;
                             }
-                            red_streak += 1;
                             missing_streak = 0;
                             on_target_miss_streak = 0;
-                            if let Some(hit) = tpl_hit {
-                                hint = Some(hit.center);
-                            }
-                            if red_streak >= red_limit {
+
+                            // Cancel cleanly if the fish target itself is not in safe water.
+                            if !predicted_target_safe && unsafe_target_streak >= red_limit {
                                 already_on_red = true;
                                 break FlickCancelReason::OutOfRangeRed;
                             }
-                            if cast_cfg.step_settle_ms > 0 {
+
+                            if let Some(center) = probe.detected_center {
+                                if let Some(prev_red) = prev_red_center {
+                                    if red_push_stalled(prev_red, center, predicted_xy) {
+                                        red_streak += 1;
+                                    } else {
+                                        red_streak = 0;
+                                    }
+                                }
+                                if red_streak >= red_limit {
+                                    already_on_red = true;
+                                    break FlickCancelReason::OutOfRangeRed;
+                                }
+                                if steps >= cast_cfg.max_steps {
+                                    already_on_red = true;
+                                    break FlickCancelReason::StepLimitReached;
+                                }
+
+                                let err_x = predicted_xy.0 - f64::from(center.x);
+                                let err_y = predicted_xy.1 - f64::from(center.y);
+                                let default_gx = tracker.working().x.working_mickeys_per_px();
+                                let default_gy = tracker.working().y.working_mickeys_per_px();
+                                let (cmd_dx, cmd_dy) = working_response
+                                    .plan_command(
+                                        err_x,
+                                        err_y,
+                                        default_gx,
+                                        default_gy,
+                                        cfg.max_split_packets,
+                                        max_dx,
+                                        max_dy,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        tracker.plan_move(err_x, err_y, max_dx, max_dy)
+                                    });
+
+                                if cmd_dx == 0 && cmd_dy == 0 {
+                                    red_streak += 1;
+                                    hint = Some(center);
+                                    prev_red_center = Some(center);
+                                    if red_streak >= red_limit {
+                                        already_on_red = true;
+                                        break FlickCancelReason::OutOfRangeRed;
+                                    }
+                                    if cast_cfg.step_settle_ms > 0 {
+                                        let settle = Duration::from_millis(cast_cfg.step_settle_ms);
+                                        min_fresh_after = ctx.now() + settle;
+                                        ctx.sleep_interruptible(settle)?;
+                                    }
+                                    continue;
+                                }
+
+                                // Push red land reticle into water toward predicted target via 3D
+                                // relative move (ZERO MoveAbs; never release on Red, never pollute
+                                // lock-radius or calibration stats).
+                                let _ = emit_split_move_rel(
+                                    ctx, &frame, cmd_dx, cmd_dy, max_dx, max_dy,
+                                )?;
+                                let after_move_at = ctx.now();
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);
-                                min_fresh_after = ctx.now() + settle;
-                                ctx.sleep_interruptible(settle)?;
+                                min_fresh_after = after_move_at + settle;
+                                prev_red_center = Some(center);
+                                hint = Some(center);
+                                steps += 1;
+                                if !settle.is_zero() {
+                                    ctx.sleep_interruptible(settle)?;
+                                }
+                            } else {
+                                prev_red_center = None;
+                                red_streak += 1;
+                                if red_streak >= red_limit {
+                                    already_on_red = true;
+                                    break FlickCancelReason::OutOfRangeRed;
+                                }
+                                if cast_cfg.step_settle_ms > 0 {
+                                    let settle = Duration::from_millis(cast_cfg.step_settle_ms);
+                                    min_fresh_after = ctx.now() + settle;
+                                    ctx.sleep_interruptible(settle)?;
+                                }
                             }
                         }
                         ReticleClass::Solid | ReticleClass::Miss => {
                             red_streak = 0;
+                            prev_red_center = None;
                             // R1 / RR1: Cancel cleanly when no decision-frame-verified safe water
                             // landing target can be obtained.
                             if !predicted_target_safe && unsafe_target_streak >= red_limit {
                                 break FlickCancelReason::OutOfRangeRed;
                             }
-                            let Some(hit) = tpl_hit else {
+                            let Some(center) =
+                                probe.detected_center.filter(|_| probe.from_white_template)
+                            else {
                                 prev_center = None;
                                 last_sent = None;
                                 last_sent_packet = None;
@@ -945,7 +1028,6 @@ impl PredictiveFlickAimStrategy {
                             };
 
                             missing_streak = 0;
-                            let center = hit.center;
 
                             // Consume each emitted steering move AT MOST ONCE.
                             if let (Some(prev), Some((sdx, sdy))) =
@@ -1187,6 +1269,7 @@ impl PredictiveFlickAimStrategy {
                         }
                         ReticleClass::None => {
                             prev_center = None;
+                            prev_red_center = None;
                             last_sent = None;
                             last_sent_packet = None;
                             if matches!(
@@ -1228,35 +1311,28 @@ impl PredictiveFlickAimStrategy {
                         last_frame = chk.clone();
                         let chk_view = FrameView::new(&chk)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                        let probe = vision
-                            .detect_cast_reticle_template_with_hint(&chk_view, hint)
-                            .map(|h| h.center)
-                            .or(hint)
-                            .unwrap_or_else(|| {
-                                RefPoint::new(
-                                    predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1))
-                                        as u32,
-                                    predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1))
-                                        as u32,
-                                )
-                            });
-                        let cls = match (&mut backend_opt, &mut classifier_opt) {
-                            (Some(b), _) => b.reticle_classifier().classify(
-                                chk_view.frame_720(),
-                                probe.x as i32,
-                                probe.y as i32,
+                        let pull_fallback = RefPoint::new(
+                            predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                            predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                        );
+                        let pull_probe = match (&mut backend_opt, &mut classifier_opt) {
+                            (Some(b), _) => probe_cast_reticle(
+                                vision,
+                                &chk_view,
+                                hint,
+                                pull_fallback,
+                                b.reticle_classifier(),
                             ),
                             (None, Some(c)) => {
-                                c.classify(chk_view.frame_720(), probe.x as i32, probe.y as i32)
+                                probe_cast_reticle(vision, &chk_view, hint, pull_fallback, *c)
                             }
                             (None, None) => {
                                 return Err(RuntimeError::Internal(
                                     "predictive aim missing reticle classifier".into(),
                                 ));
                             }
-                        }
-                        .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-                        if cls.label == ReticleClass::Red {
+                        }?;
+                        if pull_probe.cls.label == ReticleClass::Red {
                             on_red = true;
                             break;
                         }
