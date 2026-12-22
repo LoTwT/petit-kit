@@ -569,7 +569,6 @@ export function PetitApp(props: PetitAppProps) {
           handledStopKey ===
             makeStopKey(uiEpoch, currentPhase.run_id, currentPhase.reason);
         const handledDuringThisStart =
-          statusPollError() === null &&
           handledStopDuringStart !== null &&
           handledStopDuringStart.startGen === myStartGen &&
           handledStopDuringStart.reasonKey === reasonKey;

@@ -1265,3 +1265,60 @@ test("R4-1: SafetyStop surfaced and dismissed during in-flight startTask is neve
   await app.wait(120);
   expect(app.shows("alert-banner")).toBe(false);
 });
+
+// ============================================================================
+// 7. Astra Round 5 Regression Test (R5-1)
+// ============================================================================
+
+test("R5-1: SafetyStop dismissed during in-flight startTask stays dismissed even when statusSnapshot fails before delayed startTask settles", async () => {
+  const staminaReason = {
+    kind: "safety_stop" as const,
+    detail: { code: "no_stamina", message: "体力耗尽:需补给" },
+  };
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        startPrePublishHold: true,
+      },
+    },
+  });
+  await app.wait(80);
+
+  await app.press("primary-action-btn");
+  await app.wait(30);
+
+  // Poll surfaces SafetyStop(no_stamina) during this in-flight start, and user dismisses it.
+  await app.host.send("mock_cmd", {
+    type: "set_stopped",
+    reason: staminaReason,
+  });
+  await app.wait(100);
+  expect(app.shows("alert-banner")).toBe(true);
+  await app.press("dismiss-alert-btn");
+  await app.wait(40);
+  expect(app.shows("alert-banner")).toBe(false);
+
+  // Status polling degrades BEFORE delayed startTask settles with the same SafetyStop.
+  await app.host.send("mock_cmd", {
+    type: "set_poll_errors",
+    statusError: { code: "internal", message: "status poll lost" },
+    logsError: null,
+  });
+  await app.host.send("mock_cmd", {
+    type: "resolve_prepublish",
+    resolvePrePublish: {
+      ok: false,
+      error: {
+        code: "stopped",
+        message: "startup cancelled (safety_stop)",
+        detail: staminaReason,
+      },
+    },
+  });
+  await app.wait(120);
+
+  // Poll error banner is visible, while the already-dismissed SafetyStop banner NEVER re-pops.
+  expect(app.shows("poll-error-banner")).toBe(true);
+  expect(app.shows("alert-banner")).toBe(false);
+});
