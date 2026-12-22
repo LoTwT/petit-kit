@@ -190,7 +190,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
   }
 }
 ```
-- `templates.embedded_ready` 通过 `CookingVision::from_embedded_only()` 独立校验 10 张编译期内嵌核心模板；外部可选 `cook_bag_full.png` 通过 `CookingVision::load_optional_bag_full_template()` 使用 `fs::metadata` 独立探测解码，仅在 `ErrorKind::NotFound` 时视为未提供，遇到目录占位、权限/I/O 错误或损坏 PNG 时均将 `bag_full_present` 置为 `false` 并在 `bag_full_error` 报告原因，绝不误将 `embedded_ready` 置为 `false` 或误报未提供。
+- `templates.embedded_ready` 通过 `CookingVision::from_embedded_only()` 独立校验 10 张编译期内嵌核心模板；外部可选 `cook_bag_full.png` 通过 `CookingVision::load_optional_bag_full_template()` 使用 `fs::metadata` 独立探测解码，仅在 `ErrorKind::NotFound` 时视为未提供，遇到目录占位、权限/I/O 错误、损坏 PNG 或超尺寸（超过 `BACKPACK_TOAST_ROI` `550×135`）时均将 `bag_full_present` 置为 `false` 并在 `bag_full_error` 报告原因，绝不误将 `embedded_ready` 置为 `false` 或误报未提供。
 - `ort_dylib.status` 取值：`"system_default"`（`ort_dylib == null`，`ready: true`，绝不误报缺失）、`"custom_ready"`（已配置路径且文件存在）、`"custom_missing"`（已配置路径但文件不存在）。
 
 ### `validateTask(taskKind, configJson?)`

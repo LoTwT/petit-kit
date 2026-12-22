@@ -437,11 +437,11 @@ impl CookingVision {
     /// Independently probe and decode optional `<templates_dir>/cooking/cook_bag_full.png`.
     ///
     /// Returns:
-    /// - `Ok(None)` ONLY when the file does not exist (`ErrorKind::NotFound`, or decoded image is
-    ///   larger than `BACKPACK_TOAST_ROI`),
-    /// - `Ok(Some(img))` when decoded cleanly within `BACKPACK_TOAST_ROI`,
+    /// - `Ok(None)` ONLY when the file does not exist (`ErrorKind::NotFound`),
+    /// - `Ok(Some(img))` when decoded cleanly within `BACKPACK_TOAST_ROI` (`550x135`),
     /// - `Err(VisionError)` when the path is a non-file entry (e.g. directory), unreadable
-    ///   (permission/I/O error), or corrupt PNG.
+    ///   (permission/I/O error), corrupt PNG, or oversized (`> 550x135`, returning
+    ///   `VisionError::TemplateTooLarge`).
     pub fn load_optional_bag_full_template(
         templates_dir: &Path,
     ) -> Result<Option<GrayImage>, VisionError> {
@@ -466,11 +466,15 @@ impl CookingVision {
             });
         }
         let tpl = load_template_gray(&bag_path)?;
-        if tpl.width() <= BACKPACK_TOAST_ROI.w && tpl.height() <= BACKPACK_TOAST_ROI.h {
-            Ok(Some(tpl))
-        } else {
-            Ok(None)
+        if tpl.width() > BACKPACK_TOAST_ROI.w || tpl.height() > BACKPACK_TOAST_ROI.h {
+            return Err(VisionError::TemplateTooLarge {
+                template_w: tpl.width(),
+                template_h: tpl.height(),
+                roi_w: BACKPACK_TOAST_ROI.w,
+                roi_h: BACKPACK_TOAST_ROI.h,
+            });
         }
+        Ok(Some(tpl))
     }
 
     /// Construct a `CookingVision` with the 10 embedded core templates plus the optional

@@ -4130,6 +4130,110 @@ mod tests {
     }
 
     #[test]
+    fn r6_oversized_bag_full_template_keeps_embedded_ready_true_and_reports_size_error() {
+        let dir = temp_workspace("r6_oversized_bag_full");
+        let tpl_dir = dir.join("assets").join("templates");
+        let cooking_tpl_dir = tpl_dir.join("cooking");
+        fs::create_dir_all(&cooking_tpl_dir).unwrap();
+
+        // Write a valid grayscale 551x135 PNG (> BACKPACK_TOAST_ROI 550x135) with zero extra deps.
+        let bag_path = cooking_tpl_dir.join("cook_bag_full.png");
+        let png_bytes = encode_valid_gray_png(551, 135);
+        fs::write(&bag_path, &png_bytes).unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(tpl_dir),
+                models_dir: None,
+                ort_dylib: None,
+            },
+            LogRing::new(16),
+        );
+
+        let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert_eq!(readiness["ok"], true);
+        assert_eq!(readiness["data"]["templates"]["embedded_core_count"], 10);
+        assert_eq!(readiness["data"]["templates"]["embedded_ready"], true);
+        assert_eq!(readiness["data"]["templates"]["bag_full_present"], false);
+        let err_msg = readiness["data"]["templates"]["bag_full_error"]
+            .as_str()
+            .expect("oversized cook_bag_full.png must populate bag_full_error rather than reporting absent");
+        assert!(
+            err_msg.contains("551x135") && err_msg.contains("550x135"),
+            "bag_full_error must include actual (551x135) and max ROI (550x135) dimensions, got: {err_msg}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_valid_gray_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn adler32(bytes: &[u8]) -> u32 {
+            let mut a: u32 = 1;
+            let mut b: u32 = 0;
+            for &x in bytes {
+                a = (a + u32::from(x)) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        }
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(data);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut raw = Vec::with_capacity((height as usize) * (width as usize + 1));
+        for _ in 0..height {
+            raw.push(0u8); // filter type 0 (None)
+            raw.resize(raw.len() + width as usize, 128u8);
+        }
+        // Uncompressed zlib stream (stored deflate blocks, max 65535 bytes per block).
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(chunk);
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
     fn f3_tracing_init_degradation_logs_warn_and_sets_status_snapshot_flag() {
         let ok_ring = LogRing::new(16);
         assert!(!record_tracing_init_result::<&str>(&ok_ring, Ok(())));
