@@ -5628,3 +5628,246 @@ fn pr2_rod_recovery_delayed_dialogue_self_heal_and_hud_occlusion_safety_stop() {
         );
     }
 }
+
+/// PR-2 Fix Round 1 (R3): `PondPatrolController` MUST bound continuous non-walking recovery ticks
+/// across `is_recovery_turn` (locked `water_edge` losing shoreline attach / overshot side arm),
+/// `Pivot`, and `SearchSweep` instead of spinning in place indefinitely.
+#[test]
+fn pr2_r3_locked_water_edge_recovery_turn_and_pivot_loop_converge_to_safety_stop() {
+    // Subcase A (E2E runner, Auto + Loop): lock `locked_water_side` on tick 1 via WaterEdge, then
+    // shift water far away (> 220 px) so `plan_water_edge_patrol` emits `found=true,
+    // is_recovery_turn=true, bearing=±88°` forever -> runner must converge to SafetyStop("pond_route_lost").
+    {
+        struct LostWaterEdgeWorld {
+            clock: Arc<MockClock>,
+            seq: u64,
+            last_frame: Option<Arc<Frame>>,
+        }
+        impl LostWaterEdgeWorld {
+            fn render(&mut self) -> Arc<Frame> {
+                self.seq += 1;
+                let mut img = textured_scene(0, 0);
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                let f = Arc::new(Frame {
+                    seq: self.seq,
+                    captured_at: self.clock.now(),
+                    captured_at_reliable: true,
+                    system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                    geometry_epoch: 1,
+                    width: REF_WIDTH,
+                    height: REF_HEIGHT,
+                    bgr: img.data().to_vec(),
+                });
+                self.last_frame = Some(Arc::clone(&f));
+                f
+            }
+        }
+        struct LostWaterEdgeFrames {
+            world: Arc<Mutex<LostWaterEdgeWorld>>,
+            clock: Arc<MockClock>,
+        }
+        impl FrameSource for LostWaterEdgeFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let mut w = self.world.lock().unwrap();
+                if let Some(ref f) = w.last_frame {
+                    return Some(Arc::clone(f));
+                }
+                Some(w.render())
+            }
+            fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(25));
+                Ok(self.world.lock().unwrap().render())
+            }
+            fn capture_fresh_after(&self, after: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock
+                        .advance(after.saturating_duration_since(self.clock.now()) + Duration::from_millis(5));
+                }
+                Ok(self.world.lock().unwrap().render())
+            }
+            fn close(&self) {}
+        }
+        struct LostWaterEdgeBackend {
+            calls: usize,
+            reticle: Pr2NoopReticle,
+        }
+        impl PondAiBackend for LostWaterEdgeBackend {
+            fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+                self.calls += 1;
+                let wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+                let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+                if self.calls == 1 {
+                    // Tick 1: valid pond water along the left bank (`x=180..590`), attaching
+                    // WaterEdge and locking `locked_water_side = -1`.
+                    fill_mask_rect(&mut water, 180, 120, 590, 620);
+                } else {
+                    // Subsequent ticks: water sits > 220 px away on far left (`x=40..300`), so
+                    // `plan_water_edge_patrol` produces synthetic `found=true, is_recovery_turn=true`.
+                    fill_mask_rect(&mut water, 40, 140, 300, 600);
+                }
+                Ok(make_seg(wl, water))
+            }
+            fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+                Ok(Vec::new())
+            }
+            fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+                &mut self.reticle
+            }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let world = Arc::new(Mutex::new(LostWaterEdgeWorld {
+            clock: Arc::clone(&clock),
+            seq: 0,
+            last_frame: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(LostWaterEdgeFrames {
+            world,
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("pr2_r3_locked_water_edge");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = LostWaterEdgeBackend {
+            calls: 0,
+            reticle: Pr2NoopReticle,
+        };
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 10,
+            patrol_mode: PondPatrolMode::Auto,
+            route_mode: PondRouteMode::Loop,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.patrol.max_consecutive_no_walk_ticks = 4;
+        rcfg.patrol.pivot_settle_ms = 5;
+        rcfg.patrol.walk_pulse_ms = 40;
+        rcfg.move_settle_ms = 5;
+        rcfg.save_safety_diagnostics = false;
+
+        let err = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect_err("R3: locked water_edge losing attach must not spin Pivot forever");
+        assert_walk_only_and_zero_move_abs(&input.recorded());
+        assert!(input.held_inputs().is_empty());
+        match err {
+            RuntimeError::SafetyStop { code, .. } => assert_eq!(code, "pond_route_lost"),
+            other => panic!("expected SafetyStop(pond_route_lost), got {other:?}"),
+        }
+    }
+
+    // Subcase B (Controller unit check, Turnaround mode): continuous `is_recovery_turn` escalates
+    // to `Turnaround` after `max_consecutive_no_walk_ticks`, and converges to `pond_turnaround_failed`.
+    {
+        let mut ctrl = PondPatrolController::new(PatrolControllerConfig {
+            patrol_mode: PondPatrolMode::WaterEdge,
+            route_mode: PondRouteMode::Turnaround,
+            max_consecutive_no_walk_ticks: 3,
+            max_consecutive_failed_turnarounds: 2,
+            ..Default::default()
+        });
+        let recovery_plan = PatrolPlan {
+            mode: ActivePatrolMode::WaterEdge,
+            found: true,
+            at_dead_end: false,
+            bearing_deg: 88.0,
+            preview_bearing_deg: 88.0,
+            signed_lateral_px: 0.0,
+            dist_to_line_px: 0.0,
+            reach_px: 0.0,
+            target_xy: (840.0, 450.0),
+            preview_xy: (880.0, 450.0),
+            rear_px: 0,
+            mask_px: 2000,
+            water_side: -1,
+            water_ahead: false,
+            is_recovery_turn: true,
+        };
+        for _ in 0..2 {
+            for _ in 0..3 {
+                assert!(matches!(ctrl.decide_command(&recovery_plan), PatrolCommand::Pivot { .. }));
+            }
+            assert!(matches!(
+                ctrl.decide_command(&recovery_plan),
+                PatrolCommand::Turnaround { .. }
+            ));
+            ctrl.commit_turnaround(false);
+        }
+        assert!(matches!(
+            ctrl.decide_command(&recovery_plan),
+            PatrolCommand::SafetyStop {
+                code: "pond_turnaround_failed",
+                ..
+            }
+        ));
+    }
+
+    // Subcase C (Controller unit check, Loop mode): persistent `water_ahead` on an attached route
+    // causing continuous in-place `Pivot` converges to `SafetyStop("pond_loop_stalled")`.
+    {
+        let mut ctrl = PondPatrolController::new(PatrolControllerConfig {
+            patrol_mode: PondPatrolMode::WaterEdge,
+            route_mode: PondRouteMode::Loop,
+            max_consecutive_no_walk_ticks: 3,
+            ..Default::default()
+        });
+        let blocked_attached = PatrolPlan {
+            mode: ActivePatrolMode::WaterEdge,
+            found: true,
+            at_dead_end: false,
+            bearing_deg: 10.0,
+            preview_bearing_deg: 10.0,
+            signed_lateral_px: 0.0,
+            dist_to_line_px: 12.0,
+            reach_px: 180.0,
+            target_xy: (650.0, 300.0),
+            preview_xy: (660.0, 220.0),
+            rear_px: 400,
+            mask_px: 4000,
+            water_side: -1,
+            water_ahead: true,
+            is_recovery_turn: false,
+        };
+        for _ in 0..3 {
+            assert!(matches!(
+                ctrl.decide_command(&blocked_attached),
+                PatrolCommand::Pivot { .. }
+            ));
+        }
+        assert!(matches!(
+            ctrl.decide_command(&blocked_attached),
+            PatrolCommand::SafetyStop {
+                code: "pond_loop_stalled",
+                ..
+            }
+        ));
+    }
+}

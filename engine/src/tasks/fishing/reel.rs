@@ -58,6 +58,11 @@ pub const DEFAULT_RED_CLEAR_CONFIRM_FRAMES: usize = 2;
 /// line snaps / mid-reel hook losses.
 pub const DEFAULT_CATCH_EVIDENCE_WINDOW_MS: u64 = 900;
 
+/// Maximum recency age (ms) for a late-reel (`elapsed >= idle_grace`) catch-toast observation to
+/// immediately confirm `CaughtIdle` when idle HUD returns. Older/early-reel hits (such as a
+/// previous cast's lingering toast) are NOT permanently latched and must be re-confirmed.
+pub const DEFAULT_CATCH_TOAST_RECENCY_MS: u64 = 1_500;
+
 fn default_catch_evidence_window_ms() -> u64 {
     DEFAULT_CATCH_EVIDENCE_WINDOW_MS
 }
@@ -802,7 +807,7 @@ pub fn run_reel_loop(
             let mut last_seq = start_frame.seq;
             let mut lmb_held = true;
             let mut idle_streak = 0usize;
-            let mut catch_toast_seen = false;
+            let mut last_catch_toast_at: Option<Instant> = None;
             let mut red_streak = 0usize;
             let mut red_clear_streak = 0usize;
             let mut red_released_at: Option<Instant> = None;
@@ -837,10 +842,11 @@ pub fn run_reel_loop(
                     });
                 }
 
-                // Priority 2b: Sample zero-OCR left catch-toast pill evidence during late reeling /
-                // landing transition so real catches confirm immediately once idle HUD appears.
-                if !catch_toast_seen && vision.detect_catch_toast(&view).is_some() {
-                    catch_toast_seen = true;
+                // Priority 2b: Sample zero-OCR left catch-toast pill evidence ONLY after
+                // `idle_grace` and record its timestamp (never permanently latching early-reel
+                // leftover toasts from a previous rapid cast).
+                if elapsed >= idle_grace && vision.detect_catch_toast(&view).is_some() {
+                    last_catch_toast_at = Some(ctx.now());
                 }
 
                 // Priority 3: Idle HUD returned -> verify true catch vs snapped line.
@@ -851,14 +857,17 @@ pub fn run_reel_loop(
                             if lmb_held {
                                 ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
                             }
-                            if catch_toast_seen {
+                            let recent_toast = last_catch_toast_at.is_some_and(|t| {
+                                ctx.now().saturating_duration_since(t)
+                                    <= Duration::from_millis(DEFAULT_CATCH_TOAST_RECENCY_MS)
+                            });
+                            if recent_toast {
                                 return Ok(InternalReelExit::CaughtIdle { red_releases });
                             }
-                            // Sample bounded post-idle transition window for delayed catch toast
-                            // pill or catch dialogue before classifying as `LineSnapped`.
-                            let evidence_deadline = (ctx.now()
-                                + Duration::from_millis(cfg.catch_evidence_window_ms))
-                            .min(reel_deadline);
+                            // Independent post-idle evidence settlement window (NOT truncated by
+                            // `reel_deadline`, since LMB is already released and reeling ended).
+                            let evidence_deadline =
+                                ctx.now() + Duration::from_millis(cfg.catch_evidence_window_ms);
                             while ctx.now() < evidence_deadline {
                                 if ctx.is_stopped() {
                                     return Ok(InternalReelExit::Stopped {
