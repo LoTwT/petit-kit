@@ -6089,12 +6089,19 @@ fn pr2_r1_r2_alpha_catch_toast_illumination_and_reel_recency_deadline_independen
     let dialogue = DialogueDetector::new().unwrap();
     let stamina = StaminaVision::new().unwrap();
 
-    // R1 Positive cases: translucent alpha-blended pills on cyan water, sunset water, bright beach, night soil.
+    // R1 Positive cases: translucent alpha-blended pills on cyan water, sunset water, bright beach,
+    // night soil, pure-black rgba(0,0,0,0.65) over high-saturation water/grass, straddling bright/dark
+    // shoreline shadow boundary, and deep-night near-fixed-point background `[22, 24, 26]`.
     for (label, scene_bgr, tint_bgr, alpha) in [
         ("cyan_water", [220u8, 175, 55], [22u8, 22, 24], 0.65),
+        ("cyan_water_pure_black", [220u8, 175, 55], [0u8, 0, 0], 0.65),
         ("sunset_water", [60u8, 140, 235], [22u8, 22, 24], 0.65),
+        ("sunset_water_pure_black", [60u8, 140, 235], [0u8, 0, 0], 0.65),
+        ("vivid_sea_dark_tint", [215u8, 165, 30], [12u8, 12, 14], 0.60),
+        ("day_grass_dark_tint", [35u8, 160, 80], [12u8, 12, 14], 0.60),
         ("bright_beach", [225u8, 235, 240], [22u8, 22, 24], 0.55),
         ("night_soil", [38u8, 42, 40], [18u8, 18, 22], 0.65),
+        ("deep_night_fixed_point", [22u8, 24, 26], [18u8, 18, 22], 0.65),
     ] {
         let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, scene_bgr).unwrap();
         draw_alpha_catch_toast_pill(&mut img, tint_bgr, alpha);
@@ -6106,10 +6113,28 @@ fn pr2_r1_r2_alpha_catch_toast_illumination_and_reel_recency_deadline_independen
         );
     }
 
-    // R1 Negative case: night dark soil + 12x12 night water/bush color patch + 100x5 continuous white patrol line.
+    // R1 Positive straddle case: pill straddling bright upper water (`y < 342`) and dark lower
+    // shoreline shadow (`y >= 342`, `bot_med ≈ 36`) must NOT be rejected by dual-edge darkening.
+    {
+        let mut straddle = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [34, 38, 36]).unwrap();
+        for y in 0..342u32 {
+            for x in 0..REF_WIDTH {
+                straddle.set_pixel(x, y, [180, 145, 70]);
+            }
+        }
+        draw_alpha_catch_toast_pill(&mut straddle, [18, 18, 22], 0.65);
+        let f = frame_from_bgr(1, Instant::now(), &straddle);
+        assert!(
+            vision.detect_catch_toast(&FrameView::new(&f).unwrap()).is_some(),
+            "R1: translucent catch toast straddling bright-water/dark-shadow seam must be detected"
+        );
+    }
+
+    // R1 Negative cases: night dark soil + dim 12x12 night water/bush color patch (`max V = 90`)
+    // + continuous OR multi-row dashed white patrol line must NOT false-trigger.
     {
         let mut night_false = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [38, 42, 40]).unwrap();
-        // 12x12 night blue water / bush color patch on the left.
+        // 12x12 night blue water / bush color patch on the left (`max V = 90 < 125`).
         for y in 334..346u32 {
             for x in 50..62u32 {
                 night_false.set_pixel(x, y, [90, 65, 35]);
@@ -6124,7 +6149,28 @@ fn pr2_r1_r2_alpha_catch_toast_illumination_and_reel_recency_deadline_independen
         let f = frame_from_bgr(2, Instant::now(), &night_false);
         assert!(
             vision.detect_catch_toast(&FrameView::new(&f).unwrap()).is_none(),
-            "R1: night dark soil + small water patch + continuous white patrol line must NOT false-trigger catch toast"
+            "R1: night dark soil + dim water patch + continuous white patrol line must NOT false-trigger catch toast"
+        );
+
+        // Dashed/glint variant on the same night dark soil + dim night water (`max V = 90`).
+        let mut night_dashed = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [38, 42, 40]).unwrap();
+        for y in 334..346u32 {
+            for x in 50..62u32 {
+                night_dashed.set_pixel(x, y, [90, 65, 35]);
+            }
+        }
+        for dash in 0..8u32 {
+            let dx0 = 104 + dash * 16;
+            for y in 332..346u32 {
+                for x in dx0..(dx0 + 4) {
+                    night_dashed.set_pixel(x, y, [215, 215, 215]);
+                }
+            }
+        }
+        let f2 = frame_from_bgr(3, Instant::now(), &night_dashed);
+        assert!(
+            vision.detect_catch_toast(&FrameView::new(&f2).unwrap()).is_none(),
+            "R1: night dark soil + dim water patch (max V=90) + dashed white glints must NOT false-trigger catch toast"
         );
     }
 

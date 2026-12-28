@@ -2952,9 +2952,13 @@ impl FishingVision {
             if v >= 185 && s <= 65 {
                 white_text[i] = true;
             }
-            // Allow translucent dark bar pixels even when alpha-blended over cyan/dusk water
-            // or bright beaches (luminance <= 145, non-neon saturation <= 175).
-            if gy <= 145 && s <= 175 {
+            // Allow translucent dark bar pixels even when pure-black alpha-blended over
+            // high-saturation cyan/dusk water, grass, or bright beaches: use luminance plus
+            // scale-shrinking absolute chroma (`max_c - min_c <= 145`) rather than scale-invariant
+            // HSV saturation `S`.
+            let max_c = b.max(g).max(r);
+            let min_c = b.min(g).min(r);
+            if gy <= 145 && max_c.saturating_sub(min_c) <= 145 {
                 bar_px_ok[i] = true;
             }
         }
@@ -3065,11 +3069,13 @@ impl FishingVision {
                 let pill_bg_med = percentile_u8_slice(&bar_grays, 50.0);
                 let pill_bg_iqr =
                     percentile_u8_slice(&bar_grays, 75.0) - percentile_u8_slice(&bar_grays, 25.0);
-                if pill_bg_med > 136.0 || pill_bg_iqr > 38.0 {
+                if pill_bg_med > 136.0 {
                     continue;
                 }
 
-                // 1b. Local vertical boundary contrast against exterior strips above & below pill.
+                // 1b. Per-edge local vertical boundary check against exterior strips above & below
+                //     the pill (handles bright-water/dark-shadow shoreline seams and deep-night
+                //     dark-on-dark fixed points without losing rejection of seamless night ground).
                 let mut top_grays = Vec::with_capacity(pw * EXT_PAD);
                 let mut bot_grays = Vec::with_capacity(pw * EXT_PAD);
                 let mut ext_white_in_text = 0usize;
@@ -3097,22 +3103,23 @@ impl FishingVision {
                 let top_med = percentile_u8_slice(&top_grays, 50.0);
                 let bot_med = percentile_u8_slice(&bot_grays, 50.0);
                 let ext_med = 0.5 * (top_med + bot_med);
-                if ext_med >= 52.0 {
-                    // Lit scene (day/dusk/beach/lit night): translucent bar must visibly darken
-                    // BOTH top and bottom boundaries relative to exterior scene.
-                    let darkening = ext_med - pill_bg_med;
-                    let min_edge_drop = (top_med - pill_bg_med).min(bot_med - pill_bg_med);
-                    if darkening < 16.0 || min_edge_drop < 10.0 || pill_bg_med > ext_med * 0.82 {
-                        continue;
-                    }
-                } else {
-                    // Very dark night scene: reject seamless dark ground with no pill boundary.
-                    let min_edge_step =
-                        (top_med - pill_bg_med).abs().min((bot_med - pill_bg_med).abs());
-                    if pill_bg_med > 55.0 || min_edge_step < 5.0 {
-                        continue;
-                    }
+                let iqr_limit = 38.0 + 0.55 * (top_med - bot_med).abs();
+                if pill_bg_iqr > iqr_limit {
+                    continue;
                 }
+                let edge_ok = |edge_med: f64| -> bool {
+                    if edge_med >= 52.0 {
+                        edge_med - pill_bg_med >= 10.0 && pill_bg_med <= edge_med * 0.84
+                    } else {
+                        pill_bg_med <= 55.0 && pill_bg_med <= edge_med + 12.0
+                    }
+                };
+                if !edge_ok(top_med) || !edge_ok(bot_med) {
+                    continue;
+                }
+                let both_edges_dark = top_med < 52.0 && bot_med < 52.0;
+                let has_dark_boundary_step =
+                    (top_med - pill_bg_med).abs().min((bot_med - pill_bg_med).abs()) >= 5.0;
 
                 // 2. Right white-text zone density, vertical containment, contrast, and horizontal
                 //    stroke alternation (rejects continuous patrol white lines & glare bands).
@@ -3228,6 +3235,7 @@ impl FishingVision {
                 let icon_area = (ix1 - ix0) * BAND_H;
                 let mut icon_fg_px = 0usize;
                 let mut icon_chromatic_px = 0usize;
+                let mut icon_bright_px = 0usize;
                 for y in y0..y1 {
                     let row = y * w;
                     for cx in ix0..ix1 {
@@ -3238,6 +3246,9 @@ impl FishingVision {
                         let l1_diff = (b - bg_b).abs() + (g - bg_g).abs() + (r - bg_r).abs();
                         if l1_diff >= 60 && hsv_v[idx] >= 85 {
                             icon_fg_px += 1;
+                            if hsv_v[idx] >= 125 {
+                                icon_bright_px += 1;
+                            }
                             if hsv_s[idx] >= 45 && l1_diff >= 75 {
                                 icon_chromatic_px += 1;
                             }
@@ -3249,6 +3260,13 @@ impl FishingVision {
                     || !(0.06..=0.85).contains(&icon_fg_ratio)
                     || icon_chromatic_px < 20
                 {
+                    continue;
+                }
+                // Under deep-night dark-on-dark scenes (`top_med < 52 && bot_med < 52`) where the
+                // translucent bar sits near the fixed-point luminance (`min_edge_step < 5.0`),
+                // require bright UI icon highlights (`V >= 125`), rejecting dim night-water patches
+                // (`max V <= 90`) paired with white lines or glints.
+                if both_edges_dark && !has_dark_boundary_step && icon_bright_px < 12 {
                     continue;
                 }
 
