@@ -58,7 +58,7 @@ export function CookingTab(props: CookingTabProps) {
       <View class="flex-row gap-4">
         <NumberField
           label="最大轮数"
-          hint="0 = 不限轮数"
+          hint="0 = 一直做到材料不足"
           testID="cooking-max-rounds"
           value={() =>
             props.isEmptyField("cooking.max_rounds")

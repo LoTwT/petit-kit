@@ -17,6 +17,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(all(windows, not(feature = "ort-download")))]
+struct RetainedDllHandle(#[allow(dead_code)] isize);
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+struct PreloadedDllGuard(Option<windows::Win32::Foundation::HMODULE>);
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+impl PreloadedDllGuard {
+    fn into_retained(mut self) -> Option<RetainedDllHandle> {
+        self.0.take().map(|h| RetainedDllHandle(h.0 as isize))
+    }
+}
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+impl Drop for PreloadedDllGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = unsafe { windows::Win32::Foundation::FreeLibrary(h) };
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedOrtEnvValue {
+    env: Environment,
+    #[cfg(all(windows, not(feature = "ort-download")))]
+    _dll_handle: Option<std::sync::Arc<RetainedDllHandle>>,
+}
+
 struct CachedOrtEnv<T> {
     value: T,
     dylib_path: Option<PathBuf>,
@@ -27,7 +56,216 @@ struct CachedOrtEnv<T> {
 ///
 /// Kept alive only after the first successful fishing model initialization (never touched by
 /// `cooking`), while individual task `Session` pools still drop cleanly at the end of every run.
-static PROCESS_ORT_ENV: Mutex<Option<CachedOrtEnv<Environment>>> = Mutex::new(None);
+/// On Windows, also retains any preloaded `onnxruntime.dll` `HMODULE` for the process lifetime so
+/// the DLL stays resident and never unloads while ORT sessions run.
+static PROCESS_ORT_ENV: Mutex<Option<CachedOrtEnv<CachedOrtEnvValue>>> = Mutex::new(None);
+
+/// Pure filesystem pre-start validation verifying that an optional ONNX Runtime dynamic library
+/// path exists as a non-empty regular file (`None` -> `Ok(())`, zero ORT initialization).
+pub fn validate_ort_dylib_file(dylib_path: Option<&Path>) -> Result<(), VisionError> {
+    let Some(path) = dylib_path else {
+        return Ok(());
+    };
+    let meta = fs::metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            VisionError::ModelMissing(path.to_path_buf())
+        } else {
+            VisionError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            }
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(VisionError::ModelMissing(path.to_path_buf()));
+    }
+    if meta.len() == 0 {
+        return Err(VisionError::Ort {
+            model: "ort_init",
+            message: format!(
+                "ONNX Runtime dynamic library file is empty (0 bytes): {}",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Normalize a Windows DLL path string for `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)`:
+/// - Strips `\\?\` on drive-letter verbatim paths (`\\?\C:\...` / `\\?\C:/...`) and rewrites
+///   `\\?\UNC\...` (case-insensitive) to standard UNC `\\...`;
+/// - Converts all forward slashes `/` to Windows backslashes `\`;
+/// - Collapses redundant separators, `.` segments, and `..` segments cleanly while preserving
+///   drive (`C:\`, `C:`), root (`\`), or UNC (`\\server\share\`) prefixes.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn normalize_windows_load_library_path(raw: &str) -> String {
+    let stripped_verbatim: String = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 4
+            && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
+            && (rest_bytes[3] == b'\\' || rest_bytes[3] == b'/')
+        {
+            format!(r"\\{}", &rest[4..])
+        } else if rest_bytes.len() >= 2
+            && rest_bytes[0].is_ascii_alphabetic()
+            && rest_bytes[1] == b':'
+        {
+            rest.to_string()
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+
+    let unified = stripped_verbatim.replace('/', "\\");
+
+    let (prefix, is_rooted, rest) = if let Some(after_unc) = unified.strip_prefix(r"\\") {
+        if let Some(after_q) = after_unc.strip_prefix(r"?\") {
+            (r"\\?\".to_string(), true, after_q)
+        } else if let Some(after_dot) = after_unc.strip_prefix(r".\") {
+            (r"\\.\".to_string(), true, after_dot)
+        } else {
+            let mut iter = after_unc.split('\\').filter(|s| !s.is_empty());
+            match (iter.next(), iter.next()) {
+                (Some(server), Some(share)) => {
+                    let unc_prefix = format!(r"\\{server}\{share}\");
+                    let mut skipped = 0usize;
+                    let mut idx = 0usize;
+                    let bytes = after_unc.as_bytes();
+                    while idx < bytes.len() && skipped < 2 {
+                        while idx < bytes.len() && bytes[idx] == b'\\' {
+                            idx += 1;
+                        }
+                        let seg_start = idx;
+                        while idx < bytes.len() && bytes[idx] != b'\\' {
+                            idx += 1;
+                        }
+                        if idx > seg_start {
+                            skipped += 1;
+                        }
+                    }
+                    (unc_prefix, true, &after_unc[idx..])
+                }
+                _ => (r"\\".to_string(), true, after_unc),
+            }
+        }
+    } else {
+        let bytes = unified.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if bytes.len() >= 3 && bytes[2] == b'\\' {
+                (format!("{}\\", &unified[..2]), true, &unified[3..])
+            } else {
+                (unified[..2].to_string(), false, &unified[2..])
+            }
+        } else if let Some(after_root) = unified.strip_prefix('\\') {
+            ("\\".to_string(), true, after_root)
+        } else {
+            (String::new(), false, unified.as_str())
+        }
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if !is_rooted {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+
+    if parts.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}{}", parts.join("\\"))
+    }
+}
+
+fn resolve_ort_dylib_abs_path(path: &Path) -> Result<PathBuf, VisionError> {
+    #[cfg(windows)]
+    {
+        let prepped: PathBuf = match path.to_str() {
+            Some(s) => PathBuf::from(normalize_windows_load_library_path(s)),
+            None => path.to_path_buf(),
+        };
+        let abs = std::path::absolute(&prepped).map_err(|source| VisionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        match abs.to_str() {
+            Some(s) => Ok(PathBuf::from(normalize_windows_load_library_path(s))),
+            None => Ok(abs),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::absolute(path).map_err(|source| VisionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+#[cfg_attr(not(all(windows, not(feature = "ort-download"))), allow(dead_code))]
+fn format_win32_load_library_error(path: &Path, win32_code: u32, detail: &str) -> String {
+    match win32_code {
+        126 | 127 | 1114 => format!(
+            "failed to preload {} via LoadLibraryExW (Win32 error {win32_code}: {detail}); please install or repair Microsoft Visual C++ Redistributable x64 (https://aka.ms/vc14/vc_redist.x64.exe) and verify onnxruntime_providers_shared.dll is beside onnxruntime.dll",
+            path.display()
+        ),
+        193 => format!(
+            "failed to preload {} via LoadLibraryExW (Win32 error 193: {detail}); the DLL file appears corrupted or has an architecture mismatch (Windows x64 required)",
+            path.display()
+        ),
+        other => format!(
+            "failed to preload {} via LoadLibraryExW (Win32 error {other}: {detail}); please verify the file or set PETIT_ORT_DYLIB to a valid Windows x64 onnxruntime.dll >= 1.19.x",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+fn preload_ort_dll_windows(abs_path: &Path) -> Result<PreloadedDllGuard, VisionError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    let wide: Vec<u16> = abs_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    match unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, flags) } {
+        Ok(hmodule) => Ok(PreloadedDllGuard(Some(hmodule))),
+        Err(err) => {
+            let hr = err.code().0 as u32;
+            let win32_code = if (hr & 0xFFFF_0000) == 0x8007_0000 {
+                hr & 0xFFFF
+            } else {
+                unsafe { GetLastError().0 }
+            };
+            Err(VisionError::Ort {
+                model: "ort_init",
+                message: format_win32_load_library_error(abs_path, win32_code, &err.to_string()),
+            })
+        }
+    }
+}
 
 fn get_or_init_cached_env<T: Clone, F>(
     slot: &Mutex<Option<CachedOrtEnv<T>>>,
@@ -53,11 +291,7 @@ where
         return Ok(cached.value.clone());
     }
 
-    if let Some(path) = dylib_path {
-        if !path.is_file() {
-            return Err(VisionError::ModelMissing(path.to_path_buf()));
-        }
-    }
+    validate_ort_dylib_file(dylib_path)?;
 
     let env = init_fn(dylib_path)?;
     *guard = Some(CachedOrtEnv {
@@ -113,8 +347,18 @@ where
 /// system `onnxruntime.dll` (e.g. Windows System32 1.10.0) returns a structured `VisionError::Ort`
 /// instead of panicking the caller thread.
 pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, VisionError> {
-    get_or_init_cached_env(&PROCESS_ORT_ENV, dylib_path, |path_opt| {
+    let abs_path = match dylib_path {
+        Some(path) => Some(resolve_ort_dylib_abs_path(path)?),
+        None => None,
+    };
+    let cached = get_or_init_cached_env(&PROCESS_ORT_ENV, abs_path.as_deref(), |path_opt| {
         run_ort_init_guarded(path_opt, || {
+            #[cfg(all(windows, not(feature = "ort-download")))]
+            let preloaded_dll = match path_opt {
+                Some(path) => Some(preload_ort_dll_windows(path)?),
+                None => None,
+            };
+
             let builder = if let Some(path) = path_opt {
                 #[cfg(not(feature = "ort-download"))]
                 {
@@ -135,12 +379,24 @@ pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, 
                 ort::init()
             };
 
-            builder.build().map_err(|e| VisionError::Ort {
-                model: "ort_init",
-                message: format!("failed to build ORT environment: {e}"),
+            let env = builder
+                .with_telemetry(false)
+                .build()
+                .map_err(|e| VisionError::Ort {
+                    model: "ort_init",
+                    message: format!("failed to build ORT environment: {e}"),
+                })?;
+
+            Ok(CachedOrtEnvValue {
+                env,
+                #[cfg(all(windows, not(feature = "ort-download")))]
+                _dll_handle: preloaded_dll
+                    .and_then(PreloadedDllGuard::into_retained)
+                    .map(std::sync::Arc::new),
             })
         })
-    })
+    })?;
+    Ok(cached.env)
 }
 
 /// Static specification of one reusable ONNX weight file.
@@ -980,5 +1236,124 @@ mod tests {
         assert!(matches!(pub_err, VisionError::ModelMissing(_)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_ort_dylib_file_checks_none_missing_dir_empty_and_valid() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_ort_dylib_validate_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // None -> Ok
+        assert!(validate_ort_dylib_file(None).is_ok());
+
+        // Missing file -> ModelMissing
+        let missing = root.join("missing.dll");
+        assert!(matches!(
+            validate_ort_dylib_file(Some(&missing)),
+            Err(VisionError::ModelMissing(ref p)) if p == &missing
+        ));
+
+        // Directory -> ModelMissing
+        assert!(matches!(
+            validate_ort_dylib_file(Some(&root)),
+            Err(VisionError::ModelMissing(ref p)) if p == &root
+        ));
+
+        // 0-byte file -> VisionError::Ort
+        let empty = root.join("empty.dll");
+        fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            validate_ort_dylib_file(Some(&empty)),
+            Err(VisionError::Ort { model: "ort_init", ref message }) if message.contains("empty")
+        ));
+
+        // Non-empty file -> Ok
+        let ok_file = root.join("onnxruntime.dll");
+        fs::write(&ok_file, b"MZ-stub").unwrap();
+        assert!(validate_ort_dylib_file(Some(&ok_file)).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_windows_load_library_path_handles_slashes_dots_and_verbatim_prefixes() {
+        // 1. Mixed forward slashes (matches `base_dir.join("assets/runtime/win-x64/onnxruntime.dll")`).
+        assert_eq!(
+            normalize_windows_load_library_path(r"C:\petit\assets/runtime/win-x64/onnxruntime.dll"),
+            r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
+        );
+
+        // 2. `.` / `..` folding and redundant separators + root clamping.
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"C:\petit\app\..\assets\.\runtime//win-x64/onnxruntime.dll"
+            ),
+            r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(r"C:\..\..\ort\onnxruntime.dll"),
+            r"C:\ort\onnxruntime.dll"
+        );
+
+        // 3. Drive verbatim prefix `\\?\C:\...` stripped so GetFullPathNameW & LoadLibraryExW accept it
+        //    (including non-ASCII/CJK directories immediately after `C:\` so UTF-8 boundaries never panic).
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"\\?\C:\petit/assets/../assets/runtime/win-x64/onnxruntime.dll"
+            ),
+            r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"\\?\C:\星布谷地/assets/../assets/runtime/win-x64/onnxruntime.dll"
+            ),
+            r"C:\星布谷地\assets\runtime\win-x64\onnxruntime.dll"
+        );
+
+        // 4. Verbatim UNC prefix `\\?\UNC\...` and standard UNC paths (ASCII & CJK).
+        assert_eq!(
+            normalize_windows_load_library_path(r"\\?\UNC\server\share\dir/../onnxruntime.dll"),
+            r"\\server\share\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"\\?\UNC\服务器\共享\星布谷地/./dir/../onnxruntime.dll"
+            ),
+            r"\\服务器\共享\星布谷地\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(r"\\server\share/a/./b/../onnxruntime.dll"),
+            r"\\server\share\a\onnxruntime.dll"
+        );
+
+        // 5. Drive-relative path preserves unrooted leading `..` for GetFullPathNameW expansion.
+        assert_eq!(
+            normalize_windows_load_library_path(r"C:../ort/sub/../onnxruntime.dll"),
+            r"C:..\ort\onnxruntime.dll"
+        );
+    }
+
+    #[test]
+    fn format_win32_load_library_error_includes_actionable_hints() {
+        let p = Path::new("C:\\petit\\assets\\runtime\\win-x64\\onnxruntime.dll");
+        for code in [126u32, 127, 1114] {
+            let msg = format_win32_load_library_error(p, code, "os error");
+            assert!(
+                msg.contains("https://aka.ms/vc14/vc_redist.x64.exe"),
+                "Win32 error {code} must include VC++ Redist URL: {msg}"
+            );
+        }
+        let msg_193 = format_win32_load_library_error(p, 193, "bad exe format");
+        assert!(
+            msg_193.contains("corrupted") && msg_193.contains("architecture"),
+            "Win32 error 193 must mention corruption/architecture mismatch: {msg_193}"
+        );
     }
 }

@@ -20,6 +20,10 @@ pub const DEFAULT_FREEZE_THRESHOLD_MS: u64 = 1500;
 pub const DEFAULT_DIAGNOSTIC_MAX_FILES: usize = 50;
 /// Default config file name.
 pub const DEFAULT_CONFIG_FILENAME: &str = "petit-kit.json";
+/// Repository-relative path to the bundled pure-CPU Windows x64 ONNX Runtime dynamic library.
+pub const BUNDLED_WIN_X64_ORT_REL_PATH: &str = "assets/runtime/win-x64/onnxruntime.dll";
+/// Maximum ancestor depth probed when discovering the repository root fingerprint.
+pub const MAX_REPO_ROOT_DISCOVERY_DEPTH: usize = 5;
 
 /// Persistent engine configuration stored in `petit-kit.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +231,16 @@ fn rename_with_transient_retry(
     Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
+/// Provenance of the resolved ONNX Runtime dynamic library path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrtDylibSource {
+    Custom,
+    Bundled,
+    #[default]
+    SystemDefault,
+}
+
 /// Optional CLI overrides for asset locations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetPathOverrides {
@@ -241,10 +255,56 @@ pub struct AssetPaths {
     pub templates_dir: PathBuf,
     pub models_dir: PathBuf,
     pub ort_dylib: Option<PathBuf>,
+    /// Source of `ort_dylib` (`custom` | `bundled` | `system_default`).
+    #[serde(default)]
+    pub ort_dylib_source: OrtDylibSource,
     /// Optional path to `fishing_calibration.json` (beside `petit-kit.json` in live runs;
     /// `None` in offline replays and default test contexts so no disk writes occur).
     #[serde(default)]
     pub calibration_path: Option<PathBuf>,
+}
+
+/// Returns `true` when `dir` matches the strong repository root fingerprint:
+/// `dir/assets/models` is a directory AND `dir/engine/Cargo.toml` is a file.
+pub fn is_repo_root_fingerprint(dir: &Path) -> bool {
+    dir.join("assets").join("models").is_dir() && dir.join("engine").join("Cargo.toml").is_file()
+}
+
+/// Probe up to `MAX_REPO_ROOT_DISCOVERY_DEPTH` (5) ancestor directories of `start` and return the
+/// first ancestor satisfying [`is_repo_root_fingerprint`].
+pub fn find_repo_root_ancestor(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .skip(1)
+        .take(MAX_REPO_ROOT_DISCOVERY_DEPTH)
+        .find(|anc| is_repo_root_fingerprint(anc))
+        .map(Path::to_path_buf)
+}
+
+/// Unified asset base directory discovery shared across CLI, probe, and desktop bridge:
+/// 1. `exe_dir` if `exe_dir/assets` is a directory (standalone packaged distribution);
+/// 2. `cwd` if `cwd/assets` is a directory;
+/// 3. Up to 5 ancestor levels from `cwd`, then from `exe_dir`, matching the strong repository root
+///    fingerprint (`anc/assets/models` is a dir AND `anc/engine/Cargo.toml` is a file);
+/// 4. Fallback to `cwd`.
+pub fn discover_assets_base_dir(exe_dir: Option<&Path>, cwd: &Path) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        if dir.join("assets").is_dir() {
+            return dir.to_path_buf();
+        }
+    }
+    if cwd.join("assets").is_dir() {
+        return cwd.to_path_buf();
+    }
+    if let Some(repo_root) = find_repo_root_ancestor(cwd) {
+        return repo_root;
+    }
+    if let Some(dir) = exe_dir {
+        if let Some(repo_root) = find_repo_root_ancestor(dir) {
+            return repo_root;
+        }
+    }
+    cwd.to_path_buf()
 }
 
 impl Default for AssetPaths {
@@ -320,6 +380,29 @@ impl AssetPaths {
         base_dir: &Path,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Self {
+        Self::resolve_with_env_for_platform(
+            overrides,
+            base_dir,
+            env_lookup,
+            cfg!(all(
+                target_os = "windows",
+                target_arch = "x86_64",
+                not(feature = "ort-download")
+            )),
+        )
+    }
+
+    /// Platform-parameterized deterministic resolver:
+    /// 1. Non-empty `CLI --ort-dylib` / `PETIT_ORT_DYLIB` / `ORT_DYLIB_PATH` -> `Custom` + `Some(path)`.
+    /// 2. Else if `bundle_win_x64_default` -> unconditionally `Bundled` + `Some(base_dir/assets/runtime/win-x64/onnxruntime.dll)`
+    ///    (never silently falls back to `SystemDefault` when the bundled file is absent or empty).
+    /// 3. Else -> `SystemDefault` + `None`.
+    pub fn resolve_with_env_for_platform(
+        overrides: &AssetPathOverrides,
+        base_dir: &Path,
+        env_lookup: impl Fn(&str) -> Option<String>,
+        bundle_win_x64_default: bool,
+    ) -> Self {
         let non_empty_env = |key: &str| -> Option<PathBuf> {
             env_lookup(key)
                 .map(|v| v.trim().to_string())
@@ -327,28 +410,44 @@ impl AssetPaths {
                 .map(PathBuf::from)
         };
 
-        let templates_dir = overrides
-            .templates_dir
-            .clone()
+        let non_empty_override = |opt: &Option<PathBuf>| -> Option<PathBuf> {
+            opt.as_ref().and_then(|p| {
+                if p.to_string_lossy().trim().is_empty() {
+                    None
+                } else {
+                    Some(p.clone())
+                }
+            })
+        };
+
+        let templates_dir = non_empty_override(&overrides.templates_dir)
             .or_else(|| non_empty_env("PETIT_TEMPLATES_DIR"))
             .unwrap_or_else(|| base_dir.join("assets").join("templates"));
 
-        let models_dir = overrides
-            .models_dir
-            .clone()
+        let models_dir = non_empty_override(&overrides.models_dir)
             .or_else(|| non_empty_env("PETIT_MODELS_DIR"))
             .unwrap_or_else(|| base_dir.join("assets").join("models"));
 
-        let ort_dylib = overrides
-            .ort_dylib
-            .clone()
+        let custom_ort = non_empty_override(&overrides.ort_dylib)
             .or_else(|| non_empty_env("PETIT_ORT_DYLIB"))
             .or_else(|| non_empty_env("ORT_DYLIB_PATH"));
+
+        let (ort_dylib, ort_dylib_source) = if let Some(path) = custom_ort {
+            (Some(path), OrtDylibSource::Custom)
+        } else if bundle_win_x64_default {
+            (
+                Some(base_dir.join(BUNDLED_WIN_X64_ORT_REL_PATH)),
+                OrtDylibSource::Bundled,
+            )
+        } else {
+            (None, OrtDylibSource::SystemDefault)
+        };
 
         Self {
             templates_dir,
             models_dir,
             ort_dylib,
+            ort_dylib_source,
             calibration_path: None,
         }
     }
@@ -695,5 +794,126 @@ mod tests {
                 "expected '{allowed}' to pass diagnostics syntax validation"
             );
         }
+    }
+
+    #[test]
+    fn resolve_with_env_for_platform_enforces_precedence_and_unconditional_win_x64_bundle() {
+        let base = Path::new("/nonexistent/base_dir");
+
+        // 1. Windows x64 default unconditionally resolves to Bundled path (even when file is absent).
+        let win_default = AssetPaths::resolve_with_env_for_platform(
+            &AssetPathOverrides::default(),
+            base,
+            |_| None,
+            true,
+        );
+        assert_eq!(win_default.ort_dylib_source, OrtDylibSource::Bundled);
+        assert_eq!(
+            win_default.ort_dylib,
+            Some(base.join(BUNDLED_WIN_X64_ORT_REL_PATH))
+        );
+
+        // 2. Non-Windows / ort-download default resolves to SystemDefault + None.
+        let sys_default = AssetPaths::resolve_with_env_for_platform(
+            &AssetPathOverrides::default(),
+            base,
+            |_| None,
+            false,
+        );
+        assert_eq!(sys_default.ort_dylib_source, OrtDylibSource::SystemDefault);
+        assert_eq!(sys_default.ort_dylib, None);
+
+        // 3. CLI > PETIT_ORT_DYLIB > ORT_DYLIB_PATH -> Custom (takes precedence over Bundled).
+        let from_ort_env = AssetPaths::resolve_with_env_for_platform(
+            &AssetPathOverrides::default(),
+            base,
+            |k| match k {
+                "ORT_DYLIB_PATH" => Some("/env/ort.dll".into()),
+                _ => None,
+            },
+            true,
+        );
+        assert_eq!(from_ort_env.ort_dylib_source, OrtDylibSource::Custom);
+        assert_eq!(from_ort_env.ort_dylib, Some(PathBuf::from("/env/ort.dll")));
+
+        let from_petit_env = AssetPaths::resolve_with_env_for_platform(
+            &AssetPathOverrides::default(),
+            base,
+            |k| match k {
+                "PETIT_ORT_DYLIB" => Some("/env/petit_ort.dll".into()),
+                "ORT_DYLIB_PATH" => Some("/env/ort.dll".into()),
+                _ => None,
+            },
+            true,
+        );
+        assert_eq!(from_petit_env.ort_dylib_source, OrtDylibSource::Custom);
+        assert_eq!(
+            from_petit_env.ort_dylib,
+            Some(PathBuf::from("/env/petit_ort.dll"))
+        );
+
+        let from_cli = AssetPaths::resolve_with_env_for_platform(
+            &AssetPathOverrides {
+                ort_dylib: Some(PathBuf::from("/cli/custom.dll")),
+                ..Default::default()
+            },
+            base,
+            |k| match k {
+                "PETIT_ORT_DYLIB" => Some("/env/petit_ort.dll".into()),
+                _ => None,
+            },
+            true,
+        );
+        assert_eq!(from_cli.ort_dylib_source, OrtDylibSource::Custom);
+        assert_eq!(from_cli.ort_dylib, Some(PathBuf::from("/cli/custom.dll")));
+    }
+
+    #[test]
+    fn discover_assets_base_dir_handles_packaged_cwd_bounded_repo_root_and_fallback() {
+        let ws = unique_temp_dir("discover_assets");
+
+        // 1. Packaged distribution: exe_dir/assets wins over cwd/assets.
+        let pkg_exe = ws.join("pkg");
+        let other_cwd = ws.join("other_cwd");
+        fs::create_dir_all(pkg_exe.join("assets")).unwrap();
+        fs::create_dir_all(other_cwd.join("assets")).unwrap();
+        assert_eq!(
+            discover_assets_base_dir(Some(&pkg_exe), &other_cwd),
+            pkg_exe
+        );
+
+        // 2. cwd/assets wins when exe_dir has no assets/.
+        let bare_exe = ws.join("bare_exe");
+        fs::create_dir_all(&bare_exe).unwrap();
+        assert_eq!(
+            discover_assets_base_dir(Some(&bare_exe), &other_cwd),
+            other_cwd
+        );
+
+        // 3. Repo root dual-fingerprint probe from cwd (`<repo>/app`) and exe_dir
+        //    (`<repo>/app/.nsh/out/petit-kit`, depth 4 <= 5).
+        let repo = ws.join("repo");
+        fs::create_dir_all(repo.join("assets").join("models")).unwrap();
+        fs::create_dir_all(repo.join("engine")).unwrap();
+        fs::write(repo.join("engine").join("Cargo.toml"), "[package]\n").unwrap();
+        let app_dir = repo.join("app");
+        let nsh_out_exe = app_dir.join(".nsh").join("out").join("petit-kit");
+        fs::create_dir_all(&nsh_out_exe).unwrap();
+        assert_eq!(discover_assets_base_dir(None, &app_dir), repo);
+        assert_eq!(discover_assets_base_dir(Some(&nsh_out_exe), &bare_exe), repo);
+
+        // 4. Depth > 5 must NOT match repo root (falls back to cwd).
+        let too_deep = app_dir.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&too_deep).unwrap();
+        assert_eq!(discover_assets_base_dir(None, &too_deep), too_deep);
+
+        // 5. Partial fingerprint (missing engine/Cargo.toml) must NOT match (falls back to cwd).
+        let fake_repo = ws.join("fake_repo");
+        fs::create_dir_all(fake_repo.join("assets").join("models")).unwrap();
+        let fake_sub = fake_repo.join("sub");
+        fs::create_dir_all(&fake_sub).unwrap();
+        assert_eq!(discover_assets_base_dir(None, &fake_sub), fake_sub);
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

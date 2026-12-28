@@ -1728,10 +1728,14 @@ impl EngineBackend for WinEngineBackend {
             TaskConfig::Cooking(_) => Ok(()),
             TaskConfig::PondFishing(_) => {
                 crate::vision::onnx_pool::validate_pond_model_files(&assets.models_dir)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+                crate::vision::onnx_pool::validate_ort_dylib_file(assets.ort_dylib.as_deref())
                     .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
             }
             TaskConfig::CoastalFishing(_) => {
                 crate::vision::onnx_pool::validate_coastal_model_files(&assets.models_dir)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+                crate::vision::onnx_pool::validate_ort_dylib_file(assets.ort_dylib.as_deref())
                     .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
             }
         }

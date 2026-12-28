@@ -1,8 +1,12 @@
 import { expect, open, test } from "nsh/test";
 import process from "process";
 import { PetitBridge } from "petit-native";
-import { parseEnvelope } from "./src/bridge";
-import type { AppConfig, BridgeEnvelope } from "./src/types";
+import { createFallbackConfig, parseEnvelope } from "./src/bridge";
+import type {
+  AppConfig,
+  BridgeEnvelope,
+  OrtDylibReadiness,
+} from "./src/types";
 
 const WIN_DEFAULT = { platform: "windows" as const, width: 760, height: 620 };
 const WIN_MIN = { platform: "windows" as const, width: 640, height: 520 };
@@ -56,11 +60,12 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   expect(app.shows("mock-backend-badge")).toBe(expectMock);
   expect(app.shows("alert-banner")).toBe(false);
 
-  // Tab 1: 自动做菜 (default active)
+  // Tab 1: 自动做菜 (default active; max_rounds=20 and hint 0 = 一直做到材料不足)
   expect(app.shows("panel-cooking")).toBe(true);
   expect(app.shows("cooking-max-rounds")).toBe(true);
   expect(app.shows("cooking-quality-blue")).toBe(true);
   expect(app.shows("cooking-auto-max-batch")).toBe(true);
+  expect(app.texts()).toContain("0 = 一直做到材料不足");
   const cookReadiness = app.texts().find((t) => t.includes("内置 10 模板"));
   expect(cookReadiness).toBeDefined();
 
@@ -192,15 +197,66 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
     }
 
     if (customOrtDylib === "") {
-      expect(readiness.data.ort_dylib.status).toBe("system_default");
+      const expectedDefaultOrtStatus =
+        process.platform === "win32" ? "bundled_ready" : "system_default";
+      expect(readiness.data.ort_dylib.status).toBe(expectedDefaultOrtStatus);
       expect(readiness.data.ort_dylib.ready).toBe(true);
-      expect(app.texts()).toContain("系统默认");
+      if (process.platform === "win32") {
+        expect(app.texts().some((t) => t.includes("（内置已就绪）"))).toBe(true);
+      } else {
+        expect(app.texts()).toContain("系统默认");
+      }
     } else {
       expect(
         readiness.data.ort_dylib.status === "custom_ready" ||
           readiness.data.ort_dylib.status === "custom_missing",
       ).toBe(true);
     }
+  }
+
+  // Verify default cooking config (max_rounds=20) AND max_rounds=0 without bag_full template both validate as valid: true.
+  const loadedCfg = JSON.parse(bridge.loadConfig()) as BridgeEnvelope<{
+    config: AppConfig;
+  }>;
+  expect(loadedCfg.ok).toBe(true);
+  if (loadedCfg.ok) {
+    expect(loadedCfg.data.config.cooking.max_rounds).toBe(20);
+  }
+  const cookingDefaultVal = JSON.parse(
+    await bridge.validateTask("cooking", null),
+  ) as BridgeEnvelope<{
+    valid: boolean;
+    blockers: Array<{ code: string; message: string }>;
+    warnings: Array<{ code: string; message: string }>;
+  }>;
+  expect(cookingDefaultVal.ok).toBe(true);
+  if (cookingDefaultVal.ok) {
+    expect(cookingDefaultVal.data.valid).toBe(true);
+    expect(cookingDefaultVal.data.blockers.length).toBe(0);
+  }
+  const unlimitedCookingCfg: AppConfig = {
+    ...createFallbackConfig(),
+    cooking: {
+      ...createFallbackConfig().cooking,
+      max_rounds: 0,
+    },
+  };
+  const cookingUnlimitedVal = JSON.parse(
+    await bridge.validateTask("cooking", JSON.stringify(unlimitedCookingCfg)),
+  ) as BridgeEnvelope<{
+    valid: boolean;
+    blockers: Array<{ code: string; message: string }>;
+    warnings: Array<{ code: string; message: string }>;
+  }>;
+  expect(cookingUnlimitedVal.ok).toBe(true);
+  if (cookingUnlimitedVal.ok) {
+    expect(cookingUnlimitedVal.data.valid).toBe(true);
+    expect(cookingUnlimitedVal.data.blockers.length).toBe(0);
+    expect(
+      cookingUnlimitedVal.data.warnings.some(
+        (w) => w.code === "bag_full_template_missing",
+      ),
+    ).toBe(true);
   }
 
   for (const taskKind of ["pond", "coastal"] as const) {
@@ -1645,4 +1701,80 @@ test("F-UI-5: CookingTab displays 内置 10 模板已就绪 alongside bag_full_e
   expect(
     app.texts().some((t) => t.includes("decode png: invalid signature")),
   ).toBe(true);
+});
+
+test("PR-15: 5-state OrtDylibStatus renders accurately in PondTab and SettingsTab, and CookingTab defaults to 20 with free 0 input", async () => {
+  expect(createFallbackConfig().cooking.max_rounds).toBe(20);
+
+  const cases: ReadonlyArray<{
+    ort: OrtDylibReadiness;
+    pondSummary: string;
+    settingsText: string;
+  }> = [
+    {
+      ort: {
+        status: "bundled_ready",
+        path: "C:\\petit\\assets\\runtime\\win-x64\\onnxruntime.dll",
+        ready: true,
+        detail: null,
+      },
+      pondSummary: "ORT 内置就绪",
+      settingsText: "（内置已就绪）",
+    },
+    {
+      ort: {
+        status: "bundled_missing",
+        path: "C:\\petit\\assets\\runtime\\win-x64\\onnxruntime.dll",
+        ready: false,
+        detail: "missing",
+      },
+      pondSummary: "ORT 内置缺失",
+      settingsText: "（内置文件缺失）",
+    },
+    {
+      ort: {
+        status: "custom_ready",
+        path: "D:\\ort\\onnxruntime.dll",
+        ready: true,
+        detail: null,
+      },
+      pondSummary: "ORT 自定义就绪",
+      settingsText: "（自定义已就绪）",
+    },
+    {
+      ort: {
+        status: "custom_missing",
+        path: "D:\\ort\\missing.dll",
+        ready: false,
+        detail: "missing",
+      },
+      pondSummary: "ORT 自定义缺失",
+      settingsText: "（自定义文件缺失）",
+    },
+    {
+      ort: {
+        status: "system_default",
+        path: null,
+        ready: true,
+        detail: null,
+      },
+      pondSummary: "ORT 系统默认",
+      settingsText: "系统默认",
+    },
+  ];
+
+  for (const item of cases) {
+    const app = await open("./src/testing/MockBridgeHarness.tsx", {
+      ...WIN_DEFAULT,
+      host: { params: { ortDylibReadiness: item.ort } },
+    });
+    await app.wait(80);
+    await app.press("tab-pond");
+    await app.wait(60);
+    expect(app.texts().some((t) => t.includes(item.pondSummary))).toBe(true);
+
+    await app.press("tab-settings");
+    await app.wait(60);
+    expect(app.texts().some((t) => t.includes(item.settingsText))).toBe(true);
+  }
 });

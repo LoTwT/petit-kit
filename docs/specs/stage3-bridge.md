@@ -196,24 +196,29 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 }
 ```
 - `templates.embedded_ready` 通过 `CookingVision::from_embedded_only()` 独立校验 10 张编译期内嵌核心模板；外部可选 `cook_bag_full.png` 通过 `CookingVision::load_optional_bag_full_template()` 使用 `fs::metadata` 独立探测解码，仅在 `ErrorKind::NotFound` 时视为未提供，遇到目录占位、权限/I/O 错误、损坏 PNG 或超尺寸（超过 `BACKPACK_TOAST_ROI` `550×135`）时均将 `bag_full_present` 置为 `false` 并在 `bag_full_error` 报告原因，绝不误将 `embedded_ready` 置为 `false` 或误报未提供。
-- `ort_dylib.status` 取值：`"system_default"`（`ort_dylib == null`，`ready: true`，绝不误报缺失）、`"custom_ready"`（已配置路径且文件存在）、`"custom_missing"`（已配置路径但文件不存在）。
+- `ort_dylib.status` 取值（5 态）：
+  - `"bundled_ready"`：Windows x64 默认内置路径且通过 `validate_ort_dylib_file`（普通文件且非空，`ready: true`）；
+  - `"bundled_missing"`：Windows x64 默认内置路径但文件缺失/非文件/0 字节（`ready: false`，`pond`/`coastal` 产出 `ort_dylib_missing` blocker，`cooking` 零阻断）；
+  - `"custom_ready"`：已通过 CLI/环境变量配置自定义路径且通过 `validate_ort_dylib_file`（`ready: true`）；
+  - `"custom_missing"`：已配置自定义路径但缺失/非文件/0 字节（`ready: false`，`pond`/`coastal` 产出 `ort_dylib_missing` blocker，`cooking` 零阻断）；
+  - `"system_default"`：非 Windows x64（或启用 `ort-download`）且未配置自定义路径（`path: null, ready: true`，绝不误报缺失）。
 
 ### `validateTask(taskKind, configJson?)`
 ```json
 {
   "ok": true,
   "data": {
-    "valid": false,
-    "blockers": [
-      { "code": "bag_full_template_missing_unlimited_rounds", "message": "..." }
-    ],
-    "warnings": []
+    "valid": true,
+    "blockers": [],
+    "warnings": [
+      { "code": "bag_full_template_missing", "message": "..." }
+    ]
   }
 }
 ```
-- `cooking`：直接复用 `petit_engine::tasks::cooking::validate_prestart`（零 ONNX 检查）。
-- `pond`：直接复用 `petit_engine::tasks::pond::validate_prestart` + `validate_pond_model_files` + `ort_dylib` 校验（`None` 不报错）。
-- `coastal`：直接复用 `petit_engine::tasks::coastal::validate_prestart` + `validate_coastal_model_files` + `ort_dylib` 校验（`None` 不报错）。
+- `cooking`：直接复用 `petit_engine::tasks::cooking::validate_prestart`（零 ONNX 检查）；`max_rounds` 默认 `20`，设为 `0`（一直做到材料不足）即使未提供 `cook_bag_full.png` 也允许启动（`valid: true`，仅产出非阻断 `bag_full_template_missing` warning）。
+- `pond`：直接复用 `petit_engine::tasks::pond::validate_prestart` + `validate_pond_model_files` + `validate_ort_dylib_file`（`Bundled`/`Custom` 缺失或 0 字节时产出 `ort_dylib_missing` blocker，`SystemDefault` 不报错）。
+- `coastal`：直接复用 `petit_engine::tasks::coastal::validate_prestart` + `validate_coastal_model_files` + `validate_ort_dylib_file`（同上）。
 
 ---
 
@@ -239,7 +244,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 1. **`base_dir` 与 `config_path` 解析顺序（C4）**：
    1. 环境变量 `PETIT_CONFIG_PATH`（非空；若为相对路径则相对 `cwd` 补全为绝对路径，`base_dir` 取其父目录）。
    2. `current_exe()` 所在目录 `exe_dir`：若存在 `exe_dir/petit-kit.json` 或 `exe_dir/assets/`，则 `base_dir = exe_dir`（规避 Windows 快捷方式/开始菜单启动时 `cwd = System32` 的问题）。
-   3. 回退 `current_dir()`（开发期 `nsh run app` / `nsh test app` 若 `cwd` 为 `<repo>/app` 且自身无 `assets/` 而父目录同时含 `assets/` 与 `engine/`，自动识别仓库根目录为 `base_dir`）。
+   3. 回退发现逻辑：若 `cwd/assets/` 存在则取 `cwd`；否则复用引擎有界 5 层祖先仓库根双指纹探测 `find_repo_root_ancestor`（同时满足 `anc/assets/models/` 为目录且 `anc/engine/Cargo.toml` 为文件），依次从 `cwd` 与 `exe_dir` 向上探测，覆盖 `nsh run app` / `nsh test app`（`cwd == <repo>/app`）与直接启动开发构建产物 `<repo>/app/.nsh/out/petit-kit/petit-kit.exe`；仍未命中时兜底返回 `cwd`。
 2. **相对路径不反向污染磁盘与安全校验（C4 / R7 / R8 / R10）**：
    - `AssetPaths`（`templates_dir` / `models_dir` / `ort_dylib`）与传给 `Engine` 的 `diagnostics_dir` 均按 `base_dir` 解析为绝对路径；所有启动、校验、保存与就绪探测均**实时**校验 `config_path` 与同级 `fishing_calibration.json` 冲突（R8，零过期缓存），冲突返回 `path_conflict`。
    - `diagnostics_dir` 统一拒绝空/纯空白字符串、Windows 盘符相对路径（`C:` / `C:foo` / `D:sub\dir`）、无盘符根相对路径（`\` / `\foo`，以及 Windows 下的 `/` / `/logs`）及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）、`ensureDiagnosticsDir` 与 `openDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接，`DiagnosticWriter` 工作线程亦会在写 PNG 前与滚动裁剪前均执行路径级非符号链接/Reparse Point 复核（结合末段 `create_new(true)` 与逐文件 `symlink_metadata` 校验；v1 不承诺抵御本地特权/并发攻击者在编码/裁剪窗口中原子替换父目录的内核级目录句柄 TOCTOU）。

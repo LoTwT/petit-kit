@@ -35,8 +35,9 @@ cargo test --release --workspace
 cargo check --target x86_64-pc-windows-msvc --workspace
 cargo check --target x86_64-pc-windows-msvc --features directml --workspace
 
-# 3. 原生桥接 crate 单元测试与 Windows 交叉检查
+# 3. 原生桥接 crate 单元测试、Release 检查与 Windows 交叉检查
 cargo test --manifest-path app/ext/petit-native/Cargo.toml
+cargo check --manifest-path app/ext/petit-native/Cargo.toml --release
 cargo check --manifest-path app/ext/petit-native/Cargo.toml --target x86_64-pc-windows-msvc
 
 # 4. NSH 类型检查与无头 TSX 控制面板测试（live、离线 mock 与外部模型目录覆盖模式）
@@ -47,6 +48,14 @@ PETIT_MODELS_DIR=/tmp/petit-empty-models-test nsh test app
 
 # 5. 格式与空白检查
 git diff --check
+```
+
+### Windows 独立便携打包
+
+在 Windows x64 上执行以下脚本即可打包自包含便携分发包（同步 4 个锁定 `.onnx` 模型、内置 Windows x64 纯 CPU ORT `1.24.4` 动态库与许可及模板说明，校验非空并生成 `app/.nsh/out/petit-kit.zip`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
 ---

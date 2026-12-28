@@ -25,7 +25,10 @@ petit-kit/
 │   └── ext/petit-native/   # 独立 workspace 原生桥接 crate（nshm，仅依赖 nsh-core 与 petit-engine）
 ├── assets/
 │   ├── templates/          # 自动做菜（10 张内嵌核心模板）与钓鱼（14 张内嵌模板）视觉资产
-│   └── models/             # 随仓版本锁定的 4 个钓鱼 ONNX 模型（开箱即用）
+│   ├── models/             # 随仓版本锁定的 4 个钓鱼 ONNX 模型（开箱即用）
+│   └── runtime/win-x64/    # 随仓版本锁定的官方纯 CPU Windows x64 ONNX Runtime 1.24.4 动态库与许可
+├── scripts/
+│   └── package-windows.ps1 # Windows 独立便携打包脚本（同步模型与 ORT 运行时并重打 zip）
 └── docs/                   # 架构文档、开发验证指南、Stage 3 桥接规格与 Stage 0 探针验收记录
 ```
 
@@ -41,33 +44,46 @@ petit-kit/
 | `assets/models/coastal/reticle_cls.onnx` | 抛竿准星状态分类（`pond` / `coastal` 共用） | `96×96` | `3ce63fd3` | `114,742 B`（112.1 KiB） | `ae0e3d7c76c169a71cb73ea07d0414902679f794ea202e90718b049d97f4b260` |
 
 - **为何随仓锁定**：上游 `MaaPetit` 处于高速迭代期，模型输入尺寸、类别索引或前后处理约定变更会导致推理结果静默漂移。随仓锁定上述 4 个精确哈希版本可保证与当前 Rust 解码器完全对齐、克隆即用；`.gitignore` 通过白名单仅追踪这 4 个锁定文件，其余临时权重（以及上游未使用的 `ocr/`、`tree/`、`inland_seg_v4/v6.onnx`）均不入库。
-- **ONNX Runtime 动态库说明**：`onnxruntime.dll` **不随仓提交**，仍由运行环境提供。解析顺序为 CLI `--ort-dylib` > 环境变量 `PETIT_ORT_DYLIB` > 环境变量 `ORT_DYLIB_PATH` > 系统默认搜索路径（可执行文件同目录或系统 `PATH`）。如需临时替换模型目录，仍可通过 `--models-dir` 或 `PETIT_MODELS_DIR` 覆盖默认的 `assets/models/`。自动做菜（`cooking`）严格零加载 ONNX。
+
+## 内置 ONNX Runtime 动态库锁定（Windows x64 纯 CPU）
+
+仓库 `assets/runtime/win-x64/` 随仓内置官方纯 CPU Windows x64 ONNX Runtime **`v1.24.4`**（下载自 `https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-win-x64-1.24.4.zip`，ZIP SHA-256 `d2319fddfb6ea4db99ccc4b60c85c517bcd855721f5daa6a06d40d7cb2ee2357`），详情与版本锁定说明见 [assets/runtime/win-x64/README.md](assets/runtime/win-x64/README.md)：
+
+| 相对路径 | 文件大小 | SHA256 |
+|---|---|---|
+| `assets/runtime/win-x64/onnxruntime.dll` | `14,203,464 B`（13.55 MiB） | `b95efb2113b603bbbf3f191061c5516a871ed546893c820e4f3b7b6c358dbf2a` |
+| `assets/runtime/win-x64/onnxruntime_providers_shared.dll` | `22,088 B`（21.6 KiB） | `f2540b89707b47895c2a732bfd04e34a695c580d22301ef44c0f01f09b001673` |
+| `assets/runtime/win-x64/LICENSE` | `1,094 B`（1.1 KiB） | `c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674` |
+| `assets/runtime/win-x64/ThirdPartyNotices.txt` | `331,175 B`（323.4 KiB） | `fb0af774b4d7cffc5b9d046f2aaeade2f37df2f80abf8033c95dfffcc77a8866` |
+
+- **自动解析顺序**：CLI `--ort-dylib` > 环境变量 `PETIT_ORT_DYLIB` > 环境变量 `ORT_DYLIB_PATH` > Windows x64 默认内置 `assets/runtime/win-x64/onnxruntime.dll`（缺失/损坏时 fail-fast 阻断，不静默回退旧版系统 DLL）> 其他平台系统默认搜索路径。`Cargo.toml` 保持 `ort = "=2.0.0-rc.15"` 与 `load-dynamic` + `api-19`，既开箱运行内置 1.24.4，也兼容自定义 `1.19.2+` DLL 覆盖；Windows 需安装 Microsoft Visual C++ Redistributable x64。自动做菜（`cooking`）严格零加载 ONNX。
+- **自动做菜轮数约定**：`cooking.max_rounds` 默认 **20 轮**，支持自由输入任意非负整数；设为 **`0`** 表示**一直做到材料不足**（无需外部 `cook_bag_full.png` 即可启动，仍保留可选模板命中即停与连续无奖励异常兜底保护）。
 
 ## 桌面控制面板快速开始（`app/`）
 
-Stage 3 桌面控制面板基于 NSH 0.10.0，默认自动解析仓库根目录下的 `assets/models/` 与 `assets/templates/`（详细构建、无头测试与 Mock 调试见 [docs/development.md](docs/development.md)）：
+Stage 3 桌面控制面板基于 NSH 0.10.0，在 Windows x64 下自动发现内置的 `assets/models/`、`assets/runtime/win-x64/onnxruntime.dll` 与 `assets/templates/`，无需手动配置环境变量即可开箱启动（详细构建、无头测试与 Mock 调试见 [docs/development.md](docs/development.md)）：
 
 ```powershell
-# 启动桌面控制面板（自动使用内置 assets/models/；若 onnxruntime.dll 不在系统搜索路径，可设置 PETIT_ORT_DYLIB 或 ORT_DYLIB_PATH）
+# 直接启动桌面控制面板（自动使用内置模型与内置 ONNX Runtime）
 nsh run app
 
-# 示例：显式指定 ONNX Runtime 动态库启动
-$env:PETIT_ORT_DYLIB = "C:\lo\maapetit\maafw\onnxruntime_maa.dll"
-nsh run app
+# 构建 Windows 独立便携分发包（生成 app\.nsh\out\petit-kit\ 与 app\.nsh\out\petit-kit.zip）
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
 ## 无头 CLI 快速开始（`petit-cli`）
 
-`petit-cli` 共享 `Engine` 的 `AppConfig`（`--config petit-kit.json`）、`AssetPaths`（`--templates-dir` / `--models-dir` / `--ort-dylib`）与 `LogRingLayer`，默认直接读取内置 `assets/models/`，启动时自动安装 panic 与 Windows Console Ctrl+C 急停释放钩子。
+`petit-cli` 共享 `Engine` 的 `AppConfig`（`--config petit-kit.json`）、统一资产根目录自动发现与 `AssetPaths`（`--templates-dir` / `--models-dir` / `--ort-dylib`）以及 `LogRingLayer`，默认直接读取内置模型与 Windows x64 内置 ONNX Runtime，启动时自动安装 panic 与 Windows Console Ctrl+C 急停释放钩子。
 
 ```powershell
-# 1. Windows 实机运行（按 Ctrl+C 或 F10 优雅停机；cooking 零加载 ONNX；pond/coastal 默认读取内置 assets/models/）
+# 1. Windows 实机运行（按 Ctrl+C 或 F10 优雅停机；cooking 默认 20 轮、--max-rounds 0 一直做到材料不足且零加载 ONNX）
 cargo run --release --bin petit-cli -- --config petit-kit.json run cooking
+cargo run --release --bin petit-cli -- --config petit-kit.json run cooking --max-rounds 0
 cargo run --release --bin petit-cli -- --config petit-kit.json run pond
 cargo run --release --bin petit-cli -- --config petit-kit.json run coastal
 
-# 如 onnxruntime.dll 不在系统默认搜索路径，按需通过 --ort-dylib 或环境变量 PETIT_ORT_DYLIB / ORT_DYLIB_PATH 指定
-cargo run --release --bin petit-cli -- --config petit-kit.json --ort-dylib C:\lo\maapetit\maafw\onnxruntime_maa.dll run pond
+# 如需临时替换为自定义 ONNX Runtime 动态库，可通过 --ort-dylib 或 PETIT_ORT_DYLIB / ORT_DYLIB_PATH 覆盖
+cargo run --release --bin petit-cli -- --config petit-kit.json --ort-dylib D:\path\to\onnxruntime.dll run pond
 
 # 2. Windows 实机录制离线回放样本（每帧强制遮黑右下角 UID 且校验全零，自动生成 manifest.json）
 cargo run --release --bin petit-cli -- record --fps 5 --duration 5 --out-dir replays\sample_01
@@ -99,6 +115,6 @@ cargo run --release --bin petit-probe -- input --mode rel-turn --steps 12 --dx 4
 cargo run --release --bin petit-probe -- input --mode estop --label hotkey_f10
 cargo run --release --bin petit-probe -- input --mode estop --label focus_loss
 
-# 5. ONNX (ort) 线程数基准 + 后台 WGC 游戏掉帧实测（输出 probe-out\probe4_onnx.json）
-cargo run --release --bin petit-probe -- onnx --model-dir assets\models --ort-dylib <path-to-onnxruntime.dll> --threads 1,2,4 --iters 40
+# 5. ONNX (ort) 线程数基准 + 后台 WGC 游戏掉帧实测（零参数自动使用内置模型与内置 ORT，输出 probe-out\probe4_onnx.json）
+cargo run --release --bin petit-probe -- onnx
 ```

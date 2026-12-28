@@ -1489,8 +1489,8 @@ fn pre_emit_hook_blocks_presses_allows_cancel_and_never_blocks_releases_or_moves
 
 #[test]
 fn bag_full_decision_1c_all_three_branches() {
-    // Branch A (R11): No cook_bag_full.png + max_rounds == 0 -> fails fast at Engine::start
-    // BEFORE any backend side effects (no residual release, preflight, focus handover, capture, or arming).
+    // Branch A: No cook_bag_full.png + max_rounds == 0 -> allowed to start and cooks until
+    // ingredients become `Insufficient`, ending cleanly with `StopReason::Completed`.
     {
         let assets = SynthAssets::shared();
         let clock = Arc::new(MockClock::new());
@@ -1502,7 +1502,35 @@ fn bag_full_decision_1c_all_three_branches() {
             1280,
             720,
             Scene::menu_active(&[SWATCH_NORMAL]),
-            Box::new(|_, _| {}),
+            Box::new(|sim, act| match act {
+                InputAction::MouseLeftDown(cp)
+                    if is_click_in_start_btn(*cp, sim.width, sim.height) =>
+                {
+                    sim.scene = Scene::Skip {
+                        with_bag_full_toast: false,
+                    };
+                }
+                InputAction::KeyDown(LogicalKey::Cancel)
+                    if matches!(sim.scene, Scene::Skip { .. }) =>
+                {
+                    sim.scene = Scene::Stage2;
+                }
+                InputAction::MouseLeftDown(cp)
+                    if is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+                {
+                    match sim.scene {
+                        Scene::Stage2 => sim.scene = Scene::Reward,
+                        Scene::Reward => {
+                            sim.scene = Scene::Menu {
+                                button: MenuButtonState::Insufficient,
+                                slots: vec![(322, SWATCH_NORMAL)],
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }),
             None,
         );
         let missing_dir = make_temp_dir("no_bag_tpl");
@@ -1515,7 +1543,7 @@ fn bag_full_decision_1c_all_three_branches() {
             max_quality: CookMaxQuality::Blue,
             auto_max_batch: false,
         };
-        let (start_res, reason, _, calls) = run_cooking_engine_full(
+        let (start_res, reason, _, _) = run_cooking_engine_full(
             cfg,
             AppConfig::default(),
             asset_paths,
@@ -1524,23 +1552,16 @@ fn bag_full_decision_1c_all_three_branches() {
             Arc::clone(&input),
             [1280, 720],
         );
-        assert!(matches!(
-            start_res,
-            Err(EngineError::Stopped(Some(StopReason::SafetyStop { ref code, .. })))
-                if code == "bag_full_template_missing_unlimited_rounds"
-        ));
-        assert!(matches!(
-            reason,
-            StopReason::SafetyStop { ref code, .. }
-                if code == "bag_full_template_missing_unlimited_rounds"
-        ));
-        assert_eq!(
-            calls.total_side_effects(),
-            0,
-            "missing bag_full + max_rounds=0 must fail BEFORE any backend/OS side effects (calls={calls:?})"
+        assert!(
+            start_res.is_ok(),
+            "missing bag_full + max_rounds=0 must be allowed to start, got {start_res:?}"
         );
-        assert!(!input.is_armed());
-        assert!(input.recorded().is_empty());
+        assert_eq!(
+            reason,
+            StopReason::Completed,
+            "max_rounds=0 without bag_full should cook until Insufficient and complete cleanly"
+        );
+        assert_eq!(frames.snapshot_counters().0, 1);
     }
 
     // Branch B: No cook_bag_full.png + max_rounds = 5 + 2 consecutive abnormal rounds that leave
@@ -2001,11 +2022,12 @@ fn cook_start_no_response_retry_dual_check_and_timeouts() {
 
 #[test]
 fn config_compat_defaults_prestart_zero_side_effects_and_release_zero_onnx_check() {
-    // 1. CookingConfig serde defaults for missing fields (`auto_max_batch = true`) +
+    // 1. CookingConfig serde defaults for missing fields (`max_rounds = 20`, `auto_max_batch = true`) +
     //    fail-closed rejection of deprecated fields (R4).
     let empty: CookingConfig = serde_json::from_str("{}").expect("empty JSON uses defaults");
     assert_eq!(empty, CookingConfig::default());
-    assert_eq!(empty.max_rounds, 0);
+    assert_eq!(empty.max_rounds, DEFAULT_COOK_MAX_ROUNDS);
+    assert_eq!(empty.max_rounds, 20);
     assert_eq!(empty.max_quality, CookMaxQuality::Blue);
     assert!(empty.auto_max_batch);
 
@@ -2045,7 +2067,12 @@ fn config_compat_defaults_prestart_zero_side_effects_and_release_zero_onnx_check
         );
     }
 
-    // 2. max_rounds=0 without cook_bag_full.png fails fast at Engine::start BEFORE ANY backend/OS side effects (R11).
+    // 2. Corrupt optional cook_bag_full.png fails fast at Engine::start BEFORE ANY backend/OS side effects.
+    let corrupt_dir = make_temp_dir("prestart_corrupt_bag");
+    let corrupt_bag_dir = corrupt_dir.0.join("cooking");
+    fs::create_dir_all(&corrupt_bag_dir).unwrap();
+    fs::write(corrupt_bag_dir.join("cook_bag_full.png"), b"not-a-valid-png").unwrap();
+
     let assets = SynthAssets::shared();
     let clock = Arc::new(MockClock::new());
     let input = make_input(1280, 720);
@@ -2067,24 +2094,22 @@ fn config_compat_defaults_prestart_zero_side_effects_and_release_zero_onnx_check
     let (start_res, reason, _, calls) = run_cooking_engine_full(
         cfg,
         AppConfig::default(),
-        AssetPaths::default(),
+        AssetPaths {
+            templates_dir: corrupt_dir.0.clone(),
+            ..AssetPaths::default()
+        },
         clock,
         Arc::clone(&frames) as Arc<dyn FrameSource>,
         Arc::clone(&input),
         [1280, 720],
     );
-    assert!(matches!(
-        start_res,
-        Err(EngineError::Stopped(Some(StopReason::SafetyStop { ref code, .. })))
-            if code == "bag_full_template_missing_unlimited_rounds"
-    ));
     assert!(
-        matches!(
-            reason,
-            StopReason::SafetyStop { ref code, .. }
-                if code == "bag_full_template_missing_unlimited_rounds"
-        ),
-        "expected SafetyStop(bag_full_template_missing_unlimited_rounds), got {reason:?}"
+        matches!(start_res, Err(EngineError::Internal(ref msg)) if msg.contains("load cooking vision templates")),
+        "corrupt bag_full template must fail prestart cleanly, got {start_res:?}"
+    );
+    assert!(
+        matches!(reason, StopReason::TaskError(ref msg) if msg.contains("load cooking vision templates")),
+        "expected TaskError on corrupt bag_full template, got {reason:?}"
     );
     assert_eq!(
         calls.total_side_effects(),
@@ -2773,7 +2798,8 @@ fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
     };
 
     // Part A: `validate_prestart` passes while valid `cook_bag_full.png` exists, then file is
-    // removed before a direct `cooking::run` call -> `run` loads once and fails closed with SafetyStop.
+    // removed before a direct `cooking::run` call -> `run` still allows `max_rounds = 0` and exits
+    // cleanly with `Ok(())` once ingredients are `Insufficient`.
     {
         let tpl_dir = make_temp_dir("r2_1_removed");
         assets.write_bag_full_template_to(&tpl_dir.0);
@@ -2795,7 +2821,10 @@ fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
             Arc::clone(&input),
             1280,
             720,
-            Scene::menu_active(&[SWATCH_NORMAL]),
+            Scene::Menu {
+                button: MenuButtonState::Insufficient,
+                slots: vec![(322, SWATCH_NORMAL)],
+            },
             Box::new(|_, _| {}),
             None,
         );
@@ -2808,15 +2837,8 @@ fn bag_full_template_removed_or_oversized_after_prestart_is_caught_r2_1() {
             Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
             None,
         );
-        let err = run(&cfg, &ctx, &asset_paths).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                RuntimeError::SafetyStop { ref code, .. }
-                    if code == "bag_full_template_missing_unlimited_rounds"
-            ),
-            "expected SafetyStop when bag_full template removed before run, got {err:?}"
-        );
+        run(&cfg, &ctx, &asset_paths)
+            .expect("max_rounds=0 without bag_full must allow start and complete on Insufficient");
         assert!(input.recorded().is_empty());
     }
 
