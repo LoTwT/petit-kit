@@ -5871,3 +5871,209 @@ fn pr2_r3_locked_water_edge_recovery_turn_and_pivot_loop_converge_to_safety_stop
         ));
     }
 }
+
+#[test]
+fn pr3_pond_auto_eat_recovers_with_light_pitch_and_respects_disable() {
+    use crate::platform::{FrameSource, MockClock, MockInputController, RecordedInput};
+    use crate::runtime::{DiagnosticWriter, StopSignal, TaskContext};
+    use crate::tasks::fishing::vision::HUNGER_ZERO_ROI;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let z_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_z_key.png"
+    ))
+    .unwrap();
+    let zero_tpl = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_zero_mask.png"
+    ))
+    .unwrap();
+
+    // Helper: run pond fishing with a low-stamina patrol frame that recovers after short-press Z.
+    let run_pond_case = |auto_eat: bool| {
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = Arc::new(MockInputController::new());
+        input.arm(1).unwrap();
+        let z_seen = Arc::new(AtomicBool::new(false));
+        let anim_frames = Arc::new(AtomicUsize::new(0));
+        let seq_counter = Arc::new(AtomicUsize::new(0));
+
+        struct PondEatFrameSource {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            z_seen: Arc<AtomicBool>,
+            anim_frames: Arc<AtomicUsize>,
+            seq: Arc<AtomicUsize>,
+            z_tpl: BgrImage,
+            zero_tpl: GrayImage,
+            latest: Mutex<Option<Arc<Frame>>>,
+        }
+        impl PondEatFrameSource {
+            fn make_next(&self) -> Arc<Frame> {
+                let recs = self.input.recorded();
+                if recs.iter().any(|r| {
+                    matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood)))
+                }) {
+                    self.z_seen.store(true, Ordering::SeqCst);
+                }
+                let s = (self.seq.fetch_add(1, Ordering::SeqCst) + 1) as u64;
+                let mut img = textured_scene(0, 0);
+                // Draw white line & water on left so patrol has a valid route.
+                fill_rect(&mut img, RefRect::new(628, 120, 24, 520), [245, 245, 245]);
+                let z_pressed = self.z_seen.load(Ordering::SeqCst);
+                if !z_pressed {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    if s >= 3 {
+                        for y in 0..self.zero_tpl.height() {
+                            for x in 0..self.zero_tpl.width() {
+                                if self.zero_tpl.pixel(x, y).unwrap_or(0) > 128 {
+                                    img.set_pixel(
+                                        HUNGER_ZERO_ROI.x + 12 + x,
+                                        HUNGER_ZERO_ROI.y + 6 + y,
+                                        [25, 130, 245],
+                                    );
+                                }
+                            }
+                        }
+                        paste_bgr(&mut img, &self.z_tpl, 1081, 595);
+                        fill_rect(&mut img, RefRect::new(1076, 560, 28, 28), [40, 180, 230]);
+                    }
+                } else if self.anim_frames.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    // Eating animation finished -> restored idle HUD!
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                let frame = Arc::new(Frame {
+                    seq: s,
+                    width: img.width(),
+                    height: img.height(),
+                    bgr: img.data().to_vec(),
+                    captured_at: self.clock.now(),
+                    captured_at_reliable: true,
+                    system_relative_time_100ns: None,
+                    geometry_epoch: 1,
+                });
+                *self.latest.lock().unwrap() = Some(Arc::clone(&frame));
+                frame
+            }
+        }
+        impl FrameSource for PondEatFrameSource {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let g = self.latest.lock().unwrap();
+                if g.is_some() {
+                    return g.clone();
+                }
+                drop(g);
+                Some(self.make_next())
+            }
+            fn wait_frame_after_seq(&self, prev_seq: u64, _timeout: Duration) -> Result<Arc<Frame>, crate::platform::PlatformError> {
+                loop {
+                    let f = self.make_next();
+                    if f.seq > prev_seq {
+                        return Ok(f);
+                    }
+                }
+            }
+            fn capture_fresh_after(&self, after: Instant, _timeout: Duration) -> Result<Arc<Frame>, crate::platform::PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(Duration::from_millis(20));
+                }
+                Ok(self.make_next())
+            }
+            fn close(&self) {}
+        }
+
+        let frames = Arc::new(PondEatFrameSource {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            z_seen: Arc::clone(&z_seen),
+            anim_frames: Arc::clone(&anim_frames),
+            seq: Arc::clone(&seq_counter),
+            z_tpl: z_tpl.clone(),
+            zero_tpl: zero_tpl.clone(),
+            latest: Mutex::new(None),
+        });
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::clone(&stop),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+
+        let world = Arc::new(Mutex::new(SimWorld::new(
+            Arc::clone(&clock),
+            Arc::clone(&input),
+            Arc::clone(&stop),
+        )));
+        {
+            let mut w = world.lock().unwrap();
+            w.stage = SimStage::PatrolClear;
+            w.never_spawn_fish = true;
+        }
+        let mut backend = MockPondAiBackend::new(world);
+        let mut strategy = DirectFlickAimStrategy;
+        let cfg = PondFishingConfig {
+            max_catches: 5,
+            no_catch_timeout_min: 5,
+            auto_eat,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.light_pitch.steps = 2;
+        rcfg.light_pitch.step_delay_ms = 0;
+        rcfg.light_pitch.settle_ms = 0;
+        rcfg.auto_eat.poll_interval_ms = 50;
+        rcfg.max_patrol_ticks = Some(2);
+        rcfg.save_safety_diagnostics = false;
+
+        let res = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        );
+        (res, input.recorded(), input.held_inputs())
+    };
+
+    // 1. `auto_eat: true`: recovers via short Z, runs lightweight 2-step pitch, finishes patrol cleanly.
+    let (ok_res, ok_recs, ok_held) = run_pond_case(true);
+    let summary = ok_res.expect("pond auto_eat=true must recover and resume patrol");
+    assert_eq!(summary.core.stats.auto_eats, 1);
+    assert!(ok_held.is_empty());
+    assert_walk_only_and_zero_move_abs(&ok_recs);
+    let z_presses = ok_recs
+        .iter()
+        .filter(|r| matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))))
+        .count();
+    assert_eq!(z_presses, 1, "pond auto_eat must emit exactly one Z short press");
+    let downward_pitches = ok_recs
+        .iter()
+        .filter(|r| matches!(r, RecordedInput::Action(InputAction::MoveRel3d { dx: 0, dy }) if *dy > 0))
+        .count();
+    assert!(
+        downward_pitches >= 3,
+        "expected startup pitch (1) + post-eat light pitch (2), got {downward_pitches}"
+    );
+
+    // 2. `auto_eat: false`: preserves immediate SafetyStop with ZERO Z presses.
+    let (off_res, off_recs, off_held) = run_pond_case(false);
+    let err = off_res.expect_err("pond auto_eat=false must immediately SafetyStop");
+    assert!(
+        matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_zero_hunger"),
+        "expected stamina_zero_hunger, got {err:?}"
+    );
+    assert!(off_held.is_empty());
+    assert!(
+        !off_recs.iter().any(|r| matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood)))),
+        "auto_eat=false must never press Z"
+    );
+}

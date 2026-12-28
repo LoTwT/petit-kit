@@ -1867,6 +1867,7 @@ fn stamina_pre_emit_hook_transient_alert_triggers_safety_stop_with_uid_masked_di
 
     let cfg = CoastalFishingConfig {
         max_catches: 5,
+        auto_eat: false,
         ..CoastalFishingConfig::default()
     };
     let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
@@ -4273,4 +4274,149 @@ fn pr14_r1_dual_fish_school_never_ping_pongs_in_transition_zone_or_vetoes_solid_
         );
         assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
     }
+}
+
+#[test]
+fn pr3_coastal_auto_eat_recovers_with_light_pitch_and_respects_disable() {
+    use crate::tasks::fishing::vision::HUNGER_ZERO_ROI;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let z_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_z_key.png"
+    ))
+    .unwrap();
+    let zero_tpl = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_zero_mask.png"
+    ))
+    .unwrap();
+
+    let run_coastal_case = |auto_eat: bool| {
+        let tmp = make_temp_dir("coastal_auto_eat");
+        let clock = Arc::new(MockClock::new());
+        let stop = Arc::new(StopSignal::new());
+        let input = make_mock_input();
+        let z_seen = Arc::new(AtomicBool::new(false));
+        let anim_frames = Arc::new(AtomicUsize::new(0));
+        let input_for_f = Arc::clone(&input);
+        let z_seen_f = Arc::clone(&z_seen);
+        let anim_f = Arc::clone(&anim_frames);
+        let z_tpl_f = z_tpl.clone();
+        let zero_tpl_f = zero_tpl.clone();
+
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(25),
+            move |seq| {
+                if input_for_f.recorded().iter().any(|r| {
+                    matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood)))
+                }) {
+                    z_seen_f.store(true, Ordering::SeqCst);
+                }
+                let mut img = textured_coastal_scene(0, 0);
+                if !z_seen_f.load(Ordering::SeqCst) {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    if seq >= 3 {
+                        for y in 0..zero_tpl_f.height() {
+                            for x in 0..zero_tpl_f.width() {
+                                if zero_tpl_f.pixel(x, y).unwrap_or(0) > 128 {
+                                    img.set_pixel(
+                                        HUNGER_ZERO_ROI.x + 12 + x,
+                                        HUNGER_ZERO_ROI.y + 6 + y,
+                                        [25, 130, 245],
+                                    );
+                                }
+                            }
+                        }
+                        paste_bgr(&mut img, &z_tpl_f, 1081, 595);
+                        fill_rect(&mut img, RefRect::new(1076, 560, 28, 28), [40, 180, 230]);
+                    }
+                } else if anim_f.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                img
+            },
+        );
+        let (ctx, _diag) = make_ctx(
+            Arc::clone(&frames) as Arc<dyn FrameSource>,
+            Arc::clone(&input),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+
+        let mut ocean_left = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut ocean_left, 0, 0, 585, REF_HEIGHT);
+        let seg_left = make_coastal_seg(ocean_left, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize]);
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| seg_left.clone()),
+            fish_fn: Box::new(|_, _| Vec::new()),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 1.0,
+                probs: [1.0, 0.0, 0.0, 0.0],
+            }),
+        };
+
+        let cfg = CoastalFishingConfig {
+            max_catches: 5,
+            no_catch_timeout_min: 5,
+            auto_eat,
+            ..CoastalFishingConfig::default()
+        };
+        let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+        rt_cfg.pitch.steps = 1;
+        rt_cfg.pitch.step_delay_ms = 0;
+        rt_cfg.pitch.settle_ms = 0;
+        rt_cfg.light_pitch.steps = 2;
+        rt_cfg.light_pitch.step_delay_ms = 0;
+        rt_cfg.light_pitch.settle_ms = 0;
+        rt_cfg.auto_eat.poll_interval_ms = 50;
+        rt_cfg.max_patrol_ticks = Some(2);
+        rt_cfg.save_safety_diagnostics = false;
+
+        let res = run_coastal_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            CalibrationStore::memory_only(),
+            &rt_cfg,
+        );
+        (res, input.recorded(), input.held_inputs())
+    };
+
+    // 1. `auto_eat: true`: recovers via short Z, runs lightweight 2-step pitch, finishes patrol cleanly.
+    let (ok_res, ok_recs, ok_held) = run_coastal_case(true);
+    let summary = ok_res.expect("coastal auto_eat=true must recover and resume patrol");
+    assert_eq!(summary.core.stats.auto_eats, 1);
+    assert!(ok_held.is_empty());
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&ok_recs);
+    let z_presses = ok_recs
+        .iter()
+        .filter(|r| matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))))
+        .count();
+    assert_eq!(z_presses, 1, "coastal auto_eat must emit exactly one Z short press");
+    let downward_pitches = ok_recs
+        .iter()
+        .filter(|r| matches!(r, RecordedInput::Action(InputAction::MoveRel3d { dx: 0, dy }) if *dy > 0))
+        .count();
+    assert!(
+        downward_pitches >= 3,
+        "expected startup pitch (1) + post-eat light pitch (2), got {downward_pitches}"
+    );
+
+    // 2. `auto_eat: false`: preserves immediate SafetyStop with ZERO Z presses.
+    let (off_res, off_recs, off_held) = run_coastal_case(false);
+    let err = off_res.expect_err("coastal auto_eat=false must immediately SafetyStop");
+    assert!(
+        matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_zero_hunger"),
+        "expected stamina_zero_hunger, got {err:?}"
+    );
+    assert!(off_held.is_empty());
+    assert!(
+        !off_recs.iter().any(|r| matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood)))),
+        "auto_eat=false must never press Z"
+    );
 }

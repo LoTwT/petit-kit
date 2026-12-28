@@ -108,6 +108,8 @@ pub struct CoastalFishingConfig {
     pub target_quality: TargetFishQuality,
     /// Enable unified `contour_2d` wooden-pier distance-field bypass (`true` by default).
     pub pier_bypass_enabled: bool,
+    /// Automatically short-press `[Z]` to eat portable quick-food on low stamina (`true` by default).
+    pub auto_eat: bool,
 }
 
 impl Default for CoastalFishingConfig {
@@ -121,6 +123,7 @@ impl Default for CoastalFishingConfig {
             no_catch_timeout_min: 5,
             target_quality: TargetFishQuality::All,
             pier_bypass_enabled: true,
+            auto_eat: true,
         }
     }
 }

@@ -239,7 +239,11 @@ pub fn retract_cast_and_wait_with_guard(
             return Ok(true);
         }
 
+        let _retract_permit = effective_pre
+            .filter(|g| g.is_in_auto_eat_recovery())
+            .map(|g| g.allow_stamina_recovery_retract_for_frame(pre.seq));
         if let Err(err) = tap_mouse_left_3d(ctx, &pre, 80) {
+            drop(_retract_permit);
             return Err(resolve_stamina_emit_block(
                 ctx,
                 guard,
@@ -248,6 +252,7 @@ pub fn retract_cast_and_wait_with_guard(
                 err,
             ));
         }
+        drop(_retract_permit);
 
         let retract_done_at = ctx.now();
         let deadline = retract_done_at + timeout;

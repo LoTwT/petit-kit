@@ -3,7 +3,7 @@
 //! Strictly zero `.onnx` weights, zero real sleep (`MockClock`), zero external absolute paths,
 //! and 100% deterministic across macOS and Windows.
 
-use crate::game::{LogicalKey, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
+use crate::game::{ClientPoint, LogicalKey, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
 use crate::platform::{
     decode_png_to_bgr24, Clock, Frame, FrameSource, HeldInputs, InputAction, InputController,
     InputIntent, MockClock, MockInputController, PlatformError, RecordedInput, WindowState,
@@ -15,6 +15,9 @@ use crate::runtime::{
 };
 use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::fishing::ai::{FishDetection, ReticleClass, ReticleClassification};
+use crate::tasks::fishing::auto_eat::{
+    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatTracker,
+};
 use crate::tasks::fishing::calibration::{
     calibration_path_beside, AdaptiveFlickTracker, CalibrationConfidence, CalibrationStore,
     FlickCalibration, DEFAULT_CALIBRATION_FILENAME, DEFAULT_PX_PER_MICKEY,
@@ -49,8 +52,8 @@ use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use crate::vision::VisionError;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -70,6 +73,8 @@ struct FishingTestAssets {
     zero_mask: GrayImage,
     no_stamina: GrayImage,
     food_empty: BgrImage,
+    food_z_key: BgrImage,
+    food_ui_blocked: GrayImage,
 }
 
 impl FishingTestAssets {
@@ -118,6 +123,14 @@ impl FishingTestAssets {
             .unwrap(),
             food_empty: load_template_bgr_bytes(include_bytes!(
                 "../../../../assets/templates/fishing/food_empty.png"
+            ))
+            .unwrap(),
+            food_z_key: load_template_bgr_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/food_z_key.png"
+            ))
+            .unwrap(),
+            food_ui_blocked: load_template_gray_bytes(include_bytes!(
+                "../../../../assets/templates/fishing/food_ui_blocked.png"
             ))
             .unwrap(),
         })
@@ -397,8 +410,30 @@ fn draw_center_toast_pill(img: &mut BgrImage) {
     fill_rect(img, RefRect::new(500, 178, 120, 10), [235, 235, 235]);
 }
 
+fn draw_food_z_key(img: &mut BgrImage) {
+    let assets = FishingTestAssets::shared();
+    paste_bgr(img, &assets.food_z_key, 1081, 595);
+}
+
+fn draw_food_equipped(img: &mut BgrImage) {
+    draw_food_z_key(img);
+    fill_rect(img, RefRect::new(1076, 560, 28, 28), [40, 180, 230]);
+}
+
+fn draw_food_ui_blocked_toast(img: &mut BgrImage) {
+    let assets = FishingTestAssets::shared();
+    fill_rect(img, RefRect::new(410, 162, 462, 46), [42, 44, 48]);
+    for y in 0..assets.food_ui_blocked.height() {
+        for x in 0..assets.food_ui_blocked.width() {
+            let v = assets.food_ui_blocked.pixel(x, y).unwrap_or(0);
+            img.set_pixel(LOW_STAMINA_TOAST_ROI.x + 120 + x, 172 + y, [v, v, v]);
+        }
+    }
+}
+
 fn draw_empty_food_slot(img: &mut BgrImage) {
     let assets = FishingTestAssets::shared();
+    draw_food_z_key(img);
     paste_bgr(img, &assets.food_empty, FOOD_SLOT_ROI.x + 8, FOOD_SLOT_ROI.y + 8);
 }
 
@@ -1781,10 +1816,20 @@ fn stop_guard_limits_target_quality_config_compat_and_panic_release() {
     let pond_cfg: PondFishingConfig = serde_json::from_str(old_pond_json).unwrap();
     assert_eq!(pond_cfg.target_quality, TargetFishQuality::All);
     assert_eq!(pond_cfg.max_catches, 10);
+    assert!(pond_cfg.auto_eat, "legacy PondFishingConfig JSON must default auto_eat=true");
 
     let gold_coastal_json = r#"{"target_quality": "gold_only", "max_duration_min": 30}"#;
     let coastal_cfg: CoastalFishingConfig = serde_json::from_str(gold_coastal_json).unwrap();
     assert_eq!(coastal_cfg.target_quality, TargetFishQuality::GoldOnly);
+    assert!(coastal_cfg.auto_eat, "legacy CoastalFishingConfig JSON must default auto_eat=true");
+
+    let disabled_pond: PondFishingConfig =
+        serde_json::from_str(r#"{"auto_eat": false, "max_catches": 5}"#).unwrap();
+    assert!(!disabled_pond.auto_eat);
+    let disabled_coastal: CoastalFishingConfig =
+        serde_json::from_str(r#"{"auto_eat": false, "max_catches": 5}"#).unwrap();
+    assert!(!disabled_coastal.auto_eat);
+
     assert!(serde_json::from_str::<PondFishingConfig>(r#"{"unknown_field": 1}"#).is_err());
     assert!(serde_json::from_str::<CoastalFishingConfig>(r#"{"unknown_field": 1}"#).is_err());
 
@@ -6285,6 +6330,685 @@ fn pr2_r1_r2_alpha_catch_toast_illumination_and_reel_recency_deadline_independen
             "R2b: post-idle evidence window must be independent of reel_deadline"
         );
         assert_eq!(guard.stats().catches, 1);
+        input.assert_zero_move_abs();
+    }
+}
+
+// ===========================================================================
+// PR-3 Tests: FishingPreEmitGuard AutoEat Permits, Toast Fade-Out Guard,
+// Consecutive Ineffective Cap, Empty/Blocked/Timeout Diagnostics & Full Recovery
+// ===========================================================================
+
+#[test]
+fn pr3_pre_emit_guard_auto_eat_permits_resolve_deadlock_and_block_abuse() {
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+    let guard = FishingPreEmitGuard::new(dialogue, stamina, StaminaGuardPolicy::default());
+    let now = Instant::now();
+
+    // Clean frame, low-stamina frame, low-stamina + dialogue frame.
+    let clean_f = frame_from_bgr(1, now, &base_water_scene());
+
+    let mut low_img = base_water_scene();
+    draw_zero_hunger(&mut low_img);
+    let low_f10 = frame_from_bgr(10, now, &low_img);
+    let low_f11 = frame_from_bgr(11, now, &low_img);
+
+    let mut low_dlg_img = low_img.clone();
+    draw_dialogue(&mut low_dlg_img, SynthDialogue::Teardrop);
+    let low_dlg_f20 = frame_from_bgr(20, now, &low_dlg_img);
+    let low_dlg_f21 = frame_from_bgr(21, now, &low_dlg_img);
+
+    let mut low_wait_img = low_img.clone();
+    draw_dialogue(&mut low_wait_img, SynthDialogue::Waiting);
+    let low_wait_f22 = frame_from_bgr(22, now, &low_wait_img);
+
+    // 1. `QuickFood` WITHOUT permit is ALWAYS blocked (even on a clean frame!).
+    assert!(matches!(
+        guard.evaluate(&clean_f, &InputAction::KeyDown(LogicalKey::QuickFood)),
+        EmitGuardDecision::Abort(_)
+    ));
+    assert!(matches!(
+        guard.evaluate(&low_f10, &InputAction::KeyDown(LogicalKey::QuickFood)),
+        EmitGuardDecision::Abort(_)
+    ));
+    assert!(!guard.has_latched_stamina_alert());
+
+    // 2. Low stamina + `QuickFoodEatPermit` on matching dialogue-free frame:
+    //    - First press allowed without latching stamina.
+    //    - Reuse of same permit strictly blocked.
+    //    - Wrong frame seq strictly blocked.
+    //    - Dialogue-occluded frame strictly blocked.
+    {
+        let _p = guard.allow_quick_food_eat_for_frame(10);
+        assert_eq!(
+            guard.evaluate(&low_f10, &InputAction::KeyDown(LogicalKey::QuickFood)),
+            EmitGuardDecision::Allow
+        );
+        assert!(
+            !guard.has_latched_stamina_alert(),
+            "QuickFoodEatPermit must not latch stamina stop alert"
+        );
+        assert!(
+            matches!(
+                guard.evaluate(&low_f10, &InputAction::KeyDown(LogicalKey::QuickFood)),
+                EmitGuardDecision::Abort(_)
+            ),
+            "single-use QuickFoodEatPermit must reject second press"
+        );
+    }
+    {
+        let _p_wrong_frame = guard.allow_quick_food_eat_for_frame(10);
+        assert!(matches!(
+            guard.evaluate(&low_f11, &InputAction::KeyDown(LogicalKey::QuickFood)),
+            EmitGuardDecision::Abort(_)
+        ));
+    }
+    {
+        let _p_dlg = guard.allow_quick_food_eat_for_frame(20);
+        assert!(matches!(
+            guard.evaluate(&low_dlg_f20, &InputAction::KeyDown(LogicalKey::QuickFood)),
+            EmitGuardDecision::Abort(_)
+        ));
+    }
+
+    // 3. Low stamina + dialogue:
+    //    - Outside recovery (`auto_eat == false`), DialogueDismissPermit is STILL blocked by stamina_alert.
+    {
+        let _dp = guard
+            .allow_dialogue_advance_for_frame(20, DialogueKind::Teardrop)
+            .unwrap();
+        assert!(matches!(
+            guard.evaluate(&low_dlg_f20, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Abort(_)
+        ));
+        assert!(guard.take_latched_stamina_alert().is_some());
+    }
+    //    - Inside recovery, DialogueDismissPermit on matching `(seq, kind != Waiting)` is allowed
+    //      once without latching stamina; frame change, Waiting, or reuse is rejected.
+    {
+        let _rec = guard.enter_auto_eat_recovery();
+        let _dp = guard
+            .allow_dialogue_advance_for_frame(20, DialogueKind::Teardrop)
+            .unwrap();
+        assert_eq!(
+            guard.evaluate(&low_dlg_f20, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Allow
+        );
+        assert!(!guard.has_latched_stamina_alert());
+        // Reuse blocked (now falls through to stamina_alert since permit consumed).
+        assert!(matches!(
+            guard.evaluate(&low_dlg_f20, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Abort(_)
+        ));
+        let _ = guard.take_latched_stamina_alert();
+
+        // Wrong frame seq rejected.
+        let _dp2 = guard
+            .allow_dialogue_advance_for_frame(20, DialogueKind::Teardrop)
+            .unwrap();
+        assert!(matches!(
+            guard.evaluate(&low_dlg_f21, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Abort(_)
+        ));
+        // Waiting dialogue rejected even with permit on another frame.
+        assert!(guard
+            .allow_dialogue_advance_for_frame(22, DialogueKind::Waiting)
+            .is_none());
+        assert!(matches!(
+            guard.evaluate(&low_wait_f22, &InputAction::KeyDown(LogicalKey::Interact)),
+            EmitGuardDecision::Abort(_)
+        ));
+    }
+
+    // 4. Low stamina + active-rod 3D retract (`MouseLeftDown`):
+    //    - Without recovery/permit -> blocked by stamina_alert.
+    assert!(matches!(
+        guard.evaluate(&low_f10, &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 })),
+        EmitGuardDecision::Abort(_)
+    ));
+    assert!(guard.take_latched_stamina_alert().is_some());
+
+    //    - Inside recovery + frame-bound `StaminaRecoveryRetractPermit` -> allowed once on
+    //      dialogue-free matching frame without latching; wrong frame, dialogue, or reuse blocked.
+    //    - Arbitrary movement (`MoveForward`) remains blocked even inside recovery!
+    {
+        let _rec = guard.enter_auto_eat_recovery();
+        let _rp = guard.allow_stamina_recovery_retract_for_frame(10);
+        assert_eq!(
+            guard.evaluate(&low_f10, &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 })),
+            EmitGuardDecision::Allow
+        );
+        assert!(!guard.has_latched_stamina_alert());
+        // Reuse blocked.
+        assert!(matches!(
+            guard.evaluate(&low_f10, &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 })),
+            EmitGuardDecision::Abort(_)
+        ));
+        let _ = guard.take_latched_stamina_alert();
+
+        // Wrong frame blocked.
+        let _rp_wrong = guard.allow_stamina_recovery_retract_for_frame(10);
+        assert!(matches!(
+            guard.evaluate(&low_f11, &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 })),
+            EmitGuardDecision::Abort(_)
+        ));
+        drop(_rp_wrong);
+
+        // Dialogue frame blocked.
+        let _rp_dlg = guard.allow_stamina_recovery_retract_for_frame(20);
+        assert!(matches!(
+            guard.evaluate(&low_dlg_f20, &InputAction::MouseLeftDown(ClientPoint { x: 0, y: 0 })),
+            EmitGuardDecision::Abort(_)
+        ));
+        drop(_rp_dlg);
+
+        // Non-permitted movement key STILL blocked by stamina_alert!
+        assert!(matches!(
+            guard.evaluate(&low_f10, &InputAction::KeyDown(LogicalKey::MoveForward)),
+            EmitGuardDecision::Abort(_)
+        ));
+        assert!(guard.take_latched_stamina_alert().is_some());
+    }
+}
+
+#[test]
+fn pr3_auto_eat_toast_fade_guard_and_consecutive_ineffective_cap() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    // Part A: `no_stamina_icon` fades naturally at ~850 ms (< toast_fade_guard_ms = 1200 ms) with
+    // NO eating animation, then reappears before 1200 ms -> MUST NOT falsely declare recovery!
+    {
+        let tmp = make_temp_dir("auto_eat_toast_fade");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_press_at: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let z_obs = Arc::clone(&z_press_at);
+        input.set_observer(Box::new(move |rec, t| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))) {
+                *z_obs.lock().unwrap() = Some(t);
+            }
+        }));
+        let clk_f = Arc::clone(&clock);
+        let z_read = Arc::clone(&z_press_at);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_food_equipped(&mut img);
+                let elapsed_since_z = z_read
+                    .lock()
+                    .unwrap()
+                    .map(|t0| clk_f.elapsed_since_base().saturating_sub(t0));
+                // Toast naturally fades in [650ms, 1050ms), then low stamina persists/reappears.
+                let show_toast = match elapsed_since_z {
+                    None => true,
+                    Some(d) if d >= Duration::from_millis(650) && d < Duration::from_millis(1050) => {
+                        false
+                    }
+                    Some(_) => true,
+                };
+                if show_toast {
+                    draw_no_stamina_toast(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut stop_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: true,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let cfg = AutoEatConfig {
+            settle_timeout_ms: 1_800,
+            toast_fade_guard_ms: 1_200,
+            poll_interval_ms: 100,
+            ..Default::default()
+        };
+        let f0 = ctx.latest_frame().unwrap();
+        let err = recover_stamina_via_auto_eat(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut stop_guard,
+            &pre_emit,
+            &mut tracker,
+            &cfg,
+            &f0,
+            "stamina_no_stamina_icon",
+        )
+        .expect_err("brief <1.2s natural fade-out of no_stamina_icon must not fake recovery");
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_eat_failed"),
+            "expected stamina_eat_failed, got {err:?}"
+        );
+        input.assert_zero_move_abs();
+    }
+
+    // Part B: Consecutive ineffective eats (2 recoveries with toast fade-out past 1.2s and NO
+    // fishing progress) -> 3rd trigger immediately converges to `SafetyStop("stamina_eat_ineffective")`
+    // with UID-masked diagnostic PNG and ZERO 3rd `Z` press. Calling `note_fishing_progress()` resets it.
+    {
+        let tmp = make_temp_dir("auto_eat_ineffective_cap");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_count = Arc::new(AtomicUsize::new(0));
+        let z_obs = Arc::clone(&z_count);
+        let last_z_at: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let z_at_obs = Arc::clone(&last_z_at);
+        input.set_observer(Box::new(move |rec, t| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))) {
+                z_obs.fetch_add(1, Ordering::SeqCst);
+                *z_at_obs.lock().unwrap() = Some(t);
+            }
+        }));
+        let clk_f = Arc::clone(&clock);
+        let z_at_read = Arc::clone(&last_z_at);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_food_equipped(&mut img);
+                // Toast visible initially, fades naturally 300ms after Z without eating animation.
+                let faded = z_at_read
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|t0| clk_f.elapsed_since_base().saturating_sub(t0) >= Duration::from_millis(300));
+                if !faded {
+                    draw_no_stamina_toast(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut stop_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: true,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let cfg = AutoEatConfig {
+            settle_timeout_ms: 2_200,
+            toast_fade_guard_ms: 600,
+            poll_interval_ms: 100,
+            max_consecutive_ineffective_eats: 2,
+            ..Default::default()
+        };
+
+        // Recovery #1 -> consecutive = 1.
+        let f0 = ctx.latest_frame().unwrap();
+        let out1 = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut stop_guard, &pre_emit, &mut tracker, &cfg, &f0,
+            "stamina_no_stamina_icon",
+        )
+        .expect("1st recovery should succeed");
+        assert_eq!(out1.consecutive_ineffective_eats, 1);
+
+        // Recovery #2 (no fishing progress in between) -> consecutive = 2.
+        *last_z_at.lock().unwrap() = None;
+        let out2 = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut stop_guard, &pre_emit, &mut tracker, &cfg,
+            &out1.frame, "stamina_no_stamina_icon",
+        )
+        .expect("2nd recovery should succeed");
+        assert_eq!(out2.consecutive_ineffective_eats, 2);
+        assert_eq!(z_count.load(Ordering::SeqCst), 2);
+
+        // 3rd immediate low-stamina trigger -> MUST converge to SafetyStop without pressing Z again!
+        let err = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut stop_guard, &pre_emit, &mut tracker, &cfg,
+            &out2.frame, "stamina_no_stamina_icon",
+        )
+        .expect_err("3rd ineffective eat must converge to SafetyStop");
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_eat_ineffective"),
+            "expected stamina_eat_ineffective, got {err:?}"
+        );
+        assert_eq!(z_count.load(Ordering::SeqCst), 2, "must not emit a 3rd Z press after hitting cap");
+
+        // Confirm fishing progress resets the consecutive streak.
+        tracker.note_fishing_progress();
+        assert_eq!(tracker.consecutive_ineffective_eats(), 0);
+
+        drop(ctx);
+        drop(diag);
+        let pngs: Vec<PathBuf> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        assert!(!pngs.is_empty(), "stamina_eat_ineffective must persist UID-masked diagnostic PNG");
+        let (w, h, bgr) = decode_png_to_bgr24(&pngs[0]).unwrap();
+        assert_eq!(verify_uid_mask_zeroed(&bgr, w, h).1, 0);
+    }
+}
+
+#[test]
+fn pr3_auto_eat_empty_slot_blocked_dialogue_timeout_and_full_recovery() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    // Helper: run one auto-eat scenario and inspect diagnostic PNG UID zeroing.
+    let assert_diag_uid_zeroed = |dir: &Path| {
+        let pngs: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        assert!(!pngs.is_empty(), "expected UID-masked diagnostic PNG in {}", dir.display());
+        let (w, h, bgr) = decode_png_to_bgr24(&pngs[0]).unwrap();
+        assert_eq!(verify_uid_mask_zeroed(&bgr, w, h).1, 0, "UID mask must be all-zero");
+    };
+
+    // Case 1: Empty food slot (with [Z] visible) -> SafetyStop("stamina_food_slot_empty"), ZERO Z pressed.
+    {
+        let tmp = make_temp_dir("auto_eat_empty");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(|seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_zero_hunger(&mut img);
+                draw_empty_food_slot(&mut img);
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1, frames, Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()), Arc::clone(&clock) as Arc<dyn Clock>, Arc::clone(&diag), None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(Arc::clone(&dialogue), Arc::clone(&stamina), StaminaGuardPolicy::default());
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy { auto_eat: true, save_safety_diagnostics: true, ..Default::default() },
+            clock.now(),
+        ).with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let f0 = ctx.latest_frame().unwrap();
+        let err = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut guard, &pre_emit, &mut tracker,
+            &AutoEatConfig::default(), &f0, "stamina_zero_hunger",
+        ).unwrap_err();
+        assert!(matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_food_slot_empty"));
+        assert!(!input.timed_records().iter().any(|(_, r)| matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood)))));
+        drop(ctx);
+        drop(diag);
+        assert_diag_uid_zeroed(&tmp.0);
+    }
+
+    // Case 2: Unexpected dialogue appears AFTER pressing Z -> NEVER press `F`, immediate SafetyStop("stamina_eat_blocked") + UID diag.
+    {
+        let tmp = make_temp_dir("auto_eat_post_z_dlg");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_pressed = Arc::new(AtomicBool::new(false));
+        let z_obs = Arc::clone(&z_pressed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))) {
+                z_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let z_read = Arc::clone(&z_pressed);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_zero_hunger(&mut img);
+                draw_food_equipped(&mut img);
+                if z_read.load(Ordering::SeqCst) {
+                    draw_dialogue(&mut img, SynthDialogue::Choice);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1, frames, Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()), Arc::clone(&clock) as Arc<dyn Clock>, Arc::clone(&diag), None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(Arc::clone(&dialogue), Arc::clone(&stamina), StaminaGuardPolicy::default());
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy { auto_eat: true, save_safety_diagnostics: true, ..Default::default() },
+            clock.now(),
+        ).with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let f0 = ctx.latest_frame().unwrap();
+        let err = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut guard, &pre_emit, &mut tracker,
+            &AutoEatConfig { poll_interval_ms: 80, ..Default::default() }, &f0, "stamina_zero_hunger",
+        ).unwrap_err();
+        assert!(matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_eat_blocked"));
+        assert!(
+            !input.timed_records().iter().any(|(_, r)| matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact)))),
+            "must NEVER press F blindly on post-Z confirmation/unknown dialogue"
+        );
+        input.assert_zero_move_abs();
+        drop(ctx);
+        drop(diag);
+        assert_diag_uid_zeroed(&tmp.0);
+    }
+
+    // Case 3: Post-Z `food_ui_blocked` toast -> SafetyStop("stamina_eat_blocked") + UID diag.
+    {
+        let tmp = make_temp_dir("auto_eat_ui_blocked");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_pressed = Arc::new(AtomicBool::new(false));
+        let z_obs = Arc::clone(&z_pressed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))) {
+                z_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let z_read = Arc::clone(&z_pressed);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_zero_hunger(&mut img);
+                draw_food_equipped(&mut img);
+                if z_read.load(Ordering::SeqCst) {
+                    draw_food_ui_blocked_toast(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1, frames, Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()), Arc::clone(&clock) as Arc<dyn Clock>, Arc::clone(&diag), None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(Arc::clone(&dialogue), Arc::clone(&stamina), StaminaGuardPolicy::default());
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy { auto_eat: true, save_safety_diagnostics: true, ..Default::default() },
+            clock.now(),
+        ).with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let f0 = ctx.latest_frame().unwrap();
+        let err = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut guard, &pre_emit, &mut tracker,
+            &AutoEatConfig { poll_interval_ms: 80, ..Default::default() }, &f0, "stamina_zero_hunger",
+        ).unwrap_err();
+        assert!(matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_eat_blocked"));
+        drop(ctx);
+        drop(diag);
+        assert_diag_uid_zeroed(&tmp.0);
+    }
+
+    // Case 4: Full recovery with pre-eat dialogue (`F`) + active rod retraction (3D LMB) + short `Z`
+    // (70ms, never long hold) + eating animation (`!idle_hud`) -> settled full stamina (ZERO MoveAbs!).
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Stage {
+            DialogueAndActiveRod,
+            ActiveRodOnly,
+            IdleLowStamina,
+            EatingAnim,
+            Restored,
+        }
+        let stage = Arc::new(Mutex::new(Stage::DialogueAndActiveRod));
+        let anim_ticks = Arc::new(AtomicUsize::new(0));
+        let st_obs = Arc::clone(&stage);
+        let z_down_t = Arc::new(Mutex::new(None::<Duration>));
+        let z_up_t = Arc::new(Mutex::new(None::<Duration>));
+        let zd_obs = Arc::clone(&z_down_t);
+        let zu_obs = Arc::clone(&z_up_t);
+        input.set_observer(Box::new(move |rec, t| {
+            let mut st = st_obs.lock().unwrap();
+            match rec {
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact))
+                    if *st == Stage::DialogueAndActiveRod =>
+                {
+                    *st = Stage::ActiveRodOnly;
+                }
+                RecordedInput::SetHeldDiff {
+                    left_change: Some(true),
+                    ..
+                } if *st == Stage::ActiveRodOnly =>
+                {
+                    *st = Stage::IdleLowStamina;
+                }
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))
+                    if *st == Stage::IdleLowStamina =>
+                {
+                    *zd_obs.lock().unwrap() = Some(t);
+                    *st = Stage::EatingAnim;
+                }
+                RecordedInput::Action(InputAction::KeyUp(LogicalKey::QuickFood)) => {
+                    *zu_obs.lock().unwrap() = Some(t);
+                }
+                _ => {}
+            }
+        }));
+        let st_read = Arc::clone(&stage);
+        let anim_read = Arc::clone(&anim_ticks);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut st = st_read.lock().unwrap();
+                let mut img = base_water_scene();
+                match *st {
+                    Stage::DialogueAndActiveRod => {
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                        draw_zero_hunger(&mut img);
+                        draw_dialogue(&mut img, SynthDialogue::Teardrop);
+                    }
+                    Stage::ActiveRodOnly => {
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                        draw_zero_hunger(&mut img);
+                    }
+                    Stage::IdleLowStamina => {
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        draw_zero_hunger(&mut img);
+                        draw_food_equipped(&mut img);
+                    }
+                    Stage::EatingAnim => {
+                        // HUD hides for 2 frames during eating animation, then returns full stamina!
+                        if anim_read.fetch_add(1, Ordering::SeqCst) >= 2 {
+                            *st = Stage::Restored;
+                            draw_tool_tab(&mut img);
+                            draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        }
+                    }
+                    Stage::Restored => {
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    }
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1, frames, Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()), Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())), None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(Arc::clone(&dialogue), Arc::clone(&stamina), StaminaGuardPolicy::default());
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy { auto_eat: true, save_safety_diagnostics: false, ..Default::default() },
+            clock.now(),
+        ).with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let f0 = ctx.latest_frame().unwrap();
+        let outcome = recover_stamina_via_auto_eat(
+            &ctx, &vision, &dialogue, &stamina, &mut guard, &pre_emit, &mut tracker,
+            &AutoEatConfig { poll_interval_ms: 80, pre_eat_settle_ms: 40, ..Default::default() },
+            &f0, "stamina_zero_hunger",
+        ).expect("pre-eat dialogue + active rod + short Z must recover cleanly");
+        assert!(outcome.saw_animation);
+        assert_eq!(outcome.total_eats, 1);
+        assert_eq!(guard.stats().auto_eats, 1);
+        // Verify Z was a short pulse (~70 ms), NEVER long held.
+        let hold = z_up_t.lock().unwrap().unwrap().saturating_sub(z_down_t.lock().unwrap().unwrap());
+        assert_eq!(hold, Duration::from_millis(MIN_KEY_PULSE_MS));
         input.assert_zero_move_abs();
     }
 }

@@ -1093,6 +1093,7 @@ fn pier_bypass_stamina_pre_emit_hook_triggers_safety_stop_with_uid_masked_diagno
 
     let cfg = CoastalFishingConfig {
         no_catch_timeout_min: 5,
+        auto_eat: false,
         ..CoastalFishingConfig::default()
     };
     let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);

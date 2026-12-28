@@ -24,7 +24,7 @@ petit-kit/
 ├── app/                    # Stage 3 极薄 NSH 0.10.0 桌面控制面板（TSX 壳 + 单实例配置）
 │   └── ext/petit-native/   # 独立 workspace 原生桥接 crate（nshm，仅依赖 nsh-core 与 petit-engine）
 ├── assets/
-│   ├── templates/          # 自动做菜（10 张内嵌核心模板）与钓鱼（14 张内嵌模板）视觉资产
+│   ├── templates/          # 自动做菜（10 张内嵌核心模板）与钓鱼（16 张内嵌模板）视觉资产
 │   ├── models/             # 随仓版本锁定的 4 个钓鱼 ONNX 模型（开箱即用）
 │   └── runtime/win-x64/    # 随仓版本锁定的官方纯 CPU Windows x64 ONNX Runtime 1.24.4 动态库与许可
 ├── scripts/

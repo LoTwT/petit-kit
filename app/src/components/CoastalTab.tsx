@@ -28,6 +28,7 @@ export interface CoastalTabProps {
   ) => void;
   onTargetQualityChange: (quality: TargetFishQuality) => void;
   onPierBypassChange: (enabled: boolean) => void;
+  onAutoEatChange: (enabled: boolean) => void;
 }
 
 const TARGET_QUALITY_OPTIONS: ReadonlyArray<{
@@ -116,13 +117,22 @@ export function CoastalTab(props: CoastalTabProps) {
         onChange={props.onTargetQualityChange}
       />
 
-      <SwitchField
-        label="木栈桥距离场绕行"
-        testID="coastal-pier-bypass"
-        checked={() => props.config().pier_bypass_enabled}
-        disabled={props.disabled}
-        onChange={props.onPierBypassChange}
-      />
+      <View class="flex-row gap-6">
+        <SwitchField
+          label="木栈桥距离场绕行"
+          testID="coastal-pier-bypass"
+          checked={() => props.config().pier_bypass_enabled}
+          disabled={props.disabled}
+          onChange={props.onPierBypassChange}
+        />
+        <SwitchField
+          label="自动吃便携食物"
+          testID="coastal-auto-eat"
+          checked={() => props.config().auto_eat}
+          disabled={props.disabled}
+          onChange={props.onAutoEatChange}
+        />
+      </View>
 
       <View class="pt-3 border-t border-border gap-2">
         {props.readinessError() !== null ? (

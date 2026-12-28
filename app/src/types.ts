@@ -33,6 +33,7 @@ export interface PondFishingConfig {
   patrol_mode: PondPatrolMode;
   route_mode: PondRouteMode;
   aim_mode: PondAimMode;
+  auto_eat: boolean;
 }
 
 export interface CoastalFishingConfig {
@@ -44,6 +45,7 @@ export interface CoastalFishingConfig {
   no_catch_timeout_min: number;
   target_quality: TargetFishQuality;
   pier_bypass_enabled: boolean;
+  auto_eat: boolean;
 }
 
 export interface AppConfig {

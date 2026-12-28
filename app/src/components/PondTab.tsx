@@ -12,6 +12,7 @@ import {
   formatOrtSummary,
   NumberField,
   SegmentedRadioField,
+  SwitchField,
   U32_MAX,
   ValidationIssuesList,
 } from "./FormPrimitives";
@@ -32,6 +33,7 @@ export interface PondTabProps {
   onPatrolModeChange: (mode: PondPatrolMode) => void;
   onRouteModeChange: (mode: PondRouteMode) => void;
   onAimModeChange: (mode: PondAimMode) => void;
+  onAutoEatChange: (enabled: boolean) => void;
 }
 
 const TARGET_QUALITY_OPTIONS: ReadonlyArray<{
@@ -181,6 +183,14 @@ export function PondTab(props: PondTabProps) {
           />
         </View>
       </View>
+
+      <SwitchField
+        label="自动吃便携食物"
+        testID="pond-auto-eat"
+        checked={() => props.config().auto_eat}
+        disabled={props.disabled}
+        onChange={props.onAutoEatChange}
+      />
 
       <View class="pt-3 border-t border-border gap-2">
         {props.readinessError() !== null ? (

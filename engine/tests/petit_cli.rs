@@ -436,8 +436,12 @@ fn petit_cli_replay_pond_and_coastal_emit_jsonl_annotations_offline() {
         "../../assets/templates/fishing/food_empty.png"
     ))
     .unwrap();
+    let z_key_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../assets/templates/fishing/food_z_key.png"
+    ))
+    .unwrap();
 
-    // Frame 1: Idle equipped rod + Tab badge + empty food slot
+    // Frame 1: Idle equipped rod + Tab badge + `[Z]` keycap + empty food slot
     let mut img1 = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [60, 80, 100]).unwrap();
     for y in 0..tab_tpl.height() {
         for x in 0..tab_tpl.width() {
@@ -453,6 +457,11 @@ fn petit_cli_replay_pond_and_coastal_emit_jsonl_annotations_offline() {
             if rod_tpl.pixel(x, y).unwrap_or(0) > 128 {
                 img1.set_pixel(1130 + x, 620 + y, [245, 245, 245]);
             }
+        }
+    }
+    for y in 0..z_key_tpl.height() {
+        for x in 0..z_key_tpl.width() {
+            img1.set_pixel(1081 + x, 595 + y, z_key_tpl.pixel(x, y).unwrap());
         }
     }
     for y in 0..empty_tpl.height() {
@@ -581,7 +590,9 @@ fn petit_cli_replay_pond_and_coastal_emit_jsonl_annotations_offline() {
                 "zero_hunger",
                 "no_stamina_icon",
                 "center_toast_pill",
+                "food_hud_visible",
                 "food_slot_empty",
+                "food_ui_blocked",
                 "models",
             ] {
                 assert!(
@@ -595,16 +606,20 @@ fn petit_cli_replay_pond_and_coastal_emit_jsonl_annotations_offline() {
             assert!(obj["models"].is_null(), "default offline replay must have models=null");
         }
 
-        // Frame 1: idle equipped rod + Tab + empty food slot
+        // Frame 1: idle equipped rod + Tab + `[Z]` keycap + empty food slot
         assert_eq!(jsonl_lines[0]["tool_visible"].as_bool(), Some(true));
         assert_eq!(jsonl_lines[0]["rod_equipped"].as_bool(), Some(true));
         assert_eq!(jsonl_lines[0]["rod_active"].as_bool(), Some(false));
+        assert_eq!(jsonl_lines[0]["food_hud_visible"].as_bool(), Some(true));
         assert_eq!(jsonl_lines[0]["food_slot_empty"].as_bool(), Some(true));
+        assert_eq!(jsonl_lines[0]["food_ui_blocked"].as_bool(), Some(false));
         assert!(jsonl_lines[0]["bite"].is_null());
 
-        // Frame 2: active rod + bite hit
+        // Frame 2: active rod + bite hit (no `[Z]` keycap -> food_hud_visible=false, food_slot_empty=false)
         assert_eq!(jsonl_lines[1]["tool_visible"].as_bool(), Some(false));
         assert_eq!(jsonl_lines[1]["rod_active"].as_bool(), Some(true));
+        assert_eq!(jsonl_lines[1]["food_hud_visible"].as_bool(), Some(false));
+        assert_eq!(jsonl_lines[1]["food_slot_empty"].as_bool(), Some(false));
         assert!(jsonl_lines[1]["bite"].is_object());
     }
 }
