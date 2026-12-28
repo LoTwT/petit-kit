@@ -100,17 +100,19 @@ pub fn validate_ort_dylib_file(dylib_path: Option<&Path>) -> Result<(), VisionEr
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn normalize_windows_load_library_path(raw: &str) -> String {
     let stripped_verbatim: String = if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() >= 4
-            && (rest[..4].eq_ignore_ascii_case(r"UNC\") || rest[..4].eq_ignore_ascii_case("UNC/"))
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 4
+            && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
+            && (rest_bytes[3] == b'\\' || rest_bytes[3] == b'/')
         {
             format!(r"\\{}", &rest[4..])
+        } else if rest_bytes.len() >= 2
+            && rest_bytes[0].is_ascii_alphabetic()
+            && rest_bytes[1] == b':'
+        {
+            rest.to_string()
         } else {
-            let bytes = rest.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                rest.to_string()
-            } else {
-                raw.to_string()
-            }
+            raw.to_string()
         }
     } else {
         raw.to_string()
@@ -1300,18 +1302,31 @@ mod tests {
             r"C:\ort\onnxruntime.dll"
         );
 
-        // 3. Drive verbatim prefix `\\?\C:\...` stripped so GetFullPathNameW & LoadLibraryExW accept it.
+        // 3. Drive verbatim prefix `\\?\C:\...` stripped so GetFullPathNameW & LoadLibraryExW accept it
+        //    (including non-ASCII/CJK directories immediately after `C:\` so UTF-8 boundaries never panic).
         assert_eq!(
             normalize_windows_load_library_path(
                 r"\\?\C:\petit/assets/../assets/runtime/win-x64/onnxruntime.dll"
             ),
             r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
         );
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"\\?\C:\星布谷地/assets/../assets/runtime/win-x64/onnxruntime.dll"
+            ),
+            r"C:\星布谷地\assets\runtime\win-x64\onnxruntime.dll"
+        );
 
-        // 4. Verbatim UNC prefix `\\?\UNC\...` and standard UNC paths.
+        // 4. Verbatim UNC prefix `\\?\UNC\...` and standard UNC paths (ASCII & CJK).
         assert_eq!(
             normalize_windows_load_library_path(r"\\?\UNC\server\share\dir/../onnxruntime.dll"),
             r"\\server\share\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"\\?\UNC\服务器\共享\星布谷地/./dir/../onnxruntime.dll"
+            ),
+            r"\\服务器\共享\星布谷地\onnxruntime.dll"
         );
         assert_eq!(
             normalize_windows_load_library_path(r"\\server\share/a/./b/../onnxruntime.dll"),
