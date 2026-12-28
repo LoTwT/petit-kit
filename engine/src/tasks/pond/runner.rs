@@ -13,7 +13,7 @@
 
 use crate::game::{LogicalKey, RefPoint, REF_HEIGHT, REF_WIDTH};
 use crate::platform::{Frame, HeldInputs, PlatformError};
-use crate::runtime::{RuntimeError, TaskContext, MAX_MOVE_REL_DX};
+use crate::runtime::{EmitBlockReason, RuntimeError, TaskContext, MAX_MOVE_REL_DX};
 use crate::tasks::fishing::ai::{
     build_fish_hud_mask, build_player_sprite_mask, run_fish_det_with_lighting_norm,
     run_inland_seg, FishDetOptions, FishDetection, InlandSegOptions, InlandSegResult,
@@ -35,11 +35,13 @@ use crate::tasks::fishing::reel::{
     DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
 };
 use crate::tasks::fishing::rod::{
-    ensure_fishing_rod_equipped_with_guard, pitch_to_top_down, reset_active_rod_with_guard,
-    retract_cast_and_wait_with_guard, PitchConfig, RodEquipConfig,
+    ensure_fishing_rod_equipped_with_guard, is_idle_hud, is_settled_idle_hud, pitch_to_top_down,
+    reset_active_rod_with_guard, retract_cast_and_wait_with_guard, PitchConfig, RodEquipConfig,
     DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
-use crate::tasks::fishing::vision::{FishingVision, FishingVisionBundle, StaminaVision};
+use crate::tasks::fishing::vision::{
+    DialogueDetector, FishingVision, FishingVisionBundle, StaminaVision,
+};
 use crate::tasks::pond::patrol::{
     invert_walk_keys, measure_ground_shift_px, walk_keys_unit_vector, walk_only_held_inputs,
     ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PatrolPlan, PondPatrolController,
@@ -75,6 +77,28 @@ pub const DEFAULT_MAX_APPROACH_DISPLACEMENT_PX: f64 = 220.0;
 
 /// Default maximum lateral distance from patrol white line permitted during shore approach (px).
 pub const DEFAULT_MAX_APPROACH_LINE_DIST_PX: f64 = 290.0;
+
+/// Default low-frequency periodic lightweight top-down pitch interval in casts (`15..=20` range).
+pub const DEFAULT_PERIODIC_PITCH_EVERY_CASTS: u32 = 16;
+
+/// Default startup scan limit before failing with `SafetyStop("pond_startup_route_missing")`.
+pub const DEFAULT_STARTUP_ROUTE_CONFIRM_MAX_TICKS: usize = 6;
+
+/// Default consecutive unmeasured low-texture approach pulses before boundedly stopping approach.
+pub const DEFAULT_MAX_APPROACH_UNMEASURED_STREAK: usize = 3;
+
+/// Default consecutive idle frames showing tool wheel visible without equipped/active rod before
+/// triggering automatic `Tab` rod re-equip (`>= 3` frames).
+pub const DEFAULT_ROD_MISSING_CONFIRM_FRAMES: usize = 3;
+
+/// Default consecutive rod re-equip failures before converging to `SafetyStop("rod_equip_failed")`.
+pub const DEFAULT_MAX_CONSECUTIVE_ROD_EQUIP_FAILURES: usize = 2;
+
+/// Default non-dialogue HUD occlusion convergence timeout (9 s, within 8–10 s guardrail).
+pub const DEFAULT_HUD_OCCLUSION_TIMEOUT_MS: u64 = 9_000;
+
+/// Default poll interval while observing a potentially transient non-dialogue HUD occlusion.
+pub const DEFAULT_HUD_OCCLUSION_POLL_MS: u64 = 150;
 
 /// Inland pond fish detection thresholds aligned with MaaPetit `inland_fishing_vision.py:56-57`.
 pub(crate) const POND_FISH_CONF_THRESHOLD: f32 = 0.35;
@@ -274,10 +298,17 @@ impl PondAimStrategy for DirectFlickAimStrategy {
 pub struct PondRuntimeConfig {
     pub rod: RodEquipConfig,
     pub pitch: PitchConfig,
+    /// Lightweight 2-step top-down pitch config used at recovery points and periodic self-healing.
+    pub light_pitch: PitchConfig,
+    /// Trigger lightweight top-down pitch every N casts as low-frequency backstop (`0` = disabled).
+    pub periodic_pitch_every_casts: u32,
     pub cast: FlickCastConfig,
     pub wait_bite: WaitBiteConfig,
     pub reel: ReelConfig,
     pub patrol: PatrolControllerConfig,
+    /// Maximum startup patrol scan ticks without confirming an initial route before converging to
+    /// `SafetyStop("pond_startup_route_missing")` (`0` = disabled).
+    pub startup_route_confirm_max_ticks: usize,
     /// Maximum walk-only approach pulses toward the shoreline before aborting or casting.
     pub max_approach_pulses: usize,
     /// Duration of each shore-approach walk pulse (ms).
@@ -288,6 +319,19 @@ pub struct PondRuntimeConfig {
     pub airwall_stall_px: f64,
     /// Consecutive stalled approach pulses required to declare an air wall / blocked bank.
     pub airwall_confirm_streak: usize,
+    /// Maximum consecutive unmeasured (`None`) low-texture approach pulses before boundedly
+    /// terminating approach (`0` = disabled).
+    pub max_approach_unmeasured_streak: usize,
+    /// Consecutive idle frames showing tool wheel visible without equipped/active rod required
+    /// before triggering automatic `Tab` rod re-equip (default `3`).
+    pub rod_missing_confirm_frames: usize,
+    /// Consecutive failed rod re-equip cycles before converging to `SafetyStop("rod_equip_failed")`.
+    pub max_consecutive_rod_equip_failures: usize,
+    /// Bounded duration (ms) of persistent non-dialogue idle HUD loss before converging to
+    /// `SafetyStop("hud_occluded")` with a UID-masked diagnostic (zero `Esc`, zero `MoveAbs`).
+    pub hud_occlusion_timeout_ms: u64,
+    /// Poll interval (ms) while waiting to confirm persistent HUD occlusion.
+    pub hud_occlusion_poll_ms: u64,
     /// Cumulative confirmed visual displacement cap during shore approach (1280×720 px).
     pub max_approach_displacement_px: f64,
     /// Maximum distance from patrol white line allowed during shore approach (1280×720 px).
@@ -302,7 +346,7 @@ pub struct PondRuntimeConfig {
     pub frame_timeout_ms: u64,
     /// Optional safety cap on patrol loop iterations (`None` = unbounded, gated by `FishingStopGuard`).
     pub max_patrol_ticks: Option<usize>,
-    /// Whether `run_pond_fishing` saves UID-masked diagnostics on stamina safety stops.
+    /// Whether `run_pond_fishing` saves UID-masked diagnostics on safety stops.
     pub save_safety_diagnostics: bool,
 }
 
@@ -316,6 +360,8 @@ impl PondRuntimeConfig {
                 step_delay_ms: 30,
                 settle_ms: 100,
             },
+            light_pitch: PitchConfig::light(),
+            periodic_pitch_every_casts: DEFAULT_PERIODIC_PITCH_EVERY_CASTS,
             cast: FlickCastConfig::default(),
             wait_bite: WaitBiteConfig::default(),
             reel: ReelConfig::default(),
@@ -324,11 +370,17 @@ impl PondRuntimeConfig {
                 route_mode: cfg.route_mode,
                 ..PatrolControllerConfig::default()
             },
+            startup_route_confirm_max_ticks: DEFAULT_STARTUP_ROUTE_CONFIRM_MAX_TICKS,
             max_approach_pulses: 5,
             approach_pulse_ms: 200,
             move_settle_ms: 60,
             airwall_stall_px: DEFAULT_STALL_SHIFT_PX,
             airwall_confirm_streak: 2,
+            max_approach_unmeasured_streak: DEFAULT_MAX_APPROACH_UNMEASURED_STREAK,
+            rod_missing_confirm_frames: DEFAULT_ROD_MISSING_CONFIRM_FRAMES,
+            max_consecutive_rod_equip_failures: DEFAULT_MAX_CONSECUTIVE_ROD_EQUIP_FAILURES,
+            hud_occlusion_timeout_ms: DEFAULT_HUD_OCCLUSION_TIMEOUT_MS,
+            hud_occlusion_poll_ms: DEFAULT_HUD_OCCLUSION_POLL_MS,
             max_approach_displacement_px: DEFAULT_MAX_APPROACH_DISPLACEMENT_PX,
             max_approach_line_dist_px: DEFAULT_MAX_APPROACH_LINE_DIST_PX,
             return_done_line_dist_px: 55.0,
@@ -469,17 +521,225 @@ fn ensure_fresh_frame(
     Ok(())
 }
 
-/// Fail closed when rod reset/retraction cannot confirm an idle equipped rod (R2).
+fn save_pond_safety_diagnostic(
+    ctx: &TaskContext,
+    enabled: bool,
+    code: &str,
+    frame: &Arc<Frame>,
+    diag_seq: &mut u64,
+) {
+    if !enabled {
+        return;
+    }
+    *diag_seq = diag_seq.saturating_add(1);
+    let filename = format!("fishing_{code}_{}_{}.png", frame.seq, *diag_seq);
+    let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+}
+
+/// Perform lightweight top-down camera pitch self-healing (strictly `move_rel`, zero `MoveAbs`):
+/// 1. Pure-releases all held keys/mouse BEFORE pitching.
+/// 2. Refreshes `cur_frame` and emits `pitch_to_top_down(..., &runtime_cfg.light_pitch)`.
+/// 3. Captures a strictly causal post-settle frame via [`capture_fresh_settled_after`].
+/// 4. Resets `prev_patrol_720`, `last_step_walked`, and `aim_strategy.reset_patrol_tracking()` so
+///    pitch image shift can NEVER pollute `SkipZone` translations or `PondPatrolTracker` fish velocity.
+#[allow(clippy::too_many_arguments)]
+fn execute_light_pitch_self_heal(
+    ctx: &TaskContext,
+    runtime_cfg: &PondRuntimeConfig,
+    frame_timeout: Duration,
+    cur_frame: &mut Arc<Frame>,
+    prev_patrol_720: &mut Option<BgrImage>,
+    last_step_walked: &mut bool,
+    aim_strategy: &mut dyn PondAimStrategy,
+) -> Result<(), RuntimeError> {
+    if runtime_cfg.light_pitch.steps == 0 {
+        return Ok(());
+    }
+    release_all_held_best_effort(ctx, cur_frame);
+    ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
+    pitch_to_top_down(ctx, cur_frame, &runtime_cfg.light_pitch)?;
+    let pitch_done_at = ctx.now();
+    *cur_frame = capture_fresh_settled_after(ctx, pitch_done_at, frame_timeout)?;
+    *prev_patrol_720 = None;
+    *last_step_walked = false;
+    aim_strategy.reset_patrol_tracking();
+    Ok(())
+}
+
+/// If a rod reset/retract press was blocked specifically by a newly appeared catch dialogue
+/// (`fishing_dialogue_*`), defer to [`require_idle_rod_recovery`] as `Ok(false)` so it can
+/// self-heal via `dismiss_catch_dialogue_with_guard` instead of aborting with raw `EmitBlocked`.
+fn defer_dialogue_emit_block(res: Result<bool, RuntimeError>) -> Result<bool, RuntimeError> {
+    match res {
+        Ok(recovered) => Ok(recovered),
+        Err(RuntimeError::EmitBlocked(EmitBlockReason::Other(ref msg)))
+            if msg.contains("fishing_dialogue") =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Fail closed when rod reset/retraction cannot confirm an idle equipped rod (R2), AFTER first
+/// checking for two recoverable/convergent conditions (ZERO `Esc`, ZERO `MoveAbs`):
+/// 1. A delayed catch dialogue just popped up -> self-heal via [`dismiss_catch_dialogue_with_guard`]
+///    and verify idle HUD (or retry rod reset once if rod remained active).
+/// 2. Persistent non-dialogue HUD occlusion (`!is_idle_hud && !is_fishing_rod_active`) lasting
+///    `runtime_cfg.hud_occlusion_timeout_ms` -> pure-release inputs, save UID-masked diagnostic
+///    PNG, and converge to `RuntimeError::SafetyStop { code: "hud_occluded", .. }`.
+#[allow(clippy::too_many_arguments)]
 fn require_idle_rod_recovery(
     recovered: bool,
     context: &str,
     ctx: &TaskContext,
-    fallback_frame: &Arc<Frame>,
+    vision: &FishingVision,
+    dialogue: &DialogueDetector,
+    stamina: &StaminaVision,
+    guard: &mut FishingStopGuard,
+    pre_emit_guard: &FishingPreEmitGuard,
+    runtime_cfg: &PondRuntimeConfig,
+    frame_timeout: Duration,
+    cur_frame: &mut Arc<Frame>,
+    diag_seq: &mut u64,
 ) -> Result<(), RuntimeError> {
     if recovered {
         return Ok(());
     }
-    release_all_held_best_effort(ctx, fallback_frame);
+
+    if let Some(latest) = ctx.latest_frame() {
+        *cur_frame = latest;
+    }
+
+    // Helper: attempt delayed catch dialogue dismissal and verify idle rod return.
+    let try_dismiss_delayed_dialogue =
+        |ctx: &TaskContext,
+         guard: &mut FishingStopGuard,
+         cur_frame: &mut Arc<Frame>|
+         -> Result<bool, RuntimeError> {
+            release_all_held_best_effort(ctx, cur_frame);
+            let dismiss = dismiss_catch_dialogue_with_guard(
+                ctx,
+                vision,
+                dialogue,
+                Some(guard),
+                Some(pre_emit_guard),
+                Some(Arc::clone(cur_frame)),
+                &runtime_cfg.reel.dialogue,
+            )?;
+            if let Some(latest) = ctx.latest_frame() {
+                *cur_frame = latest;
+            }
+            if let DialogueDismissOutcome::Dismissed { steps } = dismiss {
+                if steps > 0 {
+                    guard.note_dialogue_dismissed();
+                }
+                *cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                let after_view = FrameView::new(cur_frame)
+                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                if is_settled_idle_hud(vision, &after_view) {
+                    return Ok(true);
+                }
+                if vision.is_fishing_rod_active(&after_view) {
+                    let retry_ok = reset_active_rod_with_guard(
+                        ctx,
+                        vision,
+                        Some(guard),
+                        Some(pre_emit_guard),
+                        &runtime_cfg.rod,
+                    )?;
+                    if let Some(latest) = ctx.latest_frame() {
+                        *cur_frame = latest;
+                    }
+                    if retry_ok {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        };
+
+    let check_view =
+        FrameView::new(cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+    guard.check_stamina(ctx, stamina, cur_frame, &check_view)?;
+
+    // 1. Delayed catch dialogue self-healing.
+    if dialogue.detect_dialogue(&check_view).is_some()
+        && try_dismiss_delayed_dialogue(ctx, guard, cur_frame)?
+    {
+        tracing::info!(
+            context,
+            "idle rod recovery self-healed by dismissing delayed catch dialogue"
+        );
+        return Ok(());
+    }
+
+    // 2. Non-dialogue HUD occlusion check (`!is_idle_hud && !is_fishing_rod_active`).
+    let cur_view =
+        FrameView::new(cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+    if is_settled_idle_hud(vision, &cur_view) {
+        return Ok(());
+    }
+    if !is_idle_hud(vision, &cur_view) && !vision.is_fishing_rod_active(&cur_view) {
+        release_all_held_best_effort(ctx, cur_frame);
+        let occluded_since = ctx.now();
+        let occlusion_limit = Duration::from_millis(runtime_cfg.hud_occlusion_timeout_ms.max(1));
+        let poll_interval = Duration::from_millis(runtime_cfg.hud_occlusion_poll_ms.max(20));
+
+        loop {
+            if ctx.is_stopped() {
+                return Err(RuntimeError::Stopped(ctx.stop_reason()));
+            }
+            let elapsed = ctx.now().saturating_duration_since(occluded_since);
+            if elapsed >= occlusion_limit {
+                release_all_held_best_effort(ctx, cur_frame);
+                save_pond_safety_diagnostic(ctx, true, "hud_occluded", cur_frame, diag_seq);
+                tracing::warn!(
+                    context,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    frame_seq = cur_frame.seq,
+                    "persistent non-dialogue HUD occlusion during rod recovery; stopping safely"
+                );
+                return Err(RuntimeError::SafetyStop {
+                    code: "hud_occluded".into(),
+                    message: format!(
+                        "idle HUD remained occluded (non-dialogue) for {} ms after {context}; stopping safely without blind Esc",
+                        elapsed.as_millis()
+                    ),
+                });
+            }
+
+            let remain = occlusion_limit.saturating_sub(elapsed);
+            let sleep_dur = poll_interval.min(remain);
+            if !sleep_dur.is_zero() {
+                ctx.sleep_interruptible(sleep_dur)?;
+            }
+            *cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            let poll_view = FrameView::new(cur_frame)
+                .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+            guard.check_stamina(ctx, stamina, cur_frame, &poll_view)?;
+
+            if dialogue.detect_dialogue(&poll_view).is_some()
+                && try_dismiss_delayed_dialogue(ctx, guard, cur_frame)?
+            {
+                tracing::info!(
+                    context,
+                    "idle rod recovery self-healed by dismissing delayed catch dialogue during occlusion watch"
+                );
+                return Ok(());
+            }
+            let post_view = FrameView::new(cur_frame)
+                .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+            if is_settled_idle_hud(vision, &post_view) {
+                return Ok(());
+            }
+            if vision.is_fishing_rod_active(&post_view) {
+                break;
+            }
+        }
+    }
+
+    release_all_held_best_effort(ctx, cur_frame);
     Err(RuntimeError::Other(format!(
         "failed to confirm idle fishing rod after {context}; aborting before further movement or casts"
     )))
@@ -1040,8 +1300,15 @@ pub fn run_pond_fishing_with_backend(
         &runtime_cfg.rod,
     )?;
     cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
-    pitch_to_top_down(ctx, &cur_frame, &runtime_cfg.pitch)?;
-    cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+    if runtime_cfg.pitch.steps > 0 {
+        release_all_held_best_effort(ctx, &cur_frame);
+        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+        pitch_to_top_down(ctx, &cur_frame, &runtime_cfg.pitch)?;
+        let startup_pitch_done_at = ctx.now();
+        cur_frame = capture_fresh_settled_after(ctx, startup_pitch_done_at, frame_timeout)?;
+    } else {
+        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+    }
 
     let mut tracker = AdaptiveFlickTracker::new(calibration_store);
     let mut patrol = PondPatrolController::new(runtime_cfg.patrol);
@@ -1055,6 +1322,13 @@ pub fn run_pond_fishing_with_backend(
     let mut skip_zones_recorded = 0u32;
     let mut prev_patrol_720: Option<BgrImage> = None;
     let mut last_step_walked = false;
+    let mut initial_route_confirmed = false;
+    let mut startup_missing_route_ticks = 0usize;
+    let mut rod_missing_streak = 0usize;
+    let mut consecutive_rod_equip_failures = 0usize;
+    let mut hud_missing_since: Option<Instant> = None;
+    let mut casts_since_last_pitch = 0u32;
+    let mut diag_seq = 0u64;
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
         if ctx.is_stopped() {
@@ -1075,8 +1349,11 @@ pub fn run_pond_fishing_with_backend(
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &view)?;
 
-        // If an unexpected dialogue appeared during patrol, release keys and dismiss cleanly.
+        // If an unexpected dialogue appeared during patrol, release keys, dismiss cleanly, and
+        // immediately self-heal camera pitch with causal settled capture + tracking reset.
         if dialogue_arc.detect_dialogue(&view).is_some() {
+            hud_missing_since = None;
+            rod_missing_streak = 0;
             release_all_held_best_effort(ctx, &cur_frame);
             let _ = dismiss_catch_dialogue_with_guard(
                 ctx,
@@ -1088,10 +1365,123 @@ pub fn run_pond_fishing_with_backend(
                 &runtime_cfg.reel.dialogue,
             )?;
             cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            execute_light_pitch_self_heal(
+                ctx,
+                runtime_cfg,
+                frame_timeout,
+                &mut cur_frame,
+                &mut prev_patrol_720,
+                &mut last_step_walked,
+                aim_strategy,
+            )?;
+            casts_since_last_pitch = 0;
+            continue;
+        }
+
+        // Non-casting/non-reeling persistent non-dialogue HUD occlusion convergence (ZERO Esc / ZERO MoveAbs).
+        if !is_idle_hud(&fishing_vision, &view) && !fishing_vision.is_fishing_rod_active(&view) {
+            release_all_held_best_effort(ctx, &cur_frame);
             prev_patrol_720 = None;
             last_step_walked = false;
             aim_strategy.reset_patrol_tracking();
+            rod_missing_streak = 0;
+
+            let now = ctx.now();
+            let since = *hud_missing_since.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(since);
+            let occlusion_limit = Duration::from_millis(runtime_cfg.hud_occlusion_timeout_ms.max(1));
+            if elapsed >= occlusion_limit {
+                save_pond_safety_diagnostic(ctx, true, "hud_occluded", &cur_frame, &mut diag_seq);
+                tracing::warn!(
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    frame_seq = cur_frame.seq,
+                    "persistent non-dialogue HUD occlusion during patrol; stopping safely"
+                );
+                return Err(RuntimeError::SafetyStop {
+                    code: "hud_occluded".into(),
+                    message: format!(
+                        "idle HUD lost (non-dialogue) for {} ms during patrol; stopping safely without blind Esc",
+                        elapsed.as_millis()
+                    ),
+                });
+            }
+            let remain = occlusion_limit.saturating_sub(elapsed);
+            let poll_dur = Duration::from_millis(runtime_cfg.hud_occlusion_poll_ms.max(20)).min(remain);
+            if !poll_dur.is_zero() {
+                ctx.sleep_interruptible(poll_dur)?;
+            }
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             continue;
+        }
+        hud_missing_since = None;
+
+        // Periodic idle rod re-check: require `is_tool_visible && !is_fishing_rod_equipped &&
+        // !is_fishing_rod_active` for `>= rod_missing_confirm_frames` (default 3) consecutive
+        // unoccluded frames before invoking `ensure_fishing_rod_equipped_with_guard`; consecutive
+        // equip failures converge to `SafetyStop("rod_equip_failed")` rather than looping `Tab`.
+        let rod_missing = fishing_vision.is_tool_visible(&view)
+            && !fishing_vision.is_fishing_rod_equipped(&view)
+            && !fishing_vision.is_fishing_rod_active(&view);
+        if rod_missing {
+            rod_missing_streak = rod_missing_streak.saturating_add(1);
+            if rod_missing_streak >= runtime_cfg.rod_missing_confirm_frames.max(1) {
+                release_all_held_best_effort(ctx, &cur_frame);
+                prev_patrol_720 = None;
+                last_step_walked = false;
+                aim_strategy.reset_patrol_tracking();
+                rod_missing_streak = 0;
+
+                match ensure_fishing_rod_equipped_with_guard(
+                    ctx,
+                    &fishing_vision,
+                    Some(&stop_guard),
+                    Some(&pre_emit_guard),
+                    &runtime_cfg.rod,
+                ) {
+                    Ok(_) => {
+                        consecutive_rod_equip_failures = 0;
+                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        continue;
+                    }
+                    Err(err @ (RuntimeError::Stopped(_) | RuntimeError::SafetyStop { .. })) => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        consecutive_rod_equip_failures =
+                            consecutive_rod_equip_failures.saturating_add(1);
+                        tracing::warn!(
+                            consecutive_rod_equip_failures,
+                            error = %err,
+                            "periodic idle rod re-equip failed"
+                        );
+                        if consecutive_rod_equip_failures
+                            >= runtime_cfg.max_consecutive_rod_equip_failures.max(1)
+                        {
+                            release_all_held_best_effort(ctx, &cur_frame);
+                            save_pond_safety_diagnostic(
+                                ctx,
+                                runtime_cfg.save_safety_diagnostics,
+                                "rod_equip_failed",
+                                &cur_frame,
+                                &mut diag_seq,
+                            );
+                            return Err(RuntimeError::SafetyStop {
+                                code: "rod_equip_failed".into(),
+                                message: format!(
+                                    "failed to re-equip fishing rod after {consecutive_rod_equip_failures} consecutive cycle(s): {err}"
+                                ),
+                            });
+                        }
+                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            rod_missing_streak = 0;
+            if fishing_vision.is_fishing_rod_equipped(&view) {
+                consecutive_rod_equip_failures = 0;
+            }
         }
 
         // Update visual stall tracker & shift skip zones using pure-Rust phase correlation.
@@ -1113,6 +1503,37 @@ pub fn run_pond_fishing_with_backend(
         let plan = patrol.plan_frame(&seg);
         let now = ctx.now();
         skip_zones.prune_expired(now);
+
+        // Startup route existence confirmation guardrail: converge cleanly to bounded SafetyStop
+        // if no initial white-line or shoreline route is found after startup camera pitch.
+        if !initial_route_confirmed {
+            if plan.has_attached_route() || plan.at_dead_end {
+                initial_route_confirmed = true;
+                startup_missing_route_ticks = 0;
+            } else if runtime_cfg.startup_route_confirm_max_ticks > 0 {
+                startup_missing_route_ticks = startup_missing_route_ticks.saturating_add(1);
+                if startup_missing_route_ticks >= runtime_cfg.startup_route_confirm_max_ticks {
+                    release_all_held_best_effort(ctx, &cur_frame);
+                    save_pond_safety_diagnostic(
+                        ctx,
+                        runtime_cfg.save_safety_diagnostics,
+                        "pond_startup_route_missing",
+                        &cur_frame,
+                        &mut diag_seq,
+                    );
+                    tracing::warn!(
+                        startup_missing_route_ticks,
+                        "startup patrol route not found; stopping safely"
+                    );
+                    return Err(RuntimeError::SafetyStop {
+                        code: "pond_startup_route_missing".into(),
+                        message: format!(
+                            "no initial pond patrol route (white line or water edge) confirmed after {startup_missing_route_ticks} startup scan(s); check starting position"
+                        ),
+                    });
+                }
+            }
+        }
 
         // Scan for castable fish shadows (with `bank_aware` land-barrier, optional PR-7b
         // dual-bank perspective reach, and Skip Zone filtering).
@@ -1185,6 +1606,7 @@ pub fn run_pond_fishing_with_backend(
                     set_phase(ctx, PondPhase::Approach, &mut phases_visited);
                     approach_attempts = approach_attempts.saturating_add(1);
                     let mut airwall_streak = 0usize;
+                    let mut unmeasured_streak = 0usize;
                     let mut lost_line_streak = 0usize;
 
                     for _pulse in 0..runtime_cfg.max_approach_pulses {
@@ -1276,6 +1698,7 @@ pub fn run_pond_fishing_with_backend(
                         let shift = measure_ground_shift_px(&prev_img, next_view.frame_720());
                         match shift {
                             Some((dx, dy)) => {
+                                unmeasured_streak = 0;
                                 let total_shift = dx.hypot(dy);
                                 let expected_proj = dx * (-vx) + dy * (-vy);
                                 if total_shift >= 1.0 {
@@ -1306,12 +1729,11 @@ pub fn run_pond_fishing_with_backend(
                                 }
                             }
                             None => {
-                                // RR2: Weak/unmeasurable phase correlation breaks any consecutive
-                                // confirmed-stall streak (`stall -> None -> stall` is NOT two
-                                // consecutive stalls) and is tagged `confirmed_motion = false` so
-                                // `return_to_patrol_route` reverses it only if current segmentation
-                                // proves the character actually stepped off the patrol route.
-                                airwall_streak = 0;
+                                // Night / low-texture frames (`None`) MUST NOT unconditionally
+                                // clear `airwall_streak` (otherwise alternating Stall / None at
+                                // night can never confirm an air wall). Keep existing
+                                // `airwall_streak` intact and bound consecutive unmeasured steps.
+                                unmeasured_streak = unmeasured_streak.saturating_add(1);
                                 trace.unmeasured_pulses = trace.unmeasured_pulses.saturating_add(1);
                                 trace.moved_pulses.push(ApproachPulseRecord {
                                     keys: step_keys,
@@ -1359,7 +1781,11 @@ pub fn run_pond_fishing_with_backend(
                         )
                         .or_else(|| updated_castable.into_iter().next());
 
-                        if trace.hit_airwall || active_target.is_none() {
+                        if trace.hit_airwall
+                            || active_target.is_none()
+                            || (runtime_cfg.max_approach_unmeasured_streak > 0
+                                && unmeasured_streak >= runtime_cfg.max_approach_unmeasured_streak)
+                        {
                             break;
                         }
 
@@ -1425,6 +1851,7 @@ pub fn run_pond_fishing_with_backend(
                 })
                 .cloned();
 
+            let mut need_light_pitch_recovery = false;
             if let Some(target) = cast_target {
                 // Re-check stop limits & stamina right before casting.
                 pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
@@ -1455,6 +1882,7 @@ pub fn run_pond_fishing_with_backend(
 
                 match cast_outcome {
                     FlickCastOutcome::CastReleased { .. } => {
+                        casts_since_last_pitch = casts_since_last_pitch.saturating_add(1);
                         // Phase: WaitBite (PR-7b `InlandPredictiveEscapeMonitor` when escape context
                         // is synced, else PR-7a `InlandBobberEscapeMonitor`)
                         set_phase(ctx, PondPhase::WaitBite, &mut phases_visited);
@@ -1526,32 +1954,20 @@ pub fn run_pond_fishing_with_backend(
                                 )?;
                                 cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
                                 match reel_outcome {
-                                    ReelOutcome::Caught { .. } => {
+                                    ReelOutcome::Caught { is_new_dialogue, .. } => {
+                                        if is_new_dialogue {
+                                            need_light_pitch_recovery = true;
+                                        }
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             break Some(trigger);
                                         }
                                     }
-                                    ReelOutcome::DialogueUnsettled { outcome, .. } => {
+                                    ReelOutcome::LineSnapped { red_releases } => {
                                         tracing::warn!(
-                                            ?outcome,
-                                            "catch dialogue remained unsettled; catch count not incremented"
+                                            red_releases,
+                                            "pond reel returned to idle without catch toast/dialogue (line snapped); catch count and no-catch timer not updated"
                                         );
-                                        let recovered = reset_active_rod_with_guard(
-                                            ctx,
-                                            &fishing_vision,
-                                            Some(&stop_guard),
-                                            Some(&pre_emit_guard),
-                                            &runtime_cfg.rod,
-                                        )?;
-                                        require_idle_rod_recovery(
-                                            recovered,
-                                            "unsettled catch dialogue",
-                                            ctx,
-                                            &cur_frame,
-                                        )?;
-                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
-                                    }
-                                    ReelOutcome::TimedOut { .. } => {
+                                        need_light_pitch_recovery = true;
                                         skip_zones.record_target_failure(
                                             target.cx,
                                             target.cy,
@@ -1559,18 +1975,101 @@ pub fn run_pond_fishing_with_backend(
                                             SkipZoneReason::EscapedOrTimedOut,
                                         );
                                         skip_zones_recorded = skip_zones_recorded.saturating_add(1);
-                                        let recovered = reset_active_rod_with_guard(
+                                        let chk_view = FrameView::new(&cur_frame).map_err(|e| {
+                                            RuntimeError::Other(format!("frame view: {e}"))
+                                        })?;
+                                        if fishing_vision.is_fishing_rod_active(&chk_view) {
+                                            let recovered = defer_dialogue_emit_block(
+                                                reset_active_rod_with_guard(
+                                                    ctx,
+                                                    &fishing_vision,
+                                                    Some(&stop_guard),
+                                                    Some(&pre_emit_guard),
+                                                    &runtime_cfg.rod,
+                                                ),
+                                            )?;
+                                            require_idle_rod_recovery(
+                                                recovered,
+                                                "line snap",
+                                                ctx,
+                                                &fishing_vision,
+                                                &dialogue_arc,
+                                                &stamina_arc,
+                                                &mut stop_guard,
+                                                &pre_emit_guard,
+                                                runtime_cfg,
+                                                frame_timeout,
+                                                &mut cur_frame,
+                                                &mut diag_seq,
+                                            )?;
+                                        }
+                                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                                            break Some(trigger);
+                                        }
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                    ReelOutcome::DialogueUnsettled { outcome, .. } => {
+                                        tracing::warn!(
+                                            ?outcome,
+                                            "catch dialogue remained unsettled; catch count not incremented"
+                                        );
+                                        need_light_pitch_recovery = true;
+                                        let recovered = defer_dialogue_emit_block(
+                                            reset_active_rod_with_guard(
+                                                ctx,
+                                                &fishing_vision,
+                                                Some(&stop_guard),
+                                                Some(&pre_emit_guard),
+                                                &runtime_cfg.rod,
+                                            ),
+                                        )?;
+                                        require_idle_rod_recovery(
+                                            recovered,
+                                            "unsettled catch dialogue",
                                             ctx,
                                             &fishing_vision,
-                                            Some(&stop_guard),
-                                            Some(&pre_emit_guard),
-                                            &runtime_cfg.rod,
+                                            &dialogue_arc,
+                                            &stamina_arc,
+                                            &mut stop_guard,
+                                            &pre_emit_guard,
+                                            runtime_cfg,
+                                            frame_timeout,
+                                            &mut cur_frame,
+                                            &mut diag_seq,
+                                        )?;
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
+                                    ReelOutcome::TimedOut { .. } => {
+                                        need_light_pitch_recovery = true;
+                                        skip_zones.record_target_failure(
+                                            target.cx,
+                                            target.cy,
+                                            ctx.now(),
+                                            SkipZoneReason::EscapedOrTimedOut,
+                                        );
+                                        skip_zones_recorded = skip_zones_recorded.saturating_add(1);
+                                        let recovered = defer_dialogue_emit_block(
+                                            reset_active_rod_with_guard(
+                                                ctx,
+                                                &fishing_vision,
+                                                Some(&stop_guard),
+                                                Some(&pre_emit_guard),
+                                                &runtime_cfg.rod,
+                                            ),
                                         )?;
                                         require_idle_rod_recovery(
                                             recovered,
                                             "reel timeout",
                                             ctx,
-                                            &cur_frame,
+                                            &fishing_vision,
+                                            &dialogue_arc,
+                                            &stamina_arc,
+                                            &mut stop_guard,
+                                            &pre_emit_guard,
+                                            runtime_cfg,
+                                            frame_timeout,
+                                            &mut cur_frame,
+                                            &mut diag_seq,
                                         )?;
                                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
@@ -1581,6 +2080,7 @@ pub fn run_pond_fishing_with_backend(
                             }
                             BiteOutcome::EarlyDialogue { frame, .. } => {
                                 set_phase(ctx, PondPhase::Reel, &mut phases_visited);
+                                need_light_pitch_recovery = true;
                                 let dismiss = dismiss_catch_dialogue_with_guard(
                                     ctx,
                                     &fishing_vision,
@@ -1610,18 +2110,28 @@ pub fn run_pond_fishing_with_backend(
                                             RuntimeError::Other(format!("frame view: {e}"))
                                         })?;
                                         if fishing_vision.is_fishing_rod_active(&chk_view) {
-                                            let recovered = reset_active_rod_with_guard(
-                                                ctx,
-                                                &fishing_vision,
-                                                Some(&stop_guard),
-                                                Some(&pre_emit_guard),
-                                                &runtime_cfg.rod,
+                                            let recovered = defer_dialogue_emit_block(
+                                                reset_active_rod_with_guard(
+                                                    ctx,
+                                                    &fishing_vision,
+                                                    Some(&stop_guard),
+                                                    Some(&pre_emit_guard),
+                                                    &runtime_cfg.rod,
+                                                ),
                                             )?;
                                             require_idle_rod_recovery(
                                                 recovered,
                                                 "unsettled early dialogue",
                                                 ctx,
-                                                &cur_frame,
+                                                &fishing_vision,
+                                                &dialogue_arc,
+                                                &stamina_arc,
+                                                &mut stop_guard,
+                                                &pre_emit_guard,
+                                                runtime_cfg,
+                                                frame_timeout,
+                                                &mut cur_frame,
+                                                &mut diag_seq,
                                             )?;
                                         }
                                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
@@ -1630,6 +2140,7 @@ pub fn run_pond_fishing_with_backend(
                             }
                             BiteOutcome::Escaped { retracted }
                             | BiteOutcome::TimedOut { retracted } => {
+                                need_light_pitch_recovery = true;
                                 skip_zones.record_target_failure(
                                     target.cx,
                                     target.cy,
@@ -1638,24 +2149,37 @@ pub fn run_pond_fishing_with_backend(
                                 );
                                 skip_zones_recorded = skip_zones_recorded.saturating_add(1);
                                 if !retracted {
-                                    let recovered = retract_cast_and_wait_with_guard(
-                                        ctx,
-                                        &fishing_vision,
-                                        Some(&stop_guard),
-                                        Some(&pre_emit_guard),
-                                        Duration::from_millis(runtime_cfg.rod.retract_timeout_ms),
-                                        runtime_cfg.rod.retract_retries,
+                                    let recovered = defer_dialogue_emit_block(
+                                        retract_cast_and_wait_with_guard(
+                                            ctx,
+                                            &fishing_vision,
+                                            Some(&stop_guard),
+                                            Some(&pre_emit_guard),
+                                            Duration::from_millis(
+                                                runtime_cfg.rod.retract_timeout_ms,
+                                            ),
+                                            runtime_cfg.rod.retract_retries,
+                                        ),
                                     )?;
                                     require_idle_rod_recovery(
                                         recovered,
                                         "bite escape/timeout retraction",
                                         ctx,
-                                        &cur_frame,
+                                        &fishing_vision,
+                                        &dialogue_arc,
+                                        &stamina_arc,
+                                        &mut stop_guard,
+                                        &pre_emit_guard,
+                                        runtime_cfg,
+                                        frame_timeout,
+                                        &mut cur_frame,
+                                        &mut diag_seq,
                                     )?;
                                 }
                                 ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                             }
                             BiteOutcome::CastCancelled => {
+                                need_light_pitch_recovery = true;
                                 skip_zones.record_target_failure(
                                     target.cx,
                                     target.cy,
@@ -1673,6 +2197,7 @@ pub fn run_pond_fishing_with_backend(
                         }
                     }
                     FlickCastOutcome::Cancelled { reason, on_red, .. } => {
+                        need_light_pitch_recovery = true;
                         let skip_reason = if on_red || reason == FlickCancelReason::OutOfRangeRed {
                             SkipZoneReason::OutOfRangeRed
                         } else {
@@ -1690,18 +2215,28 @@ pub fn run_pond_fishing_with_backend(
                         let chk_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                         if fishing_vision.is_fishing_rod_active(&chk_view) {
-                            let recovered = reset_active_rod_with_guard(
-                                ctx,
-                                &fishing_vision,
-                                Some(&stop_guard),
-                                Some(&pre_emit_guard),
-                                &runtime_cfg.rod,
+                            let recovered = defer_dialogue_emit_block(
+                                reset_active_rod_with_guard(
+                                    ctx,
+                                    &fishing_vision,
+                                    Some(&stop_guard),
+                                    Some(&pre_emit_guard),
+                                    &runtime_cfg.rod,
+                                ),
                             )?;
                             require_idle_rod_recovery(
                                 recovered,
                                 "cancelled flick cast",
                                 ctx,
-                                &cur_frame,
+                                &fishing_vision,
+                                &dialogue_arc,
+                                &stamina_arc,
+                                &mut stop_guard,
+                                &pre_emit_guard,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut diag_seq,
                             )?;
                         }
                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
@@ -1739,8 +2274,23 @@ pub fn run_pond_fishing_with_backend(
             }
 
             patrol.reset_transient_streaks();
-            aim_strategy.reset_patrol_tracking();
-            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            let periodic_pitch_due = runtime_cfg.periodic_pitch_every_casts > 0
+                && casts_since_last_pitch >= runtime_cfg.periodic_pitch_every_casts;
+            if need_light_pitch_recovery || periodic_pitch_due {
+                execute_light_pitch_self_heal(
+                    ctx,
+                    runtime_cfg,
+                    frame_timeout,
+                    &mut cur_frame,
+                    &mut prev_patrol_720,
+                    &mut last_step_walked,
+                    aim_strategy,
+                )?;
+                casts_since_last_pitch = 0;
+            } else {
+                aim_strategy.reset_patrol_tracking();
+                cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            }
             continue;
         }
 
@@ -1810,6 +2360,42 @@ pub fn run_pond_fishing_with_backend(
                 )? {
                     break Some(trigger);
                 }
+                if patrol.turnaround_failure_limit_reached() {
+                    release_all_held_best_effort(ctx, &cur_frame);
+                    save_pond_safety_diagnostic(
+                        ctx,
+                        runtime_cfg.save_safety_diagnostics,
+                        "pond_turnaround_failed",
+                        &cur_frame,
+                        &mut diag_seq,
+                    );
+                    tracing::warn!(
+                        failed_turnaround_streak = patrol.failed_turnaround_streak(),
+                        "consecutive turnarounds exhausted yaw budget without locking reverse route; stopping safely"
+                    );
+                    return Err(RuntimeError::SafetyStop {
+                        code: "pond_turnaround_failed".into(),
+                        message: format!(
+                            "turnaround exhausted yaw budget without locking reverse route for {} consecutive attempt(s); stopping safely",
+                            patrol.failed_turnaround_streak()
+                        ),
+                    });
+                }
+            }
+            PatrolCommand::SafetyStop { code, message } => {
+                release_all_held_best_effort(ctx, &cur_frame);
+                save_pond_safety_diagnostic(
+                    ctx,
+                    runtime_cfg.save_safety_diagnostics,
+                    code,
+                    &cur_frame,
+                    &mut diag_seq,
+                );
+                tracing::warn!(code, %message, "pond patrol anti-loop circuit breaker triggered");
+                return Err(RuntimeError::SafetyStop {
+                    code: code.to_string(),
+                    message,
+                });
             }
         }
 

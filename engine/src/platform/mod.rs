@@ -10,6 +10,9 @@
 
 pub mod crop;
 pub mod emergency;
+pub mod power;
+
+pub use power::DisplayAwakeGuard;
 
 #[cfg(windows)]
 pub mod win_display;

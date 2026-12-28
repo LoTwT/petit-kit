@@ -173,6 +173,13 @@ pub enum PatrolCommand {
         yaw_dx: i32,
         settle_ms: u64,
     },
+    /// Bounded anti-loop circuit breaker tripped (persistent lost route, repeated failed
+    /// turnarounds, or repeated `Loop`-mode wall stalls); caller must pure-release inputs and
+    /// return `RuntimeError::SafetyStop`.
+    SafetyStop {
+        code: &'static str,
+        message: String,
+    },
 }
 
 /// Build a walk-only [`HeldInputs`] set from `keys`, silently stripping any non-WASD key so
@@ -1242,6 +1249,19 @@ pub struct PatrolControllerConfig {
     pub stall_min_shift_px: f64,
     /// Consecutive missing white-line ticks in `Auto` mode before falling back to `WaterEdge`.
     pub auto_fallback_missing_ticks: usize,
+    /// Maximum consecutive `SearchSweep` commands emitted without reacquiring an attached route
+    /// before tripping `SafetyStop("pond_route_lost")` (`0` = disabled, default `12`).
+    pub max_consecutive_search_sweeps: usize,
+    /// Maximum consecutive `Turnaround` attempts that exhaust yaw budget without locking the
+    /// reverse route before tripping `SafetyStop("pond_turnaround_failed")` (`0` = disabled, default `3`).
+    pub max_consecutive_failed_turnarounds: usize,
+    /// Maximum consecutive `Loop`-mode stall pivot recoveries without real walking progress
+    /// before tripping `SafetyStop("pond_loop_stalled")` (`0` = disabled, default `4`).
+    pub max_loop_stall_recoveries: usize,
+    /// Maximum consecutive non-walking recovery ticks across ANY mix of `Pivot`, `SearchSweep`,
+    /// and unattached `is_recovery_turn` plans before escalating (`Turnaround`) or tripping
+    /// `SafetyStop` (`Loop` / unattached route) (`0` = disabled, default `12`).
+    pub max_consecutive_no_walk_ticks: usize,
 }
 
 impl Default for PatrolControllerConfig {
@@ -1255,13 +1275,17 @@ impl Default for PatrolControllerConfig {
             stall_confirm_ticks: 3,
             stall_min_shift_px: DEFAULT_STALL_SHIFT_PX,
             auto_fallback_missing_ticks: 1,
+            max_consecutive_search_sweeps: 12,
+            max_consecutive_failed_turnarounds: 3,
+            max_loop_stall_recoveries: 4,
+            max_consecutive_no_walk_ticks: 12,
         }
     }
 }
 
 /// Stateful walk-only inland pond patrol controller handling white-line tracking, automatic
 /// `water_edge` fallback, `Loop` vs `Turnaround` direction reversal, lost-line recovery,
-/// and visual stall detection.
+/// visual stall detection, and bounded anti-loop circuit breakers.
 #[derive(Debug, Clone)]
 pub struct PondPatrolController {
     cfg: PatrolControllerConfig,
@@ -1276,6 +1300,10 @@ pub struct PondPatrolController {
     dead_end_streak: usize,
     stall_streak: usize,
     search_step_idx: usize,
+    consecutive_search_sweeps: usize,
+    failed_turnaround_streak: usize,
+    loop_stall_recoveries: usize,
+    no_walk_recovery_ticks: usize,
     turnaround_count: u32,
 }
 
@@ -1296,6 +1324,10 @@ impl PondPatrolController {
             dead_end_streak: 0,
             stall_streak: 0,
             search_step_idx: 0,
+            consecutive_search_sweeps: 0,
+            failed_turnaround_streak: 0,
+            loop_stall_recoveries: 0,
+            no_walk_recovery_ticks: 0,
             turnaround_count: 0,
         }
     }
@@ -1320,12 +1352,38 @@ impl PondPatrolController {
         self.turnaround_count
     }
 
+    pub const fn consecutive_search_sweeps(&self) -> usize {
+        self.consecutive_search_sweeps
+    }
+
+    pub const fn failed_turnaround_streak(&self) -> usize {
+        self.failed_turnaround_streak
+    }
+
+    pub const fn loop_stall_recoveries(&self) -> usize {
+        self.loop_stall_recoveries
+    }
+
+    pub const fn no_walk_recovery_ticks(&self) -> usize {
+        self.no_walk_recovery_ticks
+    }
+
+    /// Returns `true` when consecutive unconfirmed turnarounds have reached the configured cap.
+    pub const fn turnaround_failure_limit_reached(&self) -> bool {
+        self.cfg.max_consecutive_failed_turnarounds > 0
+            && self.failed_turnaround_streak >= self.cfg.max_consecutive_failed_turnarounds
+    }
+
     /// Reset transient search/stall counters (e.g. after returning from a catch).
     pub fn reset_transient_streaks(&mut self) {
         self.missing_route_streak = 0;
         self.dead_end_streak = 0;
         self.stall_streak = 0;
         self.search_step_idx = 0;
+        self.consecutive_search_sweeps = 0;
+        self.failed_turnaround_streak = 0;
+        self.loop_stall_recoveries = 0;
+        self.no_walk_recovery_ticks = 0;
     }
 
     /// Feed measured visual ground displacement after a walk step to update stall state.
@@ -1337,6 +1395,9 @@ impl PondPatrolController {
             self.stall_streak = self.stall_streak.saturating_add(1);
         } else {
             self.stall_streak = 0;
+            self.loop_stall_recoveries = 0;
+            self.failed_turnaround_streak = 0;
+            self.no_walk_recovery_ticks = 0;
         }
     }
 
@@ -1398,11 +1459,34 @@ impl PondPatrolController {
 
     /// Translate a single-frame [`PatrolPlan`] into a walk-only [`PatrolCommand`].
     pub fn decide_command(&mut self, plan: &PatrolPlan) -> PatrolCommand {
-        // 1. Persistent stall recovery (flip direction in `Turnaround`, or pivot away in `Loop`).
+        // 0. Circuit breaker: consecutive unconfirmed turnarounds exhausted budget.
+        if self.turnaround_failure_limit_reached() {
+            return PatrolCommand::SafetyStop {
+                code: "pond_turnaround_failed",
+                message: format!(
+                    "turnaround exhausted yaw budget without locking reverse route for {} consecutive attempt(s); stopping safely",
+                    self.failed_turnaround_streak
+                ),
+            };
+        }
+
+        // 1. Persistent stall recovery (flip direction in `Turnaround`, or bounded pivot in `Loop`).
         if self.stall_streak >= self.cfg.stall_confirm_ticks.max(1) {
             self.stall_streak = 0;
             if self.cfg.route_mode == PondRouteMode::Turnaround {
                 return self.trigger_turnaround(plan.water_side);
+            }
+            self.loop_stall_recoveries = self.loop_stall_recoveries.saturating_add(1);
+            if self.cfg.max_loop_stall_recoveries > 0
+                && self.loop_stall_recoveries >= self.cfg.max_loop_stall_recoveries
+            {
+                return PatrolCommand::SafetyStop {
+                    code: "pond_loop_stalled",
+                    message: format!(
+                        "loop patrol remained obstructed after {} consecutive stall recovery pivot(s); stopping safely",
+                        self.loop_stall_recoveries
+                    ),
+                };
             }
             let sign = if plan.water_side != 0 {
                 -plan.water_side
@@ -1411,10 +1495,7 @@ impl PondPatrolController {
             } else {
                 1
             };
-            return PatrolCommand::Pivot {
-                yaw_dx: sign * PIVOT_MAX_DX,
-                settle_ms: self.cfg.pivot_settle_ms,
-            };
+            return self.emit_bounded_pivot(plan, sign * PIVOT_MAX_DX);
         }
 
         // 2. Confirmed white-line dead end.
@@ -1443,12 +1524,16 @@ impl PondPatrolController {
 
         self.missing_route_streak = 0;
         self.search_step_idx = 0;
+        if plan.has_attached_route() {
+            self.consecutive_search_sweeps = 0;
+        }
         if plan.preview_bearing_deg.abs() >= 24.0 {
             self.preferred_side_sign = if plan.preview_bearing_deg < 0.0 { -1 } else { 1 };
         }
 
-        // 4. Water directly blocking forward corridor or sharp bearing -> stop walking and pivot.
-        if plan.water_ahead || plan.bearing_deg.abs() >= PIVOT_BEARING_DEG {
+        // 4. Unattached synthetic recovery turn (`is_recovery_turn`), water blocking forward
+        //    corridor, or sharp bearing -> bounded in-place pivot (never spins infinitely!).
+        if !plan.has_attached_route() || plan.water_ahead || plan.bearing_deg.abs() >= PIVOT_BEARING_DEG {
             let yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
                 let raw = (plan.bearing_deg * PIVOT_GAIN_PX_PER_DEG).round() as i32;
                 let mag = raw.abs().clamp(PIVOT_MIN_DX, PIVOT_MAX_DX);
@@ -1458,7 +1543,7 @@ impl PondPatrolController {
                     mag
                 }
             } else {
-                // Water ahead with straight bearing: turn away from pond side.
+                // Water ahead or unattached recovery with straight bearing: turn away from pond side.
                 let turn_sign = if plan.water_side != 0 {
                     -plan.water_side
                 } else if self.locked_water_side != 0 {
@@ -1468,13 +1553,12 @@ impl PondPatrolController {
                 };
                 turn_sign * PIVOT_MAX_DX / 2
             };
-            return PatrolCommand::Pivot {
-                yaw_dx,
-                settle_ms: self.cfg.pivot_settle_ms,
-            };
+            return self.emit_bounded_pivot(plan, yaw_dx);
         }
 
-        // 5. Normal continuous walk-only Pure Pursuit (`WASD` + gentle relative yaw trim).
+        // 5. Normal continuous walk-only Pure Pursuit (`WASD` + gentle relative yaw trim) on a
+        //    verified attached route -> clears non-walking recovery streak.
+        self.no_walk_recovery_ticks = 0;
         let keys = bearing_to_patrol_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
         let yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
             ((plan.bearing_deg * WALK_YAW_GAIN_PX_PER_DEG).round() as i32)
@@ -1522,12 +1606,13 @@ impl PondPatrolController {
     /// Commit or cancel a turnaround AFTER the runner finishes visual confirmation.
     ///
     /// Only when `confirmed == true` are `direction_sign`, `locked_water_side`, and
-    /// `turnaround_count` updated.
+    /// `turnaround_count` updated; unconfirmed turnarounds increment `failed_turnaround_streak`.
     pub fn commit_turnaround(&mut self, confirmed: bool) {
         self.dead_end_streak = 0;
         self.missing_route_streak = 0;
         self.stall_streak = 0;
         self.search_step_idx = 0;
+        self.no_walk_recovery_ticks = 0;
         if confirmed {
             self.direction_sign = -self.direction_sign;
             if self.locked_water_side != 0 {
@@ -1535,12 +1620,52 @@ impl PondPatrolController {
             }
             self.preferred_side_sign = -self.preferred_side_sign;
             self.turnaround_count = self.turnaround_count.saturating_add(1);
+            self.failed_turnaround_streak = 0;
+            self.consecutive_search_sweeps = 0;
+            self.loop_stall_recoveries = 0;
+        } else {
+            self.failed_turnaround_streak = self.failed_turnaround_streak.saturating_add(1);
+        }
+    }
+
+    fn emit_bounded_pivot(&mut self, plan: &PatrolPlan, yaw_dx: i32) -> PatrolCommand {
+        if self.cfg.max_consecutive_no_walk_ticks > 0
+            && self.no_walk_recovery_ticks >= self.cfg.max_consecutive_no_walk_ticks
+        {
+            if self.cfg.route_mode == PondRouteMode::Turnaround {
+                self.no_walk_recovery_ticks = 0;
+                return self.trigger_turnaround(plan.water_side);
+            }
+            let (code, message) = if !plan.has_attached_route() {
+                (
+                    "pond_route_lost",
+                    format!(
+                        "patrol remained unattached after {} consecutive non-walking recovery tick(s); stopping safely",
+                        self.no_walk_recovery_ticks
+                    ),
+                )
+            } else {
+                (
+                    "pond_loop_stalled",
+                    format!(
+                        "loop patrol pivoted in place for {} consecutive non-walking tick(s) without walking progress; stopping safely",
+                        self.no_walk_recovery_ticks
+                    ),
+                )
+            };
+            return PatrolCommand::SafetyStop { code, message };
+        }
+        self.no_walk_recovery_ticks = self.no_walk_recovery_ticks.saturating_add(1);
+        PatrolCommand::Pivot {
+            yaw_dx,
+            settle_ms: self.cfg.pivot_settle_ms,
         }
     }
 
     fn trigger_turnaround(&mut self, water_side: i32) -> PatrolCommand {
         // Do NOT flip direction_sign or increment turnaround_count until the runner visually
         // confirms the reverse route via `commit_turnaround(true)`.
+        self.no_walk_recovery_ticks = 0;
         let turn_sign = if water_side != 0 {
             -water_side
         } else {
@@ -1556,6 +1681,34 @@ impl PondPatrolController {
     }
 
     fn next_search_sweep(&mut self, water_side: i32) -> PatrolCommand {
+        if self.cfg.max_consecutive_search_sweeps > 0
+            && self.consecutive_search_sweeps >= self.cfg.max_consecutive_search_sweeps
+        {
+            return PatrolCommand::SafetyStop {
+                code: "pond_route_lost",
+                message: format!(
+                    "patrol route lost after {} consecutive search sweep(s); stopping safely",
+                    self.consecutive_search_sweeps
+                ),
+            };
+        }
+        if self.cfg.max_consecutive_no_walk_ticks > 0
+            && self.no_walk_recovery_ticks >= self.cfg.max_consecutive_no_walk_ticks
+        {
+            if self.cfg.route_mode == PondRouteMode::Turnaround {
+                self.no_walk_recovery_ticks = 0;
+                return self.trigger_turnaround(water_side);
+            }
+            return PatrolCommand::SafetyStop {
+                code: "pond_route_lost",
+                message: format!(
+                    "patrol exhausted {} consecutive non-walking search/pivot recovery tick(s); stopping safely",
+                    self.no_walk_recovery_ticks
+                ),
+            };
+        }
+        self.consecutive_search_sweeps = self.consecutive_search_sweeps.saturating_add(1);
+        self.no_walk_recovery_ticks = self.no_walk_recovery_ticks.saturating_add(1);
         let step_mul = MISSING_SECTOR_SWEEP_STEPS[self.search_step_idx % MISSING_SECTOR_SWEEP_STEPS.len()];
         self.search_step_idx = self.search_step_idx.saturating_add(1);
         let base_sign = if self.preferred_side_sign != 0 {

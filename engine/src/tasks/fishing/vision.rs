@@ -80,6 +80,8 @@ pub const ROD_ACTION_ACTIVE_ROI: RefRect = RefRect::new(1176, 598, 90, 114);
 pub const SPRINT_GLOW_ROI: RefRect = RefRect::new(1205, 655, 43, 40);
 pub const WHEEL_SEARCH_ROI: RefRect = RefRect::new(390, 115, 500, 485);
 pub const RED_LINE_ROI: RefRect = RefRect::new(80, 100, 1120, 480);
+/// Left-side catch notification pill ROI (`1280×720`), clear of top-left minimap & bottom-left HUD.
+pub const CATCH_TOAST_ROI: RefRect = RefRect::new(16, 220, 380, 260);
 
 pub const BITE_SCALES: [f64; 8] = [0.72, 0.80, 0.88, 0.96, 1.00, 1.08, 1.18, 1.30];
 pub const BITE_CC_THRESHOLD: f64 = 0.78;
@@ -690,6 +692,17 @@ pub struct RedLineHit {
     pub x2: i32,
     pub y2: i32,
     pub length: f64,
+}
+
+/// Zero-OCR left-side catch notification pill visual evidence (`1280×720`):
+/// dark translucent bar + left colored fish badge icon + right high-contrast white text density.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CatchToastHit {
+    pub rect: RefRect,
+    pub dark_ratio: f64,
+    pub white_text_ratio: f64,
+    pub text_contrast: f64,
+    pub icon_chromatic_px: usize,
 }
 
 impl RedLineHit {
@@ -2898,6 +2911,388 @@ impl FishingVision {
             }
         }
         false
+    }
+
+    /// Zero-OCR pure-Rust visual detector for the left-side catch notification capsule
+    /// (`CATCH_TOAST_ROI` in `1280×720`), verifying three illumination-adaptive structural features:
+    /// 1. Translucent dark pill bar validated via **local vertical luminance contrast** against
+    ///    exterior neighbor bands above and below the candidate pill (handles alpha-blended tint
+    ///    over high-saturation cyan/dusk water and bright sandy beaches while rejecting uniform
+    ///    dark night ground with no pill boundary).
+    /// 2. Left fish badge / item thumbnail measured **relative to the candidate pill's own blended
+    ///    background BGR** (chromatic foreground distinct from the blended bar color).
+    /// 3. Right high-contrast bright white text span with **horizontal stroke alternation**
+    ///    (short glyph strokes and multiple dark↔white runs across multiple text rows, rejecting
+    ///    continuous patrol white lines, sea foam streaks, and boundary-crossing blobs).
+    pub fn detect_catch_toast(&self, view: &FrameView<'_>) -> Option<CatchToastHit> {
+        let crop = crop_roi(view.frame_720(), CATCH_TOAST_ROI).ok()?;
+        let w = crop.width() as usize;
+        let h = crop.height() as usize;
+        if w < 120 || h < 64 {
+            return None;
+        }
+        let data = crop.data();
+        let total = w * h;
+
+        let mut bar_px_ok = vec![false; total];
+        let mut white_text = vec![false; total];
+        let mut hsv_s = vec![0u8; total];
+        let mut hsv_v = vec![0u8; total];
+        let mut gray = vec![0u8; total];
+
+        for i in 0..total {
+            let b = data[i * 3];
+            let g = data[i * 3 + 1];
+            let r = data[i * 3 + 2];
+            let gy = bgr_pixel_to_gray(b, g, r);
+            gray[i] = gy;
+            let (_, s, v) = bgr_to_hsv(b, g, r);
+            hsv_s[i] = s;
+            hsv_v[i] = v;
+            if v >= 185 && s <= 65 {
+                white_text[i] = true;
+            }
+            // Allow translucent dark bar pixels even when pure-black alpha-blended over
+            // high-saturation cyan/dusk water, grass, or bright beaches: use luminance plus
+            // scale-shrinking absolute chroma (`max_c - min_c <= 145`) rather than scale-invariant
+            // HSV saturation `S`.
+            let max_c = b.max(g).max(r);
+            let min_c = b.min(g).min(r);
+            if gy <= 145 && max_c.saturating_sub(min_c) <= 145 {
+                bar_px_ok[i] = true;
+            }
+        }
+
+        const BAND_H: usize = 40;
+        const EXT_PAD: usize = 10;
+        const ICON_W: usize = 48;
+        const MIN_PILL_W: usize = 100;
+        const MAX_PILL_W: usize = 365;
+        let mut best: Option<(f64, CatchToastHit)> = None;
+
+        // Require exterior padding rows above and below the candidate pill for local boundary contrast.
+        for y0 in (EXT_PAD..=h - BAND_H - EXT_PAD).step_by(4) {
+            let y1 = y0 + BAND_H;
+            let ext_top_y0 = y0 - EXT_PAD;
+            let ext_bot_y1 = y1 + EXT_PAD;
+
+            let max_ix0 = w.saturating_sub(MIN_PILL_W).min(160);
+            for ix0 in (0..=max_ix0).step_by(4) {
+                let ix1 = (ix0 + ICON_W).min(w);
+                if ix1 <= ix0 + 16 {
+                    continue;
+                }
+
+                // Locate right white-text span paired with this candidate icon window, bounded by
+                // the contiguous translucent dark bar run so bright exterior backgrounds (such as
+                // white sandy beaches) past the pill's right edge never bleed into the text span.
+                let tx0 = (ix1 + 2).min(w);
+                let tx_limit = (ix0 + MAX_PILL_W).min(w);
+                if tx_limit <= tx0 + 36 {
+                    continue;
+                }
+                let mut bar_run_end = ix0;
+                let mut bar_gap = 0usize;
+                for cx in ix0..tx_limit {
+                    let mut col_bar = 0usize;
+                    for y in y0..y1 {
+                        let idx = y * w + cx;
+                        if bar_px_ok[idx] && !white_text[idx] {
+                            col_bar += 1;
+                        }
+                    }
+                    if col_bar * 4 >= BAND_H {
+                        bar_run_end = cx + 1;
+                        bar_gap = 0;
+                    } else {
+                        bar_gap += 1;
+                        if bar_gap > 4 {
+                            break;
+                        }
+                    }
+                }
+                let tx_cap = bar_run_end.min(tx_limit);
+                if tx_cap <= tx0 + 36 {
+                    continue;
+                }
+                let mut last_text_x: Option<usize> = None;
+                for cx in tx0..tx_cap {
+                    for y in (y0 + 3)..(y1 - 3) {
+                        if white_text[y * w + cx] {
+                            last_text_x = Some(cx);
+                            break;
+                        }
+                    }
+                }
+                let Some(last_tx) = last_text_x else {
+                    continue;
+                };
+                let tx1 = (last_tx + 8).min(tx_cap);
+                if tx1 <= tx0 + 36 {
+                    continue;
+                }
+
+                let pill_x0 = ix0.saturating_sub(6);
+                let pill_x1 = tx1;
+                let pw = pill_x1.saturating_sub(pill_x0);
+                if !(MIN_PILL_W..=MAX_PILL_W).contains(&pw) {
+                    continue;
+                }
+
+                // 1. Estimate the candidate pill's own blended bar background (gray & BGR) from
+                //    non-white pixels inside the text half, plus verify uniform dark-bar coverage.
+                let pill_area = pw * BAND_H;
+                let mut bar_px = 0usize;
+                let mut bar_cols = 0usize;
+                let mut bar_grays = Vec::with_capacity(pill_area / 2);
+                for cx in pill_x0..pill_x1 {
+                    let mut col_bar = 0usize;
+                    for y in y0..y1 {
+                        let idx = y * w + cx;
+                        if bar_px_ok[idx] && !white_text[idx] {
+                            bar_px += 1;
+                            col_bar += 1;
+                            bar_grays.push(gray[idx]);
+                        }
+                    }
+                    if col_bar * 4 >= BAND_H {
+                        bar_cols += 1;
+                    }
+                }
+                let dark_ratio = (bar_px as f64) / (pill_area as f64);
+                if dark_ratio < 0.35
+                    || (bar_cols as f64) / (pw as f64) < 0.70
+                    || bar_grays.is_empty()
+                {
+                    continue;
+                }
+                let pill_bg_med = percentile_u8_slice(&bar_grays, 50.0);
+                let pill_bg_iqr =
+                    percentile_u8_slice(&bar_grays, 75.0) - percentile_u8_slice(&bar_grays, 25.0);
+                if pill_bg_med > 136.0 {
+                    continue;
+                }
+
+                // 1b. Per-edge local vertical boundary check against exterior strips above & below
+                //     the pill (handles bright-water/dark-shadow shoreline seams and deep-night
+                //     dark-on-dark fixed points without losing rejection of seamless night ground).
+                let mut top_grays = Vec::with_capacity(pw * EXT_PAD);
+                let mut bot_grays = Vec::with_capacity(pw * EXT_PAD);
+                let mut ext_white_in_text = 0usize;
+                let ext_text_area = (tx1 - tx0) * EXT_PAD * 2;
+                for y in ext_top_y0..y0 {
+                    let row = y * w;
+                    for cx in pill_x0..pill_x1 {
+                        let idx = row + cx;
+                        top_grays.push(gray[idx]);
+                        if cx >= tx0 && cx < tx1 && white_text[idx] {
+                            ext_white_in_text += 1;
+                        }
+                    }
+                }
+                for y in y1..ext_bot_y1 {
+                    let row = y * w;
+                    for cx in pill_x0..pill_x1 {
+                        let idx = row + cx;
+                        bot_grays.push(gray[idx]);
+                        if cx >= tx0 && cx < tx1 && white_text[idx] {
+                            ext_white_in_text += 1;
+                        }
+                    }
+                }
+                let top_med = percentile_u8_slice(&top_grays, 50.0);
+                let bot_med = percentile_u8_slice(&bot_grays, 50.0);
+                let ext_med = 0.5 * (top_med + bot_med);
+                let iqr_limit = 38.0 + 0.55 * (top_med - bot_med).abs();
+                if pill_bg_iqr > iqr_limit {
+                    continue;
+                }
+                let edge_ok = |edge_med: f64| -> bool {
+                    if edge_med >= 52.0 {
+                        edge_med - pill_bg_med >= 10.0 && pill_bg_med <= edge_med * 0.84
+                    } else {
+                        pill_bg_med <= 55.0 && pill_bg_med <= edge_med + 12.0
+                    }
+                };
+                if !edge_ok(top_med) || !edge_ok(bot_med) {
+                    continue;
+                }
+                let both_edges_dark = top_med < 52.0 && bot_med < 52.0;
+                let has_dark_boundary_step =
+                    (top_med - pill_bg_med).abs().min((bot_med - pill_bg_med).abs()) >= 5.0;
+
+                // 2. Right white-text zone density, vertical containment, contrast, and horizontal
+                //    stroke alternation (rejects continuous patrol white lines & glare bands).
+                let text_w = tx1 - tx0;
+                let text_area = text_w * BAND_H;
+                let mut white_px = 0usize;
+                let mut active_text_cols = 0usize;
+                let mut text_grays = Vec::with_capacity(text_area);
+                let mut text_bg_b = Vec::with_capacity(text_area);
+                let mut text_bg_g = Vec::with_capacity(text_area);
+                let mut text_bg_r = Vec::with_capacity(text_area);
+                let white_lum_floor = (pill_bg_med + 55.0).min(235.0) as u8;
+
+                for cx in tx0..tx1 {
+                    let mut col_has_white = false;
+                    for y in y0..y1 {
+                        let idx = y * w + cx;
+                        let gy = gray[idx];
+                        text_grays.push(gy);
+                        if white_text[idx] && gy >= white_lum_floor {
+                            white_px += 1;
+                            col_has_white = true;
+                        } else if bar_px_ok[idx] {
+                            text_bg_b.push(data[idx * 3]);
+                            text_bg_g.push(data[idx * 3 + 1]);
+                            text_bg_r.push(data[idx * 3 + 2]);
+                        }
+                    }
+                    if col_has_white {
+                        active_text_cols += 1;
+                    }
+                }
+                let white_text_ratio = (white_px as f64) / (text_area as f64);
+                if white_px < 30
+                    || !(0.02..=0.45).contains(&white_text_ratio)
+                    || active_text_cols < 16
+                    || text_bg_b.is_empty()
+                {
+                    continue;
+                }
+                // Reject white streaks bleeding across the top/bottom pill boundaries (unless
+                // the exterior itself is bright sandy beach where exterior pixels are naturally
+                // bright neutral — checked via `ext_med < 180.0`).
+                if ext_med < 180.0
+                    && ext_text_area > 0
+                    && (ext_white_in_text as f64) / (ext_text_area as f64) > 0.15
+                {
+                    continue;
+                }
+                let text_contrast = percentile_u8_slice(&text_grays, 98.0) - pill_bg_med;
+                if text_contrast < 75.0 {
+                    continue;
+                }
+
+                // Horizontal stroke structure across core text rows (`y0 + 4 .. y1 - 4`):
+                // require multiple short bright↔dark glyph strokes rather than a solid white bar.
+                let mut max_row_transitions = 0usize;
+                let mut rows_with_multi_runs = 0usize;
+                let mut core_white_px = 0usize;
+                let mut short_stroke_px = 0usize;
+                for y in (y0 + 4)..(y1 - 4) {
+                    let row = y * w;
+                    let mut prev_on = false;
+                    let mut transitions = 0usize;
+                    let mut runs_in_row = 0usize;
+                    let mut cur_run = 0usize;
+                    for cx in tx0..tx1 {
+                        let idx = row + cx;
+                        let on = white_text[idx] && gray[idx] >= white_lum_floor;
+                        if on {
+                            core_white_px += 1;
+                            cur_run += 1;
+                        }
+                        if on != prev_on {
+                            transitions += 1;
+                            if on {
+                                runs_in_row += 1;
+                            } else if cur_run <= 12 {
+                                short_stroke_px += cur_run;
+                            }
+                            if !on {
+                                cur_run = 0;
+                            }
+                            prev_on = on;
+                        }
+                    }
+                    if prev_on {
+                        transitions += 1;
+                        if cur_run <= 12 {
+                            short_stroke_px += cur_run;
+                        }
+                    }
+                    if transitions > max_row_transitions {
+                        max_row_transitions = transitions;
+                    }
+                    if runs_in_row >= 3 {
+                        rows_with_multi_runs += 1;
+                    }
+                }
+                if core_white_px < 24
+                    || max_row_transitions < 6
+                    || rows_with_multi_runs < 4
+                    || (short_stroke_px as f64) / (core_white_px as f64) < 0.55
+                {
+                    continue;
+                }
+
+                // 3. Left fish badge / item thumbnail measured relative to the pill's blended BGR
+                //    so alpha-tinted cyan/dusk bars do not flood `icon_fg_ratio`.
+                let bg_b = percentile_u8_slice(&text_bg_b, 50.0) as i32;
+                let bg_g = percentile_u8_slice(&text_bg_g, 50.0) as i32;
+                let bg_r = percentile_u8_slice(&text_bg_r, 50.0) as i32;
+                let icon_area = (ix1 - ix0) * BAND_H;
+                let mut icon_fg_px = 0usize;
+                let mut icon_chromatic_px = 0usize;
+                let mut icon_bright_px = 0usize;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for cx in ix0..ix1 {
+                        let idx = row + cx;
+                        let b = i32::from(data[idx * 3]);
+                        let g = i32::from(data[idx * 3 + 1]);
+                        let r = i32::from(data[idx * 3 + 2]);
+                        let l1_diff = (b - bg_b).abs() + (g - bg_g).abs() + (r - bg_r).abs();
+                        if l1_diff >= 60 && hsv_v[idx] >= 85 {
+                            icon_fg_px += 1;
+                            if hsv_v[idx] >= 125 {
+                                icon_bright_px += 1;
+                            }
+                            if hsv_s[idx] >= 45 && l1_diff >= 75 {
+                                icon_chromatic_px += 1;
+                            }
+                        }
+                    }
+                }
+                let icon_fg_ratio = (icon_fg_px as f64) / (icon_area as f64);
+                if icon_fg_px < 40
+                    || !(0.06..=0.85).contains(&icon_fg_ratio)
+                    || icon_chromatic_px < 20
+                {
+                    continue;
+                }
+                // Under deep-night dark-on-dark scenes (`top_med < 52 && bot_med < 52`) where the
+                // translucent bar sits near the fixed-point luminance (`min_edge_step < 5.0`),
+                // require bright UI icon highlights (`V >= 125`), rejecting dim night-water patches
+                // (`max V <= 90`) paired with white lines or glints.
+                if both_edges_dark && !has_dark_boundary_step && icon_bright_px < 12 {
+                    continue;
+                }
+
+                let score = dark_ratio
+                    + white_text_ratio * 2.0
+                    + (text_contrast / 255.0)
+                    + ((icon_chromatic_px.min(200) as f64) / 400.0);
+                let hit = CatchToastHit {
+                    rect: RefRect::new(
+                        CATCH_TOAST_ROI.x + pill_x0 as u32,
+                        CATCH_TOAST_ROI.y + y0 as u32,
+                        pw as u32,
+                        BAND_H as u32,
+                    ),
+                    dark_ratio,
+                    white_text_ratio,
+                    text_contrast,
+                    icon_chromatic_px,
+                };
+                if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                    best = Some((score, hit));
+                }
+            }
+        }
+
+        best.map(|(_, hit)| hit)
     }
 }
 
