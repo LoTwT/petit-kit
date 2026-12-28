@@ -44,17 +44,17 @@ pub use guard::{
 pub use reel::{
     dismiss_catch_dialogue, dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite,
     BiteOutcome, DialogueDismissConfig, DialogueDismissOutcome, InlandBobberEscapeMonitor,
-    ReelConfig, ReelOutcome, WaitBiteConfig, DEFAULT_BITE_TIMEOUT_MS, DEFAULT_INITIAL_LIFT_MS,
-    DEFAULT_RED_CLEAR_CONFIRM_FRAMES, DEFAULT_RED_COOLDOWN_MS, DEFAULT_RED_TRIGGER_FRAMES,
-    DEFAULT_REEL_TIMEOUT_MS,
+    ReelConfig, ReelOutcome, WaitBiteConfig, DEFAULT_BITE_TIMEOUT_MS,
+    DEFAULT_CATCH_EVIDENCE_WINDOW_MS, DEFAULT_INITIAL_LIFT_MS, DEFAULT_RED_CLEAR_CONFIRM_FRAMES,
+    DEFAULT_RED_COOLDOWN_MS, DEFAULT_RED_TRIGGER_FRAMES, DEFAULT_REEL_TIMEOUT_MS,
 };
 pub use rod::{
     ensure_fishing_rod_equipped, ensure_fishing_rod_equipped_strict_with_guard,
     ensure_fishing_rod_equipped_with_guard, pitch_to_top_down, reset_active_rod,
     reset_active_rod_with_guard, retract_cast_and_wait, retract_cast_and_wait_with_guard,
-    PitchConfig, RodEquipConfig, RodEquipOutcome, DEFAULT_PITCH_DY, DEFAULT_PITCH_SETTLE_MS,
-    DEFAULT_PITCH_STEPS, DEFAULT_PITCH_STEP_DELAY_MS, DEFAULT_ROD_EQUIP_MAX_ATTEMPTS,
-    WHEEL_CENTER_XY, WHEEL_ROD_DEFAULT_XY,
+    PitchConfig, RodEquipConfig, RodEquipOutcome, DEFAULT_LIGHT_PITCH_STEPS, DEFAULT_PITCH_DY,
+    DEFAULT_PITCH_SETTLE_MS, DEFAULT_PITCH_STEPS, DEFAULT_PITCH_STEP_DELAY_MS,
+    DEFAULT_ROD_EQUIP_MAX_ATTEMPTS, WHEEL_CENTER_XY, WHEEL_ROD_DEFAULT_XY,
 };
 
 #[cfg(test)]

@@ -35,6 +35,9 @@ pub const DEFAULT_ROD_EQUIP_MAX_ATTEMPTS: usize = 3;
 /// Default top-down camera pitch step count (aligned with MaaPetit `FishingModeConfig`).
 pub const DEFAULT_PITCH_STEPS: usize = 12;
 
+/// Default lightweight top-down pitch step count for recovery and periodic self-healing.
+pub const DEFAULT_LIGHT_PITCH_STEPS: usize = 2;
+
 /// Default per-step downward relative mouse delta (`dy > 0`, clamped by `MAX_MOVE_REL_DY = 300`).
 pub const DEFAULT_PITCH_DY: i32 = 240;
 
@@ -104,6 +107,18 @@ impl Default for PitchConfig {
             dy_step: DEFAULT_PITCH_DY,
             step_delay_ms: DEFAULT_PITCH_STEP_DELAY_MS,
             settle_ms: DEFAULT_PITCH_SETTLE_MS,
+        }
+    }
+}
+
+impl PitchConfig {
+    /// Lightweight 2-step top-down pitch self-healing config (recovery points & periodic backstop).
+    pub const fn light() -> Self {
+        Self {
+            steps: DEFAULT_LIGHT_PITCH_STEPS,
+            dy_step: 200,
+            step_delay_ms: DEFAULT_PITCH_STEP_DELAY_MS,
+            settle_ms: 80,
         }
     }
 }

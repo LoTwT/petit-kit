@@ -80,6 +80,8 @@ pub const ROD_ACTION_ACTIVE_ROI: RefRect = RefRect::new(1176, 598, 90, 114);
 pub const SPRINT_GLOW_ROI: RefRect = RefRect::new(1205, 655, 43, 40);
 pub const WHEEL_SEARCH_ROI: RefRect = RefRect::new(390, 115, 500, 485);
 pub const RED_LINE_ROI: RefRect = RefRect::new(80, 100, 1120, 480);
+/// Left-side catch notification pill ROI (`1280×720`), clear of top-left minimap & bottom-left HUD.
+pub const CATCH_TOAST_ROI: RefRect = RefRect::new(16, 220, 380, 260);
 
 pub const BITE_SCALES: [f64; 8] = [0.72, 0.80, 0.88, 0.96, 1.00, 1.08, 1.18, 1.30];
 pub const BITE_CC_THRESHOLD: f64 = 0.78;
@@ -690,6 +692,17 @@ pub struct RedLineHit {
     pub x2: i32,
     pub y2: i32,
     pub length: f64,
+}
+
+/// Zero-OCR left-side catch notification pill visual evidence (`1280×720`):
+/// dark translucent bar + left colored fish badge icon + right high-contrast white text density.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CatchToastHit {
+    pub rect: RefRect,
+    pub dark_ratio: f64,
+    pub white_text_ratio: f64,
+    pub text_contrast: f64,
+    pub icon_chromatic_px: usize,
 }
 
 impl RedLineHit {
@@ -2898,6 +2911,206 @@ impl FishingVision {
             }
         }
         false
+    }
+
+    /// Zero-OCR pure-Rust visual detector for the left-side catch notification capsule
+    /// (`CATCH_TOAST_ROI` in `1280×720`), verifying three joint features:
+    /// 1. Dark neutral translucent pill bar (`dark_ratio >= 0.35`, median dark luminance `< 112`).
+    /// 2. Left fish badge / item thumbnail (`icon_fg_px >= 40`, chromatic pixels `>= 20` with
+    ///    `S >= 45 && V >= 85`, rejecting monochrome noise and white patrol lines).
+    /// 3. Right high-contrast bright white text span (`white_text_px >= 30`, density in
+    ///    `[0.02, 0.45]`, active text columns `>= 16`, luminance contrast `p98 - p20 >= 85`).
+    pub fn detect_catch_toast(&self, view: &FrameView<'_>) -> Option<CatchToastHit> {
+        let crop = crop_roi(view.frame_720(), CATCH_TOAST_ROI).ok()?;
+        let w = crop.width() as usize;
+        let h = crop.height() as usize;
+        if w < 120 || h < 44 {
+            return None;
+        }
+        let data = crop.data();
+        let total = w * h;
+
+        let mut dark_bg = vec![false; total];
+        let mut white_text = vec![false; total];
+        let mut icon_chrom = vec![false; total];
+        let mut icon_fg = vec![false; total];
+        let mut gray = vec![0u8; total];
+
+        for i in 0..total {
+            let b = data[i * 3];
+            let g = data[i * 3 + 1];
+            let r = data[i * 3 + 2];
+            gray[i] = bgr_pixel_to_gray(b, g, r);
+            let max_c = b.max(g).max(r);
+            let min_c = b.min(g).min(r);
+            if b < 118 && g < 118 && r < 122 && max_c.saturating_sub(min_c) <= 38 {
+                dark_bg[i] = true;
+            }
+            let (_, s, v) = bgr_to_hsv(b, g, r);
+            if v >= 185 && s <= 65 {
+                white_text[i] = true;
+            }
+            if s >= 45 && v >= 85 {
+                icon_chrom[i] = true;
+                icon_fg[i] = true;
+            } else if v >= 135 {
+                icon_fg[i] = true;
+            }
+        }
+
+        const BAND_H: usize = 40;
+        const ICON_W: usize = 48;
+        const MIN_PILL_W: usize = 100;
+        const MAX_PILL_W: usize = 365;
+        let mut best: Option<(f64, CatchToastHit)> = None;
+
+        for y0 in (0..=h - BAND_H).step_by(4) {
+            let y1 = y0 + BAND_H;
+
+            // Anchor candidate pills by their left chromatic fish-badge icon so both daytime
+            // bright backgrounds and pitch-black nighttime backgrounds locate the pill cleanly.
+            let max_ix0 = w.saturating_sub(MIN_PILL_W).min(160);
+            for ix0 in (0..=max_ix0).step_by(4) {
+                let ix1 = (ix0 + ICON_W).min(w);
+                if ix1 <= ix0 + 16 {
+                    continue;
+                }
+                let icon_area = (ix1 - ix0) * BAND_H;
+                let mut icon_fg_px = 0usize;
+                let mut icon_chromatic_px = 0usize;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for cx in ix0..ix1 {
+                        let idx = row + cx;
+                        if icon_fg[idx] {
+                            icon_fg_px += 1;
+                        }
+                        if icon_chrom[idx] {
+                            icon_chromatic_px += 1;
+                        }
+                    }
+                }
+                let icon_fg_ratio = (icon_fg_px as f64) / (icon_area as f64);
+                if icon_fg_px < 40
+                    || !(0.06..=0.85).contains(&icon_fg_ratio)
+                    || icon_chromatic_px < 20
+                {
+                    continue;
+                }
+
+                // Locate right white-text span paired with this icon inside the pill width cap.
+                let tx0 = (ix1 + 2).min(w);
+                let tx_cap = (ix0 + MAX_PILL_W).min(w);
+                if tx_cap <= tx0 + 36 {
+                    continue;
+                }
+                let mut last_text_x: Option<usize> = None;
+                for cx in tx0..tx_cap {
+                    for y in y0..y1 {
+                        if white_text[y * w + cx] {
+                            last_text_x = Some(cx);
+                            break;
+                        }
+                    }
+                }
+                let Some(last_tx) = last_text_x else {
+                    continue;
+                };
+                let tx1 = (last_tx + 8).min(tx_cap);
+                if tx1 <= tx0 + 36 {
+                    continue;
+                }
+
+                let pill_x0 = ix0.saturating_sub(6);
+                let pill_x1 = tx1;
+                let pw = pill_x1.saturating_sub(pill_x0);
+                if !(MIN_PILL_W..=MAX_PILL_W).contains(&pw) {
+                    continue;
+                }
+
+                // 1. Dark translucent bar density, column continuity & dark median luminance.
+                let pill_area = pw * BAND_H;
+                let mut dark_px = 0usize;
+                let mut dark_cols = 0usize;
+                let mut dark_grays = Vec::with_capacity(pill_area / 2);
+                for cx in pill_x0..pill_x1 {
+                    let mut col_dark = 0usize;
+                    for y in y0..y1 {
+                        let idx = y * w + cx;
+                        if dark_bg[idx] {
+                            dark_px += 1;
+                            col_dark += 1;
+                            dark_grays.push(gray[idx]);
+                        }
+                    }
+                    if col_dark * 4 >= BAND_H {
+                        dark_cols += 1;
+                    }
+                }
+                let dark_ratio = (dark_px as f64) / (pill_area as f64);
+                if dark_ratio < 0.35
+                    || (dark_cols as f64) / (pw as f64) < 0.70
+                    || percentile_u8_slice(&dark_grays, 50.0) >= 112.0
+                {
+                    continue;
+                }
+
+                // 2. Right high-contrast white text pixel density & horizontal spread.
+                let text_w = tx1 - tx0;
+                let text_area = text_w * BAND_H;
+                let mut white_px = 0usize;
+                let mut active_text_cols = 0usize;
+                let mut text_grays = Vec::with_capacity(text_area);
+                for cx in tx0..tx1 {
+                    let mut col_has_white = false;
+                    for y in y0..y1 {
+                        let idx = y * w + cx;
+                        text_grays.push(gray[idx]);
+                        if white_text[idx] {
+                            white_px += 1;
+                            col_has_white = true;
+                        }
+                    }
+                    if col_has_white {
+                        active_text_cols += 1;
+                    }
+                }
+                let white_text_ratio = (white_px as f64) / (text_area as f64);
+                if white_px < 30
+                    || !(0.02..=0.45).contains(&white_text_ratio)
+                    || active_text_cols < 16
+                {
+                    continue;
+                }
+                let text_contrast =
+                    percentile_u8_slice(&text_grays, 98.0) - percentile_u8_slice(&text_grays, 20.0);
+                if text_contrast < 85.0 {
+                    continue;
+                }
+
+                let score = dark_ratio
+                    + white_text_ratio * 2.0
+                    + (text_contrast / 255.0)
+                    + ((icon_chromatic_px.min(200) as f64) / 400.0);
+                let hit = CatchToastHit {
+                    rect: RefRect::new(
+                        CATCH_TOAST_ROI.x + pill_x0 as u32,
+                        CATCH_TOAST_ROI.y + y0 as u32,
+                        pw as u32,
+                        BAND_H as u32,
+                    ),
+                    dark_ratio,
+                    white_text_ratio,
+                    text_contrast,
+                    icon_chromatic_px,
+                };
+                if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                    best = Some((score, hit));
+                }
+            }
+        }
+
+        best.map(|(_, hit)| hit)
     }
 }
 

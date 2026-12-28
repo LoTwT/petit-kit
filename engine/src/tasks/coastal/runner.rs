@@ -1771,6 +1771,24 @@ pub fn run_coastal_fishing_with_policy(
                                         }
                                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
+                                    ReelOutcome::LineSnapped { red_releases } => {
+                                        tracing::warn!(
+                                            red_releases,
+                                            "coastal reel returned to idle without catch toast/dialogue (line snapped); catch count not incremented"
+                                        );
+                                        skip_zones.record_target_failure(
+                                            target.cx,
+                                            target.cy,
+                                            ctx.now(),
+                                            CoastalSkipZoneReason::EscapedOrTimedOut,
+                                        );
+                                        skip_zones_recorded =
+                                            skip_zones_recorded.saturating_add(1);
+                                        if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                                            break Some(trigger);
+                                        }
+                                        ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                                    }
                                     ReelOutcome::DialogueUnsettled { outcome, .. } => {
                                         tracing::warn!(
                                             ?outcome,

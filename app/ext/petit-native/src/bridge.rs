@@ -2377,6 +2377,11 @@ impl PetitBridgeCore {
                     });
                 }
                 check_ort_dylib_blocker(&assets, &mut blockers);
+                check_gold_only_short_timeout_warning(
+                    cfg.pond.target_quality,
+                    cfg.pond.no_catch_timeout_min,
+                    &mut warnings,
+                );
             }
             TaskKind::Coastal => {
                 if let Err(err) = petit_engine::tasks::coastal::validate_prestart(&cfg.coastal) {
@@ -2392,6 +2397,11 @@ impl PetitBridgeCore {
                     });
                 }
                 check_ort_dylib_blocker(&assets, &mut blockers);
+                check_gold_only_short_timeout_warning(
+                    cfg.coastal.target_quality,
+                    cfg.coastal.no_catch_timeout_min,
+                    &mut warnings,
+                );
             }
         }
 
@@ -2400,6 +2410,23 @@ impl PetitBridgeCore {
             blockers,
             warnings,
         })
+    }
+}
+
+fn check_gold_only_short_timeout_warning(
+    target_quality: petit_engine::tasks::fishing::TargetFishQuality,
+    no_catch_timeout_min: u32,
+    warnings: &mut Vec<ValidationIssueDto>,
+) {
+    if target_quality == petit_engine::tasks::fishing::TargetFishQuality::GoldOnly
+        && (1..=10).contains(&no_catch_timeout_min)
+    {
+        warnings.push(ValidationIssueDto {
+            code: "gold_only_short_no_catch_timeout".into(),
+            message: format!(
+                "当前仅钓金框鱼（GoldOnly）且无鱼超时为 {no_catch_timeout_min} 分钟，金框鱼刷新间隔较长，容易误触发无鱼超时停机；建议将无鱼超时调大至 15 分钟以上（或设为 0 并配合最大时长/钓获上限）。"
+            ),
+        });
     }
 }
 
@@ -4947,5 +4974,105 @@ mod tests {
         assert_eq!(fallback_windir, PathBuf::from("/win_dir/explorer.exe"));
         let fallback_bare = resolve_windows_explorer_exe(None, None, |_| false);
         assert_eq!(fallback_bare, PathBuf::from("explorer.exe"));
+    }
+
+    #[test]
+    fn pr2_validate_task_warns_non_blocking_for_gold_only_short_no_catch_timeout() {
+        let dir = temp_workspace("pr2_gold_only_warn");
+        let models_dir = dir.join("assets").join("models");
+        for spec in ALL_POND_MODELS.iter().chain(ALL_COASTAL_MODELS.iter()) {
+            let p = models_dir.join(spec.rel_path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"onnx-stub").unwrap();
+        }
+        let expect_bundled_default =
+            AssetPaths::resolve_with_env(&AssetPathOverrides::default(), &dir, |_| None)
+                .ort_dylib_source
+                == OrtDylibSource::Bundled;
+        if expect_bundled_default {
+            let bundled_dll = dir.join(petit_engine::runtime::BUNDLED_WIN_X64_ORT_REL_PATH);
+            fs::create_dir_all(bundled_dll.parent().unwrap()).unwrap();
+            fs::write(&bundled_dll, b"MZ-stub").unwrap();
+        }
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(dir.join("assets").join("templates")),
+                models_dir: Some(models_dir),
+                ort_dylib: None,
+            },
+            LogRing::new(16),
+        );
+
+        // 1. GoldOnly + no_catch_timeout_min in 1..=10 emits non-blocking warning for BOTH pond and coastal.
+        for timeout_min in [1u32, 5, 10] {
+            let mut cfg = AppConfig::default();
+            cfg.pond.target_quality = petit_engine::tasks::fishing::TargetFishQuality::GoldOnly;
+            cfg.pond.no_catch_timeout_min = timeout_min;
+            cfg.coastal.target_quality = petit_engine::tasks::fishing::TargetFishQuality::GoldOnly;
+            cfg.coastal.no_catch_timeout_min = timeout_min;
+            let cfg_json = serde_json::to_string(&cfg).unwrap();
+
+            for kind in ["pond", "coastal"] {
+                let res = parse_json(&PetitBridgeCore::compute_validate_task_json(
+                    core.probe_context(),
+                    kind,
+                    Some(&cfg_json),
+                ));
+                assert_eq!(res["ok"], true);
+                assert_eq!(
+                    res["data"]["valid"], true,
+                    "{kind} GoldOnly timeout={timeout_min} warning must be non-blocking"
+                );
+                assert!(res["data"]["blockers"].as_array().unwrap().is_empty());
+                assert!(
+                    res["data"]["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|w| w["code"] == "gold_only_short_no_catch_timeout"),
+                    "{kind} GoldOnly timeout={timeout_min} must emit gold_only_short_no_catch_timeout warning"
+                );
+            }
+        }
+
+        // 2. GoldOnly with timeout 0 (plus max_catches) or >= 11, or non-GoldOnly with timeout 5 -> NO warning.
+        for (quality, timeout_min, max_catches) in [
+            (petit_engine::tasks::fishing::TargetFishQuality::GoldOnly, 0, 5),
+            (petit_engine::tasks::fishing::TargetFishQuality::GoldOnly, 11, 0),
+            (petit_engine::tasks::fishing::TargetFishQuality::All, 5, 0),
+            (petit_engine::tasks::fishing::TargetFishQuality::NormalOnly, 5, 0),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.pond.target_quality = quality;
+            cfg.pond.no_catch_timeout_min = timeout_min;
+            cfg.pond.max_catches = max_catches;
+            cfg.coastal.target_quality = quality;
+            cfg.coastal.no_catch_timeout_min = timeout_min;
+            cfg.coastal.max_catches = max_catches;
+            let cfg_json = serde_json::to_string(&cfg).unwrap();
+
+            for kind in ["pond", "coastal"] {
+                let res = parse_json(&PetitBridgeCore::compute_validate_task_json(
+                    core.probe_context(),
+                    kind,
+                    Some(&cfg_json),
+                ));
+                assert_eq!(res["ok"], true);
+                assert_eq!(res["data"]["valid"], true);
+                assert!(
+                    !res["data"]["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|w| w["code"] == "gold_only_short_no_catch_timeout"),
+                    "{kind} quality={quality:?} timeout={timeout_min} must NOT emit gold_only_short_no_catch_timeout warning"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

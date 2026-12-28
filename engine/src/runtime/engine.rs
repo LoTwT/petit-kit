@@ -1131,6 +1131,7 @@ impl Engine {
         let worker_handle = Arc::clone(&handle);
         let label_state = Arc::clone(&self.state);
         let label_handle = Arc::clone(&handle);
+        let keep_display_awake = self.backend.register_process_emergency_hook();
         let phase_updater = Arc::new(move |label: &str| {
             label_state.update_running_label(&label_handle, label);
         });
@@ -1140,6 +1141,11 @@ impl Engine {
             .spawn(move || {
                 let _run_guard = run_guard;
                 let _emergency_reg = emergency_reg;
+                let _display_awake = if keep_display_awake {
+                    Some(crate::platform::DisplayAwakeGuard::acquire())
+                } else {
+                    None
+                };
                 let PreparedRun {
                     frames,
                     input,

@@ -53,6 +53,15 @@ pub const DEFAULT_RED_COOLDOWN_MS: u64 = 45;
 /// Default consecutive non-red frames required before resuming pull after a red-line release.
 pub const DEFAULT_RED_CLEAR_CONFIRM_FRAMES: usize = 2;
 
+/// Default post-idle catch evidence confirmation window (ms) sampled after bottom-right idle HUD
+/// returns to distinguish true catches (left catch toast pill or delayed catch dialogue) from
+/// line snaps / mid-reel hook losses.
+pub const DEFAULT_CATCH_EVIDENCE_WINDOW_MS: u64 = 900;
+
+fn default_catch_evidence_window_ms() -> u64 {
+    DEFAULT_CATCH_EVIDENCE_WINDOW_MS
+}
+
 // ===========================================================================
 // 1. `wait_for_bite` & Optional Inland Bobber Escape Monitor
 // ===========================================================================
@@ -583,8 +592,12 @@ pub struct ReelConfig {
     pub initial_lift_ms: u64,
     /// Minimum elapsed time (ms) before bottom-right idle HUD confirms catch completion.
     pub idle_confirm_grace_ms: u64,
-    /// Consecutive idle-HUD frames required to confirm normal catch completion.
+    /// Consecutive idle-HUD frames required to confirm reel exit into idle state.
     pub idle_confirm_frames: usize,
+    /// Post-idle confirmation window (ms) to sample left catch-toast pill or delayed catch
+    /// dialogue evidence before declaring a snapped line (`ReelOutcome::LineSnapped`).
+    #[serde(default = "default_catch_evidence_window_ms")]
+    pub catch_evidence_window_ms: u64,
     /// Q5: consecutive red-line frames required to trigger immediate pure LMB release (`>= 2`).
     pub red_trigger_frames: usize,
     /// Q5: minimum safe cooldown duration (ms) measured strictly AFTER pure LMB release completes
@@ -609,6 +622,7 @@ impl Default for ReelConfig {
             initial_lift_ms: DEFAULT_INITIAL_LIFT_MS,
             idle_confirm_grace_ms: 800,
             idle_confirm_frames: 2,
+            catch_evidence_window_ms: DEFAULT_CATCH_EVIDENCE_WINDOW_MS,
             red_trigger_frames: DEFAULT_RED_TRIGGER_FRAMES,
             red_cooldown_ms: DEFAULT_RED_COOLDOWN_MS,
             red_clear_confirm_frames: DEFAULT_RED_CLEAR_CONFIRM_FRAMES,
@@ -624,12 +638,15 @@ impl Default for ReelConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReelOutcome {
-    /// Fish caught and fully settled (idle HUD returned or catch dialogue confirmed dismissed).
+    /// Fish caught and fully settled (verified by left catch toast pill or confirmed catch dialogue).
     Caught {
         is_new_dialogue: bool,
         red_releases: u32,
         dialogue_steps: usize,
     },
+    /// Idle HUD returned after reeling with NEITHER left catch-toast pill NOR catch dialogue
+    /// (line snapped / fish escaped mid-reel); catch counter and `last_catch_at` are NOT updated.
+    LineSnapped { red_releases: u32 },
     /// Catch dialogue appeared but failed to clear within step/time bounds; catch counter and
     /// no-catch timer are intentionally NOT updated.
     DialogueUnsettled {
@@ -647,6 +664,9 @@ pub enum ReelOutcome {
 
 enum InternalReelExit {
     CaughtIdle {
+        red_releases: u32,
+    },
+    LineSnapped {
         red_releases: u32,
     },
     NewCatchDialogue {
@@ -782,6 +802,7 @@ pub fn run_reel_loop(
             let mut last_seq = start_frame.seq;
             let mut lmb_held = true;
             let mut idle_streak = 0usize;
+            let mut catch_toast_seen = false;
             let mut red_streak = 0usize;
             let mut red_clear_streak = 0usize;
             let mut red_released_at: Option<Instant> = None;
@@ -816,7 +837,13 @@ pub fn run_reel_loop(
                     });
                 }
 
-                // Priority 3: Idle HUD returned -> fish caught.
+                // Priority 2b: Sample zero-OCR left catch-toast pill evidence during late reeling /
+                // landing transition so real catches confirm immediately once idle HUD appears.
+                if !catch_toast_seen && vision.detect_catch_toast(&view).is_some() {
+                    catch_toast_seen = true;
+                }
+
+                // Priority 3: Idle HUD returned -> verify true catch vs snapped line.
                 if elapsed >= idle_grace {
                     if is_idle_hud(vision, &view) {
                         idle_streak += 1;
@@ -824,7 +851,67 @@ pub fn run_reel_loop(
                             if lmb_held {
                                 ctx.set_held_inputs(&HeldInputs::empty(), &frame)?;
                             }
-                            return Ok(InternalReelExit::CaughtIdle { red_releases });
+                            if catch_toast_seen {
+                                return Ok(InternalReelExit::CaughtIdle { red_releases });
+                            }
+                            // Sample bounded post-idle transition window for delayed catch toast
+                            // pill or catch dialogue before classifying as `LineSnapped`.
+                            let evidence_deadline = (ctx.now()
+                                + Duration::from_millis(cfg.catch_evidence_window_ms))
+                            .min(reel_deadline);
+                            while ctx.now() < evidence_deadline {
+                                if ctx.is_stopped() {
+                                    return Ok(InternalReelExit::Stopped {
+                                        reason: ctx.stop_reason(),
+                                        red_releases,
+                                    });
+                                }
+                                if cfg.poll_interval_ms > 0 {
+                                    let remain =
+                                        evidence_deadline.saturating_duration_since(ctx.now());
+                                    let wait_dur =
+                                        Duration::from_millis(cfg.poll_interval_ms).min(remain);
+                                    if !wait_dur.is_zero() {
+                                        ctx.sleep_interruptible(wait_dur)?;
+                                    }
+                                }
+                                if ctx.now() >= evidence_deadline {
+                                    break;
+                                }
+                                let remain =
+                                    evidence_deadline.saturating_duration_since(ctx.now());
+                                let ev_frame = match ctx
+                                    .wait_frame_after_seq(last_seq, remain.min(frame_timeout))
+                                {
+                                    Ok(f) => f,
+                                    Err(RuntimeError::Stopped(reason)) => {
+                                        return Ok(InternalReelExit::Stopped {
+                                            reason,
+                                            red_releases,
+                                        });
+                                    }
+                                    Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
+                                        if ctx.now() >= evidence_deadline =>
+                                    {
+                                        break;
+                                    }
+                                    Err(err) => return Err(err),
+                                };
+                                last_seq = ev_frame.seq;
+                                let ev_view = FrameView::new(&ev_frame)
+                                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                                guard.check_stamina(ctx, stamina, &ev_frame, &ev_view)?;
+                                if dialogue.detect_dialogue(&ev_view).is_some() {
+                                    return Ok(InternalReelExit::NewCatchDialogue {
+                                        frame: ev_frame,
+                                        red_releases,
+                                    });
+                                }
+                                if vision.detect_catch_toast(&ev_view).is_some() {
+                                    return Ok(InternalReelExit::CaughtIdle { red_releases });
+                                }
+                            }
+                            return Ok(InternalReelExit::LineSnapped { red_releases });
                         }
                     } else {
                         idle_streak = 0;
@@ -974,6 +1061,11 @@ pub fn run_reel_loop(
                 red_releases,
                 dialogue_steps: 0,
             })
+        }
+        InternalReelExit::LineSnapped { red_releases } => {
+            guard.note_red_line_releases(red_releases);
+            guard.note_escaped();
+            Ok(ReelOutcome::LineSnapped { red_releases })
         }
         InternalReelExit::NewCatchDialogue {
             frame,

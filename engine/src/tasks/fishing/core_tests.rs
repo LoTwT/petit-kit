@@ -2010,11 +2010,13 @@ fn full_3d_fishing_pipeline_emits_zero_move_abs_events() {
                         w.phase = Phase::Caught;
                         draw_tool_tab(&mut img);
                         draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        draw_catch_toast_pill(&mut img);
                     }
                 }
                 Phase::Caught => {
                     draw_tool_tab(&mut img);
                     draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    draw_catch_toast_pill(&mut img);
                 }
             }
             frame_from_bgr(seq, now, &img)
@@ -2966,6 +2968,7 @@ fn r5_red_line_cooldown_starts_after_release_under_vision_latency() {
             if *rh_prod.lock().unwrap() {
                 draw_tool_tab(&mut img);
                 draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_catch_toast_pill(&mut img);
             } else if seq == 2 || seq == 3 {
                 draw_dynamic_red_line(&mut img);
             }
@@ -3069,6 +3072,7 @@ fn r6_default_reel_config_triggers_red_release_at_500ms_without_polluting_bg_mod
             } else if ms >= 1450 {
                 draw_tool_tab(&mut img);
                 draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_catch_toast_pill(&mut img);
             }
             frame_from_bgr(seq, now, &img)
         }),
@@ -4839,6 +4843,7 @@ fn followup_unlocked_red_line_detection_respects_custom_red_line_bounds() {
                 } else if seq >= 8 {
                     draw_tool_tab(&mut img);
                     draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    draw_catch_toast_pill(&mut img);
                 }
                 frame_from_bgr(seq, now, &img)
             }),
@@ -4888,6 +4893,7 @@ fn followup_unlocked_red_line_detection_respects_custom_red_line_bounds() {
                 } else if seq >= 6 {
                     draw_tool_tab(&mut img);
                     draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    draw_catch_toast_pill(&mut img);
                 }
                 frame_from_bgr(seq, now, &img)
             }),
@@ -4920,6 +4926,43 @@ fn followup_unlocked_red_line_detection_respects_custom_red_line_bounds() {
             },
             "run_reel_loop must ignore red lines outside custom red_line_bounds even on unlocked frames"
         );
+    }
+}
+
+/// Draw a synthetic left-side catch notification pill inside `CATCH_TOAST_ROI` (dark charcoal
+/// bar + left colored fish badge + right high-contrast white text strokes).
+fn draw_catch_toast_pill(img: &mut BgrImage) {
+    let x0 = 36u32;
+    let y0 = 320u32;
+    let w = 232u32;
+    let h = 44u32;
+    for y in y0..(y0 + h) {
+        for x in x0..(x0 + w) {
+            img.set_pixel(x, y, [38, 34, 32]);
+        }
+    }
+    // Colored golden-cyan fish badge on the left end of the pill.
+    for y in (y0 + 8)..(y0 + 36) {
+        for x in (x0 + 10)..(x0 + 42) {
+            let dx = x as i32 - (x0 + 26) as i32;
+            let dy = y as i32 - (y0 + 22) as i32;
+            if dx * dx + dy * dy * 2 <= 160 {
+                img.set_pixel(x, y, [40, 175, 240]);
+            }
+        }
+    }
+    // High-contrast bright white text strokes on the right side of the pill.
+    for glyph in 0..8u32 {
+        let gx = x0 + 62 + glyph * 18;
+        for y in (y0 + 14)..(y0 + 30) {
+            img.set_pixel(gx, y, [242, 242, 242]);
+            img.set_pixel(gx + 1, y, [242, 242, 242]);
+            if (y - y0) % 4 == 0 {
+                for dx in 0..10u32 {
+                    img.set_pixel(gx + dx, y, [242, 242, 242]);
+                }
+            }
+        }
     }
 }
 
@@ -5756,6 +5799,236 @@ fn pr14_flick_cast_with_tracker_tracks_moving_target_and_applies_lateral_cancel_
             vec![(-240, 240); 5],
             "default 5 cancel pull steps must emit exact lateral+downward (-240, 240) moves"
         );
+        input.assert_zero_move_abs();
+    }
+}
+
+/// PR-2: Zero-OCR catch-toast visual evidence & line-snap discrimination:
+/// - `detect_catch_toast` detects day & night left catch toast pills and rejects plain/monochrome scenes.
+/// - Idle HUD return WITHOUT catch toast or dialogue returns `ReelOutcome::LineSnapped` and MUST NOT
+///   increment `catches` or refresh `last_catch_at` (allowing `no_catch_timeout_min` to expire).
+/// - Delayed left catch toast pill OR delayed catch dialogue inside `catch_evidence_window_ms`
+///   confirms `ReelOutcome::Caught`, increments `catches`, and refreshes `last_catch_at`.
+#[test]
+fn pr2_reel_line_snap_vs_catch_toast_and_delayed_dialogue() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = DialogueDetector::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Part A: Pure-Rust zero-OCR `detect_catch_toast` unit verification.
+    {
+        let mut day_toast = base_water_scene();
+        draw_catch_toast_pill(&mut day_toast);
+        let f_day = frame_from_bgr(1, Instant::now(), &day_toast);
+        let v_day = FrameView::new(&f_day).unwrap();
+        assert!(
+            vision.detect_catch_toast(&v_day).is_some(),
+            "daytime left catch toast pill must be detected"
+        );
+
+        let mut night_toast = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [26, 28, 30]).unwrap();
+        draw_catch_toast_pill(&mut night_toast);
+        let f_night = frame_from_bgr(2, Instant::now(), &night_toast);
+        let v_night = FrameView::new(&f_night).unwrap();
+        assert!(
+            vision.detect_catch_toast(&v_night).is_some(),
+            "nighttime left catch toast pill must be detected"
+        );
+
+        let plain_day = frame_from_bgr(3, Instant::now(), &base_water_scene());
+        assert!(vision.detect_catch_toast(&FrameView::new(&plain_day).unwrap()).is_none());
+
+        // Night dark scene + white patrol line (no chromatic fish badge) must NOT false-trigger.
+        let mut night_white_line = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [28, 28, 30]).unwrap();
+        for x in 40..300u32 {
+            for y in 334..346u32 {
+                if x % 8 < 4 {
+                    night_white_line.set_pixel(x, y, [240, 240, 240]);
+                }
+            }
+        }
+        let f_nwl = frame_from_bgr(4, Instant::now(), &night_white_line);
+        assert!(
+            vision.detect_catch_toast(&FrameView::new(&f_nwl).unwrap()).is_none(),
+            "monochrome white line on dark night background without fish badge must not trigger catch toast"
+        );
+    }
+
+    // Part B: Line snap (idle HUD returns with neither catch toast nor dialogue) -> `LineSnapped`,
+    // `catches == 0`, `last_catch_at` NOT refreshed.
+    {
+        let clock = Arc::new(MockClock::new());
+        let started_at = clock.now();
+        // Simulate 4 min 59 s already elapsed without catch before reeling starts.
+        clock.advance(Duration::from_secs(299));
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if seq >= 4 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                no_catch_timeout_min: 5,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            started_at,
+        );
+        let cfg = ReelConfig {
+            idle_confirm_grace_ms: 40,
+            idle_confirm_frames: 2,
+            catch_evidence_window_ms: 1_200,
+            poll_interval_ms: 40,
+            ..Default::default()
+        };
+        let out = run_reel_loop(&ctx, &vision, &dialogue, &stamina, &mut guard, None, &cfg)
+            .expect("line snap reel must exit cleanly");
+        assert_eq!(out, ReelOutcome::LineSnapped { red_releases: 0 });
+        assert_eq!(guard.stats().catches, 0, "line snap must NOT increment catches");
+        assert_eq!(guard.stats().escaped, 1, "line snap should count as escaped");
+        assert!(
+            guard.since_last_catch(clock.now()) >= Duration::from_secs(300),
+            "line snap must NOT refresh last_catch_at"
+        );
+        assert_eq!(
+            guard.check_limits(clock.now()),
+            Some(FishingStopTrigger::NoCatchTimeoutMin(5)),
+            "no_catch_timeout_min must expire normally after line snap"
+        );
+        input.assert_zero_move_abs();
+    }
+
+    // Part C: Delayed left catch toast appearing inside `catch_evidence_window_ms` after idle HUD.
+    {
+        let clock = Arc::new(MockClock::new());
+        let started_at = clock.now();
+        clock.advance(Duration::from_secs(120));
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if seq >= 4 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                if seq >= 7 {
+                    draw_catch_toast_pill(&mut img);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), started_at);
+        let cfg = ReelConfig {
+            idle_confirm_grace_ms: 40,
+            idle_confirm_frames: 2,
+            catch_evidence_window_ms: 600,
+            poll_interval_ms: 30,
+            ..Default::default()
+        };
+        let out = run_reel_loop(&ctx, &vision, &dialogue, &stamina, &mut guard, None, &cfg)
+            .expect("delayed toast catch must succeed");
+        assert_eq!(
+            out,
+            ReelOutcome::Caught {
+                is_new_dialogue: false,
+                red_releases: 0,
+                dialogue_steps: 0,
+            }
+        );
+        assert_eq!(guard.stats().catches, 1);
+        assert!(
+            guard.since_last_catch(clock.now()) < Duration::from_secs(5),
+            "confirmed catch must refresh last_catch_at"
+        );
+        input.assert_zero_move_abs();
+    }
+
+    // Part D: Delayed catch dialogue appearing inside `catch_evidence_window_ms` after idle HUD.
+    {
+        let clock = Arc::new(MockClock::new());
+        let started_at = clock.now();
+        clock.advance(Duration::from_secs(120));
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let dismissed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dis_obs = Arc::clone(&dismissed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact))) {
+                dis_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let dis_prod = Arc::clone(&dismissed);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if seq >= 7 && !dis_prod.load(Ordering::SeqCst) {
+                    draw_dialogue(&mut img, SynthDialogue::Teardrop);
+                } else if seq >= 4 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), started_at);
+        let cfg = ReelConfig {
+            idle_confirm_grace_ms: 40,
+            idle_confirm_frames: 2,
+            catch_evidence_window_ms: 600,
+            poll_interval_ms: 30,
+            ..Default::default()
+        };
+        let out = run_reel_loop(&ctx, &vision, &dialogue, &stamina, &mut guard, None, &cfg)
+            .expect("delayed dialogue catch must succeed");
+        assert_eq!(
+            out,
+            ReelOutcome::Caught {
+                is_new_dialogue: true,
+                red_releases: 0,
+                dialogue_steps: 1,
+            }
+        );
+        assert_eq!(guard.stats().catches, 1);
+        assert_eq!(guard.stats().new_catches, 1);
+        assert!(guard.since_last_catch(clock.now()) < Duration::from_secs(5));
         input.assert_zero_move_abs();
     }
 }
