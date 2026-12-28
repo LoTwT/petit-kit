@@ -1857,7 +1857,7 @@ fn resolve_cli_assets_base_dir(config_path: &Path, exe_dir: Option<&Path>, cwd: 
         cwd.join(config_path)
     };
     if let Some(parent) = abs_cfg.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if parent.join("assets").is_dir() {
+        if (abs_cfg.is_file() || parent != cwd) && parent.join("assets").is_dir() {
             return parent.to_path_buf();
         }
     }
@@ -3162,13 +3162,42 @@ mod tests {
         let ws = make_temp_dir("cli_assets_ort");
         let cfg_dir = ws.0.join("cfg_with_assets");
         fs::create_dir_all(cfg_dir.join("assets")).unwrap();
-        let other_cwd = ws.0.join("other_cwd");
-        fs::create_dir_all(&other_cwd).unwrap();
 
-        // 1. Config parent with `assets/` wins.
+        // 1. Explicit external config parent with `assets/` wins over `exe_dir/assets` and `cwd/assets`.
+        let pkg_exe = ws.0.join("pkg_exe");
+        let cwd_with_assets = ws.0.join("cwd_with_assets");
+        fs::create_dir_all(pkg_exe.join("assets")).unwrap();
+        fs::create_dir_all(cwd_with_assets.join("assets")).unwrap();
+
         assert_eq!(
-            resolve_cli_assets_base_dir(&cfg_dir.join("petit-kit.json"), None, &other_cwd),
+            resolve_cli_assets_base_dir(
+                &cfg_dir.join("petit-kit.json"),
+                Some(&pkg_exe),
+                &cwd_with_assets,
+            ),
             cfg_dir
+        );
+
+        // 1b. Default `--config petit-kit.json` (file absent in cwd) with BOTH `exe_dir/assets` and
+        //     `cwd/assets` present -> preserves `exe_dir/assets > cwd/assets` precedence!
+        assert_eq!(
+            resolve_cli_assets_base_dir(
+                Path::new("petit-kit.json"),
+                Some(&pkg_exe),
+                &cwd_with_assets,
+            ),
+            pkg_exe
+        );
+
+        // 1c. When `cwd/petit-kit.json` actually exists as a file alongside `cwd/assets`, cwd wins.
+        fs::write(cwd_with_assets.join("petit-kit.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_cli_assets_base_dir(
+                Path::new("petit-kit.json"),
+                Some(&pkg_exe),
+                &cwd_with_assets,
+            ),
+            cwd_with_assets
         );
 
         // 2. Otherwise delegates to discover_assets_base_dir (e.g. repo root ancestor).

@@ -2,11 +2,11 @@
 .SYNOPSIS
     Build a self-contained Windows x64 portable package of petit-kit.
 .DESCRIPTION
-    Runs `nsh package app --target windows`, synchronizes the locked ONNX models,
-    bundled pure-CPU Windows x64 ONNX Runtime binaries/licenses, and optional
-    cooking template README into `app/.nsh/out/petit-kit/assets/`, verifies all
-    4 `.onnx` models and 2 `.dll` binaries exist and are non-empty, and repacks
-    `app/.nsh/out/petit-kit.zip`.
+    Cleans stale output artifacts, runs `nsh package app --target windows --out app/.nsh/out`,
+    removes any asset-less setup installer produced by Inno Setup, synchronizes the locked
+    ONNX models, bundled pure-CPU Windows x64 ONNX Runtime binaries/licenses, and optional
+    cooking template README into `app/.nsh/out/petit-kit/assets/`, verifies all 4 `.onnx`
+    models and 2 `.dll` binaries exist and are non-empty, and repacks `app/.nsh/out/petit-kit.zip`.
 #>
 
 Set-StrictMode -Version Latest
@@ -16,17 +16,33 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $OutRoot = Join-Path $RepoRoot "app\.nsh\out"
 $PkgDir = Join-Path $OutRoot "petit-kit"
 $ZipPath = Join-Path $OutRoot "petit-kit.zip"
+$SetupExePath = Join-Path $OutRoot "petit-kit-setup.exe"
 
-Write-Host "[1/4] Packaging NSH Windows app..."
+Write-Host "[1/4] Cleaning stale output and packaging NSH Windows app..."
+if (Test-Path -LiteralPath $PkgDir) {
+    Remove-Item -LiteralPath $PkgDir -Recurse -Force
+}
+if (Test-Path -LiteralPath $ZipPath) {
+    Remove-Item -LiteralPath $ZipPath -Force
+}
+if (Test-Path -LiteralPath $SetupExePath) {
+    Remove-Item -LiteralPath $SetupExePath -Force
+}
+
 Push-Location $RepoRoot
 try {
-    & nsh package app --target windows
+    & nsh package app --target windows --out $OutRoot
     if ($LASTEXITCODE -ne 0) {
-        throw "nsh package app --target windows failed with exit code $LASTEXITCODE"
+        throw "nsh package app --target windows --out $OutRoot failed with exit code $LASTEXITCODE"
     }
 }
 finally {
     Pop-Location
+}
+
+if (Test-Path -LiteralPath $SetupExePath) {
+    Write-Host "  Removing asset-less Inno Setup installer: $SetupExePath"
+    Remove-Item -LiteralPath $SetupExePath -Force
 }
 
 if (-not (Test-Path -LiteralPath $PkgDir -PathType Container)) {

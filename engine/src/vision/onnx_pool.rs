@@ -91,15 +91,127 @@ pub fn validate_ort_dylib_file(dylib_path: Option<&Path>) -> Result<(), VisionEr
     Ok(())
 }
 
-fn resolve_ort_dylib_abs_path(path: &Path) -> Result<PathBuf, VisionError> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
+/// Normalize a Windows DLL path string for `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)`:
+/// - Strips `\\?\` on drive-letter verbatim paths (`\\?\C:\...` / `\\?\C:/...`) and rewrites
+///   `\\?\UNC\...` (case-insensitive) to standard UNC `\\...`;
+/// - Converts all forward slashes `/` to Windows backslashes `\`;
+/// - Collapses redundant separators, `.` segments, and `..` segments cleanly while preserving
+///   drive (`C:\`, `C:`), root (`\`), or UNC (`\\server\share\`) prefixes.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn normalize_windows_load_library_path(raw: &str) -> String {
+    let stripped_verbatim: String = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4
+            && (rest[..4].eq_ignore_ascii_case(r"UNC\") || rest[..4].eq_ignore_ascii_case("UNC/"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                rest.to_string()
+            } else {
+                raw.to_string()
+            }
+        }
     } else {
-        let cwd = std::env::current_dir().map_err(|source| VisionError::Io {
+        raw.to_string()
+    };
+
+    let unified = stripped_verbatim.replace('/', "\\");
+
+    let (prefix, is_rooted, rest) = if let Some(after_unc) = unified.strip_prefix(r"\\") {
+        if let Some(after_q) = after_unc.strip_prefix(r"?\") {
+            (r"\\?\".to_string(), true, after_q)
+        } else if let Some(after_dot) = after_unc.strip_prefix(r".\") {
+            (r"\\.\".to_string(), true, after_dot)
+        } else {
+            let mut iter = after_unc.split('\\').filter(|s| !s.is_empty());
+            match (iter.next(), iter.next()) {
+                (Some(server), Some(share)) => {
+                    let unc_prefix = format!(r"\\{server}\{share}\");
+                    let mut skipped = 0usize;
+                    let mut idx = 0usize;
+                    let bytes = after_unc.as_bytes();
+                    while idx < bytes.len() && skipped < 2 {
+                        while idx < bytes.len() && bytes[idx] == b'\\' {
+                            idx += 1;
+                        }
+                        let seg_start = idx;
+                        while idx < bytes.len() && bytes[idx] != b'\\' {
+                            idx += 1;
+                        }
+                        if idx > seg_start {
+                            skipped += 1;
+                        }
+                    }
+                    (unc_prefix, true, &after_unc[idx..])
+                }
+                _ => (r"\\".to_string(), true, after_unc),
+            }
+        }
+    } else {
+        let bytes = unified.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if bytes.len() >= 3 && bytes[2] == b'\\' {
+                (format!("{}\\", &unified[..2]), true, &unified[3..])
+            } else {
+                (unified[..2].to_string(), false, &unified[2..])
+            }
+        } else if let Some(after_root) = unified.strip_prefix('\\') {
+            ("\\".to_string(), true, after_root)
+        } else {
+            (String::new(), false, unified.as_str())
+        }
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if !is_rooted {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+
+    if parts.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}{}", parts.join("\\"))
+    }
+}
+
+fn resolve_ort_dylib_abs_path(path: &Path) -> Result<PathBuf, VisionError> {
+    #[cfg(windows)]
+    {
+        let prepped: PathBuf = match path.to_str() {
+            Some(s) => PathBuf::from(normalize_windows_load_library_path(s)),
+            None => path.to_path_buf(),
+        };
+        let abs = std::path::absolute(&prepped).map_err(|source| VisionError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Ok(cwd.join(path))
+        match abs.to_str() {
+            Some(s) => Ok(PathBuf::from(normalize_windows_load_library_path(s))),
+            None => Ok(abs),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::absolute(path).map_err(|source| VisionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 }
 
@@ -1166,6 +1278,51 @@ mod tests {
         assert!(validate_ort_dylib_file(Some(&ok_file)).is_ok());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_windows_load_library_path_handles_slashes_dots_and_verbatim_prefixes() {
+        // 1. Mixed forward slashes (matches `base_dir.join("assets/runtime/win-x64/onnxruntime.dll")`).
+        assert_eq!(
+            normalize_windows_load_library_path(r"C:\petit\assets/runtime/win-x64/onnxruntime.dll"),
+            r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
+        );
+
+        // 2. `.` / `..` folding and redundant separators + root clamping.
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"C:\petit\app\..\assets\.\runtime//win-x64/onnxruntime.dll"
+            ),
+            r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(r"C:\..\..\ort\onnxruntime.dll"),
+            r"C:\ort\onnxruntime.dll"
+        );
+
+        // 3. Drive verbatim prefix `\\?\C:\...` stripped so GetFullPathNameW & LoadLibraryExW accept it.
+        assert_eq!(
+            normalize_windows_load_library_path(
+                r"\\?\C:\petit/assets/../assets/runtime/win-x64/onnxruntime.dll"
+            ),
+            r"C:\petit\assets\runtime\win-x64\onnxruntime.dll"
+        );
+
+        // 4. Verbatim UNC prefix `\\?\UNC\...` and standard UNC paths.
+        assert_eq!(
+            normalize_windows_load_library_path(r"\\?\UNC\server\share\dir/../onnxruntime.dll"),
+            r"\\server\share\onnxruntime.dll"
+        );
+        assert_eq!(
+            normalize_windows_load_library_path(r"\\server\share/a/./b/../onnxruntime.dll"),
+            r"\\server\share\a\onnxruntime.dll"
+        );
+
+        // 5. Drive-relative path preserves unrooted leading `..` for GetFullPathNameW expansion.
+        assert_eq!(
+            normalize_windows_load_library_path(r"C:../ort/sub/../onnxruntime.dll"),
+            r"C:..\ort\onnxruntime.dll"
+        );
     }
 
     #[test]
