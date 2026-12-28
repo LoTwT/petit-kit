@@ -1,2 +1,6 @@
 *.onnx binary
 assets/models/**/*.onnx binary
+*.dll binary
+assets/runtime/**/*.dll binary
+assets/runtime/win-x64/LICENSE binary
+assets/runtime/win-x64/ThirdPartyNotices.txt binary

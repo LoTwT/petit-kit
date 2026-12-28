@@ -29,7 +29,8 @@ use petit_engine::platform::emergency::{
     trigger_raw_whitelist_release_nonblocking,
 };
 use petit_engine::runtime::config::{
-    DEFAULT_CONFIG_FILENAME, is_windows_drive_or_root_relative, paths_conflict_for_calibration,
+    DEFAULT_CONFIG_FILENAME, OrtDylibSource, find_repo_root_ancestor,
+    is_windows_drive_or_root_relative, paths_conflict_for_calibration,
     validate_diagnostics_dir_syntax,
 };
 use petit_engine::runtime::{
@@ -42,7 +43,7 @@ use petit_engine::tasks::cooking::vision::CookingVision;
 use petit_engine::tasks::fishing::calibration_path_beside;
 use petit_engine::vision::onnx_pool::{
     ALL_COASTAL_MODELS, ALL_POND_MODELS, ModelSpec, validate_coastal_model_files,
-    validate_pond_model_files,
+    validate_ort_dylib_file, validate_pond_model_files,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -352,7 +353,7 @@ pub struct TemplatesReadinessDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrtDylibReadinessDto {
-    /// `"system_default"` | `"custom_ready"` | `"custom_missing"`
+    /// `"bundled_ready"` | `"bundled_missing"` | `"custom_ready"` | `"custom_missing"` | `"system_default"`
     pub status: String,
     pub path: Option<String>,
     pub ready: bool,
@@ -446,18 +447,12 @@ pub fn resolve_base_paths(
         }
     }
 
-    let base_dir = if cwd.file_name().and_then(|n| n.to_str()) == Some("app")
-        && !cwd.join("assets").is_dir()
-    {
-        if let Some(parent) = cwd.parent() {
-            if parent.join("assets").is_dir() && parent.join("engine").is_dir() {
-                parent.to_path_buf()
-            } else {
-                cwd.to_path_buf()
-            }
-        } else {
-            cwd.to_path_buf()
-        }
+    let base_dir = if cwd.join("assets").is_dir() {
+        cwd.to_path_buf()
+    } else if let Some(repo_root) = find_repo_root_ancestor(cwd) {
+        repo_root
+    } else if let Some(repo_root) = exe_dir.and_then(find_repo_root_ancestor) {
+        repo_root
     } else {
         cwd.to_path_buf()
     };
@@ -504,6 +499,7 @@ fn resolve_absolute_assets_with_env(
             .ort_dylib
             .as_deref()
             .map(|p| resolve_path_against_base(base_dir, p)),
+        ort_dylib_source: raw.ort_dylib_source,
         calibration_path: None,
     };
     match abs.clone().try_with_config_path(config_path) {
@@ -2214,32 +2210,8 @@ impl PetitBridgeCore {
             validate_coastal_model_files(&assets.models_dir),
         );
 
-        let ort_dylib = match &assets.ort_dylib {
-            None => OrtDylibReadinessDto {
-                status: "system_default".into(),
-                path: None,
-                ready: true,
-                detail: Some(
-                    "Using system/default ONNX Runtime library resolution (no custom override set)"
-                        .into(),
-                ),
-            },
-            Some(path) if path.is_file() => OrtDylibReadinessDto {
-                status: "custom_ready".into(),
-                path: Some(path.to_string_lossy().into_owned()),
-                ready: true,
-                detail: None,
-            },
-            Some(path) => OrtDylibReadinessDto {
-                status: "custom_missing".into(),
-                path: Some(path.to_string_lossy().into_owned()),
-                ready: false,
-                detail: Some(format!(
-                    "configured ort_dylib file not found: {}",
-                    path.display()
-                )),
-            },
-        };
+        let ort_dylib =
+            probe_ort_dylib_readiness(assets.ort_dylib.as_deref(), assets.ort_dylib_source);
 
         let calibration = PathStatusDto {
             path: assets
@@ -2369,9 +2341,14 @@ impl PetitBridgeCore {
                 match petit_engine::tasks::cooking::validate_prestart(&cfg.cooking, &assets) {
                     Ok(vision) => {
                         if !vision.has_bag_full_template() {
+                            let message = if cfg.cooking.max_rounds == 0 {
+                                "未检测到 cook_bag_full.png，将持续烹饪至材料耗尽或手动停机（运行期仍启用连续无奖励两轮异常兜底停机）。"
+                            } else {
+                                "未检测到 cook_bag_full.png，运行期仅依赖连续无奖励两轮异常兜底停机。"
+                            };
                             warnings.push(ValidationIssueDto {
                                 code: "bag_full_template_missing".into(),
-                                message: "未检测到 cook_bag_full.png，运行期仅依赖连续无奖励两轮兜底停机。".into(),
+                                message: message.into(),
                             });
                         }
                     }
@@ -2426,14 +2403,83 @@ impl PetitBridgeCore {
     }
 }
 
+fn probe_ort_dylib_readiness(
+    ort_dylib: Option<&Path>,
+    source: OrtDylibSource,
+) -> OrtDylibReadinessDto {
+    match (source, ort_dylib) {
+        (OrtDylibSource::Bundled, Some(path)) => match validate_ort_dylib_file(Some(path)) {
+            Ok(()) => OrtDylibReadinessDto {
+                status: "bundled_ready".into(),
+                path: Some(path.to_string_lossy().into_owned()),
+                ready: true,
+                detail: Some("Using bundled ONNX Runtime dynamic library".into()),
+            },
+            Err(err) => OrtDylibReadinessDto {
+                status: "bundled_missing".into(),
+                path: Some(path.to_string_lossy().into_owned()),
+                ready: false,
+                detail: Some(format!("bundled ort_dylib unavailable: {err}")),
+            },
+        },
+        (OrtDylibSource::Bundled, None) => OrtDylibReadinessDto {
+            status: "bundled_missing".into(),
+            path: None,
+            ready: false,
+            detail: Some("bundled ort_dylib path was not resolved".into()),
+        },
+        (OrtDylibSource::Custom, Some(path)) => match validate_ort_dylib_file(Some(path)) {
+            Ok(()) => OrtDylibReadinessDto {
+                status: "custom_ready".into(),
+                path: Some(path.to_string_lossy().into_owned()),
+                ready: true,
+                detail: None,
+            },
+            Err(err) => OrtDylibReadinessDto {
+                status: "custom_missing".into(),
+                path: Some(path.to_string_lossy().into_owned()),
+                ready: false,
+                detail: Some(format!("configured ort_dylib unavailable: {err}")),
+            },
+        },
+        (OrtDylibSource::Custom, None) => OrtDylibReadinessDto {
+            status: "custom_missing".into(),
+            path: None,
+            ready: false,
+            detail: Some("configured ort_dylib path is empty".into()),
+        },
+        (OrtDylibSource::SystemDefault, _) => OrtDylibReadinessDto {
+            status: "system_default".into(),
+            path: None,
+            ready: true,
+            detail: Some(
+                "Using system/default ONNX Runtime library resolution (no custom override set)"
+                    .into(),
+            ),
+        },
+    }
+}
+
 fn check_ort_dylib_blocker(assets: &AssetPaths, blockers: &mut Vec<ValidationIssueDto>) {
-    // `ort_dylib == None` means system/default resolution and is NEVER an error.
-    if let Some(ref path) = assets.ort_dylib {
-        if !path.is_file() {
-            blockers.push(ValidationIssueDto {
-                code: "ort_dylib_missing".into(),
-                message: format!("configured ort_dylib file not found: {}", path.display()),
-            });
+    match assets.ort_dylib_source {
+        OrtDylibSource::SystemDefault => {}
+        OrtDylibSource::Bundled | OrtDylibSource::Custom => {
+            if let Err(err) = validate_ort_dylib_file(assets.ort_dylib.as_deref()) {
+                let label = if assets.ort_dylib_source == OrtDylibSource::Bundled {
+                    "内置 ONNX Runtime 动态库缺失或损坏"
+                } else {
+                    "自定义 ONNX Runtime 动态库缺失或损坏"
+                };
+                blockers.push(ValidationIssueDto {
+                    code: "ort_dylib_missing".into(),
+                    message: format!("{label}：{err}"),
+                });
+            } else if assets.ort_dylib.is_none() {
+                blockers.push(ValidationIssueDto {
+                    code: "ort_dylib_missing".into(),
+                    message: "ONNX Runtime 动态库路径未解析".into(),
+                });
+            }
         }
     }
 }
@@ -2823,12 +2869,26 @@ mod tests {
             assert!(snap["data"].get(key).is_some(), "missing statusSnapshot.{key}");
         }
 
+        let expect_bundled_default =
+            AssetPaths::resolve_with_env(&AssetPathOverrides::default(), &dir, |_| None)
+                .ort_dylib_source
+                == OrtDylibSource::Bundled;
+        if expect_bundled_default {
+            let bundled_dll = dir.join(petit_engine::runtime::BUNDLED_WIN_X64_ORT_REL_PATH);
+            fs::create_dir_all(bundled_dll.parent().unwrap()).unwrap();
+            fs::write(&bundled_dll, b"MZ-stub").unwrap();
+        }
+
         let loaded = parse_json(&core.load_config_json());
         assert_eq!(loaded["ok"], true);
         for key in ["config", "config_path", "base_dir", "resolved_assets"] {
             assert!(loaded["data"].get(key).is_some(), "missing loadConfig.{key}");
         }
-        assert!(loaded["data"]["resolved_assets"]["ort_dylib"].is_null());
+        if expect_bundled_default {
+            assert!(loaded["data"]["resolved_assets"]["ort_dylib"].is_string());
+        } else {
+            assert!(loaded["data"]["resolved_assets"]["ort_dylib"].is_null());
+        }
 
         let logs0 = parse_json(&core.logs_after_json(0, 10));
         assert_eq!(logs0["ok"], true);
@@ -2874,7 +2934,12 @@ mod tests {
         ));
         assert_eq!(ready["ok"], true);
         assert_eq!(ready["data"]["templates"]["embedded_core_count"], 10);
-        assert_eq!(ready["data"]["ort_dylib"]["status"], "system_default");
+        let expected_ort_status = if expect_bundled_default {
+            "bundled_ready"
+        } else {
+            "system_default"
+        };
+        assert_eq!(ready["data"]["ort_dylib"]["status"], expected_ort_status);
         assert_eq!(ready["data"]["ort_dylib"]["ready"], true);
 
         let stop_sync = parse_json(&core.stop_sync_json());
@@ -2893,13 +2958,22 @@ mod tests {
     /// Hardened H5 test: uses deterministic isolated `env_lookup` (`|_| None`) so host
     /// `PETIT_ORT_DYLIB` / `ORT_DYLIB_PATH` env vars can never affect results.
     #[test]
-    fn h5_validate_task_reuses_engine_validators_and_treats_none_ort_dylib_as_default() {
+    fn h5_validate_task_reuses_engine_validators_and_handles_five_state_ort_and_cooking_unlimited() {
         let dir = temp_workspace("h5_validate");
         let models_dir = dir.join("assets").join("models");
         for spec in &ALL_POND_MODELS {
             let p = models_dir.join(spec.rel_path);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, b"onnx-stub").unwrap();
+        }
+        let expect_bundled_default =
+            AssetPaths::resolve_with_env(&AssetPathOverrides::default(), &dir, |_| None)
+                .ort_dylib_source
+                == OrtDylibSource::Bundled;
+        if expect_bundled_default {
+            let bundled_dll = dir.join(petit_engine::runtime::BUNDLED_WIN_X64_ORT_REL_PATH);
+            fs::create_dir_all(bundled_dll.parent().unwrap()).unwrap();
+            fs::write(&bundled_dll, b"MZ-stub").unwrap();
         }
 
         let core = PetitBridgeCore::new_live_for_test(
@@ -2913,7 +2987,10 @@ mod tests {
             LogRing::new(32),
         );
 
+        // 1. Cooking with max_rounds = 0 without cook_bag_full.png is ALLOWED (valid: true)
+        //    and produces only a non-blocking `bag_full_template_missing` warning.
         let mut cook_unlimited = AppConfig::default();
+        assert_eq!(cook_unlimited.cooking.max_rounds, 20);
         cook_unlimited.cooking.max_rounds = 0;
         let cook_res = parse_json(&PetitBridgeCore::compute_validate_task_json(
             core.probe_context(),
@@ -2921,12 +2998,14 @@ mod tests {
             Some(&serde_json::to_string(&cook_unlimited).unwrap()),
         ));
         assert_eq!(cook_res["ok"], true);
-        assert_eq!(cook_res["data"]["valid"], false);
-        let cook_blockers = cook_res["data"]["blockers"].as_array().unwrap();
+        assert_eq!(cook_res["data"]["valid"], true);
+        assert!(cook_res["data"]["blockers"].as_array().unwrap().is_empty());
         assert!(
-            cook_blockers
+            cook_res["data"]["warnings"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .any(|b| b["code"] == "bag_full_template_missing_unlimited_rounds")
+                .any(|w| w["code"] == "bag_full_template_missing")
         );
 
         let mut pond_zero = AppConfig::default();
@@ -2970,10 +3049,114 @@ mod tests {
         let ready = parse_json(&PetitBridgeCore::compute_readiness_json(
             core.probe_context(),
         ));
-        assert_eq!(ready["data"]["ort_dylib"]["status"], "system_default");
+        let expected_ort_status = if expect_bundled_default {
+            "bundled_ready"
+        } else {
+            "system_default"
+        };
+        assert_eq!(ready["data"]["ort_dylib"]["status"], expected_ort_status);
         assert_eq!(ready["data"]["ort_dylib"]["ready"], true);
         assert_eq!(ready["data"]["pond_models"]["ready"], true);
         assert_eq!(ready["data"]["coastal_models"]["ready"], false);
+
+        // 2. Verify all 5 OrtDylibReadinessDto states + bundled/custom missing blocker on pond/coastal (zero on cooking).
+        let valid_dll = dir.join("valid_ort.dll");
+        let empty_dll = dir.join("empty_ort.dll");
+        let missing_dll = dir.join("missing_ort.dll");
+        fs::write(&valid_dll, b"MZ-stub").unwrap();
+        fs::write(&empty_dll, b"").unwrap();
+
+        assert_eq!(
+            probe_ort_dylib_readiness(Some(&valid_dll), OrtDylibSource::Bundled).status,
+            "bundled_ready"
+        );
+        assert!(probe_ort_dylib_readiness(Some(&valid_dll), OrtDylibSource::Bundled).ready);
+        assert_eq!(
+            probe_ort_dylib_readiness(Some(&missing_dll), OrtDylibSource::Bundled).status,
+            "bundled_missing"
+        );
+        assert!(!probe_ort_dylib_readiness(Some(&missing_dll), OrtDylibSource::Bundled).ready);
+        assert_eq!(
+            probe_ort_dylib_readiness(Some(&empty_dll), OrtDylibSource::Bundled).status,
+            "bundled_missing"
+        );
+        assert_eq!(
+            probe_ort_dylib_readiness(Some(&valid_dll), OrtDylibSource::Custom).status,
+            "custom_ready"
+        );
+        assert!(probe_ort_dylib_readiness(Some(&valid_dll), OrtDylibSource::Custom).ready);
+        assert_eq!(
+            probe_ort_dylib_readiness(Some(&empty_dll), OrtDylibSource::Custom).status,
+            "custom_missing"
+        );
+        assert!(!probe_ort_dylib_readiness(Some(&empty_dll), OrtDylibSource::Custom).ready);
+        assert_eq!(
+            probe_ort_dylib_readiness(None, OrtDylibSource::SystemDefault).status,
+            "system_default"
+        );
+        assert!(probe_ort_dylib_readiness(None, OrtDylibSource::SystemDefault).ready);
+
+        let mut bundled_missing_blockers = Vec::new();
+        check_ort_dylib_blocker(
+            &AssetPaths {
+                ort_dylib: Some(missing_dll.clone()),
+                ort_dylib_source: OrtDylibSource::Bundled,
+                ..AssetPaths::default()
+            },
+            &mut bundled_missing_blockers,
+        );
+        assert!(
+            bundled_missing_blockers
+                .iter()
+                .any(|b| b.code == "ort_dylib_missing")
+        );
+
+        // Missing custom DLL blocks pond & coastal, NEVER cooking.
+        let core_missing_ort = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides {
+                templates_dir: Some(dir.join("assets").join("templates")),
+                models_dir: Some(models_dir),
+                ort_dylib: Some(missing_dll),
+            },
+            LogRing::new(16),
+        );
+        let cook_with_missing_ort = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core_missing_ort.probe_context(),
+            "cooking",
+            None,
+        ));
+        assert_eq!(cook_with_missing_ort["data"]["valid"], true);
+        let pond_with_missing_ort = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core_missing_ort.probe_context(),
+            "pond",
+            None,
+        ));
+        assert_eq!(pond_with_missing_ort["data"]["valid"], false);
+        assert!(
+            pond_with_missing_ort["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "ort_dylib_missing")
+        );
+
+        // 3. resolve_base_paths dev fallback covers `<repo>/app` and `<repo>/app/.nsh/out/petit-kit`.
+        let repo = dir.join("fake_repo");
+        fs::create_dir_all(repo.join("assets").join("models")).unwrap();
+        fs::create_dir_all(repo.join("engine")).unwrap();
+        fs::write(repo.join("engine").join("Cargo.toml"), "[package]\n").unwrap();
+        let app_dir = repo.join("app");
+        let nsh_out_exe = app_dir.join(".nsh").join("out").join("petit-kit");
+        let unrelated_cwd = dir.join("unrelated_cwd");
+        fs::create_dir_all(&nsh_out_exe).unwrap();
+        fs::create_dir_all(&unrelated_cwd).unwrap();
+        assert_eq!(resolve_base_paths(None, None, &app_dir).base_dir, repo);
+        assert_eq!(
+            resolve_base_paths(None, Some(&nsh_out_exe), &unrelated_cwd).base_dir,
+            repo
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

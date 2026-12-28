@@ -8,8 +8,11 @@
 //! - `onnx`      : Probe 4 — `ort` benchmark + concurrent background WGC game FPS delta measurement.
 
 use clap::{Parser, Subcommand, ValueEnum};
+use petit_engine::runtime::config::discover_assets_base_dir;
+use petit_engine::runtime::{AssetPathOverrides, AssetPaths};
 use petit_engine::vision::onnx_pool::{
-    create_ort_environment, summarize_latencies, BenchmarkStats, OrtPoolConfig, PondModelPool,
+    create_ort_environment, summarize_latencies, validate_ort_dylib_file,
+    validate_pond_model_files, BenchmarkStats, OrtPoolConfig, PondModelPool,
 };
 use serde::Serialize;
 use std::fs;
@@ -140,10 +143,10 @@ enum Commands {
 
     /// Probe 4: Benchmark `ort` inference on inland_seg + fish_det + reticle_cls with concurrent game WGC FPS tracking.
     Onnx {
-        /// Directory containing `inland/inland_seg.onnx`, `fish/fish_det.onnx`, `coastal/reticle_cls.onnx`.
+        /// Optional directory containing `inland/inland_seg.onnx`, `fish/fish_det.onnx`, `coastal/reticle_cls.onnx` (auto-discovers bundled `assets/models` by default).
         #[arg(long)]
-        model_dir: PathBuf,
-        /// Optional explicit path to `onnxruntime.dll` / `libonnxruntime.dylib` (overrides `ORT_DYLIB_PATH`).
+        model_dir: Option<PathBuf>,
+        /// Optional explicit path to `onnxruntime.dll` / `libonnxruntime.dylib` (overrides bundled/env `PETIT_ORT_DYLIB`/`ORT_DYLIB_PATH`).
         #[arg(long)]
         ort_dylib: Option<PathBuf>,
         /// Comma-separated intra-op thread counts to sweep (e.g. `1,2,4`).
@@ -336,7 +339,7 @@ fn main() -> ExitCode {
             baseline_secs,
             out,
         } => cmd_onnx(
-            &model_dir,
+            model_dir.as_deref(),
             ort_dylib.as_deref(),
             &threads,
             inter_threads,
@@ -504,7 +507,7 @@ mod game_fps_tracker {
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_onnx(
-    model_dir: &PathBuf,
+    model_dir: Option<&Path>,
     ort_dylib: Option<&Path>,
     threads_csv: &str,
     inter_threads: usize,
@@ -516,7 +519,36 @@ fn cmd_onnx(
     baseline_secs: u64,
     out_path: &Path,
 ) -> Result<(), String> {
-    let env = create_ort_environment(ort_dylib).map_err(|e| e.to_string())?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let base_dir = discover_assets_base_dir(exe_dir.as_deref(), &cwd);
+    let assets = AssetPaths::resolve(
+        &AssetPathOverrides {
+            templates_dir: None,
+            models_dir: model_dir.map(Path::to_path_buf),
+            ort_dylib: ort_dylib.map(Path::to_path_buf),
+        },
+        &base_dir,
+    );
+    let resolved_model_dir = if assets.models_dir.is_absolute() {
+        assets.models_dir.clone()
+    } else {
+        cwd.join(&assets.models_dir)
+    };
+    let resolved_ort_dylib = assets.ort_dylib.as_deref().map(|p| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    });
+
+    validate_pond_model_files(&resolved_model_dir).map_err(|e| e.to_string())?;
+    validate_ort_dylib_file(resolved_ort_dylib.as_deref()).map_err(|e| e.to_string())?;
+
+    let env = create_ort_environment(resolved_ort_dylib.as_deref()).map_err(|e| e.to_string())?;
     let thread_counts: Vec<usize> = if use_directml {
         vec![1]
     } else {
@@ -536,7 +568,10 @@ fn cmd_onnx(
     }
 
     println!("=== Stage 0 Probe 4: ONNX (ort) Benchmark ===");
-    println!("model_dir={}", model_dir.display());
+    println!("model_dir={}", resolved_model_dir.display());
+    if let Some(ref dll) = resolved_ort_dylib {
+        println!("ort_dylib={}", dll.display());
+    }
     println!(
         "ep={}, inter_threads={}, warmup={}, iters={}",
         if use_directml { "DirectML" } else { "CPU" },
@@ -596,7 +631,7 @@ fn cmd_onnx(
             inter_threads
         );
 
-        let mut pool = PondModelPool::load(&env, model_dir, cfg, warmup)
+        let mut pool = PondModelPool::load(&env, &resolved_model_dir, cfg, warmup)
             .map_err(|e| format!("load models: {e}"))?;
 
         let mut seg_samples = Vec::with_capacity(iters);
@@ -744,8 +779,8 @@ fn cmd_onnx(
         probe: "stage0_probe4_onnx",
         timestamp_ms: unix_timestamp_ms(),
         os: std::env::consts::OS,
-        model_dir: model_dir.display().to_string(),
-        ort_dylib: ort_dylib.map(|p| p.display().to_string()),
+        model_dir: resolved_model_dir.display().to_string(),
+        ort_dylib: resolved_ort_dylib.map(|p| p.display().to_string()),
         warmup_iters: warmup,
         timed_iters: iters,
         game_fps_baseline,
@@ -1950,4 +1985,26 @@ fn cmd_input(
     _out_override: Option<&Path>,
 ) -> Result<(), String> {
     Err("`input` probe requires Windows 10/11 (run on Windows inside DesktopTwin)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onnx_subcommand_parses_with_zero_arguments() {
+        let cli = Cli::try_parse_from(["petit-probe", "onnx"])
+            .expect("`petit-probe onnx` must work with zero required arguments");
+        match cli.command {
+            Commands::Onnx {
+                model_dir,
+                ort_dylib,
+                ..
+            } => {
+                assert!(model_dir.is_none());
+                assert!(ort_dylib.is_none());
+            }
+            other => panic!("expected Commands::Onnx, got {other:?}"),
+        }
+    }
 }

@@ -18,7 +18,7 @@ use petit_engine::platform::{
     Clock, Frame, FrameSource, HdrStatus, InputController, MockClock, MockInputController,
     PlatformError, ReplayFrameEntry, ReplayFrameSource, ReplayManifest, WindowState,
 };
-use petit_engine::runtime::config::DEFAULT_CONFIG_FILENAME;
+use petit_engine::runtime::config::{discover_assets_base_dir, DEFAULT_CONFIG_FILENAME};
 use petit_engine::runtime::{
     load_task_models, save_uid_masked_png_exclusive, validate_task_models_match, AppConfig,
     AssetPathOverrides, AssetPaths, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
@@ -39,7 +39,7 @@ use petit_engine::tasks::pond::{PondAimMode, PondPatrolMode, PondRouteMode};
 use petit_engine::tasks::TaskConfig;
 use petit_engine::vision::cv::FrameView;
 use petit_engine::vision::onnx_pool::{
-    validate_coastal_model_files, validate_pond_model_files, TaskModels,
+    validate_coastal_model_files, validate_ort_dylib_file, validate_pond_model_files, TaskModels,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -973,10 +973,18 @@ impl EngineBackend for ReplayBackend {
             TaskConfig::Cooking(_) => Err(RuntimeError::Other(
                 "cooking task forbids loaded ONNX models".into(),
             )),
-            TaskConfig::PondFishing(_) => validate_pond_model_files(&assets.models_dir)
-                .map_err(|e| RuntimeError::ModelLoad(e.to_string())),
-            TaskConfig::CoastalFishing(_) => validate_coastal_model_files(&assets.models_dir)
-                .map_err(|e| RuntimeError::ModelLoad(e.to_string())),
+            TaskConfig::PondFishing(_) => {
+                validate_pond_model_files(&assets.models_dir)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+                validate_ort_dylib_file(assets.ort_dylib.as_deref())
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
+            }
+            TaskConfig::CoastalFishing(_) => {
+                validate_coastal_model_files(&assets.models_dir)
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))?;
+                validate_ort_dylib_file(assets.ort_dylib.as_deref())
+                    .map_err(|e| RuntimeError::ModelLoad(e.to_string()))
+            }
         }
     }
 
@@ -1842,6 +1850,35 @@ fn cmd_replay(
     }
 }
 
+fn resolve_cli_assets_base_dir(config_path: &Path, exe_dir: Option<&Path>, cwd: &Path) -> PathBuf {
+    let abs_cfg = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        cwd.join(config_path)
+    };
+    if let Some(parent) = abs_cfg.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if parent.join("assets").is_dir() {
+            return parent.to_path_buf();
+        }
+    }
+    discover_assets_base_dir(exe_dir, cwd)
+}
+
+fn absolutize_asset_paths(mut assets: AssetPaths, cwd: &Path) -> AssetPaths {
+    if !assets.templates_dir.is_absolute() {
+        assets.templates_dir = cwd.join(&assets.templates_dir);
+    }
+    if !assets.models_dir.is_absolute() {
+        assets.models_dir = cwd.join(&assets.models_dir);
+    }
+    if let Some(ref p) = assets.ort_dylib {
+        if !p.is_absolute() {
+            assets.ort_dylib = Some(cwd.join(p));
+        }
+    }
+    assets
+}
+
 fn main() -> ExitCode {
     install_panic_emergency_hook();
     install_console_ctrl_emergency_handler();
@@ -1857,13 +1894,21 @@ fn main() -> ExitCode {
         }
     };
 
-    let asset_paths = AssetPaths::resolve(
-        &AssetPathOverrides {
-            templates_dir: cli.templates_dir,
-            models_dir: cli.models_dir,
-            ort_dylib: cli.ort_dylib,
-        },
-        Path::new("."),
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let assets_base_dir = resolve_cli_assets_base_dir(&cli.config, exe_dir.as_deref(), &cwd);
+    let asset_paths = absolutize_asset_paths(
+        AssetPaths::resolve(
+            &AssetPathOverrides {
+                templates_dir: cli.templates_dir,
+                models_dir: cli.models_dir,
+                ort_dylib: cli.ort_dylib,
+            },
+            &assets_base_dir,
+        ),
+        &cwd,
     );
 
     match cli.command {
@@ -2793,8 +2838,8 @@ mod tests {
             StopReason::UserRequested,
             StopReason::Completed,
             StopReason::SafetyStop {
-                code: "bag_full_template_missing_unlimited_rounds".into(),
-                message: "blocked at startup".into(),
+                code: "backpack_full".into(),
+                message: "stopped at startup".into(),
             },
         ] {
             assert_eq!(
@@ -3110,5 +3155,64 @@ mod tests {
 
         // Release the blocked background test thread cleanly after verifying bounded return.
         let _ = unblock_tx.send(());
+    }
+
+    #[test]
+    fn cli_assets_discovery_and_replay_load_models_ort_validation() {
+        let ws = make_temp_dir("cli_assets_ort");
+        let cfg_dir = ws.0.join("cfg_with_assets");
+        fs::create_dir_all(cfg_dir.join("assets")).unwrap();
+        let other_cwd = ws.0.join("other_cwd");
+        fs::create_dir_all(&other_cwd).unwrap();
+
+        // 1. Config parent with `assets/` wins.
+        assert_eq!(
+            resolve_cli_assets_base_dir(&cfg_dir.join("petit-kit.json"), None, &other_cwd),
+            cfg_dir
+        );
+
+        // 2. Otherwise delegates to discover_assets_base_dir (e.g. repo root ancestor).
+        let repo = ws.0.join("repo");
+        fs::create_dir_all(repo.join("assets").join("models")).unwrap();
+        fs::create_dir_all(repo.join("engine")).unwrap();
+        fs::write(repo.join("engine").join("Cargo.toml"), "[package]\n").unwrap();
+        let app_sub = repo.join("app");
+        fs::create_dir_all(&app_sub).unwrap();
+        assert_eq!(
+            resolve_cli_assets_base_dir(Path::new("petit-kit.json"), None, &app_sub),
+            repo
+        );
+
+        // 3. `replay --load-models` validates `ort_dylib` before starting (rejects 0-byte DLL).
+        let replay_dir = ws.0.join("replay_seq");
+        let mut rec = ReplayRecorder::new(replay_dir.clone()).unwrap();
+        let f = make_synthetic_frame(1, 320, 180, [10, 20, 30], Some(100));
+        rec.record_frame(&f, 0).unwrap();
+        rec.finish().unwrap();
+
+        let models_dir = ws.0.join("models");
+        for spec in petit_engine::vision::onnx_pool::ALL_POND_MODELS {
+            let p = models_dir.join(spec.rel_path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"onnx-stub").unwrap();
+        }
+        let empty_dll = ws.0.join("empty_ort.dll");
+        fs::write(&empty_dll, b"").unwrap();
+        let err = run_replay_with_cancel(
+            &replay_dir,
+            CliTask::Pond,
+            true,
+            AppConfig::default(),
+            AssetPaths {
+                models_dir,
+                ort_dylib: Some(empty_dll),
+                ort_dylib_source: petit_engine::runtime::OrtDylibSource::Custom,
+                ..AssetPaths::default()
+            },
+            CancelFlag::Owned(Arc::new(AtomicBool::new(false))),
+            None,
+        )
+        .expect_err("replay --load-models must fail fast on 0-byte ort_dylib");
+        assert!(err.contains("empty"), "got: {err}");
     }
 }

@@ -144,9 +144,18 @@ export function SwitchField(props: SwitchFieldProps) {
 
 export function formatOrtSummary(ort: OrtDylibReadiness | null | undefined): string {
   if (!ort) return "ORT 检测中";
-  if (ort.status === "system_default") return "ORT 系统默认";
-  if (ort.status === "custom_ready") return "ORT 自定义就绪";
-  return "ORT 自定义缺失";
+  switch (ort.status) {
+    case "bundled_ready":
+      return "ORT 内置就绪";
+    case "bundled_missing":
+      return "ORT 内置缺失";
+    case "custom_ready":
+      return "ORT 自定义就绪";
+    case "custom_missing":
+      return "ORT 自定义缺失";
+    case "system_default":
+      return "ORT 系统默认";
+  }
 }
 
 export interface ValidationListProps {

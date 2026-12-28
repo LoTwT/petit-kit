@@ -79,10 +79,13 @@ cargo run --release --bin petit-probe -- wgc --duration 30 --freeze-threshold-ms
 
 ### 执行步骤
 ```powershell
-# CPU 线程数扫描（自动附带后台 WGC 游戏帧率对比，输出 probe-out\probe4_onnx.json）
+# 零参数直接运行（自动发现内置 assets\models 与 Windows x64 内置 assets\runtime\win-x64\onnxruntime.dll，默认 threads=1,2,4 / warmup=5 / iters=40）
+cargo run --release --bin petit-probe -- onnx
+
+# 如需显式覆盖模型目录或自定义 ORT 动态库：
 cargo run --release --bin petit-probe -- onnx `
-  --model-dir C:\lo\maapetit\resource\model `
-  --ort-dylib C:\lo\maapetit\maafw\onnxruntime_maa.dll `
+  --model-dir assets\models `
+  --ort-dylib D:\path\to\onnxruntime.dll `
   --threads 1,2,4 `
   --warmup 5 `
   --iters 40 `
@@ -90,7 +93,6 @@ cargo run --release --bin petit-probe -- onnx `
 
 # 可选：与 DirectML 对比（需 DirectML 版 onnxruntime.dll）
 cargo run --release --features directml --bin petit-probe -- onnx `
-  --model-dir C:\lo\maapetit\resource\model `
   --ort-dylib D:\path\to\onnxruntime-dml.dll `
   --dml `
   --warmup 5 `

@@ -566,7 +566,7 @@ export function createFallbackConfig(): AppConfig {
     diagnostic_max_files: 50,
     diagnostics_dir: "diagnostics",
     cooking: {
-      max_rounds: 0,
+      max_rounds: 20,
       max_quality: "blue",
       auto_max_batch: true,
     },

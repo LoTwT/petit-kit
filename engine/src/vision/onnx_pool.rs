@@ -17,6 +17,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(all(windows, not(feature = "ort-download")))]
+struct RetainedDllHandle(#[allow(dead_code)] isize);
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+struct PreloadedDllGuard(Option<windows::Win32::Foundation::HMODULE>);
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+impl PreloadedDllGuard {
+    fn into_retained(mut self) -> Option<RetainedDllHandle> {
+        self.0.take().map(|h| RetainedDllHandle(h.0 as isize))
+    }
+}
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+impl Drop for PreloadedDllGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = unsafe { windows::Win32::Foundation::FreeLibrary(h) };
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedOrtEnvValue {
+    env: Environment,
+    #[cfg(all(windows, not(feature = "ort-download")))]
+    _dll_handle: Option<std::sync::Arc<RetainedDllHandle>>,
+}
+
 struct CachedOrtEnv<T> {
     value: T,
     dylib_path: Option<PathBuf>,
@@ -27,7 +56,102 @@ struct CachedOrtEnv<T> {
 ///
 /// Kept alive only after the first successful fishing model initialization (never touched by
 /// `cooking`), while individual task `Session` pools still drop cleanly at the end of every run.
-static PROCESS_ORT_ENV: Mutex<Option<CachedOrtEnv<Environment>>> = Mutex::new(None);
+/// On Windows, also retains any preloaded `onnxruntime.dll` `HMODULE` for the process lifetime so
+/// the DLL stays resident and never unloads while ORT sessions run.
+static PROCESS_ORT_ENV: Mutex<Option<CachedOrtEnv<CachedOrtEnvValue>>> = Mutex::new(None);
+
+/// Pure filesystem pre-start validation verifying that an optional ONNX Runtime dynamic library
+/// path exists as a non-empty regular file (`None` -> `Ok(())`, zero ORT initialization).
+pub fn validate_ort_dylib_file(dylib_path: Option<&Path>) -> Result<(), VisionError> {
+    let Some(path) = dylib_path else {
+        return Ok(());
+    };
+    let meta = fs::metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            VisionError::ModelMissing(path.to_path_buf())
+        } else {
+            VisionError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            }
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(VisionError::ModelMissing(path.to_path_buf()));
+    }
+    if meta.len() == 0 {
+        return Err(VisionError::Ort {
+            model: "ort_init",
+            message: format!(
+                "ONNX Runtime dynamic library file is empty (0 bytes): {}",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_ort_dylib_abs_path(path: &Path) -> Result<PathBuf, VisionError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().map_err(|source| VisionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(cwd.join(path))
+    }
+}
+
+#[cfg_attr(not(all(windows, not(feature = "ort-download"))), allow(dead_code))]
+fn format_win32_load_library_error(path: &Path, win32_code: u32, detail: &str) -> String {
+    match win32_code {
+        126 | 127 | 1114 => format!(
+            "failed to preload {} via LoadLibraryExW (Win32 error {win32_code}: {detail}); please install or repair Microsoft Visual C++ Redistributable x64 (https://aka.ms/vc14/vc_redist.x64.exe) and verify onnxruntime_providers_shared.dll is beside onnxruntime.dll",
+            path.display()
+        ),
+        193 => format!(
+            "failed to preload {} via LoadLibraryExW (Win32 error 193: {detail}); the DLL file appears corrupted or has an architecture mismatch (Windows x64 required)",
+            path.display()
+        ),
+        other => format!(
+            "failed to preload {} via LoadLibraryExW (Win32 error {other}: {detail}); please verify the file or set PETIT_ORT_DYLIB to a valid Windows x64 onnxruntime.dll >= 1.19.x",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(all(windows, not(feature = "ort-download")))]
+fn preload_ort_dll_windows(abs_path: &Path) -> Result<PreloadedDllGuard, VisionError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    let wide: Vec<u16> = abs_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    match unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, flags) } {
+        Ok(hmodule) => Ok(PreloadedDllGuard(Some(hmodule))),
+        Err(err) => {
+            let hr = err.code().0 as u32;
+            let win32_code = if (hr & 0xFFFF_0000) == 0x8007_0000 {
+                hr & 0xFFFF
+            } else {
+                unsafe { GetLastError().0 }
+            };
+            Err(VisionError::Ort {
+                model: "ort_init",
+                message: format_win32_load_library_error(abs_path, win32_code, &err.to_string()),
+            })
+        }
+    }
+}
 
 fn get_or_init_cached_env<T: Clone, F>(
     slot: &Mutex<Option<CachedOrtEnv<T>>>,
@@ -53,11 +177,7 @@ where
         return Ok(cached.value.clone());
     }
 
-    if let Some(path) = dylib_path {
-        if !path.is_file() {
-            return Err(VisionError::ModelMissing(path.to_path_buf()));
-        }
-    }
+    validate_ort_dylib_file(dylib_path)?;
 
     let env = init_fn(dylib_path)?;
     *guard = Some(CachedOrtEnv {
@@ -113,8 +233,18 @@ where
 /// system `onnxruntime.dll` (e.g. Windows System32 1.10.0) returns a structured `VisionError::Ort`
 /// instead of panicking the caller thread.
 pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, VisionError> {
-    get_or_init_cached_env(&PROCESS_ORT_ENV, dylib_path, |path_opt| {
+    let abs_path = match dylib_path {
+        Some(path) => Some(resolve_ort_dylib_abs_path(path)?),
+        None => None,
+    };
+    let cached = get_or_init_cached_env(&PROCESS_ORT_ENV, abs_path.as_deref(), |path_opt| {
         run_ort_init_guarded(path_opt, || {
+            #[cfg(all(windows, not(feature = "ort-download")))]
+            let preloaded_dll = match path_opt {
+                Some(path) => Some(preload_ort_dll_windows(path)?),
+                None => None,
+            };
+
             let builder = if let Some(path) = path_opt {
                 #[cfg(not(feature = "ort-download"))]
                 {
@@ -135,12 +265,24 @@ pub fn create_ort_environment(dylib_path: Option<&Path>) -> Result<Environment, 
                 ort::init()
             };
 
-            builder.build().map_err(|e| VisionError::Ort {
-                model: "ort_init",
-                message: format!("failed to build ORT environment: {e}"),
+            let env = builder
+                .with_telemetry(false)
+                .build()
+                .map_err(|e| VisionError::Ort {
+                    model: "ort_init",
+                    message: format!("failed to build ORT environment: {e}"),
+                })?;
+
+            Ok(CachedOrtEnvValue {
+                env,
+                #[cfg(all(windows, not(feature = "ort-download")))]
+                _dll_handle: preloaded_dll
+                    .and_then(PreloadedDllGuard::into_retained)
+                    .map(std::sync::Arc::new),
             })
         })
-    })
+    })?;
+    Ok(cached.env)
 }
 
 /// Static specification of one reusable ONNX weight file.
@@ -980,5 +1122,66 @@ mod tests {
         assert!(matches!(pub_err, VisionError::ModelMissing(_)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_ort_dylib_file_checks_none_missing_dir_empty_and_valid() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_ort_dylib_validate_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // None -> Ok
+        assert!(validate_ort_dylib_file(None).is_ok());
+
+        // Missing file -> ModelMissing
+        let missing = root.join("missing.dll");
+        assert!(matches!(
+            validate_ort_dylib_file(Some(&missing)),
+            Err(VisionError::ModelMissing(ref p)) if p == &missing
+        ));
+
+        // Directory -> ModelMissing
+        assert!(matches!(
+            validate_ort_dylib_file(Some(&root)),
+            Err(VisionError::ModelMissing(ref p)) if p == &root
+        ));
+
+        // 0-byte file -> VisionError::Ort
+        let empty = root.join("empty.dll");
+        fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            validate_ort_dylib_file(Some(&empty)),
+            Err(VisionError::Ort { model: "ort_init", ref message }) if message.contains("empty")
+        ));
+
+        // Non-empty file -> Ok
+        let ok_file = root.join("onnxruntime.dll");
+        fs::write(&ok_file, b"MZ-stub").unwrap();
+        assert!(validate_ort_dylib_file(Some(&ok_file)).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_win32_load_library_error_includes_actionable_hints() {
+        let p = Path::new("C:\\petit\\assets\\runtime\\win-x64\\onnxruntime.dll");
+        for code in [126u32, 127, 1114] {
+            let msg = format_win32_load_library_error(p, code, "os error");
+            assert!(
+                msg.contains("https://aka.ms/vc14/vc_redist.x64.exe"),
+                "Win32 error {code} must include VC++ Redist URL: {msg}"
+            );
+        }
+        let msg_193 = format_win32_load_library_error(p, 193, "bad exe format");
+        assert!(
+            msg_193.contains("corrupted") && msg_193.contains("architecture"),
+            "Win32 error 193 must mention corruption/architecture mismatch: {msg_193}"
+        );
     }
 }

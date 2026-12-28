@@ -15,6 +15,7 @@ import type {
   LogEntry,
   LogsAfterData,
   OpenDiagnosticsDirData,
+  OrtDylibReadiness,
   ReadinessReport,
   StartTaskData,
   StopReason,
@@ -29,6 +30,7 @@ export interface MockScenarioParams {
   wedged?: boolean;
   tracingDegraded?: boolean;
   bagFullError?: string | null;
+  ortDylibReadiness?: OrtDylibReadiness | null;
   configLoadError?: string | null;
   loadConfigError?: { code: string; message: string } | null;
   readinessError?: { code: string; message: string } | null;
@@ -66,6 +68,7 @@ interface RecordedCall {
 function makeDefaultReadiness(
   cfg: AppConfig,
   bagFullError: string | null = null,
+  ortDylibOverride: OrtDylibReadiness | null = null,
 ): ReadinessReport {
   return {
     templates: {
@@ -104,7 +107,7 @@ function makeDefaultReadiness(
       ],
       error: null,
     },
-    ort_dylib: {
+    ort_dylib: ortDylibOverride ?? {
       status: "system_default",
       path: null,
       ready: true,
@@ -624,7 +627,11 @@ function MockBridgeHarness() {
       }
       return {
         ok: true,
-        data: makeDefaultReadiness(config, params.bagFullError ?? null),
+        data: makeDefaultReadiness(
+          config,
+          params.bagFullError ?? null,
+          params.ortDylibReadiness ?? null,
+        ),
       };
     },
 

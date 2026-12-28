@@ -111,13 +111,18 @@ export function SettingsTab(props: SettingsTabProps) {
   const ortPathDisplay = () => {
     const r = props.readiness();
     if (r) {
-      if (r.ort_dylib.status === "system_default") {
-        return "系统默认";
+      switch (r.ort_dylib.status) {
+        case "bundled_ready":
+          return `${r.ort_dylib.path ?? ""}（内置已就绪）`;
+        case "bundled_missing":
+          return `${r.ort_dylib.path ?? ""}（内置文件缺失）`;
+        case "custom_ready":
+          return `${r.ort_dylib.path ?? ""}（自定义已就绪）`;
+        case "custom_missing":
+          return `${r.ort_dylib.path ?? ""}（自定义文件缺失）`;
+        case "system_default":
+          return "系统默认";
       }
-      if (r.ort_dylib.status === "custom_ready") {
-        return `${r.ort_dylib.path ?? ""}（已就绪）`;
-      }
-      return `${r.ort_dylib.path ?? ""}（文件缺失）`;
     }
     const assets = props.resolvedAssets();
     if (!assets || !assets.ort_dylib) return "系统默认";

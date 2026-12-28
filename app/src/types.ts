@@ -168,9 +168,11 @@ export interface TemplatesReadiness {
 }
 
 export type OrtDylibStatus =
-  | "system_default"
+  | "bundled_ready"
+  | "bundled_missing"
   | "custom_ready"
-  | "custom_missing";
+  | "custom_missing"
+  | "system_default";
 
 export interface OrtDylibReadiness {
   status: OrtDylibStatus;

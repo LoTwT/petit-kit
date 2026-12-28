@@ -31,8 +31,10 @@ use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::Layer;
 
 pub use config::{
+    discover_assets_base_dir, find_repo_root_ancestor, is_repo_root_fingerprint,
     is_windows_drive_or_root_relative, is_windows_drive_or_root_relative_for_platform,
-    validate_diagnostics_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths,
+    validate_diagnostics_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths, OrtDylibSource,
+    BUNDLED_WIN_X64_ORT_REL_PATH,
 };
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
@@ -2809,16 +2811,18 @@ mod tests {
 
         // Case 1: `stop()` fires during prestart + prestart SUCCEEDS -> backend zero side effects,
         //         both `start()` and `status_snapshot()` report `UserRequested`.
-        // Case 2: `stop()` fires during prestart + prestart FAILS (`max_rounds: 0` without
-        //         `cook_bag_full.png`) -> backend zero side effects, `start()` returns
-        //         `Stopped(Some(UserRequested))` matching `status_snapshot()`.
+        // Case 2: `stop()` fires during prestart + prestart FAILS (unbounded fishing stop guards)
+        //         -> backend zero side effects, `start()` returns `Stopped(Some(UserRequested))`
+        //         matching `status_snapshot()`.
         for (case_label, task) in [
             ("prestart_succeeds", dummy_cooking_task()),
             (
                 "prestart_fails",
-                TaskConfig::Cooking(CookingConfig {
-                    max_rounds: 0,
-                    ..CookingConfig::default()
+                TaskConfig::PondFishing(PondFishingConfig {
+                    max_catches: 0,
+                    max_duration_min: 0,
+                    no_catch_timeout_min: 0,
+                    ..PondFishingConfig::default()
                 }),
             ),
         ] {

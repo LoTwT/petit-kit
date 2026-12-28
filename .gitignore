@@ -37,6 +37,15 @@ assets/models/**/*.onnx
 !assets/models/fish/fish_det.onnx
 !assets/models/coastal/reticle_cls.onnx
 
+# Bundled ONNX Runtime binaries (track only the 4 version-locked win-x64 files + README.md)
+assets/runtime/**/*
+!assets/runtime/win-x64/
+!assets/runtime/win-x64/onnxruntime.dll
+!assets/runtime/win-x64/onnxruntime_providers_shared.dll
+!assets/runtime/win-x64/LICENSE
+!assets/runtime/win-x64/ThirdPartyNotices.txt
+!assets/runtime/win-x64/README.md
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
