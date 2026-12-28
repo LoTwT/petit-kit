@@ -34,13 +34,13 @@ petit-kit/
 
 ## 内置 ONNX 模型版本锁定
 
-仓库 `assets/models/` 直接内置并锁定以下 4 个钓鱼 ONNX 模型（合计约 **13.56 MiB**），参考上游 `MaaPetit` 基线 commit **`e8c99e30`**（`e8c99e306516b9a782a67ee6fe7a04f0b0e1c204`）：
+仓库 `assets/models/` 直接内置并锁定以下 4 个钓鱼 ONNX 模型（合计约 **13.58 MiB**），参考上游 `MaaPetit` 基线 commit **`3df3ac6b`**（`3df3ac6b6bf4c2a9fab4ecb159b4b62298005b4c`）：
 
 | 相对路径 | 用途 | 输入尺寸 | 来源 commit | 文件大小 | SHA256 |
 |---|---|---|---|---|---|
-| `assets/models/inland/inland_seg.onnx` | 池塘水域/白线/岸边语义分割（`pond`） | `480×288` | `593d6d06` | `3,829,480 B`（3.65 MiB） | `758a5f431cbd0c9d21f760f059bb18bb334bf6f0bdb2489ac6478e38cbd74fc6` |
+| `assets/models/inland/inland_seg.onnx` | 池塘水域/白线/岸边语义分割（`pond`） | `480×288` | `7cce4498` | `3,829,480 B`（3.65 MiB） | `1b27011b8d02fe4af23e1e0219cb4abf1c747fe61543907eee52f0888ed9162e` |
 | `assets/models/coastal/coastal_seg.onnx` | 海岸线/海面/木栈桥语义分割（`coastal`） | `320×192` | `3ce63fd3` | `3,869,965 B`（3.69 MiB） | `8fd4c3cfb8c9b64f0014de67bdeb6790354a581f77dea052a8ed844417af8ae5` |
-| `assets/models/fish/fish_det.onnx` | 鱼影/金鱼/浮漂检测（`pond` / `coastal` 共用） | `640×384` | `263e0298` | `6,404,626 B`（6.11 MiB） | `85ebe6ce98bc816fc1726cbffe5b9ed93871a769824d96d6cb011ab1a931c417` |
+| `assets/models/fish/fish_det.onnx` | 鱼影/金鱼/浮漂检测（`pond` / `coastal` 共用） | `640×384` | `4eff6f4f` | `6,427,764 B`（6.13 MiB） | `5e11d4245fb4bee2f507aa5fd2cfa7443f6ba63bc40c79bc1beb8b3ea4466880` |
 | `assets/models/coastal/reticle_cls.onnx` | 抛竿准星状态分类（`pond` / `coastal` 共用） | `96×96` | `3ce63fd3` | `114,742 B`（112.1 KiB） | `ae0e3d7c76c169a71cb73ea07d0414902679f794ea202e90718b049d97f4b260` |
 
 - **为何随仓锁定**：上游 `MaaPetit` 处于高速迭代期，模型输入尺寸、类别索引或前后处理约定变更会导致推理结果静默漂移。随仓锁定上述 4 个精确哈希版本可保证与当前 Rust 解码器完全对齐、克隆即用；`.gitignore` 通过白名单仅追踪这 4 个锁定文件，其余临时权重（以及上游未使用的 `ocr/`、`tree/`、`inland_seg_v4/v6.onnx`）均不入库。
