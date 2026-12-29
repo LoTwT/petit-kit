@@ -152,11 +152,12 @@ pub enum LogicalKey {
     Cancel,       // Esc
     Sprint,       // Shift
     ToolWheel,    // Tab
+    QuickFood,    // Z
 }
 
 impl LogicalKey {
     /// Complete whitelist of all logical keys that the engine may ever press or emergency-release.
-    pub const ALL: [LogicalKey; 8] = [
+    pub const ALL: [LogicalKey; 9] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
@@ -165,6 +166,7 @@ impl LogicalKey {
         Self::Cancel,
         Self::Sprint,
         Self::ToolWheel,
+        Self::QuickFood,
     ];
 
     /// Default Windows Virtual-Key code (`VK_*`).
@@ -178,6 +180,7 @@ impl LogicalKey {
             Self::Cancel => 0x1B,       // VK_ESCAPE
             Self::Sprint => 0xA0,       // VK_LSHIFT
             Self::ToolWheel => 0x09,    // VK_TAB
+            Self::QuickFood => 0x5A,    // 'Z'
         }
     }
 }
@@ -259,5 +262,12 @@ mod tests {
     fn tool_wheel_maps_to_vk_tab_and_is_in_whitelist() {
         assert_eq!(LogicalKey::ToolWheel.default_vk(), 0x09);
         assert!(LogicalKey::ALL.contains(&LogicalKey::ToolWheel));
+    }
+
+    #[test]
+    fn quick_food_maps_to_vk_z_and_is_in_9_key_whitelist() {
+        assert_eq!(LogicalKey::ALL.len(), 9);
+        assert_eq!(LogicalKey::QuickFood.default_vk(), 0x5A);
+        assert!(LogicalKey::ALL.contains(&LogicalKey::QuickFood));
     }
 }

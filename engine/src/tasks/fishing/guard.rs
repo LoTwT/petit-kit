@@ -8,11 +8,13 @@ use crate::runtime::{
 };
 use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::fishing::ai::FishDetection;
-use crate::tasks::fishing::vision::{DialogueDetector, DialogueKind, StaminaVision};
+use crate::tasks::fishing::vision::{
+    DialogueDetector, DialogueKind, StaminaVision, EMPTY_SLOT_GRAY_CC_THRESHOLD,
+};
 use crate::tasks::pond::PondFishingConfig;
 use crate::vision::cv::FrameView;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -99,24 +101,73 @@ impl StaminaGuardPolicy {
     }
 }
 
-/// Snapshot of all four zero-OCR [`StaminaVision`] signals evaluated on a single frame.
+/// Snapshot of all zero-OCR [`StaminaVision`] signals evaluated on a single frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaminaSnapshot {
     pub zero_hunger: bool,
     pub no_stamina_icon: bool,
     pub center_toast_pill: bool,
+    #[serde(default)]
+    pub food_hud_visible: bool,
     pub food_slot_empty: bool,
+    #[serde(default)]
+    pub food_ui_blocked: bool,
 }
 
 impl StaminaSnapshot {
-    /// Evaluate all four zero-OCR signals on `view`.
+    /// Evaluate all zero-OCR signals on `view`.
     pub fn inspect(stamina: &StaminaVision, view: &FrameView<'_>) -> Self {
+        let key_xy = stamina.locate_z_keycap(view);
+        let food_hud_visible = key_xy.is_some();
+        let food_slot_empty = key_xy
+            .is_some_and(|xy| stamina.empty_slot_score_above(view, xy) >= EMPTY_SLOT_GRAY_CC_THRESHOLD);
         Self {
             zero_hunger: stamina.is_zero_hunger(view),
             no_stamina_icon: stamina.has_no_stamina_icon(view),
             center_toast_pill: stamina.has_center_toast_pill(view),
-            food_slot_empty: stamina.is_food_slot_empty(view),
+            food_hud_visible,
+            food_slot_empty,
+            food_ui_blocked: stamina.is_food_ui_blocked(view),
         }
+    }
+
+    /// Evaluate zero-OCR stamina signals needed for `policy` (skips `[Z]` keycap / empty-slot
+    /// matching on healthy frames when `stop_on_empty_food_slot == false`).
+    pub fn inspect_for_policy(
+        stamina: &StaminaVision,
+        view: &FrameView<'_>,
+        policy: StaminaGuardPolicy,
+    ) -> Self {
+        let zero_hunger = stamina.is_zero_hunger(view);
+        let no_stamina_icon = stamina.has_no_stamina_icon(view);
+        let center_toast_pill = if policy.stop_on_center_toast_pill {
+            stamina.has_center_toast_pill(view)
+        } else {
+            false
+        };
+        let (food_hud_visible, food_slot_empty) =
+            if policy.stop_on_empty_food_slot || zero_hunger || no_stamina_icon {
+                let key_xy = stamina.locate_z_keycap(view);
+                let empty = key_xy.is_some_and(|xy| {
+                    stamina.empty_slot_score_above(view, xy) >= EMPTY_SLOT_GRAY_CC_THRESHOLD
+                });
+                (key_xy.is_some(), empty)
+            } else {
+                (false, false)
+            };
+        Self {
+            zero_hunger,
+            no_stamina_icon,
+            center_toast_pill,
+            food_hud_visible,
+            food_slot_empty,
+            food_ui_blocked: false,
+        }
+    }
+
+    /// Returns `true` ONLY when `[Z]` keycap is visible AND the quick-food slot is not empty.
+    pub const fn has_quick_food_available(self) -> bool {
+        self.food_hud_visible && !self.food_slot_empty
     }
 
     /// Evaluate whether this snapshot violates `policy` and return the primary alert reason.
@@ -197,6 +248,11 @@ pub struct FishingStopPolicy {
     pub stamina_policy: StaminaGuardPolicy,
     /// Whether to enqueue a UID-masked diagnostic PNG on stamina safety stop (default `true`).
     pub save_safety_diagnostics: bool,
+    /// Whether recoverable low-stamina stops will be intercepted by the shared zero-OCR auto-eat
+    /// recovery loop (default `false` in standalone `FishingStopPolicy::default()`, populated from
+    /// `PondFishingConfig::auto_eat` / `CoastalFishingConfig::auto_eat`).
+    #[serde(default)]
+    pub auto_eat: bool,
 }
 
 impl Default for FishingStopPolicy {
@@ -208,6 +264,7 @@ impl Default for FishingStopPolicy {
             target_quality: TargetFishQuality::All,
             stamina_policy: StaminaGuardPolicy::default(),
             save_safety_diagnostics: true,
+            auto_eat: false,
         }
     }
 }
@@ -221,6 +278,7 @@ impl From<&PondFishingConfig> for FishingStopPolicy {
             target_quality: cfg.target_quality,
             stamina_policy: StaminaGuardPolicy::default(),
             save_safety_diagnostics: true,
+            auto_eat: cfg.auto_eat,
         }
     }
 }
@@ -234,7 +292,38 @@ impl From<&CoastalFishingConfig> for FishingStopPolicy {
             target_quality: cfg.target_quality,
             stamina_policy: StaminaGuardPolicy::default(),
             save_safety_diagnostics: true,
+            auto_eat: cfg.auto_eat,
         }
+    }
+}
+
+/// Returns `true` if `alert` is a low-stamina condition eligible for automatic portable food
+/// recovery when `auto_eat == true`.
+pub const fn is_recoverable_stamina_alert(alert: StaminaAlert) -> bool {
+    matches!(
+        alert,
+        StaminaAlert::ZeroHunger { .. }
+            | StaminaAlert::NoStaminaIcon
+            | StaminaAlert::CenterToastPill
+    )
+}
+
+/// Returns `true` if a `SafetyStop` code came from a low-stamina trigger eligible for automatic
+/// portable food recovery when `auto_eat == true`.
+pub fn is_recoverable_stamina_stop_code(code: &str) -> bool {
+    matches!(
+        code,
+        "stamina_zero_hunger" | "stamina_no_stamina_icon" | "stamina_center_toast"
+    )
+}
+
+/// Extract the recoverable low-stamina stop code from `err`, if any.
+pub fn recoverable_stamina_code(err: &RuntimeError) -> Option<&str> {
+    match err {
+        RuntimeError::SafetyStop { code, .. } if is_recoverable_stamina_stop_code(code) => {
+            Some(code.as_str())
+        }
+        _ => None,
     }
 }
 
@@ -258,6 +347,8 @@ pub struct FishingSessionStats {
     pub timed_out: u32,
     pub red_line_releases: u32,
     pub dialogues_dismissed: u32,
+    #[serde(default)]
+    pub auto_eats: u32,
 }
 
 /// Summary outcome returned by shared fishing session orchestrators.
@@ -354,6 +445,19 @@ impl FishingStopGuard {
         self.stats.dialogues_dismissed = self.stats.dialogues_dismissed.saturating_add(1);
     }
 
+    pub fn note_auto_eat(&mut self) {
+        self.stats.auto_eats = self.stats.auto_eats.saturating_add(1);
+    }
+
+    /// Save a UID-masked diagnostic screenshot for a fishing safety event if enabled in policy.
+    pub fn save_safety_diagnostic_png(&self, ctx: &TaskContext, code: &str, frame: &Arc<Frame>) {
+        if self.policy.save_safety_diagnostics {
+            let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let filename = format!("fishing_{code}_{}_{}.png", frame.seq, seq);
+            let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+        }
+    }
+
     /// Reset the no-catch timer window (e.g., after a deliberate recovery or catch).
     pub fn restart_no_catch_timer(&mut self, now: Instant) {
         self.last_catch_at = now;
@@ -414,10 +518,11 @@ impl FishingStopGuard {
         if let Some(ref pre) = self.pre_emit_guard {
             let _ = pre.take_latched_stamina_alert();
         }
-        if self.policy.save_safety_diagnostics {
-            let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
-            let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+        // Only save a stop diagnostic immediately when auto-eat is disabled (or the alert is
+        // non-recoverable); when auto-eat is enabled, the recovery loop writes diagnostics if
+        // eating is blocked, empty, ineffective, or fails.
+        if !self.policy.auto_eat || !is_recoverable_stamina_alert(alert) {
+            self.save_safety_diagnostic_png(ctx, alert.code(), frame);
         }
         tracing::warn!(
             code = alert.code(),
@@ -425,7 +530,10 @@ impl FishingStopGuard {
             zero_hunger = snap.zero_hunger,
             no_stamina_icon = snap.no_stamina_icon,
             center_toast_pill = snap.center_toast_pill,
+            food_hud_visible = snap.food_hud_visible,
             food_slot_empty = snap.food_slot_empty,
+            food_ui_blocked = snap.food_ui_blocked,
+            auto_eat = self.policy.auto_eat,
             "fishing stamina safety stop triggered"
         );
         RuntimeError::SafetyStop {
@@ -481,6 +589,13 @@ struct DialoguePermitEntry {
     token: u64,
     frame_seq: u64,
     expected_kind: DialogueKind,
+    allow_recoverable_stamina: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameBoundPermitEntry {
+    token: u64,
+    frame_seq: u64,
 }
 
 /// Shared state driving the press-only fishing [`PreEmitHook`].
@@ -488,9 +603,15 @@ struct DialoguePermitEntry {
 /// - **Never blocks pure releases** (`*Up`, `ReleaseAll`, pure-release `set_held_inputs`) or
 ///   cursor/camera movement (`MoveAbs`, `MoveRel3d`), because `TaskContext::run_pre_emit_hooks`
 ///   exclusively invokes hooks for press-class actions (`KeyDown`, `MouseLeftDown`, `MouseRightDown`).
-/// - Blocks press-class actions whenever a zero-OCR stamina alert is visible on the latest frame
-///   and latches the exact [`StaminaAlertEvent`] (including the triggering frame) so callers
-///   convert it into a unified `SafetyStop` with UID-masked diagnostics.
+/// - Requires a single-use frame-bound [`QuickFoodEatPermit`] on a dialogue-free frame for every
+///   `KeyDown(LogicalKey::QuickFood)` press (exempting it from `stamina_alert` without latching a
+///   stop alert, while strictly blocking unpermitted, stale-frame, dialogue-occluded, or reused
+///   `Z` presses).
+/// - Supports a scoped [`AutoEatRecoveryGuard`] during active `auto_eat` recovery sessions so
+///   controlled pre-eat [`DialogueDismissPermit`] (`F`) and [`StaminaRecoveryRetractPermit`] (3D
+///   left-mouse line retraction) bypass `stamina_alert` without deadlocking or latching stops.
+/// - Outside recovery (including whenever `auto_eat == false`), blocks press-class actions on any
+///   zero-OCR stamina alert and latches the exact [`StaminaAlertEvent`].
 /// - Blocks press-class actions during unexpected dialogues; a [`DialogueDismissPermit`] scopes
 ///   authorization to a single advanceable `(frame_seq, DialogueKind)` (`Typing`/`Teardrop`/`Choice`,
 ///   never `Waiting` and never after the dialogue clears) and uses unique tokens so nested permits
@@ -500,7 +621,10 @@ pub struct FishingPreEmitGuard {
     stamina: Arc<StaminaVision>,
     stamina_policy: StaminaGuardPolicy,
     next_permit_token: AtomicU64,
+    auto_eat_recovery_depth: AtomicUsize,
     dialogue_permits: Mutex<Vec<DialoguePermitEntry>>,
+    quick_food_permits: Mutex<Vec<FrameBoundPermitEntry>>,
+    retract_permits: Mutex<Vec<FrameBoundPermitEntry>>,
     latched_stamina: Mutex<Option<StaminaAlertEvent>>,
     cache: Mutex<Option<CachedGuardFrame>>,
 }
@@ -523,6 +647,57 @@ impl Drop for DialogueDismissPermit<'_> {
     }
 }
 
+/// RAII scope authorizing a single frame-bound `KeyDown(LogicalKey::QuickFood)` (`Z`) press on a
+/// dialogue-free frame, atomically consumed on first match without latching a stamina stop alert.
+pub struct QuickFoodEatPermit<'a> {
+    guard: &'a FishingPreEmitGuard,
+    token: u64,
+}
+
+impl Drop for QuickFoodEatPermit<'_> {
+    fn drop(&mut self) {
+        let mut permits = self
+            .guard
+            .quick_food_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        permits.retain(|entry| entry.token != self.token);
+    }
+}
+
+/// RAII scope authorizing a single frame-bound 3D left-mouse line-retraction press on a
+/// dialogue-free frame during an active `auto_eat` recovery session.
+pub struct StaminaRecoveryRetractPermit<'a> {
+    guard: &'a FishingPreEmitGuard,
+    token: u64,
+}
+
+impl Drop for StaminaRecoveryRetractPermit<'_> {
+    fn drop(&mut self) {
+        let mut permits = self
+            .guard
+            .retract_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        permits.retain(|entry| entry.token != self.token);
+    }
+}
+
+/// RAII scope marking an active `auto_eat` recovery session in [`FishingPreEmitGuard`] so
+/// controlled pre-eat [`DialogueDismissPermit`] (`F`) and [`StaminaRecoveryRetractPermit`]
+/// (3D left-mouse line retraction) are exempted from `stamina_alert` blocking.
+pub struct AutoEatRecoveryGuard<'a> {
+    guard: &'a FishingPreEmitGuard,
+}
+
+impl Drop for AutoEatRecoveryGuard<'_> {
+    fn drop(&mut self) {
+        self.guard
+            .auto_eat_recovery_depth
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl FishingPreEmitGuard {
     pub fn new(
         dialogue: Arc<DialogueDetector>,
@@ -534,10 +709,51 @@ impl FishingPreEmitGuard {
             stamina,
             stamina_policy,
             next_permit_token: AtomicU64::new(0),
+            auto_eat_recovery_depth: AtomicUsize::new(0),
             dialogue_permits: Mutex::new(Vec::new()),
+            quick_food_permits: Mutex::new(Vec::new()),
+            retract_permits: Mutex::new(Vec::new()),
             latched_stamina: Mutex::new(None),
             cache: Mutex::new(None),
         })
+    }
+
+    /// Enter a scoped `auto_eat` recovery session (ref-counted RAII guard).
+    pub fn enter_auto_eat_recovery(&self) -> AutoEatRecoveryGuard<'_> {
+        self.auto_eat_recovery_depth.fetch_add(1, Ordering::SeqCst);
+        AutoEatRecoveryGuard { guard: self }
+    }
+
+    /// Returns `true` while an [`AutoEatRecoveryGuard`] is active on this guard.
+    pub fn is_in_auto_eat_recovery(&self) -> bool {
+        self.auto_eat_recovery_depth.load(Ordering::SeqCst) > 0
+    }
+
+    /// Authorize a single `KeyDown(LogicalKey::QuickFood)` (`Z`) press strictly on `frame_seq`
+    /// when no dialogue is present. Atomically consumed on first allow without latching stamina.
+    pub fn allow_quick_food_eat_for_frame(&self, frame_seq: u64) -> QuickFoodEatPermit<'_> {
+        let token = self.next_permit_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut permits = self
+            .quick_food_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        permits.push(FrameBoundPermitEntry { token, frame_seq });
+        QuickFoodEatPermit { guard: self, token }
+    }
+
+    /// Authorize a single 3D left-mouse line-retraction press strictly on `frame_seq` when no
+    /// dialogue is present during an active `auto_eat` recovery session.
+    pub fn allow_stamina_recovery_retract_for_frame(
+        &self,
+        frame_seq: u64,
+    ) -> StaminaRecoveryRetractPermit<'_> {
+        let token = self.next_permit_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut permits = self
+            .retract_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        permits.push(FrameBoundPermitEntry { token, frame_seq });
+        StaminaRecoveryRetractPermit { guard: self, token }
     }
 
     /// Authorize a single `LogicalKey::Interact` press strictly while the live frame has
@@ -548,6 +764,19 @@ impl FishingPreEmitGuard {
         &self,
         frame_seq: u64,
         expected_kind: DialogueKind,
+    ) -> Option<DialogueDismissPermit<'_>> {
+        self.allow_dialogue_advance_for_frame_with_stamina_exempt(frame_seq, expected_kind, false)
+    }
+
+    /// Authorize a single `LogicalKey::Interact` press bound to `(frame_seq, expected_kind)`,
+    /// optionally allowing recoverable low-stamina alerts (`ZeroHunger` / `NoStaminaIcon` /
+    /// `CenterToastPill`) to be bypassed without latching a stop alert so catch-dialogue
+    /// settlement completes before `auto_eat` runs.
+    pub fn allow_dialogue_advance_for_frame_with_stamina_exempt(
+        &self,
+        frame_seq: u64,
+        expected_kind: DialogueKind,
+        allow_recoverable_stamina: bool,
     ) -> Option<DialogueDismissPermit<'_>> {
         if expected_kind == DialogueKind::Waiting {
             return None;
@@ -561,6 +790,7 @@ impl FishingPreEmitGuard {
             token,
             frame_seq,
             expected_kind,
+            allow_recoverable_stamina,
         });
         Some(DialogueDismissPermit { guard: self, token })
     }
@@ -628,7 +858,8 @@ impl FishingPreEmitGuard {
 
         let computed = match FrameView::new(frame) {
             Ok(view) => {
-                let stamina_snapshot = StaminaSnapshot::inspect(&self.stamina, &view);
+                let stamina_snapshot =
+                    StaminaSnapshot::inspect_for_policy(&self.stamina, &view, self.stamina_policy);
                 let stamina_alert = stamina_snapshot.first_alert(self.stamina_policy);
                 let dialogue_kind = self.dialogue.detect_dialogue(&view).map(|h| h.kind);
                 CachedGuardFrame {
@@ -657,6 +888,85 @@ impl FishingPreEmitGuard {
     /// Evaluate the press-only pre-emit decision for `action` against `frame`.
     pub fn evaluate(&self, frame: &Frame, action: &InputAction) -> EmitGuardDecision {
         let state = self.inspect_cached(frame);
+
+        // 1. `KeyDown(LogicalKey::QuickFood)` ALWAYS requires a single-use frame-bound
+        //    `QuickFoodEatPermit` on a dialogue-free frame. Bypasses `stamina_alert` without
+        //    latching `latched_stamina`; unpermitted, stale-frame, dialogue-present, or reused
+        //    `Z` presses are strictly aborted.
+        if matches!(action, InputAction::KeyDown(LogicalKey::QuickFood)) {
+            let mut permits = self
+                .quick_food_permits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.dialogue_kind.is_none() {
+                if let Some(idx) = permits.iter().rposition(|p| p.frame_seq == frame.seq) {
+                    permits.remove(idx);
+                    return EmitGuardDecision::Allow;
+                }
+            }
+            return EmitGuardDecision::Abort(EmitBlockReason::Other(
+                "fishing_quick_food_permit_required".into(),
+            ));
+        }
+
+        // 2. Controlled exemptions bypassing `stamina_alert` without latching a stop:
+        //    - Frame- & kind-bound `DialogueDismissPermit` (`KeyDown(Interact)` on non-`Waiting`
+        //      dialogue) when either inside `auto_eat` recovery OR granted with
+        //      `allow_recoverable_stamina == true` (for catch dialogue settlement under
+        //      `auto_eat == true`) while any active alert is recoverable.
+        //    - Frame-bound `StaminaRecoveryRetractPermit` (`MouseLeftDown` on dialogue-free frame)
+        //      during an active `auto_eat` recovery session.
+        let in_recovery = self.is_in_auto_eat_recovery();
+        if matches!(action, InputAction::KeyDown(LogicalKey::Interact)) {
+            let stamina_is_recoverable = state
+                .stamina_alert
+                .is_none_or(is_recoverable_stamina_alert);
+            let mut permits = self
+                .dialogue_permits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !permits.is_empty() {
+                let any_exempt = in_recovery
+                    || (stamina_is_recoverable
+                        && permits.iter().any(|p| p.allow_recoverable_stamina));
+                if any_exempt {
+                    if let Some(kind) = state.dialogue_kind {
+                        if kind != DialogueKind::Waiting {
+                            if let Some(idx) = permits.iter().rposition(|p| {
+                                p.frame_seq == frame.seq
+                                    && p.expected_kind == kind
+                                    && (in_recovery
+                                        || (p.allow_recoverable_stamina && stamina_is_recoverable))
+                            }) {
+                                permits.remove(idx);
+                                return EmitGuardDecision::Allow;
+                            }
+                        }
+                    }
+                    return EmitGuardDecision::Abort(EmitBlockReason::Other(
+                        "fishing_dialogue_permit_mismatch".into(),
+                    ));
+                }
+            }
+        }
+
+        if in_recovery && matches!(action, InputAction::MouseLeftDown(_)) {
+            let mut permits = self
+                .retract_permits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !permits.is_empty() {
+                if state.dialogue_kind.is_none() {
+                    if let Some(idx) = permits.iter().rposition(|p| p.frame_seq == frame.seq) {
+                        permits.remove(idx);
+                        return EmitGuardDecision::Allow;
+                    }
+                }
+                return EmitGuardDecision::Abort(EmitBlockReason::Other(
+                    "fishing_retract_permit_mismatch".into(),
+                ));
+            }
+        }
 
         if let Some(alert) = state.stamina_alert {
             let mut latched = self

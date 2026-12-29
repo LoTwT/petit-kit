@@ -1093,6 +1093,7 @@ fn pier_bypass_stamina_pre_emit_hook_triggers_safety_stop_with_uid_masked_diagno
 
     let cfg = CoastalFishingConfig {
         no_catch_timeout_min: 5,
+        auto_eat: false,
         ..CoastalFishingConfig::default()
     };
     let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
@@ -2335,4 +2336,239 @@ fn rr3_unaligned_single_pier_preserves_exact_entry_threshold_across_all_4px_grid
             "15,840 px (< 16,000) single pier must stay below entry threshold"
         );
     }
+}
+
+#[test]
+fn pr3_r3_auto_eat_preserves_active_pier_bypass_hysteresis_and_cast_suppression() {
+    use crate::game::RefRect;
+    use crate::tasks::fishing::vision::HUNGER_ZERO_ROI;
+    use crate::vision::cv::load_template_gray_bytes;
+
+    // 1. Construct a hysteresis-only pier frame: `x in 460..540, y in 260..420` (12,800 px < 16,000,
+    //    beside the player on the left with `side_front_px > 0`, `blocking_center == false`).
+    //    Prove that a fresh/reset policy CANNOT enter on this frame, whereas an already-active
+    //    policy STAYS active!
+    let blocking_seg = make_blocking_pier_seg(OceanSide::Left);
+    let hysteresis_seg = make_ocean_with_pier_rect(OceanSide::Left, 460, 260, 540, 420);
+    {
+        let sw = COASTAL_PLAN_W;
+        let sh = COASTAL_PLAN_H;
+        let mut fresh = UnifiedPierBypassPolicy::default();
+        let mut blocked = vec![0u8; (sw * sh) as usize];
+        let aug_fresh =
+            fresh.augment_blocked_mask(&hysteresis_seg, OceanSide::Left, &mut blocked, sw, sh);
+        assert!(
+            !aug_fresh.obstacle_active && aug_fresh.enter_debounce_frames == 0,
+            "fresh/reset policy must NOT qualify for entry on hysteresis_seg (aug={aug_fresh:?})"
+        );
+        let mut active = UnifiedPierBypassPolicy::default();
+        blocked.fill(0);
+        active.augment_blocked_mask(&blocking_seg, OceanSide::Left, &mut blocked, sw, sh);
+        blocked.fill(0);
+        let aug_on =
+            active.augment_blocked_mask(&blocking_seg, OceanSide::Left, &mut blocked, sw, sh);
+        assert!(aug_on.obstacle_active);
+        blocked.fill(0);
+        let aug_hold =
+            active.augment_blocked_mask(&hysteresis_seg, OceanSide::Left, &mut blocked, sw, sh);
+        assert!(
+            aug_hold.obstacle_active && aug_hold.clear_debounce_frames == 0,
+            "already-active policy MUST remain active via hysteresis on hysteresis_seg (aug={aug_hold:?})"
+        );
+    }
+
+    // 2. End-to-end coastal run:
+    //    - Seg 1 & 2: `blocking_seg` activates bypass (`is_active == true`).
+    //    - Seg 3+: `hysteresis_seg` (beside the bridge), plus a fish visible beside the pier.
+    //    - Right after Seg 2 (before Seg 3), low stamina (`zero_hunger` + equipped food) triggers
+    //      `auto_eat` recovery + light pitch.
+    //    - Verify `obstacle_policy` was NOT reset across `auto_eat`, stayed active immediately on
+    //      the first post-eat frame, and kept fish casting suppressed (`casts == 0`)!
+    let z_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_z_key.png"
+    ))
+    .unwrap();
+    let zero_tpl = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_zero_mask.png"
+    ))
+    .unwrap();
+
+    struct SpyPierPolicy {
+        inner: UnifiedPierBypassPolicy,
+        reset_before_exit: Arc<AtomicUsize>,
+        seg_calls: Arc<AtomicUsize>,
+        dropped_after_eat: Arc<AtomicBool>,
+        z_seen: Arc<AtomicBool>,
+    }
+    impl CoastalContourObstaclePolicy for SpyPierPolicy {
+        fn augment_blocked_mask(
+            &mut self,
+            seg: &CoastalSegResult,
+            ocean_side: OceanSide,
+            blocked_small: &mut [u8],
+            sw: u32,
+            sh: u32,
+        ) -> CoastalObstacleAugment {
+            let aug = self
+                .inner
+                .augment_blocked_mask(seg, ocean_side, blocked_small, sw, sh);
+            if self.z_seen.load(Ordering::SeqCst) && !aug.obstacle_active {
+                self.dropped_after_eat.store(true, Ordering::SeqCst);
+            }
+            aug
+        }
+        fn reset(&mut self) {
+            if self.seg_calls.load(Ordering::SeqCst) > 0 {
+                self.reset_before_exit.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.reset();
+        }
+    }
+
+    let tmp = make_temp_dir("r3_pier_auto_eat");
+    let clock = Arc::new(MockClock::new());
+    let stop = Arc::new(StopSignal::new());
+    let input = make_mock_input();
+    let seg_calls = Arc::new(AtomicUsize::new(0));
+    let z_seen = Arc::new(AtomicBool::new(false));
+    let anim_frames = Arc::new(AtomicUsize::new(0));
+
+    let inp_f = Arc::clone(&input);
+    let seg_f = Arc::clone(&seg_calls);
+    let z_f = Arc::clone(&z_seen);
+    let anim_f = Arc::clone(&anim_frames);
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |seq| {
+            if inp_f.recorded().iter().any(|r| {
+                matches!(r, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood)))
+            }) {
+                z_f.store(true, Ordering::SeqCst);
+            }
+            let mut img = textured_coastal_scene(0, (seq as i32) * 28);
+            if !z_f.load(Ordering::SeqCst) {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                // Once pier bypass has activated (seg_calls >= 2), trigger low stamina!
+                if seg_f.load(Ordering::SeqCst) >= 2 {
+                    for y in 0..zero_tpl.height() {
+                        for x in 0..zero_tpl.width() {
+                            if zero_tpl.pixel(x, y).unwrap_or(0) > 128 {
+                                img.set_pixel(
+                                    HUNGER_ZERO_ROI.x + 12 + x,
+                                    HUNGER_ZERO_ROI.y + 6 + y,
+                                    [25, 130, 245],
+                                );
+                            }
+                        }
+                    }
+                    for y in 0..z_tpl.height() {
+                        for x in 0..z_tpl.width() {
+                            if let Some(px) = z_tpl.pixel(x, y) {
+                                img.set_pixel(1081 + x, 595 + y, px);
+                            }
+                        }
+                    }
+                    let food_rect = RefRect::new(1076, 560, 28, 28);
+                    for y in food_rect.y..(food_rect.y + food_rect.h) {
+                        for x in food_rect.x..(food_rect.x + food_rect.w) {
+                            img.set_pixel(x, y, [40, 180, 230]);
+                        }
+                    }
+                }
+            } else if anim_f.fetch_add(1, Ordering::SeqCst) >= 2 {
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+            }
+            img
+        },
+    );
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let seg_b = Arc::clone(&seg_calls);
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            let n = seg_b.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 2 {
+                blocking_seg.clone()
+            } else {
+                hysteresis_seg.clone()
+            }
+        }),
+        // Fish present beside pier on every frame: must stay suppressed while bypass stays active!
+        fish_fn: Box::new(|_, _| vec![make_fish(480.0, 360.0, 0.92, false)]),
+        reticle_fn: Box::new(|_, _, _| ReticleClassification {
+            label: ReticleClass::Solid,
+            confidence: 0.95,
+            probs: [0.01, 0.02, 0.95, 0.02],
+        }),
+    };
+
+    let reset_before_exit = Arc::new(AtomicUsize::new(0));
+    let dropped_after_eat = Arc::new(AtomicBool::new(false));
+    let mut spy = SpyPierPolicy {
+        inner: UnifiedPierBypassPolicy::default(),
+        reset_before_exit: Arc::clone(&reset_before_exit),
+        seg_calls: Arc::clone(&seg_calls),
+        dropped_after_eat: Arc::clone(&dropped_after_eat),
+        z_seen: Arc::clone(&z_seen),
+    };
+
+    let cfg = CoastalFishingConfig {
+        no_catch_timeout_min: 5,
+        auto_eat: true,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.light_pitch.steps = 1;
+    rt_cfg.light_pitch.step_delay_ms = 0;
+    rt_cfg.light_pitch.settle_ms = 0;
+    rt_cfg.auto_eat.poll_interval_ms = 40;
+    rt_cfg.auto_eat.pre_eat_settle_ms = 20;
+    rt_cfg.max_patrol_ticks = Some(4);
+    rt_cfg.save_safety_diagnostics = false;
+
+    let summary = run_coastal_fishing_with_policy(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut spy,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("R3: auto_eat during active pier bypass must recover without dropping hysteresis");
+
+    assert_eq!(summary.core.stats.auto_eats, 1);
+    assert!(
+        !dropped_after_eat.load(Ordering::SeqCst),
+        "R3: pier bypass hysteresis MUST remain active immediately after auto_eat recovery"
+    );
+    assert_eq!(
+        reset_before_exit.load(Ordering::SeqCst),
+        1,
+        "R3: obstacle_policy.reset() must ONLY run on lifecycle exit guard, NEVER during auto_eat"
+    );
+    assert!(
+        summary.pier_bypass_ticks >= 3,
+        "expected continuous bypass ticks before and after auto_eat, got {}",
+        summary.pier_bypass_ticks
+    );
+    assert_eq!(
+        summary.core.stats.casts, 0,
+        "R3: fish casting must remain suppressed throughout active pier bypass after auto_eat"
+    );
+    assert_eq!(recorded_left_mouse_down_count(&input.recorded()), 0);
+    assert!(input.held_inputs().is_empty());
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
 }

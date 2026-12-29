@@ -581,6 +581,7 @@ export function createFallbackConfig(): AppConfig {
       patrol_mode: "auto",
       route_mode: "loop",
       aim_mode: "predictive_flick",
+      auto_eat: true,
     },
     coastal: {
       intra_threads: 4,
@@ -591,6 +592,7 @@ export function createFallbackConfig(): AppConfig {
       no_catch_timeout_min: 5,
       target_quality: "all",
       pier_bypass_enabled: true,
+      auto_eat: true,
     },
   };
 }

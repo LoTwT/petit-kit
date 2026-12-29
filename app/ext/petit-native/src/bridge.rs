@@ -5073,6 +5073,31 @@ mod tests {
             }
         }
 
+        // 3. `auto_eat` defaults to true on legacy config JSON and round-trips cleanly via saveConfig/loadConfig.
+        let legacy_json = r#"{
+            "estop_vk": 121,
+            "freeze_threshold_ms": 1500,
+            "diagnostic_max_files": 50,
+            "diagnostics_dir": "diagnostics",
+            "cooking": {"max_rounds": 20, "max_quality": "blue", "auto_max_batch": true},
+            "pond": {"max_catches": 5, "no_catch_timeout_min": 5},
+            "coastal": {"max_catches": 5, "no_catch_timeout_min": 5}
+        }"#;
+        let parsed_legacy: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy AppConfig without auto_eat");
+        assert!(parsed_legacy.pond.auto_eat);
+        assert!(parsed_legacy.coastal.auto_eat);
+
+        let mut toggled = AppConfig::default();
+        toggled.pond.auto_eat = false;
+        toggled.coastal.auto_eat = false;
+        let saved = parse_json(&core.save_config_json(&serde_json::to_string(&toggled).unwrap()));
+        assert_eq!(saved["ok"], true);
+        let loaded = parse_json(&core.load_config_json());
+        assert_eq!(loaded["ok"], true);
+        assert_eq!(loaded["data"]["config"]["pond"]["auto_eat"], false);
+        assert_eq!(loaded["data"]["config"]["coastal"]["auto_eat"], false);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

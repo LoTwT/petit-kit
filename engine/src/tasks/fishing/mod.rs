@@ -1,16 +1,20 @@
 //! Stage 2 shared fishing AI, zero-OCR vision, calibration persistence, and core control loop
 //! (`16:9` / `1280×720`).
 //!
-//! Strictly zero OpenCV, zero OCR, zero WASAPI audio, zero auto-eat, zero network reconnect,
+//! Strictly zero OpenCV, zero OCR, zero WASAPI audio, zero network reconnect,
 //! and zero `MoveAbs` during 3D pointer-lock fishing phases:
 //! - `ai`: Pure-Rust pre/post-processing for the 4 ONNX models (`inland_seg`, `coastal_seg`,
 //!   `fish_det`, `reticle_cls`), with decoupled pure decoders testable without `.onnx` weights.
-//! - `vision`: Embedded 14-template `FishingVision`, `DialogueDetector`, `StaminaVision`,
-//!   camera-aligned `ReelBackgroundModel`, `RoundLineLock`, and unified `FishingFrameReport`.
+//! - `vision`: Embedded 16-template `FishingVision`, `DialogueDetector`, `StaminaVision` (with
+//!   `[Z]` quick-food HUD visibility & UI-blocked toast detection), camera-aligned
+//!   `ReelBackgroundModel`, `RoundLineLock`, and unified `FishingFrameReport`.
 //! - `calibration`: Per-axis `FlickCalibration`, `AdaptiveFlickTracker`, and atomic JSON
 //!   persistence (`CalibrationStore` / `CalibrationStoreMode`, zero writes in replay/read-only).
 //! - `guard`: `TargetFishQuality`, `FishingStopGuard`, `FishingSessionStats`, `FishingCoreOutcome`,
-//!   zero-OCR stamina safety stop, and press-only `FishingPreEmitGuard` (`PreEmitHook`).
+//!   zero-OCR stamina safety stop, and press-only `FishingPreEmitGuard` (`PreEmitHook`, including
+//!   `QuickFoodEatPermit` and scoped auto-eat recovery exemptions).
+//! - `auto_eat`: Shared zero-OCR portable quick-food (`[Z]`) automatic stamina recovery loop
+//!   reused by `pond_fishing` and `coastal_fishing`.
 //! - `rod`: Zero-OCR rod detection, `reset_active_rod`, `Tab` wheel `ensure_fishing_rod_equipped`,
 //!   3D-safe `retract_cast_and_wait`, and `pitch_to_top_down`.
 //! - `cast`: Injectable `ReticleClassifier` + `OnnxReticleClassifier` and 3D `flick_cast` servo
@@ -19,6 +23,7 @@
 //!   TTL-exempt red-line fast release), and zero-OCR `dismiss_catch_dialogue`.
 
 pub mod ai;
+pub mod auto_eat;
 pub mod calibration;
 pub mod cast;
 pub mod guard;
@@ -26,6 +31,13 @@ pub mod reel;
 pub mod rod;
 pub mod vision;
 
+pub use auto_eat::{
+    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatOutcome, AutoEatTracker,
+    DEFAULT_AUTO_EAT_POLL_INTERVAL_MS, DEFAULT_AUTO_EAT_PRE_IDLE_TIMEOUT_MS,
+    DEFAULT_AUTO_EAT_PRE_SETTLE_MS, DEFAULT_AUTO_EAT_RECOVERY_CONFIRM_FRAMES,
+    DEFAULT_AUTO_EAT_SETTLE_TIMEOUT_MS, DEFAULT_AUTO_EAT_TOAST_FADE_GUARD_MS,
+    DEFAULT_MAX_CONSECUTIVE_INEFFECTIVE_EATS,
+};
 pub use calibration::{
     calibration_path_beside, AdaptiveFlickTracker, AxisCalibration, CalibrationConfidence,
     CalibrationStore, CalibrationStoreMode, FlickCalibration, DEFAULT_CALIBRATION_FILENAME,
@@ -36,10 +48,12 @@ pub use cast::{
     FlickCancelReason, FlickCastConfig, FlickCastOutcome, OnnxReticleClassifier, ReticleClassifier,
 };
 pub use guard::{
-    resolve_stamina_emit_block, stamina_code_from_emit_block, DialogueDismissPermit,
-    FishingCoreOutcome, FishingPreEmitGuard, FishingSessionStats, FishingStopGuard,
-    FishingStopPolicy, FishingStopTrigger, StaminaAlert, StaminaAlertEvent, StaminaGuardPolicy,
-    StaminaSnapshot, TargetFishQuality, FISHING_STAMINA_EMIT_BLOCK_PREFIX,
+    is_recoverable_stamina_alert, is_recoverable_stamina_stop_code, recoverable_stamina_code,
+    resolve_stamina_emit_block, stamina_code_from_emit_block, AutoEatRecoveryGuard,
+    DialogueDismissPermit, FishingCoreOutcome, FishingPreEmitGuard, FishingSessionStats,
+    FishingStopGuard, FishingStopPolicy, FishingStopTrigger, QuickFoodEatPermit, StaminaAlert,
+    StaminaAlertEvent, StaminaGuardPolicy, StaminaRecoveryRetractPermit, StaminaSnapshot,
+    TargetFishQuality, FISHING_STAMINA_EMIT_BLOCK_PREFIX,
 };
 pub use reel::{
     dismiss_catch_dialogue, dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite,

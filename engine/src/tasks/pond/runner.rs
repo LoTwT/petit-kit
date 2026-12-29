@@ -19,6 +19,9 @@ use crate::tasks::fishing::ai::{
     run_inland_seg, FishDetOptions, FishDetection, InlandSegOptions, InlandSegResult,
     PLAYER_TILE_CENTER_XY,
 };
+use crate::tasks::fishing::auto_eat::{
+    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatTracker,
+};
 use crate::tasks::fishing::calibration::{
     AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
 };
@@ -27,8 +30,8 @@ use crate::tasks::fishing::cast::{
     ReticleClassifier,
 };
 use crate::tasks::fishing::guard::{
-    resolve_stamina_emit_block, FishingCoreOutcome, FishingPreEmitGuard, FishingStopGuard,
-    FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
+    recoverable_stamina_code, resolve_stamina_emit_block, FishingCoreOutcome, FishingPreEmitGuard,
+    FishingStopGuard, FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
 };
 use crate::tasks::fishing::reel::{
     dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
@@ -305,6 +308,7 @@ pub struct PondRuntimeConfig {
     pub cast: FlickCastConfig,
     pub wait_bite: WaitBiteConfig,
     pub reel: ReelConfig,
+    pub auto_eat: AutoEatConfig,
     pub patrol: PatrolControllerConfig,
     /// Maximum startup patrol scan ticks without confirming an initial route before converging to
     /// `SafetyStop("pond_startup_route_missing")` (`0` = disabled).
@@ -365,6 +369,7 @@ impl PondRuntimeConfig {
             cast: FlickCastConfig::default(),
             wait_bite: WaitBiteConfig::default(),
             reel: ReelConfig::default(),
+            auto_eat: AutoEatConfig::default(),
             patrol: PatrolControllerConfig {
                 patrol_mode: cfg.patrol_mode,
                 route_mode: cfg.route_mode,
@@ -1066,17 +1071,18 @@ fn return_to_patrol_route(
     patrol: &mut PondPatrolController,
     skip_zones: &mut SkipZoneTracker,
     runtime_cfg: &PondRuntimeConfig,
-    trace: &ApproachTrace,
+    trace: &mut ApproachTrace,
     cur_frame: &mut Arc<Frame>,
     return_steps_counter: &mut u32,
 ) -> Result<(), RuntimeError> {
     if trace.moved_pulses.is_empty() {
+        *trace = ApproachTrace::default();
         return Ok(());
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
     let mut latest_route: Option<(PatrolPlan, InlandSegResult)> = None;
 
-    for pulse in trace.moved_pulses.iter().rev() {
+    while let Some(pulse) = trace.moved_pulses.last().cloned() {
         if ctx.is_stopped() {
             release_all_held_best_effort(ctx, cur_frame);
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
@@ -1086,6 +1092,7 @@ fn return_to_patrol_route(
 
         let rev_keys = invert_walk_keys(&pulse.keys);
         if rev_keys.is_empty() {
+            trace.moved_pulses.pop();
             continue;
         }
 
@@ -1111,6 +1118,7 @@ fn return_to_patrol_route(
                 trace.pre_approach_plan.as_ref(),
                 runtime_cfg.return_done_line_dist_px,
             ) {
+                trace.moved_pulses.pop();
                 continue;
             }
         }
@@ -1136,11 +1144,16 @@ fn return_to_patrol_route(
         *cur_frame = next;
         let view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
 
         if let Some((dx, dy)) = measure_ground_shift_px(&prev_720, view.frame_720()) {
             skip_zones.shift(dx, dy);
         }
+        // Pop this pulse strictly AFTER physical execution & SkipZone translation, and BEFORE
+        // `check_stamina` so an auto-eat interruption never double-reverses a completed step
+        // while preserving all remaining unreversed pulses.
+        trace.moved_pulses.pop();
+
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
 
         let seg = backend
             .segment_inland(view.frame_720())
@@ -1149,8 +1162,12 @@ fn return_to_patrol_route(
         let done = is_plan_on_patrol_route(&plan, &seg, runtime_cfg.return_done_line_dist_px);
         latest_route = Some((plan, seg));
         if done {
+            trace.moved_pulses.clear();
             break;
         }
+    }
+    if trace.moved_pulses.is_empty() {
+        *trace = ApproachTrace::default();
     }
     release_all_held_best_effort(ctx, cur_frame);
     Ok(())
@@ -1206,6 +1223,7 @@ pub fn run_pond_fishing(
         casts = summary.core.stats.casts,
         cancelled = summary.core.stats.cancelled,
         escaped = summary.core.stats.escaped,
+        auto_eats = summary.core.stats.auto_eats,
         patrol_ticks = summary.patrol_ticks,
         mode = ?summary.active_patrol_mode,
         aim_mode = ?cfg.aim_mode,
@@ -1274,10 +1292,34 @@ pub fn run_pond_fishing_with_backend(
     let mut phases_visited = Vec::<PondPhase>::new();
     set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
 
+    let mut auto_eat_tracker = AutoEatTracker::new();
+
     // 2. Startup equipment check (equip/reset rod) + top-down camera pitch (ZERO MoveAbs).
     let init_view =
         FrameView::new(&cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &init_view)?;
+    if let Err(err) = stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &init_view) {
+        if cfg.auto_eat {
+            if let Some(code) = recoverable_stamina_code(&err) {
+                let recovered = recover_stamina_via_auto_eat(
+                    ctx,
+                    &fishing_vision,
+                    &dialogue_arc,
+                    &stamina_arc,
+                    &mut stop_guard,
+                    &pre_emit_guard,
+                    &mut auto_eat_tracker,
+                    &runtime_cfg.auto_eat,
+                    &cur_frame,
+                    code,
+                )?;
+                cur_frame = recovered.frame;
+            } else {
+                return Err(err);
+            }
+        } else {
+            return Err(err);
+        }
+    }
     if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
         return Ok(PondRunSummary {
             core: stop_guard.outcome(Some(trigger)),
@@ -1292,14 +1334,35 @@ pub fn run_pond_fishing_with_backend(
         });
     }
 
-    let _equip = ensure_fishing_rod_equipped_with_guard(
-        ctx,
-        &fishing_vision,
-        Some(&stop_guard),
-        Some(&pre_emit_guard),
-        &runtime_cfg.rod,
-    )?;
-    cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+    loop {
+        match ensure_fishing_rod_equipped_with_guard(
+            ctx,
+            &fishing_vision,
+            Some(&stop_guard),
+            Some(&pre_emit_guard),
+            &runtime_cfg.rod,
+        ) {
+            Ok(_) => break,
+            Err(err) if cfg.auto_eat && recoverable_stamina_code(&err).is_some() => {
+                let code = recoverable_stamina_code(&err).unwrap_or("stamina_no_stamina_icon");
+                let recovered = recover_stamina_via_auto_eat(
+                    ctx,
+                    &fishing_vision,
+                    &dialogue_arc,
+                    &stamina_arc,
+                    &mut stop_guard,
+                    &pre_emit_guard,
+                    &mut auto_eat_tracker,
+                    &runtime_cfg.auto_eat,
+                    &cur_frame,
+                    code,
+                )?;
+                cur_frame = recovered.frame;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
     if runtime_cfg.pitch.steps > 0 {
         release_all_held_best_effort(ctx, &cur_frame);
         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
@@ -1329,18 +1392,20 @@ pub fn run_pond_fishing_with_backend(
     let mut hud_missing_since: Option<Instant> = None;
     let mut casts_since_last_pitch = 0u32;
     let mut diag_seq = 0u64;
+    let mut pending_return_trace = ApproachTrace::default();
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
+        let step_res: Result<Option<Option<FishingStopTrigger>>, RuntimeError> = (|| {
         if ctx.is_stopped() {
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
         pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-            break Some(trigger);
+            return Ok(Some(Some(trigger)));
         }
         if let Some(cap) = runtime_cfg.max_patrol_ticks {
             if (patrol_ticks as usize) >= cap {
-                break None;
+                return Ok(Some(None));
             }
         }
 
@@ -1375,7 +1440,7 @@ pub fn run_pond_fishing_with_backend(
                 aim_strategy,
             )?;
             casts_since_last_pitch = 0;
-            continue;
+            return Ok(None);
         }
 
         // Non-casting/non-reeling persistent non-dialogue HUD occlusion convergence (ZERO Esc / ZERO MoveAbs).
@@ -1411,7 +1476,7 @@ pub fn run_pond_fishing_with_backend(
                 ctx.sleep_interruptible(poll_dur)?;
             }
             cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
-            continue;
+            return Ok(None);
         }
         hud_missing_since = None;
 
@@ -1441,7 +1506,7 @@ pub fn run_pond_fishing_with_backend(
                     Ok(_) => {
                         consecutive_rod_equip_failures = 0;
                         cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
-                        continue;
+                        return Ok(None);
                     }
                     Err(err @ (RuntimeError::Stopped(_) | RuntimeError::SafetyStop { .. })) => {
                         return Err(err);
@@ -1473,7 +1538,7 @@ pub fn run_pond_fishing_with_backend(
                             });
                         }
                         cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
-                        continue;
+                        return Ok(None);
                     }
                 }
             }
@@ -1482,6 +1547,33 @@ pub fn run_pond_fishing_with_backend(
             if fishing_vision.is_fishing_rod_equipped(&view) {
                 consecutive_rod_equip_failures = 0;
             }
+        }
+
+        // R4: If an earlier `auto_eat` recovery interrupted Approach / Aim / WaitBite / Reel or
+        // return-to-route while displaced off the patrol strip, finish reversing the remaining
+        // approach pulses BEFORE resuming regular patrol / fish scanning.
+        if !pending_return_trace.moved_pulses.is_empty() {
+            set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+            ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+            return_to_patrol_route(
+                ctx,
+                &stamina_arc,
+                &stop_guard,
+                &pre_emit_guard,
+                backend,
+                &mut patrol,
+                &mut skip_zones,
+                runtime_cfg,
+                &mut pending_return_trace,
+                &mut cur_frame,
+                &mut return_steps,
+            )?;
+            patrol.reset_transient_streaks();
+            aim_strategy.reset_patrol_tracking();
+            prev_patrol_720 = None;
+            last_step_walked = false;
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            return Ok(None);
         }
 
         // Update visual stall tracker & shift skip zones using pure-Rust phase correlation.
@@ -1564,10 +1656,11 @@ pub fn run_pond_fishing_with_backend(
 
             let mut active_target = Some(initial_target);
             let mut active_seg = seg;
-            let mut trace = ApproachTrace {
+            pending_return_trace = ApproachTrace {
                 pre_approach_plan: Some(plan.clone()),
                 ..ApproachTrace::default()
             };
+            let trace = &mut pending_return_trace;
             let mut approach_preview_deg = plan.preview_bearing_deg;
 
             // Check if shore approach is needed (far from water edge or outside immediate ready band).
@@ -1615,17 +1708,7 @@ pub fn run_pond_fishing_with_backend(
                         }
                         pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                            return Ok(PondRunSummary {
-                                core: stop_guard.outcome(Some(trigger)),
-                                active_patrol_mode: patrol.active_mode(),
-                                patrol_ticks,
-                                approach_attempts,
-                                airwall_aborts,
-                                return_steps,
-                                skip_zones_recorded,
-                                turnarounds: patrol.turnaround_count(),
-                                phases_visited,
-                            });
+                            return Ok(Some(Some(trigger)));
                         }
 
                         if trace.cum_displacement_px >= runtime_cfg.max_approach_displacement_px {
@@ -1689,11 +1772,12 @@ pub fn run_pond_fishing_with_backend(
                         cur_frame = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
                         let next_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
                         // R6 + RR2: Check BOTH total displacement AND projection onto expected motion
                         // direction (ground moves opposite to walk keys `(-vx, -vy)`), and
                         // distinguish unmeasurable (`None`) from confirmed motion vs stall.
+                        // Record the executed approach pulse BEFORE `check_stamina` so an auto-eat
+                        // interruption right after stepping off-route never loses this step.
                         let (vx, vy) = walk_keys_unit_vector(&step_keys);
                         let shift = measure_ground_shift_px(&prev_img, next_view.frame_720());
                         match shift {
@@ -1742,6 +1826,8 @@ pub fn run_pond_fishing_with_backend(
                                 });
                             }
                         }
+
+                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
                         // R6: Always refresh segmentation and target fish on the final frame BEFORE
                         // breaking on air wall so a vanished fish can never be cast at from a stale frame.
@@ -1856,7 +1942,7 @@ pub fn run_pond_fishing_with_backend(
                 // Re-check stop limits & stamina right before casting.
                 pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
                 if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                    break Some(trigger);
+                    return Ok(Some(Some(trigger)));
                 }
                 let pre_cast_view = FrameView::new(&cur_frame)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -1878,7 +1964,7 @@ pub fn run_pond_fishing_with_backend(
                     cfg.target_quality,
                     pre_cast_view.frame_720(),
                 )?;
-                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
 
                 match cast_outcome {
                     FlickCastOutcome::CastReleased { .. } => {
@@ -1938,7 +2024,7 @@ pub fn run_pond_fishing_with_backend(
                                 },
                             )?
                         };
-                        cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                        if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
 
                         match bite_outcome {
                             BiteOutcome::Bitten { .. } => {
@@ -1952,14 +2038,15 @@ pub fn run_pond_fishing_with_backend(
                                     Some(&pre_emit_guard),
                                     &runtime_cfg.reel,
                                 )?;
-                                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                                if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
                                 match reel_outcome {
                                     ReelOutcome::Caught { is_new_dialogue, .. } => {
+                                        auto_eat_tracker.note_fishing_progress();
                                         if is_new_dialogue {
                                             need_light_pitch_recovery = true;
                                         }
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                                            break Some(trigger);
+                                            return Ok(Some(Some(trigger)));
                                         }
                                     }
                                     ReelOutcome::LineSnapped { red_releases } => {
@@ -2004,7 +2091,7 @@ pub fn run_pond_fishing_with_backend(
                                             )?;
                                         }
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                                            break Some(trigger);
+                                            return Ok(Some(Some(trigger)));
                                         }
                                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
@@ -2090,15 +2177,16 @@ pub fn run_pond_fishing_with_backend(
                                     Some(frame),
                                     &runtime_cfg.reel.dialogue,
                                 )?;
-                                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                                if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
                                 match dismiss {
                                     DialogueDismissOutcome::Dismissed { steps } => {
                                         if steps > 0 {
                                             stop_guard.note_dialogue_dismissed();
                                         }
                                         stop_guard.note_catch(ctx.now(), true);
+                                        auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                                            break Some(trigger);
+                                            return Ok(Some(Some(trigger)));
                                         }
                                     }
                                     other => {
@@ -2189,7 +2277,7 @@ pub fn run_pond_fishing_with_backend(
                                 skip_zones_recorded = skip_zones_recorded.saturating_add(1);
                             }
                             BiteOutcome::LimitReached(trigger) => {
-                                break Some(trigger);
+                                return Ok(Some(Some(trigger)));
                             }
                             BiteOutcome::Stopped(reason) => {
                                 return Err(RuntimeError::Stopped(reason));
@@ -2267,10 +2355,12 @@ pub fn run_pond_fishing_with_backend(
                     &mut patrol,
                     &mut skip_zones,
                     runtime_cfg,
-                    &trace,
+                    trace,
                     &mut cur_frame,
                     &mut return_steps,
                 )?;
+            } else {
+                *trace = ApproachTrace::default();
             }
 
             patrol.reset_transient_streaks();
@@ -2291,7 +2381,7 @@ pub fn run_pond_fishing_with_backend(
                 aim_strategy.reset_patrol_tracking();
                 cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             }
-            continue;
+            return Ok(None);
         }
 
         // No ready fish detected: execute one walk-only patrol step (`WASD` + relative yaw).
@@ -2358,7 +2448,7 @@ pub fn run_pond_fishing_with_backend(
                     frame_timeout,
                     &mut cur_frame,
                 )? {
-                    break Some(trigger);
+                    return Ok(Some(Some(trigger)));
                 }
                 if patrol.turnaround_failure_limit_reached() {
                     release_all_held_best_effort(ctx, &cur_frame);
@@ -2403,6 +2493,46 @@ pub fn run_pond_fishing_with_backend(
             Some(min_at) => capture_fresh_settled_after(ctx, min_at, frame_timeout)?,
             None => capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?,
         };
+        Ok(None)
+        })();
+
+        match step_res {
+            Ok(None) => {}
+            Ok(Some(trigger)) => break trigger,
+            Err(err) if cfg.auto_eat && recoverable_stamina_code(&err).is_some() => {
+                let code = recoverable_stamina_code(&err).unwrap_or("stamina_no_stamina_icon");
+                let recovered = recover_stamina_via_auto_eat(
+                    ctx,
+                    &fishing_vision,
+                    &dialogue_arc,
+                    &stamina_arc,
+                    &mut stop_guard,
+                    &pre_emit_guard,
+                    &mut auto_eat_tracker,
+                    &runtime_cfg.auto_eat,
+                    &cur_frame,
+                    code,
+                )?;
+                cur_frame = recovered.frame;
+                execute_light_pitch_self_heal(
+                    ctx,
+                    runtime_cfg,
+                    frame_timeout,
+                    &mut cur_frame,
+                    &mut prev_patrol_720,
+                    &mut last_step_walked,
+                    aim_strategy,
+                )?;
+                prev_patrol_720 = None;
+                last_step_walked = false;
+                aim_strategy.reset_patrol_tracking();
+                patrol.reset_transient_streaks();
+                casts_since_last_pitch = 0;
+                hud_missing_since = None;
+                rod_missing_streak = 0;
+            }
+            Err(err) => return Err(err),
+        }
     };
 
     release_all_held_best_effort(ctx, &cur_frame);

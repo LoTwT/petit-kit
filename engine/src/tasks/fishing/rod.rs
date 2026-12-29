@@ -9,7 +9,7 @@
 
 use crate::game::{LogicalKey, RefPoint};
 use crate::platform::{Frame, HeldInputs, PlatformError, MIN_KEY_PULSE_MS};
-use crate::runtime::{RuntimeError, TaskContext};
+use crate::runtime::{EmitBlockReason, RuntimeError, TaskContext};
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingPreEmitGuard, FishingStopGuard,
 };
@@ -230,7 +230,7 @@ pub fn retract_cast_and_wait_with_guard(
                 pre_hook.check_latched_stamina_optional(ctx, guard)?;
             }
         }
-        let pre = current_or_fresh_frame(ctx, frame_timeout)?;
+        let mut pre = current_or_fresh_frame(ctx, frame_timeout)?;
         let pre_view =
             FrameView::new(&pre).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         // Check idle HUD on EVERY attempt (including attempt 0) to prevent accidentally casting
@@ -239,7 +239,67 @@ pub fn retract_cast_and_wait_with_guard(
             return Ok(true);
         }
 
-        if let Err(err) = tap_mouse_left_3d(ctx, &pre, 80) {
+        if let Some(pre_hook) = effective_pre.filter(|g| g.is_in_auto_eat_recovery()) {
+            // During active `auto_eat` recovery, align to `latest_frame()` before binding the
+            // single-use frame-bound retract permit and retry benign 1-frame live-capture seq
+            // ticks (up to 3 times). If the hook rejects on the SAME seq (e.g. a newly appeared
+            // dialogue), abort immediately without spinning so `auto_eat` converges to SafetyStop.
+            const MAX_RETRACT_PERMIT_FRAME_RETRIES: usize = 3;
+            let mut retracted_pulse_sent = false;
+            let mut last_block_err: Option<RuntimeError> = None;
+            for _retry in 0..MAX_RETRACT_PERMIT_FRAME_RETRIES {
+                if ctx.is_stopped() {
+                    return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                }
+                if let Some(latest) = ctx.latest_frame() {
+                    if latest.seq > pre.seq {
+                        let latest_view = FrameView::new(&latest)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        if is_settled_idle_hud(vision, &latest_view) {
+                            return Ok(true);
+                        }
+                        pre = latest;
+                    }
+                }
+                let retract_permit = pre_hook.allow_stamina_recovery_retract_for_frame(pre.seq);
+                let tap_res = tap_mouse_left_3d(ctx, &pre, 80);
+                drop(retract_permit);
+                match tap_res {
+                    Ok(()) => {
+                        retracted_pulse_sent = true;
+                        break;
+                    }
+                    Err(RuntimeError::EmitBlocked(EmitBlockReason::Other(ref msg)))
+                        if msg == "fishing_retract_permit_mismatch" =>
+                    {
+                        let ticked = ctx.latest_frame().is_some_and(|f| f.seq > pre.seq);
+                        last_block_err = Some(RuntimeError::EmitBlocked(EmitBlockReason::Other(
+                            msg.clone(),
+                        )));
+                        if ticked {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        return Err(resolve_stamina_emit_block(
+                            ctx,
+                            guard,
+                            effective_pre,
+                            &pre,
+                            err,
+                        ));
+                    }
+                }
+            }
+            if !retracted_pulse_sent {
+                return Err(last_block_err.unwrap_or_else(|| {
+                    RuntimeError::EmitBlocked(EmitBlockReason::Other(
+                        "fishing_retract_permit_mismatch".into(),
+                    ))
+                }));
+            }
+        } else if let Err(err) = tap_mouse_left_3d(ctx, &pre, 80) {
             return Err(resolve_stamina_emit_block(
                 ctx,
                 guard,

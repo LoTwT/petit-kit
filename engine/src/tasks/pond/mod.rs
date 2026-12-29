@@ -141,6 +141,8 @@ pub struct PondFishingConfig {
     pub route_mode: PondRouteMode,
     /// Aiming strategy mode (`predictive_flick` by default, or `direct_flick`).
     pub aim_mode: PondAimMode,
+    /// Automatically short-press `[Z]` to eat portable quick-food on low stamina (`true` by default).
+    pub auto_eat: bool,
 }
 
 impl Default for PondFishingConfig {
@@ -156,6 +158,7 @@ impl Default for PondFishingConfig {
             patrol_mode: PondPatrolMode::Auto,
             route_mode: PondRouteMode::Loop,
             aim_mode: PondAimMode::PredictiveFlick,
+            auto_eat: true,
         }
     }
 }

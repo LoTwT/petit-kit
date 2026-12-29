@@ -342,6 +342,7 @@ struct RunTaskOverrides {
     patrol_mode: Option<CliPondPatrolMode>,
     route_mode: Option<CliPondRouteMode>,
     aim_mode: Option<CliPondAimMode>,
+    no_auto_eat: bool,
 }
 
 fn resolve_run_task_config(
@@ -355,7 +356,8 @@ fn resolve_run_task_config(
     let has_fishing_only = overrides.max_catches.is_some()
         || overrides.max_duration_min.is_some()
         || overrides.no_catch_timeout_min.is_some()
-        || overrides.target_quality.is_some();
+        || overrides.target_quality.is_some()
+        || overrides.no_auto_eat;
     let has_pond_only = overrides.patrol_mode.is_some()
         || overrides.route_mode.is_some()
         || overrides.aim_mode.is_some();
@@ -364,7 +366,7 @@ fn resolve_run_task_config(
         CliTask::Cooking => {
             if has_fishing_only || has_pond_only {
                 return Err(
-                    "--max-catches, --max-duration-min, --no-catch-timeout-min, --target-quality, --patrol-mode, --route-mode, and --aim-mode are only valid for fishing tasks, not 'cooking'".into(),
+                    "--max-catches, --max-duration-min, --no-catch-timeout-min, --target-quality, --no-auto-eat, --patrol-mode, --route-mode, and --aim-mode are only valid for fishing tasks, not 'cooking'".into(),
                 );
             }
             let mut cooking = config.cooking.clone();
@@ -407,6 +409,9 @@ fn resolve_run_task_config(
             if let Some(a) = overrides.aim_mode {
                 pond.aim_mode = a.into();
             }
+            if overrides.no_auto_eat {
+                pond.auto_eat = false;
+            }
             Ok(TaskConfig::PondFishing(pond))
         }
         CliTask::Coastal => {
@@ -432,6 +437,9 @@ fn resolve_run_task_config(
             }
             if let Some(q) = overrides.target_quality {
                 coastal.target_quality = q.into();
+            }
+            if overrides.no_auto_eat {
+                coastal.auto_eat = false;
             }
             Ok(TaskConfig::CoastalFishing(coastal))
         }
@@ -509,6 +517,10 @@ enum Commands {
         /// Override pond aiming strategy (`predictive|direct`; only valid for `pond`).
         #[arg(long, value_enum)]
         aim_mode: Option<CliPondAimMode>,
+
+        /// Disable automatic portable quick-food eating (`[Z]`) on low stamina (only valid for `pond`/`coastal`; default enabled).
+        #[arg(long)]
+        no_auto_eat: bool,
     },
 
     /// Record a Windows WGC 8-bit SDR PNG sequence with mandatory UID masking and `manifest.json`.
@@ -1926,6 +1938,7 @@ fn main() -> ExitCode {
             patrol_mode,
             route_mode,
             aim_mode,
+            no_auto_eat,
         } => {
             // Live fishing runs persist `fishing_calibration.json` atomically beside `petit-kit.json`.
             // Fail closed BEFORE any OS/model/disk side effects if `--config` itself points at the
@@ -1957,6 +1970,7 @@ fn main() -> ExitCode {
                     patrol_mode,
                     route_mode,
                     aim_mode,
+                    no_auto_eat,
                 },
                 config,
                 live_assets,
@@ -2612,6 +2626,57 @@ mod tests {
                 _ => panic!("expected Commands::Run"),
             }
         }
+
+        // `petit-cli run pond --no-auto-eat` and `run coastal --no-auto-eat` disable `auto_eat`,
+        // while `run cooking --no-auto-eat` MUST fail closed.
+        for task_str in ["pond", "coastal"] {
+            let parsed_no_eat =
+                Cli::try_parse_from(["petit-cli", "run", task_str, "--no-auto-eat"])
+                    .expect("parse --no-auto-eat");
+            match parsed_no_eat.command {
+                Commands::Run {
+                    task, no_auto_eat, ..
+                } => {
+                    assert!(no_auto_eat);
+                    let tc = resolve_run_task_config(
+                        task,
+                        &cfg,
+                        RunTaskOverrides {
+                            no_auto_eat,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("fishing --no-auto-eat must succeed");
+                    match tc {
+                        TaskConfig::PondFishing(p) => assert!(!p.auto_eat),
+                        TaskConfig::CoastalFishing(c) => assert!(!c.auto_eat),
+                        _ => panic!("expected fishing TaskConfig"),
+                    }
+                }
+                _ => panic!("expected Commands::Run"),
+            }
+        }
+        let ov_cook_no_eat = RunTaskOverrides {
+            no_auto_eat: true,
+            ..Default::default()
+        };
+        let err_cook_no_eat = resolve_run_task_config(CliTask::Cooking, &cfg, ov_cook_no_eat)
+            .expect_err("cooking + --no-auto-eat must fail closed");
+        assert!(
+            err_cook_no_eat.contains("cooking"),
+            "unexpected error: {err_cook_no_eat}"
+        );
+        assert_eq!(
+            cmd_run(
+                CliTask::Cooking,
+                500,
+                None,
+                ov_cook_no_eat,
+                cfg.clone(),
+                AssetPaths::default(),
+            ),
+            ExitCode::FAILURE
+        );
 
         // Cross-task `--aim-mode` MUST fail closed on both `cooking` and `coastal`.
         for (bad_task, expected_word) in [

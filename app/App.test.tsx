@@ -350,6 +350,7 @@ test("PETIT_BRIDGE_MOCK=1 real bridge E2E: start -> Running + controls locked + 
   expect(app.shows("running-elapsed")).toBe(true);
   expect(app.enabled("pond-max-catches")).toBe(false);
   expect(app.enabled("pond-patrol-water_edge")).toBe(false);
+  expect(app.enabled("pond-auto-eat")).toBe(false);
   expect(app.shows("log-empty-text")).toBe(false);
 
   // Stop via primary button -> returns cleanly without error banner (H6 normal stop).
@@ -400,19 +401,21 @@ test("editing all tabs marks dirty, explicit save persists config, and dirty sta
   await app.wait(60);
   expect(app.enabled("primary-action-btn")).toBe(true);
 
-  // Edit 池塘钓鱼: patrol_mode -> water_edge, route_mode -> turnaround, aim_mode -> direct_flick, target_quality -> gold_only.
+  // Edit 池塘钓鱼: patrol_mode -> water_edge, route_mode -> turnaround, aim_mode -> direct_flick, target_quality -> gold_only, auto_eat -> false.
   await app.press("tab-pond");
   await app.wait(60);
   await app.press("pond-quality-gold_only");
   await app.press("pond-patrol-water_edge");
   await app.press("pond-route-turnaround");
   await app.press("pond-aim-direct_flick");
+  await app.press("pond-auto-eat");
   await app.wait(60);
 
-  // Edit 海钓: toggle pier_bypass_enabled -> false.
+  // Edit 海钓: toggle pier_bypass_enabled -> false, auto_eat -> false.
   await app.press("tab-coastal");
   await app.wait(60);
   await app.press("coastal-pier-bypass");
+  await app.press("coastal-auto-eat");
   await app.wait(60);
 
   // Edit 设置: estop_vk -> F11 (0x7A), diagnostics_dir -> "custom_diag".
@@ -446,7 +449,9 @@ test("editing all tabs marks dirty, explicit save persists config, and dirty sta
   expect(savedCfg.pond.patrol_mode).toBe("water_edge");
   expect(savedCfg.pond.route_mode).toBe("turnaround");
   expect(savedCfg.pond.aim_mode).toBe("direct_flick");
+  expect(savedCfg.pond.auto_eat).toBe(false);
   expect(savedCfg.coastal.pier_bypass_enabled).toBe(false);
+  expect(savedCfg.coastal.auto_eat).toBe(false);
   expect(savedCfg.estop_vk).toBe(0x7a);
   expect(savedCfg.freeze_threshold_ms).toBe(2400);
   expect(savedCfg.diagnostics_dir).toBe("custom_diag");

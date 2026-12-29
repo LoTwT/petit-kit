@@ -2,7 +2,7 @@
 //! detector (`16:9` / `1280×720`).
 //!
 //! Strictly zero OS input side effects, zero OpenCV dependency, zero OCR.
-//! All 14 templates (6 fishing core, 5 dialogue settlement, 3 low-stamina stop) are compiled in
+//! All 16 templates (6 fishing core, 5 dialogue settlement, 5 stamina/quick-food) are compiled in
 //! via `include_bytes!`.
 //!
 //! **UID Mask Consistency (Sunna M3)**: Every bottom-right HUD ROI overlapping `UID_MASK_REF_RECT`
@@ -32,7 +32,7 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 // ===========================================================================
-// Embedded 14 Templates (`include_bytes!`, sourced from MaaPetit)
+// Embedded 16 Templates (`include_bytes!`, sourced from MaaPetit)
 // ===========================================================================
 
 // 6 fishing core templates
@@ -61,13 +61,17 @@ const TPL_CONTINUE_GOLD_PNG: &[u8] =
 const TPL_INTERACT_F_PNG: &[u8] =
     include_bytes!("../../../../assets/templates/fishing/interact_f.png");
 
-// 3 zero-OCR low-stamina stop templates
+// 5 zero-OCR stamina & portable food templates
 const TPL_FOOD_NO_STAMINA_PNG: &[u8] =
     include_bytes!("../../../../assets/templates/fishing/food_no_stamina.png");
 const TPL_FOOD_ZERO_MASK_PNG: &[u8] =
     include_bytes!("../../../../assets/templates/fishing/food_zero_mask.png");
 const TPL_FOOD_EMPTY_PNG: &[u8] =
     include_bytes!("../../../../assets/templates/fishing/food_empty.png");
+const TPL_FOOD_Z_KEY_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/food_z_key.png");
+const TPL_FOOD_UI_BLOCKED_PNG: &[u8] =
+    include_bytes!("../../../../assets/templates/fishing/food_ui_blocked.png");
 
 // ===========================================================================
 // Canonical 16:9 (1280×720) ROIs & Thresholds
@@ -119,15 +123,20 @@ pub const DOTS_CC_THRESHOLD: f64 = 0.75;
 pub const INTERACT_F_CC_THRESHOLD: f64 = 0.84;
 pub const DIALOGUE_INTERACT_F_SQ_THRESHOLD: f64 = 0.80;
 
-// Stamina ROIs & thresholds (1280×720)
+// Stamina & portable quick-food ROIs & thresholds (1280×720)
 pub const HUNGER_ZERO_ROI: RefRect = RefRect::new(1006, 560, 38, 32);
 pub const FOOD_SLOT_ROI: RefRect = RefRect::new(1066, 554, 52, 46);
+pub const FOOD_Z_ROI: RefRect = RefRect::new(1072, 588, 42, 34);
+pub const FOOD_KEY_SEARCH_ROI: RefRect = RefRect::new(1048, 575, 110, 87);
 pub const LOW_STAMINA_TOAST_ROI: RefRect = RefRect::new(380, 136, 520, 108);
 pub const LOW_STAMINA_STRIP_ROI: RefRect = RefRect::new(585, 136, 110, 108);
 
 pub const ZERO_MASK_CC_THRESHOLD: f64 = 0.76;
 pub const EMPTY_SLOT_GRAY_CC_THRESHOLD: f64 = 0.78;
 pub const LOW_STAMINA_TOAST_CC_THRESHOLD: f64 = 0.78;
+pub const FOOD_Z_KEY_CC_THRESHOLD: f64 = 0.80;
+pub const FOOD_Z_KEY_SQ_THRESHOLD: f64 = 0.78;
+pub const FOOD_UI_BLOCKED_CC_THRESHOLD: f64 = LOW_STAMINA_TOAST_CC_THRESHOLD;
 
 // Bobber ripple constants
 const RIPPLE_INNER_RADIUS_PX: f64 = 14.0;
@@ -3675,22 +3684,30 @@ impl DialogueDetector {
 }
 
 // ===========================================================================
-// `StaminaVision` (3 embedded zero-OCR low-stamina stop templates)
+// `StaminaVision` (5 embedded zero-OCR stamina & quick-food templates)
 // ===========================================================================
 
-/// Zero-OCR low-stamina / zero-hunger / empty-food-slot / center-toast-pill detector (`1280×720`).
+/// Zero-OCR low-stamina / zero-hunger / `[Z]` quick-food HUD / empty-slot / blocked-UI detector
+/// (`1280×720`).
 pub struct StaminaVision {
     no_stamina_tpls: Vec<GrayImage>,
+    ui_blocked_tpls: Vec<GrayImage>,
     zero_shape: GrayImage,
     empty_tpls: Vec<GrayImage>,
+    z_key_tpls: Vec<(BgrImage, GrayImage)>,
 }
 
 impl StaminaVision {
-    /// Decode all 3 embedded stamina templates (`include_bytes!`).
+    /// Decode all 5 embedded stamina & quick-food templates (`include_bytes!`).
     pub fn new() -> Result<Self, VisionError> {
         let no_stamina = load_template_gray_bytes(TPL_FOOD_NO_STAMINA_PNG)?;
         let compact_h = ((no_stamina.height() as f64 * 0.90).round() as u32).max(1);
         let no_stamina_compact = resize_gray_bilinear(&no_stamina, no_stamina.width(), compact_h)?;
+
+        let ui_blocked = load_template_gray_bytes(TPL_FOOD_UI_BLOCKED_PNG)?;
+        let blocked_compact_h = ((ui_blocked.height() as f64 * 0.90).round() as u32).max(1);
+        let ui_blocked_compact =
+            resize_gray_bilinear(&ui_blocked, ui_blocked.width(), blocked_compact_h)?;
 
         let zero_raw = load_template_gray_bytes(TPL_FOOD_ZERO_MASK_PNG)?;
         let zero_shape = Self::crop_nonzero_bbox(&zero_raw)?;
@@ -3702,10 +3719,27 @@ impl StaminaVision {
             empty_tpls.push(resize_gray_bilinear(&empty_base, empty_base.width(), eh)?);
         }
 
+        let z_base = load_template_bgr_bytes(TPL_FOOD_Z_KEY_PNG)?;
+        let mut z_key_tpls = vec![(z_base.clone(), GrayImage::from_bgr(&z_base))];
+        for &sy in &[0.90_f64, 1.06] {
+            let zh = ((z_base.height() as f64 * sy).round() as u32).max(1);
+            let scaled = resize_bgr(
+                z_base.data(),
+                z_base.width(),
+                z_base.height(),
+                z_base.width(),
+                zh,
+            )?;
+            let scaled_gray = GrayImage::from_bgr(&scaled);
+            z_key_tpls.push((scaled, scaled_gray));
+        }
+
         Ok(Self {
             no_stamina_tpls: vec![no_stamina, no_stamina_compact],
+            ui_blocked_tpls: vec![ui_blocked, ui_blocked_compact],
             zero_shape,
             empty_tpls,
+            z_key_tpls,
         })
     }
 
@@ -3876,24 +3910,38 @@ impl StaminaVision {
         self.zero_hunger_score(view) >= ZERO_MASK_CC_THRESHOLD
     }
 
-    /// Compute the verified ZNCC score of the top-center `"没有力气"` toast template.
-    pub fn no_stamina_toast_score(&self, view: &FrameView<'_>) -> f64 {
-        let f720 = view.frame_720();
+    fn match_tool_toast_score(f720: &BgrImage, tpls: &[GrayImage]) -> f64 {
         let Some((dark, sw, sh)) = Self::dark_toast_strip(f720) else {
             return 0.0;
         };
+        // Restrict vertical search strictly to the padded dark-pill row span (valid matches must
+        // average >= 0.45 dark strip coverage across their height), avoiding scanning bright sky/water rows.
+        let mut min_r = sh;
+        let mut max_r = 0usize;
+        for r in 0..sh {
+            let row_cnt = dark[r * sw..(r + 1) * sw].iter().filter(|&&d| d).count();
+            if (row_cnt as f64) / (sw as f64) >= 0.25 {
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+            }
+        }
+        if min_r > max_r {
+            return 0.0;
+        }
         let Ok(crop_bgr) = crop_roi(f720, LOW_STAMINA_TOAST_ROI) else {
             return 0.0;
         };
         let crop_gray = GrayImage::from_bgr(&crop_bgr);
-        let full_roi = RefRect::new(0, 0, crop_gray.width(), crop_gray.height());
+        let y0 = min_r.saturating_sub(4) as u32;
+        let y1 = (max_r + 5).min(crop_gray.height() as usize) as u32;
+        let search_roi = RefRect::new(0, y0, crop_gray.width(), y1.saturating_sub(y0));
         let mut best = 0.0_f64;
 
-        for tpl in &self.no_stamina_tpls {
-            if crop_gray.width() < tpl.width() || crop_gray.height() < tpl.height() {
+        for tpl in tpls {
+            if search_roi.w < tpl.width() || search_roi.h < tpl.height() {
                 continue;
             }
-            let Ok(m) = match_template_gray_ncc(&crop_gray, full_roi, tpl) else {
+            let Ok(m) = match_template_gray_ncc(&crop_gray, search_roi, tpl) else {
                 continue;
             };
             if m.score < LOW_STAMINA_TOAST_CC_THRESHOLD {
@@ -3937,13 +3985,31 @@ impl StaminaVision {
                 continue;
             }
             best = best.max(m.score);
+            if best >= LOW_STAMINA_TOAST_CC_THRESHOLD {
+                break;
+            }
         }
         best
+    }
+
+    /// Compute the verified ZNCC score of the top-center `"没有力气"` toast template.
+    pub fn no_stamina_toast_score(&self, view: &FrameView<'_>) -> f64 {
+        Self::match_tool_toast_score(view.frame_720(), &self.no_stamina_tpls)
     }
 
     /// Return `true` when the top-center `"没有力气"` low-stamina toast is matched and verified.
     pub fn has_no_stamina_icon(&self, view: &FrameView<'_>) -> bool {
         self.no_stamina_toast_score(view) >= LOW_STAMINA_TOAST_CC_THRESHOLD
+    }
+
+    /// Compute the verified ZNCC score of the top-center `"当前状态无法打开界面"` blocked toast.
+    pub fn ui_blocked_toast_score(&self, view: &FrameView<'_>) -> f64 {
+        Self::match_tool_toast_score(view.frame_720(), &self.ui_blocked_tpls)
+    }
+
+    /// Return `true` when the game rejects quick-food UI access (`"当前状态无法打开界面"`).
+    pub fn is_food_ui_blocked(&self, view: &FrameView<'_>) -> bool {
+        self.ui_blocked_toast_score(view) >= FOOD_UI_BLOCKED_CC_THRESHOLD
     }
 
     /// Language-agnostic visual precheck for a top-center dark charcoal toast pill containing
@@ -4004,9 +4070,64 @@ impl StaminaVision {
         contrast >= 65.0
     }
 
-    /// Grayscale ZNCC score against the crossed spoon-and-fork empty food slot placeholder.
-    pub fn empty_slot_score(&self, view: &FrameView<'_>) -> f64 {
-        let Ok(crop_bgr) = crop_roi(view.frame_720(), FOOD_SLOT_ROI) else {
+    /// Locate the bottom-right `[Z]` quick-eat keycap center in canonical `1280×720` coordinates.
+    ///
+    /// Uses dual ZNCC (`>= 0.80`) + normalized SQDIFF similarity (`>= 0.78`) matching against the
+    /// embedded `food_z_key.png` template (with vertical scale variants `0.90` / `1.06`) inside
+    /// `FOOD_KEY_SEARCH_ROI`.
+    pub fn locate_z_keycap(&self, view: &FrameView<'_>) -> Option<RefPoint> {
+        let f720 = view.frame_720();
+        let Ok(gray_720) = view.as_720_gray() else {
+            return None;
+        };
+        for (tpl_bgr, tpl_gray) in &self.z_key_tpls {
+            if FOOD_KEY_SEARCH_ROI.w < tpl_bgr.width() || FOOD_KEY_SEARCH_ROI.h < tpl_bgr.height() {
+                continue;
+            }
+            // Fast grayscale ZNCC localization on cached 720p gray image, followed by full BGR
+            // ZNCC + SQDIFF verification at the matched patch.
+            let Ok(gm) = match_template_gray_ncc(gray_720, FOOD_KEY_SEARCH_ROI, tpl_gray) else {
+                continue;
+            };
+            if gm.score < FOOD_Z_KEY_CC_THRESHOLD - 0.08 {
+                continue;
+            }
+            let verify_roi = RefRect::new(gm.x, gm.y, tpl_bgr.width(), tpl_bgr.height());
+            let Ok(m) = match_template_ncc(f720, verify_roi, tpl_bgr) else {
+                continue;
+            };
+            if m.score < FOOD_Z_KEY_CC_THRESHOLD {
+                continue;
+            }
+            let sim = eval_bgr_sqdiff_similarity_at(f720, m.x, m.y, tpl_bgr);
+            if sim >= FOOD_Z_KEY_SQ_THRESHOLD {
+                return Some(RefPoint::new(
+                    m.x + tpl_bgr.width() / 2,
+                    m.y + tpl_bgr.height() / 2,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Return `true` when the bottom-right `[Z]` quick-eat keycap HUD widget is visible.
+    pub fn is_food_hud_visible(&self, view: &FrameView<'_>) -> bool {
+        self.locate_z_keycap(view).is_some()
+    }
+
+    /// Grayscale ZNCC score against the crossed spoon-and-fork empty food slot placeholder above
+    /// the located `[Z]` keycap.
+    pub fn empty_slot_score_above(&self, view: &FrameView<'_>, key_xy: RefPoint) -> f64 {
+        let f720 = view.frame_720();
+        let left = key_xy.x.saturating_sub(33);
+        let right = key_xy.x.saturating_add(33).min(f720.width());
+        let top = key_xy.y.saturating_sub(54);
+        let bottom = key_xy.y.saturating_sub(4).min(f720.height());
+        if right <= left || bottom <= top {
+            return 0.0;
+        }
+        let slot_roi = RefRect::new(left, top, right - left, bottom - top);
+        let Ok(crop_bgr) = crop_roi(f720, slot_roi) else {
             return 0.0;
         };
         let crop_gray = GrayImage::from_bgr(&crop_bgr);
@@ -4025,9 +4146,36 @@ impl StaminaVision {
         best
     }
 
-    /// Return `true` when the bottom-right quick-eat food slot displays the empty placeholder icon.
+    /// Grayscale ZNCC score against the crossed spoon-and-fork empty food slot placeholder.
+    ///
+    /// Enforces `[Z]` keycap visibility first: returns `0.0` when `[Z]` is not visible so hidden
+    /// or occluded HUD frames are never misclassified.
+    pub fn empty_slot_score(&self, view: &FrameView<'_>) -> f64 {
+        let Some(key_xy) = self.locate_z_keycap(view) else {
+            return 0.0;
+        };
+        self.empty_slot_score_above(view, key_xy)
+    }
+
+    /// Return `true` when the bottom-right `[Z]` keycap is visible AND the quick-eat food slot
+    /// displays the crossed spoon-and-fork empty placeholder icon.
     pub fn is_food_slot_empty(&self, view: &FrameView<'_>) -> bool {
-        self.empty_slot_score(view) >= EMPTY_SLOT_GRAY_CC_THRESHOLD
+        let Some(key_xy) = self.locate_z_keycap(view) else {
+            return false;
+        };
+        self.empty_slot_score_above(view, key_xy) >= EMPTY_SLOT_GRAY_CC_THRESHOLD
+    }
+
+    /// Return `true` ONLY when the `[Z]` keycap is visibly confirmed AND the slot above it is NOT
+    /// the empty placeholder icon.
+    ///
+    /// Eliminates the false positive where a hidden/occluded HUD (or full-stamina auto-hidden HUD)
+    /// scores low against `food_empty.png` and would otherwise be misread as "food is equipped".
+    pub fn has_quick_food_available(&self, view: &FrameView<'_>) -> bool {
+        let Some(key_xy) = self.locate_z_keycap(view) else {
+            return false;
+        };
+        self.empty_slot_score_above(view, key_xy) < EMPTY_SLOT_GRAY_CC_THRESHOLD
     }
 }
 
@@ -4071,7 +4219,11 @@ pub struct FishingFrameReport {
     pub zero_hunger: bool,
     pub no_stamina_icon: bool,
     pub center_toast_pill: bool,
+    #[serde(default)]
+    pub food_hud_visible: bool,
     pub food_slot_empty: bool,
+    #[serde(default)]
+    pub food_ui_blocked: bool,
     pub models: Option<FishingModelSummary>,
 }
 
@@ -4116,7 +4268,9 @@ impl FishingVisionBundle {
         let zero_hunger = self.stamina.is_zero_hunger(view);
         let no_stamina_icon = self.stamina.has_no_stamina_icon(view);
         let center_toast_pill = self.stamina.has_center_toast_pill(view);
+        let food_hud_visible = self.stamina.is_food_hud_visible(view);
         let food_slot_empty = self.stamina.is_food_slot_empty(view);
+        let food_ui_blocked = self.stamina.is_food_ui_blocked(view);
 
         FishingFrameReport {
             tool_visible,
@@ -4133,7 +4287,9 @@ impl FishingVisionBundle {
             zero_hunger,
             no_stamina_icon,
             center_toast_pill,
+            food_hud_visible,
             food_slot_empty,
+            food_ui_blocked,
             models,
         }
     }

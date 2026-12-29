@@ -1110,6 +1110,12 @@ export function PetitApp(props: PetitAppProps) {
                   return cfg;
                 });
               }}
+              onAutoEatChange={(enabled: boolean) => {
+                updateDraft((cfg) => {
+                  cfg.pond.auto_eat = enabled;
+                  return cfg;
+                });
+              }}
             />
           )}
 
@@ -1142,6 +1148,12 @@ export function PetitApp(props: PetitAppProps) {
               onPierBypassChange={(enabled: boolean) => {
                 updateDraft((cfg) => {
                   cfg.coastal.pier_bypass_enabled = enabled;
+                  return cfg;
+                });
+              }}
+              onAutoEatChange={(enabled: boolean) => {
+                updateDraft((cfg) => {
+                  cfg.coastal.auto_eat = enabled;
                   return cfg;
                 });
               }}

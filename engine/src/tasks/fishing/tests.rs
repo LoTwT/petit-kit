@@ -1085,11 +1085,59 @@ fn stamina_vision_detects_zero_hunger_no_stamina_toast_center_pill_and_empty_slo
     assert!(stamina.has_center_toast_pill(&ev));
     assert!(!stamina.has_no_stamina_icon(&ev));
 
-    // 4. Empty food slot icon
-    let mut empty_slot_img = plain.clone();
-    paste_bgr(&mut empty_slot_img, &empty_tpl, FOOD_SLOT_ROI.x + 8, FOOD_SLOT_ROI.y + 8);
+    // 4. Empty food slot icon requires `[Z]` keycap visibility first.
+    let z_key_tpl = load_template_bgr_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_z_key.png"
+    ))
+    .unwrap();
+    let ui_blocked_tpl = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/food_ui_blocked.png"
+    ))
+    .unwrap();
+
+    // Without `[Z]` keycap (hidden/occluded HUD), BOTH `is_food_slot_empty` AND
+    // `has_quick_food_available` MUST return `false` (no false positive "has food"!).
+    let mut empty_without_z = plain.clone();
+    paste_bgr(&mut empty_without_z, &empty_tpl, FOOD_SLOT_ROI.x + 8, FOOD_SLOT_ROI.y + 8);
+    let ewz_f = make_frame_720(&empty_without_z);
+    let ewz_v = FrameView::new(&ewz_f).unwrap();
+    assert!(!stamina.is_food_hud_visible(&ewz_v));
+    assert!(!stamina.is_food_slot_empty(&ewz_v));
+    assert!(!stamina.has_quick_food_available(&ewz_v));
+    assert!(!stamina.has_quick_food_available(&pv));
+
+    // With `[Z]` keycap + empty placeholder -> empty=true, available=false.
+    let mut empty_slot_img = empty_without_z;
+    paste_bgr(&mut empty_slot_img, &z_key_tpl, 1081, 595);
     let esf = make_frame_720(&empty_slot_img);
-    assert!(stamina.is_food_slot_empty(&FrameView::new(&esf).unwrap()));
+    let esv = FrameView::new(&esf).unwrap();
+    assert!(stamina.is_food_hud_visible(&esv));
+    assert!(stamina.is_food_slot_empty(&esv));
+    assert!(!stamina.has_quick_food_available(&esv));
+
+    // With `[Z]` keycap + non-empty slot (food icon present) -> empty=false, available=true.
+    let mut equipped_food_img = plain.clone();
+    paste_bgr(&mut equipped_food_img, &z_key_tpl, 1081, 595);
+    fill_rect_bgr(&mut equipped_food_img, RefRect::new(1076, 560, 28, 28), [40, 180, 230]);
+    let eqf = make_frame_720(&equipped_food_img);
+    let eqv = FrameView::new(&eqf).unwrap();
+    assert!(stamina.is_food_hud_visible(&eqv));
+    assert!(!stamina.is_food_slot_empty(&eqv));
+    assert!(stamina.has_quick_food_available(&eqv));
+
+    // 5. Top-center UI-blocked toast (`food_ui_blocked.png`)
+    let mut blocked_img = plain.clone();
+    fill_rect_bgr(&mut blocked_img, RefRect::new(410, 162, 462, 46), [42, 44, 48]);
+    for y in 0..ui_blocked_tpl.height() {
+        for x in 0..ui_blocked_tpl.width() {
+            let v = ui_blocked_tpl.pixel(x, y).unwrap_or(0);
+            blocked_img.set_pixel(LOW_STAMINA_TOAST_ROI.x + 120 + x, 172 + y, [v, v, v]);
+        }
+    }
+    let bf = make_frame_720(&blocked_img);
+    let bv = FrameView::new(&bf).unwrap();
+    assert!(stamina.is_food_ui_blocked(&bv));
+    assert!(!stamina.is_food_ui_blocked(&pv));
 }
 
 // ===========================================================================
