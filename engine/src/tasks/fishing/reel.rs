@@ -18,8 +18,8 @@ use crate::game::{LogicalKey, RefPoint, RefRect};
 use crate::platform::{Frame, HeldInputs, PlatformError, MIN_KEY_PULSE_MS};
 use crate::runtime::{RuntimeError, StopReason, TaskContext};
 use crate::tasks::fishing::guard::{
-    resolve_stamina_emit_block, stamina_code_from_emit_block, FishingPreEmitGuard,
-    FishingStopGuard, FishingStopTrigger,
+    is_recoverable_stamina_stop_code, resolve_stamina_emit_block, stamina_code_from_emit_block,
+    FishingPreEmitGuard, FishingStopGuard, FishingStopTrigger,
 };
 use crate::tasks::fishing::rod::{
     current_or_fresh_frame, is_idle_hud, retract_cast_and_wait_with_guard,
@@ -855,8 +855,10 @@ pub fn run_reel_loop(
     let mut bg_model = ReelBackgroundModel::new(cfg.red_line_bounds);
     let mut line_lock = RoundLineLock::new(cfg.red_line_bounds);
 
+    let mut entered_reel_loop = false;
     let reel_res: Result<InternalReelExit, RuntimeError> =
         ctx.with_mouse_left_held(&start_frame, || {
+            entered_reel_loop = true;
             let reel_start = ctx.now();
             let reel_deadline = reel_start + Duration::from_millis(cfg.timeout_ms.max(1));
             let mut last_seq = start_frame.seq;
@@ -997,9 +999,18 @@ pub fn run_reel_loop(
                     continue;
                 }
 
-                // Under `auto_eat == true`, check stamina only on active non-landing reel frames
-                // (never preempt a fast landing that already restored idle HUD during `idle_grace`).
-                if auto_eat && !is_idle_hud(vision, &view) {
+                // R2-1: If idle HUD is already visible during `idle_grace` (fast landing), hold
+                // steady without preempting stamina or falling through into Priority 4 LMB
+                // re-press until `elapsed >= idle_grace` settles `CaughtIdle` / `LineSnapped`.
+                if elapsed < idle_grace && is_idle_hud(vision, &view) {
+                    if cfg.poll_interval_ms > 0 {
+                        ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
+                    }
+                    continue;
+                }
+
+                // Under `auto_eat == true`, check stamina only on active non-landing reel frames.
+                if auto_eat {
                     guard.check_stamina(ctx, stamina, &frame, &view)?;
                 }
 
@@ -1082,11 +1093,50 @@ pub fn run_reel_loop(
                                 }
                                 Err(RuntimeError::EmitBlocked(reason)) => {
                                     // Never swallow a hook-caught stamina alert: route immediately
-                                    // into unified SafetyStop with the triggering frame & diagnostic.
-                                    if stamina_code_from_emit_block(&reason).is_some()
+                                    // into unified SafetyStop with the triggering frame & diagnostic,
+                                    // EXCEPT under `auto_eat == true` when a recoverable stamina
+                                    // block coincides with a landed catch dialogue / idle HUD on
+                                    // the live frame (settle the catch first before eating).
+                                    let stamina_code = stamina_code_from_emit_block(&reason);
+                                    if stamina_code.is_some()
                                         || effective_pre
                                             .is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
                                     {
+                                        if auto_eat
+                                            && stamina_code
+                                                .is_some_and(is_recoverable_stamina_stop_code)
+                                        {
+                                            if let Some(live) = ctx.latest_frame() {
+                                                if let Ok(live_view) = FrameView::new(&live) {
+                                                    if dialogue.detect_dialogue(&live_view).is_some()
+                                                    {
+                                                        if let Some(pre) = effective_pre {
+                                                            let _ = pre.take_latched_stamina_alert();
+                                                        }
+                                                        return Ok(
+                                                            InternalReelExit::NewCatchDialogue {
+                                                                frame: live,
+                                                                red_releases,
+                                                            },
+                                                        );
+                                                    }
+                                                    if is_idle_hud(vision, &live_view) {
+                                                        if let Some(pre) = effective_pre {
+                                                            let _ = pre.take_latched_stamina_alert();
+                                                        }
+                                                        lmb_held = false;
+                                                        if cfg.poll_interval_ms > 0 {
+                                                            ctx.sleep_interruptible(
+                                                                Duration::from_millis(
+                                                                    cfg.poll_interval_ms,
+                                                                ),
+                                                            )?;
+                                                        }
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         return Err(resolve_stamina_emit_block(
                                             ctx,
                                             Some(guard),
@@ -1118,6 +1168,36 @@ pub fn run_reel_loop(
 
     let reel_exit = match reel_res {
         Ok(exit) => exit,
+        Err(RuntimeError::EmitBlocked(reason)) if !entered_reel_loop && auto_eat => {
+            if stamina_code_from_emit_block(&reason).is_some_and(is_recoverable_stamina_stop_code) {
+                if let Some(live) = ctx.latest_frame() {
+                    if let Ok(live_view) = FrameView::new(&live) {
+                        if dialogue.detect_dialogue(&live_view).is_some() {
+                            if let Some(pre) = effective_pre {
+                                let _ = pre.take_latched_stamina_alert();
+                            }
+                            return settle_reel_dialogue(
+                                ctx,
+                                vision,
+                                dialogue,
+                                guard,
+                                pre_emit_guard,
+                                live,
+                                0,
+                                &cfg.dialogue,
+                            );
+                        }
+                    }
+                }
+            }
+            return Err(resolve_stamina_emit_block(
+                ctx,
+                Some(guard),
+                effective_pre,
+                &start_frame,
+                RuntimeError::EmitBlocked(reason),
+            ));
+        }
         Err(err) => {
             return Err(resolve_stamina_emit_block(
                 ctx,

@@ -7453,3 +7453,454 @@ fn pr3_r2_auto_eat_retract_seq_tick_retry_dialogue_converge_and_late_active_rod(
         input.assert_zero_move_abs();
     }
 }
+
+#[test]
+fn pr3_r2_1_reel_lmb_repress_and_hookset_settle_exhausting_catches_under_auto_eat() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    // Subcase A: Fast landing inside `idle_grace` (800 ms) AFTER early red-line release,
+    // with `is_idle_hud + catch_toast + zero_hunger` -> MUST NOT re-press LMB on idle rod
+    // (avoiding both false cast and PreEmitHook stamina_zero_hunger preemption), MUST settle
+    // `Caught` and converge to `max_catches == 1`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let lmb_downs = Arc::new(AtomicUsize::new(0));
+        let lmb_obs = Arc::clone(&lmb_downs);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(
+                rec,
+                RecordedInput::SetHeldDiff {
+                    left_change: Some(true),
+                    ..
+                }
+            ) {
+                lmb_obs.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(|seq, now, _| {
+                let mut img = base_water_scene();
+                match seq {
+                    1 => {}
+                    2 | 3 => draw_dynamic_red_line(&mut img),
+                    _ => {
+                        // Fast landing inside 800 ms `idle_grace` with zero hunger + catch pill!
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        draw_catch_toast_pill(&mut img);
+                        draw_zero_hunger(&mut img);
+                    }
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                max_catches: 1,
+                auto_eat: true,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let cfg = ReelConfig {
+            idle_confirm_grace_ms: 800,
+            red_cooldown_ms: 45,
+            red_clear_confirm_frames: 1,
+            poll_interval_ms: 40,
+            ..Default::default()
+        };
+        let outcome = run_reel_loop(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            Some(&pre_emit),
+            &cfg,
+        )
+        .expect("R2-1A: fast landing inside idle_grace after red release must settle catch cleanly");
+        assert_eq!(
+            outcome,
+            ReelOutcome::Caught {
+                is_new_dialogue: false,
+                red_releases: 1,
+                dialogue_steps: 0,
+            }
+        );
+        assert_eq!(
+            lmb_downs.load(Ordering::SeqCst),
+            1,
+            "must NOT emit a 2nd LMB press once idle HUD is already visible inside idle_grace"
+        );
+        assert_eq!(guard.stats().catches, 1);
+        assert_eq!(
+            guard.check_limits(clock.now()),
+            Some(FishingStopTrigger::MaxCatches(1))
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+        assert!(input.held_inputs().is_empty());
+        input.assert_zero_move_abs();
+    }
+
+    // Subcase B: Red-line cooldown LMB re-press races with live frame transitioning to
+    // catch dialogue (`Teardrop`) + `zero_hunger` -> PreEmitHook returns recoverable stamina
+    // block, `run_reel_loop` inspects `latest_frame()`, clears latch, dismisses catch dialogue
+    // via `F`, settles `Caught`, and converges to `max_catches == 1`.
+    {
+        struct RedRepressDialogueRaceFrames {
+            clock: Arc<MockClock>,
+            seq: AtomicU64,
+            red_released: Arc<AtomicBool>,
+            f_dismissed: Arc<AtomicBool>,
+            race_injected: AtomicBool,
+            wait_after_release: AtomicUsize,
+            latest: Mutex<Option<Arc<Frame>>>,
+        }
+        impl RedRepressDialogueRaceFrames {
+            fn build(&self, mode: u8) -> Arc<Frame> {
+                // 0 = active water, 1 = red line, 2 = catch dialogue + zero_hunger, 3 = idle + zero_hunger
+                let s = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut img = base_water_scene();
+                match mode {
+                    1 => draw_dynamic_red_line(&mut img),
+                    2 => {
+                        draw_dialogue(&mut img, SynthDialogue::Teardrop);
+                        draw_zero_hunger(&mut img);
+                    }
+                    3 => {
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        draw_zero_hunger(&mut img);
+                    }
+                    _ => {}
+                }
+                let f = Arc::new(frame_from_bgr(s, self.clock.now(), &img));
+                *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+                f
+            }
+        }
+        impl FrameSource for RedRepressDialogueRaceFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                if self.latest.lock().unwrap().is_none() {
+                    return Some(self.build(0));
+                }
+                // Once red line has been released AND the post-cooldown clear frame was delivered
+                // (`wait_after_release >= 1`), the very next `latest_frame()` call is inside
+                // `run_pre_emit_hooks` for the LMB re-press -> inject dialogue + zero_hunger ONCE!
+                if self.red_released.load(Ordering::SeqCst)
+                    && self.wait_after_release.load(Ordering::SeqCst) >= 1
+                    && !self.race_injected.swap(true, Ordering::SeqCst)
+                {
+                    return Some(self.build(2));
+                }
+                self.latest.lock().unwrap().clone()
+            }
+            fn wait_frame_after_seq(
+                &self,
+                _prev_seq: u64,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.f_dismissed.load(Ordering::SeqCst) {
+                    self.clock.advance(Duration::from_millis(30));
+                    return Ok(self.build(3));
+                }
+                if self.red_released.load(Ordering::SeqCst) {
+                    self.clock.advance(Duration::from_millis(60));
+                    self.wait_after_release.fetch_add(1, Ordering::SeqCst);
+                    // Deliver clean active water so Priority 4 enters `!lmb_held` LMB re-press.
+                    return Ok(self.build(0));
+                }
+                self.clock.advance(Duration::from_millis(22));
+                Ok(self.build(1))
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(
+                        after.saturating_duration_since(self.clock.now())
+                            + Duration::from_millis(10),
+                    );
+                }
+                let mode = if self.f_dismissed.load(Ordering::SeqCst) {
+                    3
+                } else {
+                    2
+                };
+                Ok(self.build(mode))
+            }
+            fn close(&self) {}
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let red_released = Arc::new(AtomicBool::new(false));
+        let f_dismissed = Arc::new(AtomicBool::new(false));
+        let rr_obs = Arc::clone(&red_released);
+        let fd_obs = Arc::clone(&f_dismissed);
+        input.set_observer(Box::new(move |rec, _| match rec {
+            RecordedInput::SetHeldDiff {
+                left_change: Some(false),
+                ..
+            } => rr_obs.store(true, Ordering::SeqCst),
+            RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact)) => {
+                fd_obs.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }));
+        let frames = Arc::new(RedRepressDialogueRaceFrames {
+            clock: Arc::clone(&clock),
+            seq: AtomicU64::new(0),
+            red_released: Arc::clone(&red_released),
+            f_dismissed: Arc::clone(&f_dismissed),
+            race_injected: AtomicBool::new(false),
+            wait_after_release: AtomicUsize::new(0),
+            latest: Mutex::new(None),
+        });
+        let ctx = TaskContext::new(
+            1,
+            frames.clone(),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                max_catches: 1,
+                auto_eat: true,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let cfg = ReelConfig {
+            red_cooldown_ms: 45,
+            red_clear_confirm_frames: 1,
+            poll_interval_ms: 20,
+            ..Default::default()
+        };
+        let outcome = run_reel_loop(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            Some(&pre_emit),
+            &cfg,
+        )
+        .expect("R2-1B: red-line LMB re-press racing with dialogue+zero_hunger must settle catch");
+        assert!(
+            frames.race_injected.load(Ordering::SeqCst),
+            "test must have exercised the LMB re-press live dialogue+zero_hunger race"
+        );
+        assert_eq!(
+            outcome,
+            ReelOutcome::Caught {
+                is_new_dialogue: true,
+                red_releases: 1,
+                dialogue_steps: 1,
+            }
+        );
+        assert_eq!(guard.stats().catches, 1);
+        assert_eq!(guard.stats().new_catches, 1);
+        assert_eq!(
+            guard.check_limits(clock.now()),
+            Some(FishingStopTrigger::MaxCatches(1))
+        );
+        assert!(!pre_emit.has_latched_stamina_alert());
+        assert!(input.held_inputs().is_empty());
+        input.assert_zero_move_abs();
+    }
+
+    // Subcase C: Initial hookset LMB press (`with_mouse_left_held`) races with live frame
+    // transitioning to catch dialogue (`Teardrop`) + `zero_hunger`:
+    // - `auto_eat == true`: settles catch dialogue via `F`, counts catch, hits `max_catches == 1`.
+    // - `auto_eat == false`: preserves immediate `SafetyStop("stamina_zero_hunger")`.
+    for auto_eat in [true, false] {
+        struct HooksetDialogueRaceFrames {
+            clock: Arc<MockClock>,
+            seq: AtomicU64,
+            latest_calls: AtomicUsize,
+            f_dismissed: Arc<AtomicBool>,
+            latest: Mutex<Option<Arc<Frame>>>,
+        }
+        impl HooksetDialogueRaceFrames {
+            fn build(&self, mode: u8) -> Arc<Frame> {
+                let s = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut img = base_water_scene();
+                match mode {
+                    1 => {
+                        draw_dialogue(&mut img, SynthDialogue::Teardrop);
+                        draw_zero_hunger(&mut img);
+                    }
+                    2 => {
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        draw_zero_hunger(&mut img);
+                    }
+                    _ => {}
+                }
+                let f = Arc::new(frame_from_bgr(s, self.clock.now(), &img));
+                *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+                f
+            }
+        }
+        impl FrameSource for HooksetDialogueRaceFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let n = self.latest_calls.fetch_add(1, Ordering::SeqCst);
+                // Call 0 (`start_frame`): clean active water.
+                // Call 1 (inside `with_mouse_left_held`'s `run_pre_emit_hooks`): dialogue + zero_hunger!
+                if n == 0 {
+                    return Some(self.build(0));
+                }
+                if n == 1 {
+                    return Some(self.build(1));
+                }
+                self.latest.lock().unwrap().clone()
+            }
+            fn wait_frame_after_seq(
+                &self,
+                _prev_seq: u64,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(30));
+                let mode = if self.f_dismissed.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                };
+                Ok(self.build(mode))
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(
+                        after.saturating_duration_since(self.clock.now())
+                            + Duration::from_millis(10),
+                    );
+                }
+                let mode = if self.f_dismissed.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                };
+                Ok(self.build(mode))
+            }
+            fn close(&self) {}
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let f_dismissed = Arc::new(AtomicBool::new(false));
+        let fd_obs = Arc::clone(&f_dismissed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact))) {
+                fd_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let frames = Arc::new(HooksetDialogueRaceFrames {
+            clock: Arc::clone(&clock),
+            seq: AtomicU64::new(0),
+            latest_calls: AtomicUsize::new(0),
+            f_dismissed: Arc::clone(&f_dismissed),
+            latest: Mutex::new(None),
+        });
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                max_catches: 1,
+                auto_eat,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let res = run_reel_loop(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            Some(&pre_emit),
+            &ReelConfig::default(),
+        );
+        if auto_eat {
+            let outcome =
+                res.expect("R2-1C(auto_eat=true): initial hookset dialogue+zero_hunger must settle");
+            assert_eq!(
+                outcome,
+                ReelOutcome::Caught {
+                    is_new_dialogue: true,
+                    red_releases: 0,
+                    dialogue_steps: 1,
+                }
+            );
+            assert_eq!(guard.stats().catches, 1);
+            assert_eq!(
+                guard.check_limits(clock.now()),
+                Some(FishingStopTrigger::MaxCatches(1))
+            );
+            assert!(!pre_emit.has_latched_stamina_alert());
+        } else {
+            let err = res.expect_err("R2-1C(auto_eat=false): must preserve immediate SafetyStop");
+            assert!(
+                matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_zero_hunger"),
+                "expected SafetyStop(stamina_zero_hunger), got {err:?}"
+            );
+            assert_eq!(guard.stats().catches, 0);
+        }
+        assert!(input.held_inputs().is_empty());
+        input.assert_zero_move_abs();
+    }
+}
