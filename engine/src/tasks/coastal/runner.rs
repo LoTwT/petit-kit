@@ -1028,17 +1028,18 @@ fn return_to_coastal_route(
     obstacle_policy: &mut dyn CoastalContourObstaclePolicy,
     skip_zones: &mut CoastalSkipZoneTracker,
     runtime_cfg: &CoastalRuntimeConfig,
-    trace: &CoastalApproachTrace,
+    trace: &mut CoastalApproachTrace,
     cur_frame: &mut Arc<Frame>,
     return_steps_counter: &mut u32,
 ) -> Result<Option<FishingStopTrigger>, RuntimeError> {
     if trace.moved_pulses.is_empty() {
+        *trace = CoastalApproachTrace::default();
         return Ok(None);
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
     let mut latest_plan: Option<CoastalContourPlan> = None;
 
-    for pulse in trace.moved_pulses.iter().rev() {
+    while let Some(pulse) = trace.moved_pulses.last().cloned() {
         if ctx.is_stopped() {
             release_all_held_best_effort(ctx, cur_frame);
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
@@ -1052,6 +1053,7 @@ fn return_to_coastal_route(
 
         let rev_keys = invert_coastal_walk_keys(&pulse.keys);
         if rev_keys.is_empty() {
+            trace.moved_pulses.pop();
             continue;
         }
 
@@ -1065,6 +1067,7 @@ fn return_to_coastal_route(
                 latest_plan = patrol.plan_frame(&cur_seg, obstacle_policy);
             }
             let Some(ref cur_plan) = latest_plan else {
+                trace.moved_pulses.pop();
                 continue;
             };
             if !should_reverse_unconfirmed_coastal_pulse(
@@ -1073,6 +1076,7 @@ fn return_to_coastal_route(
                 trace.pre_approach_plan.as_ref(),
                 runtime_cfg.return_done_lane_dist_px,
             ) {
+                trace.moved_pulses.pop();
                 continue;
             }
         }
@@ -1103,13 +1107,18 @@ fn return_to_coastal_route(
         *cur_frame = next;
         let view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
 
         if let Some((dx, dy)) =
             measure_coastal_ground_shift_px(&prev_720, view.frame_720(), patrol.ocean_side())
         {
             skip_zones.shift(dx, dy);
         }
+        // Pop strictly AFTER physical reverse execution & SkipZone translation, and BEFORE
+        // `check_stamina` so auto-eat interruption never double-reverses a completed step while
+        // preserving all remaining unreversed pulses.
+        trace.moved_pulses.pop();
+
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
 
         let seg = backend
             .segment_coastal(view.frame_720())
@@ -1119,10 +1128,14 @@ fn return_to_coastal_route(
             .as_ref()
             .is_some_and(|p| is_plan_on_coastal_route(p, runtime_cfg.return_done_lane_dist_px))
         {
+            trace.moved_pulses.clear();
             break;
         }
     }
 
+    if trace.moved_pulses.is_empty() {
+        *trace = CoastalApproachTrace::default();
+    }
     release_all_held_best_effort(ctx, cur_frame);
     Ok(None)
 }
@@ -1424,6 +1437,7 @@ pub fn run_coastal_fishing_with_policy(
     let mut skip_zones_recorded = 0u32;
     let mut prev_patrol_720: Option<BgrImage> = None;
     let mut last_walk_keys: Vec<LogicalKey> = Vec::new();
+    let mut pending_return_trace = CoastalApproachTrace::default();
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
         let step_res: Result<Option<Option<FishingStopTrigger>>, RuntimeError> = (|| {
@@ -1460,6 +1474,35 @@ pub fn run_coastal_fishing_with_policy(
             cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             prev_patrol_720 = None;
             last_walk_keys.clear();
+            return Ok(None);
+        }
+
+        // R4: If an earlier `auto_eat` recovery interrupted Approach / Aim / WaitBite / Reel or
+        // return-to-route while displaced off the coastline contour, finish reversing remaining
+        // approach pulses BEFORE resuming regular patrol / fish scanning.
+        if !pending_return_trace.moved_pulses.is_empty() {
+            set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+            ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+            if let Some(trigger) = return_to_coastal_route(
+                ctx,
+                &stamina_arc,
+                &stop_guard,
+                &pre_emit_guard,
+                backend,
+                &mut patrol,
+                obstacle_policy_guard.as_mut_policy(),
+                &mut skip_zones,
+                runtime_cfg,
+                &mut pending_return_trace,
+                &mut cur_frame,
+                &mut return_steps,
+            )? {
+                return Ok(Some(Some(trigger)));
+            }
+            patrol.reset_transient_streaks();
+            prev_patrol_720 = None;
+            last_walk_keys.clear();
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
             return Ok(None);
         }
 
@@ -1528,10 +1571,11 @@ pub fn run_coastal_fishing_with_policy(
             let mut active_target = Some(initial_target);
             let mut active_seg = seg;
             let mut aborted_for_pier_bypass = false;
-            let mut trace = CoastalApproachTrace {
+            pending_return_trace = CoastalApproachTrace {
                 pre_approach_plan: plan_opt.clone(),
                 ..CoastalApproachTrace::default()
             };
+            let trace = &mut pending_return_trace;
 
             if let Some(ref tgt) = active_target {
                 let init_keys = choose_coastal_approach_keys(tgt, patrol.ocean_side());
@@ -1601,7 +1645,6 @@ pub fn run_coastal_fishing_with_policy(
                         cur_frame = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
                         let next_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
                         let shift = measure_coastal_ground_shift_px(
                             &prev_img,
@@ -1663,6 +1706,10 @@ pub fn run_coastal_fishing_with_policy(
                                 });
                             }
                         }
+
+                        // Record the just-executed approach pulse BEFORE `check_stamina` so an
+                        // auto-eat interruption right after stepping toward shore never loses it.
+                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
                         // Always refresh segmentation & target fish on the final frame BEFORE
                         // breaking on air wall so a vanished fish is never cast at from stale state.
@@ -2070,12 +2117,14 @@ pub fn run_coastal_fishing_with_policy(
                     obstacle_policy_guard.as_mut_policy(),
                     &mut skip_zones,
                     runtime_cfg,
-                    &trace,
+                    trace,
                     &mut cur_frame,
                     &mut return_steps,
                 )? {
                     return Ok(Some(Some(trigger)));
                 }
+            } else {
+                *trace = CoastalApproachTrace::default();
             }
 
             patrol.reset_transient_streaks();
@@ -2301,9 +2350,10 @@ pub fn run_coastal_fishing_with_policy(
                     &mut prev_patrol_720,
                     &mut last_walk_keys,
                 )?;
+                // R3: Do NOT reset `obstacle_policy_guard` or `was_pier_bypass_active` here;
+                // stationary auto-eat + light pitch does not alter ground position/heading beside
+                // a wooden pier, so hysteresis and fish-cast suppression must remain intact.
                 patrol.reset_transient_streaks();
-                obstacle_policy_guard.as_mut_policy().reset();
-                was_pier_bypass_active = false;
             }
             Err(err) => return Err(err),
         }

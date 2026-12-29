@@ -1071,17 +1071,18 @@ fn return_to_patrol_route(
     patrol: &mut PondPatrolController,
     skip_zones: &mut SkipZoneTracker,
     runtime_cfg: &PondRuntimeConfig,
-    trace: &ApproachTrace,
+    trace: &mut ApproachTrace,
     cur_frame: &mut Arc<Frame>,
     return_steps_counter: &mut u32,
 ) -> Result<(), RuntimeError> {
     if trace.moved_pulses.is_empty() {
+        *trace = ApproachTrace::default();
         return Ok(());
     }
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
     let mut latest_route: Option<(PatrolPlan, InlandSegResult)> = None;
 
-    for pulse in trace.moved_pulses.iter().rev() {
+    while let Some(pulse) = trace.moved_pulses.last().cloned() {
         if ctx.is_stopped() {
             release_all_held_best_effort(ctx, cur_frame);
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
@@ -1091,6 +1092,7 @@ fn return_to_patrol_route(
 
         let rev_keys = invert_walk_keys(&pulse.keys);
         if rev_keys.is_empty() {
+            trace.moved_pulses.pop();
             continue;
         }
 
@@ -1116,6 +1118,7 @@ fn return_to_patrol_route(
                 trace.pre_approach_plan.as_ref(),
                 runtime_cfg.return_done_line_dist_px,
             ) {
+                trace.moved_pulses.pop();
                 continue;
             }
         }
@@ -1141,11 +1144,16 @@ fn return_to_patrol_route(
         *cur_frame = next;
         let view = FrameView::new(cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
 
         if let Some((dx, dy)) = measure_ground_shift_px(&prev_720, view.frame_720()) {
             skip_zones.shift(dx, dy);
         }
+        // Pop this pulse strictly AFTER physical execution & SkipZone translation, and BEFORE
+        // `check_stamina` so an auto-eat interruption never double-reverses a completed step
+        // while preserving all remaining unreversed pulses.
+        trace.moved_pulses.pop();
+
+        guard.check_stamina(ctx, stamina, cur_frame, &view)?;
 
         let seg = backend
             .segment_inland(view.frame_720())
@@ -1154,8 +1162,12 @@ fn return_to_patrol_route(
         let done = is_plan_on_patrol_route(&plan, &seg, runtime_cfg.return_done_line_dist_px);
         latest_route = Some((plan, seg));
         if done {
+            trace.moved_pulses.clear();
             break;
         }
+    }
+    if trace.moved_pulses.is_empty() {
+        *trace = ApproachTrace::default();
     }
     release_all_held_best_effort(ctx, cur_frame);
     Ok(())
@@ -1380,6 +1392,7 @@ pub fn run_pond_fishing_with_backend(
     let mut hud_missing_since: Option<Instant> = None;
     let mut casts_since_last_pitch = 0u32;
     let mut diag_seq = 0u64;
+    let mut pending_return_trace = ApproachTrace::default();
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
         let step_res: Result<Option<Option<FishingStopTrigger>>, RuntimeError> = (|| {
@@ -1536,6 +1549,33 @@ pub fn run_pond_fishing_with_backend(
             }
         }
 
+        // R4: If an earlier `auto_eat` recovery interrupted Approach / Aim / WaitBite / Reel or
+        // return-to-route while displaced off the patrol strip, finish reversing the remaining
+        // approach pulses BEFORE resuming regular patrol / fish scanning.
+        if !pending_return_trace.moved_pulses.is_empty() {
+            set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+            ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+            return_to_patrol_route(
+                ctx,
+                &stamina_arc,
+                &stop_guard,
+                &pre_emit_guard,
+                backend,
+                &mut patrol,
+                &mut skip_zones,
+                runtime_cfg,
+                &mut pending_return_trace,
+                &mut cur_frame,
+                &mut return_steps,
+            )?;
+            patrol.reset_transient_streaks();
+            aim_strategy.reset_patrol_tracking();
+            prev_patrol_720 = None;
+            last_step_walked = false;
+            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+            return Ok(None);
+        }
+
         // Update visual stall tracker & shift skip zones using pure-Rust phase correlation.
         let cur_720 = view.frame_720();
         if last_step_walked {
@@ -1616,10 +1656,11 @@ pub fn run_pond_fishing_with_backend(
 
             let mut active_target = Some(initial_target);
             let mut active_seg = seg;
-            let mut trace = ApproachTrace {
+            pending_return_trace = ApproachTrace {
                 pre_approach_plan: Some(plan.clone()),
                 ..ApproachTrace::default()
             };
+            let trace = &mut pending_return_trace;
             let mut approach_preview_deg = plan.preview_bearing_deg;
 
             // Check if shore approach is needed (far from water edge or outside immediate ready band).
@@ -1731,11 +1772,12 @@ pub fn run_pond_fishing_with_backend(
                         cur_frame = capture_fresh_settled_after(ctx, settled_at, frame_timeout)?;
                         let next_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
                         // R6 + RR2: Check BOTH total displacement AND projection onto expected motion
                         // direction (ground moves opposite to walk keys `(-vx, -vy)`), and
                         // distinguish unmeasurable (`None`) from confirmed motion vs stall.
+                        // Record the executed approach pulse BEFORE `check_stamina` so an auto-eat
+                        // interruption right after stepping off-route never loses this step.
                         let (vx, vy) = walk_keys_unit_vector(&step_keys);
                         let shift = measure_ground_shift_px(&prev_img, next_view.frame_720());
                         match shift {
@@ -1784,6 +1826,8 @@ pub fn run_pond_fishing_with_backend(
                                 });
                             }
                         }
+
+                        stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &next_view)?;
 
                         // R6: Always refresh segmentation and target fish on the final frame BEFORE
                         // breaking on air wall so a vanished fish can never be cast at from a stale frame.
@@ -2311,10 +2355,12 @@ pub fn run_pond_fishing_with_backend(
                     &mut patrol,
                     &mut skip_zones,
                     runtime_cfg,
-                    &trace,
+                    trace,
                     &mut cur_frame,
                     &mut return_steps,
                 )?;
+            } else {
+                *trace = ApproachTrace::default();
             }
 
             patrol.reset_transient_streaks();

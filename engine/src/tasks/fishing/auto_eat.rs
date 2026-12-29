@@ -247,7 +247,7 @@ pub fn recover_stamina_via_auto_eat(
     let init_view =
         FrameView::new(&cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
     if dialogue.detect_dialogue(&init_view).is_some() {
-        let dismiss_outcome = dismiss_catch_dialogue_with_guard(
+        let dismiss_outcome = match dismiss_catch_dialogue_with_guard(
             ctx,
             vision,
             dialogue,
@@ -255,7 +255,21 @@ pub fn recover_stamina_via_auto_eat(
             Some(pre_emit_guard),
             Some(Arc::clone(&cur_frame)),
             &cfg.dialogue,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(RuntimeError::EmitBlocked(reason)) => {
+                cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
+                return Err(fail_with_safety_stop(
+                    ctx,
+                    stop_guard,
+                    pre_emit_guard,
+                    &cur_frame,
+                    "stamina_eat_blocked",
+                    format!("pre-eat dialogue dismissal blocked ({reason:?}); stopping safely"),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         match dismiss_outcome {
             DialogueDismissOutcome::Dismissed { steps } => {
                 if steps > 0 {
@@ -284,40 +298,71 @@ pub fn recover_stamina_via_auto_eat(
         }
     }
 
+    // Shared bounded helper for controlled 3D line retraction during pre-eat (used in both Step 3b
+    // and Step 4 if an active rod settles after a cast-release transition frame). Never leaks raw
+    // `RuntimeError::EmitBlocked`; always converges to UID-masked `SafetyStop("stamina_eat_blocked")`.
+    let retract_active_rod_for_eat =
+        |cur_frame: &mut Arc<Frame>, stop_guard: &FishingStopGuard| -> Result<(), RuntimeError> {
+            match retract_cast_and_wait_with_guard(
+                ctx,
+                vision,
+                Some(stop_guard),
+                Some(pre_emit_guard),
+                Duration::from_millis(cfg.retract_timeout_ms.max(100)),
+                cfg.retract_retries.max(1),
+            ) {
+                Ok(true) => {
+                    *cur_frame = sleep_and_capture_settled_after(
+                        ctx,
+                        ctx.now(),
+                        Duration::from_millis(cfg.pre_eat_settle_ms),
+                        frame_timeout,
+                    )?;
+                    Ok(())
+                }
+                Ok(false) => {
+                    if let Some(latest) = ctx.latest_frame() {
+                        *cur_frame = latest;
+                    }
+                    Err(fail_with_safety_stop(
+                        ctx,
+                        stop_guard,
+                        pre_emit_guard,
+                        cur_frame,
+                        "stamina_eat_blocked",
+                        "active fishing rod could not be retracted to idle HUD before auto-eat",
+                    ))
+                }
+                Err(RuntimeError::EmitBlocked(reason)) => {
+                    if let Some(latest) = ctx.latest_frame() {
+                        *cur_frame = latest;
+                    }
+                    Err(fail_with_safety_stop(
+                        ctx,
+                        stop_guard,
+                        pre_emit_guard,
+                        cur_frame,
+                        "stamina_eat_blocked",
+                        format!("pre-eat rod retraction blocked ({reason:?}); stopping safely"),
+                    ))
+                }
+                Err(err) => Err(err),
+            }
+        };
+
     // Step 3b: If fishing line is still cast / rod is active, safely retract via 3D LMB pulse.
+    let mut pre_eat_retract_done = false;
     let post_dlg_view =
         FrameView::new(&cur_frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
     if vision.is_fishing_rod_active(&post_dlg_view) {
-        let retracted = retract_cast_and_wait_with_guard(
-            ctx,
-            vision,
-            Some(stop_guard),
-            Some(pre_emit_guard),
-            Duration::from_millis(cfg.retract_timeout_ms.max(100)),
-            cfg.retract_retries.max(1),
-        )?;
-        if !retracted {
-            cur_frame = ctx.latest_frame().unwrap_or(cur_frame);
-            return Err(fail_with_safety_stop(
-                ctx,
-                stop_guard,
-                pre_emit_guard,
-                &cur_frame,
-                "stamina_eat_blocked",
-                "active fishing rod could not be retracted to idle HUD before auto-eat",
-            ));
-        }
-        cur_frame = sleep_and_capture_settled_after(
-            ctx,
-            ctx.now(),
-            Duration::from_millis(cfg.pre_eat_settle_ms),
-            frame_timeout,
-        )?;
+        pre_eat_retract_done = true;
+        retract_active_rod_for_eat(&mut cur_frame, stop_guard)?;
     }
 
     // Step 4: Verify on a causal fresh settled idle frame that `[Z]` keycap is visible,
     // UI is not blocked, no dialogue is open, and the quick-food slot is non-empty.
-    let pre_idle_deadline = ctx.now() + Duration::from_millis(cfg.pre_eat_idle_timeout_ms.max(50));
+    let mut pre_idle_deadline =
+        ctx.now() + Duration::from_millis(cfg.pre_eat_idle_timeout_ms.max(50));
     let poll_step = Duration::from_millis(cfg.poll_interval_ms.clamp(25, 400));
     let (pre_zero_hunger, pre_no_stamina) = loop {
         if ctx.is_stopped() {
@@ -345,6 +390,13 @@ pub fn recover_stamina_via_auto_eat(
                 "stamina_eat_blocked",
                 "game reported quick-food UI blocked before auto-eat; stopping safely",
             ));
+        }
+        if !pre_eat_retract_done && vision.is_fishing_rod_active(&view) {
+            pre_eat_retract_done = true;
+            retract_active_rod_for_eat(&mut cur_frame, stop_guard)?;
+            pre_idle_deadline =
+                ctx.now() + Duration::from_millis(cfg.pre_eat_idle_timeout_ms.max(50));
+            continue;
         }
 
         if is_settled_idle_hud(vision, &view) {

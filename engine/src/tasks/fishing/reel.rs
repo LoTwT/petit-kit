@@ -269,20 +269,39 @@ where
         let view =
             FrameView::new(&frame).map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
 
-        guard.check_stamina(ctx, stamina, &frame, &view)?;
-
-        if let Some(hit) = vision.detect_bite(&view) {
-            if ctx.is_stopped() {
-                return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+        if guard.policy().auto_eat {
+            // Under `auto_eat`, prioritize early catch dialogue settlement before low-stamina
+            // recovery so a catch that just depleted stamina is recorded and checked against
+            // `max_catches` before eating.
+            if let Some(hit) = dialogue.detect_dialogue(&view) {
+                if ctx.is_stopped() {
+                    return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+                }
+                return Ok(BiteOutcome::EarlyDialogue { hit, frame });
             }
-            return Ok(BiteOutcome::Bitten { hit, frame });
-        }
-
-        if let Some(hit) = dialogue.detect_dialogue(&view) {
-            if ctx.is_stopped() {
-                return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+            guard.check_stamina(ctx, stamina, &frame, &view)?;
+            if let Some(hit) = vision.detect_bite(&view) {
+                if ctx.is_stopped() {
+                    return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+                }
+                return Ok(BiteOutcome::Bitten { hit, frame });
             }
-            return Ok(BiteOutcome::EarlyDialogue { hit, frame });
+        } else {
+            guard.check_stamina(ctx, stamina, &frame, &view)?;
+
+            if let Some(hit) = vision.detect_bite(&view) {
+                if ctx.is_stopped() {
+                    return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+                }
+                return Ok(BiteOutcome::Bitten { hit, frame });
+            }
+
+            if let Some(hit) = dialogue.detect_dialogue(&view) {
+                if ctx.is_stopped() {
+                    return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+                }
+                return Ok(BiteOutcome::EarlyDialogue { hit, frame });
+            }
         }
 
         if now.saturating_duration_since(started_at) >= tab_grace {
@@ -425,10 +444,13 @@ pub fn dismiss_catch_dialogue_with_guard(
         return Err(RuntimeError::Stopped(ctx.stop_reason()));
     }
 
+    let auto_eat = guard.is_some_and(|g| g.policy().auto_eat);
     let effective_pre = pre_emit_guard.or_else(|| guard.and_then(FishingStopGuard::pre_emit_guard));
-    if let Some(pre) = effective_pre {
-        if pre.has_latched_stamina_alert() {
-            pre.check_latched_stamina_optional(ctx, guard)?;
+    if !auto_eat {
+        if let Some(pre) = effective_pre {
+            if pre.has_latched_stamina_alert() {
+                pre.check_latched_stamina_optional(ctx, guard)?;
+            }
         }
     }
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
@@ -519,8 +541,14 @@ pub fn dismiss_catch_dialogue_with_guard(
                     return Ok(DialogueDismissOutcome::StepLimitReached { steps });
                 }
                 // Single-press permit bound strictly to `(frame.seq, hit.kind)`.
-                let permit = effective_pre
-                    .and_then(|g| g.allow_dialogue_advance_for_frame(frame.seq, hit.kind));
+                // Under `auto_eat == true`, exempt recoverable low-stamina alerts so a catch that
+                // just depleted stamina finishes dismissing its dialogue and recording the catch
+                // before `auto_eat` runs.
+                let permit = effective_pre.and_then(|g| {
+                    g.allow_dialogue_advance_for_frame_with_stamina_exempt(
+                        frame.seq, hit.kind, auto_eat,
+                    )
+                });
                 let tap_res = ctx.key_tap(LogicalKey::Interact, MIN_KEY_PULSE_MS, &frame);
                 drop(permit);
 
@@ -551,11 +579,13 @@ pub fn dismiss_catch_dialogue_with_guard(
                     }
                     Err(RuntimeError::EmitBlocked(reason)) => {
                         // Never swallow or leak a stamina alert captured by the PreEmitHook:
-                        // resolve immediately into unified SafetyStop + triggering-frame diagnostic.
-                        if stamina_code_from_emit_block(&reason).is_some()
-                            || effective_pre
-                                .is_some_and(FishingPreEmitGuard::has_latched_stamina_alert)
-                        {
+                        // resolve immediately into unified SafetyStop + triggering-frame diagnostic
+                        // (when `auto_eat == false`, or if a non-recoverable stamina block occurred).
+                        let blocked_by_stamina = stamina_code_from_emit_block(&reason).is_some()
+                            || (!auto_eat
+                                && effective_pre
+                                    .is_some_and(FishingPreEmitGuard::has_latched_stamina_alert));
+                        if blocked_by_stamina {
                             return Err(resolve_stamina_emit_block(
                                 ctx,
                                 guard,
@@ -707,8 +737,10 @@ fn settle_reel_dialogue(
         Some(dialogue_frame),
         cfg,
     )?;
-    if let Some(pre) = effective_pre {
-        pre.check_latched_stamina(ctx, guard)?;
+    if !guard.policy().auto_eat {
+        if let Some(pre) = effective_pre {
+            pre.check_latched_stamina(ctx, guard)?;
+        }
     }
 
     guard.note_red_line_releases(red_releases);
@@ -765,29 +797,52 @@ pub fn run_reel_loop(
             red_releases: 0,
         });
     }
+    let auto_eat = guard.policy().auto_eat;
     let effective_pre = pre_emit_guard.or_else(|| guard.pre_emit_guard());
-    if let Some(pre) = effective_pre {
-        pre.check_latched_stamina(ctx, guard)?;
-    }
-
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let start_frame = current_or_fresh_frame(ctx, frame_timeout)?;
     let start_view = FrameView::new(&start_frame)
         .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-    guard.check_stamina(ctx, stamina, &start_frame, &start_view)?;
 
-    // If a catch dialogue is already visible on entry, dismiss directly without pressing LMB.
-    if dialogue.detect_dialogue(&start_view).is_some() {
-        return settle_reel_dialogue(
-            ctx,
-            vision,
-            dialogue,
-            guard,
-            pre_emit_guard,
-            start_frame,
-            0,
-            &cfg.dialogue,
-        );
+    if auto_eat {
+        // Under `auto_eat`, if a catch dialogue is already visible on entry, finish dismissing and
+        // recording the catch BEFORE low-stamina recovery (so `catches`, `note_fishing_progress`,
+        // and `max_catches` stay accurate).
+        if dialogue.detect_dialogue(&start_view).is_some() {
+            return settle_reel_dialogue(
+                ctx,
+                vision,
+                dialogue,
+                guard,
+                pre_emit_guard,
+                start_frame,
+                0,
+                &cfg.dialogue,
+            );
+        }
+        if let Some(pre) = effective_pre {
+            pre.check_latched_stamina(ctx, guard)?;
+        }
+        guard.check_stamina(ctx, stamina, &start_frame, &start_view)?;
+    } else {
+        if let Some(pre) = effective_pre {
+            pre.check_latched_stamina(ctx, guard)?;
+        }
+        guard.check_stamina(ctx, stamina, &start_frame, &start_view)?;
+
+        // If a catch dialogue is already visible on entry, dismiss directly without pressing LMB.
+        if dialogue.detect_dialogue(&start_view).is_some() {
+            return settle_reel_dialogue(
+                ctx,
+                vision,
+                dialogue,
+                guard,
+                pre_emit_guard,
+                start_frame,
+                0,
+                &cfg.dialogue,
+            );
+        }
     }
 
     let initial_lift = Duration::from_millis(cfg.initial_lift_ms);
@@ -828,8 +883,13 @@ pub fn run_reel_loop(
                 let view = FrameView::new(&frame)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
 
-                // Priority 1: Stamina safety stop (releases all inputs immediately & returns SafetyStop).
-                guard.check_stamina(ctx, stamina, &frame, &view)?;
+                // Priority 1 (when `auto_eat == false`): Stamina safety stop immediately interrupts.
+                // When `auto_eat == true`, fish landing simultaneously deducts stamina and restores
+                // idle HUD (with catch toast or catch dialogue), so finish catch verification /
+                // settlement first and check stamina only on non-landing reel frames.
+                if !auto_eat {
+                    guard.check_stamina(ctx, stamina, &frame, &view)?;
+                }
 
                 // Priority 2: New-catch / encyclopedia dialogue bubble -> release immediately.
                 if dialogue.detect_dialogue(&view).is_some() {
@@ -909,7 +969,9 @@ pub fn run_reel_loop(
                                 last_seq = ev_frame.seq;
                                 let ev_view = FrameView::new(&ev_frame)
                                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                                guard.check_stamina(ctx, stamina, &ev_frame, &ev_view)?;
+                                if !auto_eat {
+                                    guard.check_stamina(ctx, stamina, &ev_frame, &ev_view)?;
+                                }
                                 if dialogue.detect_dialogue(&ev_view).is_some() {
                                     return Ok(InternalReelExit::NewCatchDialogue {
                                         frame: ev_frame,
@@ -933,6 +995,12 @@ pub fn run_reel_loop(
                         ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
                     }
                     continue;
+                }
+
+                // Under `auto_eat == true`, check stamina only on active non-landing reel frames
+                // (never preempt a fast landing that already restored idle HUD during `idle_grace`).
+                if auto_eat && !is_idle_hud(vision, &view) {
+                    guard.check_stamina(ctx, stamina, &frame, &view)?;
                 }
 
                 // Priority 4: Red-line tension detection via `ReelBackgroundModel` + `RoundLineLock`.

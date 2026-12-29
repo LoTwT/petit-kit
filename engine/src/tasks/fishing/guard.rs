@@ -589,6 +589,7 @@ struct DialoguePermitEntry {
     token: u64,
     frame_seq: u64,
     expected_kind: DialogueKind,
+    allow_recoverable_stamina: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +765,19 @@ impl FishingPreEmitGuard {
         frame_seq: u64,
         expected_kind: DialogueKind,
     ) -> Option<DialogueDismissPermit<'_>> {
+        self.allow_dialogue_advance_for_frame_with_stamina_exempt(frame_seq, expected_kind, false)
+    }
+
+    /// Authorize a single `LogicalKey::Interact` press bound to `(frame_seq, expected_kind)`,
+    /// optionally allowing recoverable low-stamina alerts (`ZeroHunger` / `NoStaminaIcon` /
+    /// `CenterToastPill`) to be bypassed without latching a stop alert so catch-dialogue
+    /// settlement completes before `auto_eat` runs.
+    pub fn allow_dialogue_advance_for_frame_with_stamina_exempt(
+        &self,
+        frame_seq: u64,
+        expected_kind: DialogueKind,
+        allow_recoverable_stamina: bool,
+    ) -> Option<DialogueDismissPermit<'_>> {
         if expected_kind == DialogueKind::Waiting {
             return None;
         }
@@ -776,6 +790,7 @@ impl FishingPreEmitGuard {
             token,
             frame_seq,
             expected_kind,
+            allow_recoverable_stamina,
         });
         Some(DialogueDismissPermit { guard: self, token })
     }
@@ -894,22 +909,35 @@ impl FishingPreEmitGuard {
             ));
         }
 
-        // 2. During an active `auto_eat` recovery session, allow strictly controlled pre-eat
-        //    dialogue advance (`DialogueDismissPermit`) and 3D line retraction
-        //    (`StaminaRecoveryRetractPermit`) to bypass `stamina_alert` without latching a stop.
-        if self.is_in_auto_eat_recovery() {
-            if matches!(action, InputAction::KeyDown(LogicalKey::Interact)) {
-                let mut permits = self
-                    .dialogue_permits
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !permits.is_empty() {
+        // 2. Controlled exemptions bypassing `stamina_alert` without latching a stop:
+        //    - Frame- & kind-bound `DialogueDismissPermit` (`KeyDown(Interact)` on non-`Waiting`
+        //      dialogue) when either inside `auto_eat` recovery OR granted with
+        //      `allow_recoverable_stamina == true` (for catch dialogue settlement under
+        //      `auto_eat == true`) while any active alert is recoverable.
+        //    - Frame-bound `StaminaRecoveryRetractPermit` (`MouseLeftDown` on dialogue-free frame)
+        //      during an active `auto_eat` recovery session.
+        let in_recovery = self.is_in_auto_eat_recovery();
+        if matches!(action, InputAction::KeyDown(LogicalKey::Interact)) {
+            let stamina_is_recoverable = state
+                .stamina_alert
+                .is_none_or(is_recoverable_stamina_alert);
+            let mut permits = self
+                .dialogue_permits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !permits.is_empty() {
+                let any_exempt = in_recovery
+                    || (stamina_is_recoverable
+                        && permits.iter().any(|p| p.allow_recoverable_stamina));
+                if any_exempt {
                     if let Some(kind) = state.dialogue_kind {
                         if kind != DialogueKind::Waiting {
-                            if let Some(idx) = permits
-                                .iter()
-                                .rposition(|p| p.frame_seq == frame.seq && p.expected_kind == kind)
-                            {
+                            if let Some(idx) = permits.iter().rposition(|p| {
+                                p.frame_seq == frame.seq
+                                    && p.expected_kind == kind
+                                    && (in_recovery
+                                        || (p.allow_recoverable_stamina && stamina_is_recoverable))
+                            }) {
                                 permits.remove(idx);
                                 return EmitGuardDecision::Allow;
                             }
@@ -920,23 +948,23 @@ impl FishingPreEmitGuard {
                     ));
                 }
             }
+        }
 
-            if matches!(action, InputAction::MouseLeftDown(_)) {
-                let mut permits = self
-                    .retract_permits
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !permits.is_empty() {
-                    if state.dialogue_kind.is_none() {
-                        if let Some(idx) = permits.iter().rposition(|p| p.frame_seq == frame.seq) {
-                            permits.remove(idx);
-                            return EmitGuardDecision::Allow;
-                        }
+        if in_recovery && matches!(action, InputAction::MouseLeftDown(_)) {
+            let mut permits = self
+                .retract_permits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !permits.is_empty() {
+                if state.dialogue_kind.is_none() {
+                    if let Some(idx) = permits.iter().rposition(|p| p.frame_seq == frame.seq) {
+                        permits.remove(idx);
+                        return EmitGuardDecision::Allow;
                     }
-                    return EmitGuardDecision::Abort(EmitBlockReason::Other(
-                        "fishing_retract_permit_mismatch".into(),
-                    ));
                 }
+                return EmitGuardDecision::Abort(EmitBlockReason::Other(
+                    "fishing_retract_permit_mismatch".into(),
+                ));
             }
         }
 
