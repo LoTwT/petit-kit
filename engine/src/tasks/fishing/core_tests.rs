@@ -7904,3 +7904,477 @@ fn pr3_r2_1_reel_lmb_repress_and_hookset_settle_exhausting_catches_under_auto_ea
         input.assert_zero_move_abs();
     }
 }
+
+/// PR-2 F4: `detect_catch_toast` compares `top_med` / `bot_med` against the pill's upper / lower
+/// band background medians so bright-water / dark-shoreline seams skewed into the bottom (or top)
+/// `~10–15 px` of the pill are detected without introducing false positives on un-pilled shoreline
+/// seams or night scenes.
+#[test]
+fn pr2_f4_catch_toast_skewed_bottom_shoreline_seam_and_night_negatives() {
+    let vision = FishingVision::new().unwrap();
+
+    // Pill drawn by `draw_alpha_catch_toast_pill` spans `y = 320..364` (44 px tall):
+    // - `seam_y = 354`: dark shoreline shadow covers only the bottom `10 px` (`354..364`)!
+    // - `seam_y = 350`: dark shoreline shadow covers the bottom `14 px` (`350..364`)!
+    for seam_y in [350u32, 354u32] {
+        let mut skewed = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [34, 38, 36]).unwrap();
+        for y in 0..seam_y {
+            for x in 0..REF_WIDTH {
+                skewed.set_pixel(x, y, [180, 145, 70]);
+            }
+        }
+        // Without the translucent pill, the raw two-tone shoreline seam must NOT false-trigger.
+        let raw_frame = frame_from_bgr(1, Instant::now(), &skewed);
+        assert!(
+            vision
+                .detect_catch_toast(&FrameView::new(&raw_frame).unwrap())
+                .is_none(),
+            "un-pilled bright/dark shoreline seam at y={seam_y} must not false-trigger"
+        );
+
+        // With the translucent alpha-blended catch toast pill overlapping the narrow bottom band,
+        // `detect_catch_toast` MUST succeed.
+        draw_alpha_catch_toast_pill(&mut skewed, [18, 18, 22], 0.65);
+        let pill_frame = frame_from_bgr(2, Instant::now(), &skewed);
+        assert!(
+            vision
+                .detect_catch_toast(&FrameView::new(&pill_frame).unwrap())
+                .is_some(),
+            "catch toast with shoreline seam skewed to bottom {} px (seam_y={seam_y}) must be detected",
+            364 - seam_y
+        );
+    }
+
+    // Top-skewed overhang shadow (`y < 332`, top `12 px` dark shadow + bottom `32 px` bright water).
+    {
+        let mut top_skewed = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [180, 145, 70]).unwrap();
+        for y in 0..332u32 {
+            for x in 0..REF_WIDTH {
+                top_skewed.set_pixel(x, y, [34, 38, 36]);
+            }
+        }
+        draw_alpha_catch_toast_pill(&mut top_skewed, [18, 18, 22], 0.65);
+        let f = frame_from_bgr(3, Instant::now(), &top_skewed);
+        assert!(
+            vision.detect_catch_toast(&FrameView::new(&f).unwrap()).is_some(),
+            "catch toast with dark overhang shadow in top 12 px must be detected"
+        );
+    }
+
+    // Two-tone dark night seam (`y < 350` dark soil `[40, 44, 42]`, `y >= 350` darker night water
+    // `[24, 28, 30]`) + dim water patch (`max V = 90`) + dashed white glints (NO pill) must NOT trigger.
+    {
+        let mut night_seam = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [24, 28, 30]).unwrap();
+        for y in 0..350u32 {
+            for x in 0..REF_WIDTH {
+                night_seam.set_pixel(x, y, [40, 44, 42]);
+            }
+        }
+        for y in 334..346u32 {
+            for x in 50..62u32 {
+                night_seam.set_pixel(x, y, [90, 65, 35]);
+            }
+        }
+        for dash in 0..8u32 {
+            let dx0 = 104 + dash * 16;
+            for y in 332..346u32 {
+                for x in dx0..(dx0 + 4) {
+                    night_seam.set_pixel(x, y, [215, 215, 215]);
+                }
+            }
+        }
+        let f = frame_from_bgr(4, Instant::now(), &night_seam);
+        assert!(
+            vision.detect_catch_toast(&FrameView::new(&f).unwrap()).is_none(),
+            "two-tone dark night seam + dim water patch + dashed white glints must NOT trigger catch toast"
+        );
+    }
+}
+
+/// PR-3 F1: `StaminaVision::locate_z_keycap` runs 3-channel BGR ZNCC + SQDIFF directly over
+/// `FOOD_KEY_SEARCH_ROI` (`1048, 575, 110×87`), accurately locating the real `[Z]` keycap even when
+/// both a colored distractor (higher 1-channel grayscale ZNCC) and a scaled-contrast grayscale
+/// distractor (higher 3-channel ZNCC, failing SQDIFF) coexist inside `FOOD_KEY_SEARCH_ROI`.
+#[test]
+fn pr3_f1_locate_z_keycap_resists_colored_and_high_contrast_gray_distractors_in_roi() {
+    let stamina = StaminaVision::new().unwrap();
+    let tpl = &FishingTestAssets::shared().food_z_key;
+
+    let paint_distractors = |img: &mut BgrImage| {
+        for y in 0..tpl.height() {
+            for x in 0..tpl.width() {
+                let px = tpl.pixel(x, y).unwrap();
+                let luma = crate::vision::cv::bgr_pixel_to_gray(px[0], px[1], px[2]);
+                // 1) Colored distractor at `(1050, 577)` inside `FOOD_KEY_SEARCH_ROI`:
+                //    BT.601 luma `0.114*(255-L) + 0.587*L + 0.299*(255-L) = 105.3 + 0.174*L` has
+                //    grayscale ZNCC > 0.99 against `tpl_gray`, while 3-channel BGR has inverted B/R.
+                img.set_pixel(1050 + x, 577 + y, [255 - luma, luma, 255 - luma]);
+                // 2) Scaled-contrast grayscale distractor at `(1125, 632)` inside `FOOD_KEY_SEARCH_ROI`:
+                //    3-channel BGR ZNCC ~ 1.0, but fails absolute BGR SQDIFF (`< 0.78`).
+                let scaled = luma / 4;
+                img.set_pixel(1125 + x, 632 + y, [scaled, scaled, scaled]);
+            }
+        }
+    };
+
+    // Distractors alone (no real `[Z]` keycap) MUST return `None`.
+    let mut distractors_only = base_water_scene();
+    paint_distractors(&mut distractors_only);
+    let f_neg = frame_from_bgr(1, Instant::now(), &distractors_only);
+    assert_eq!(
+        stamina.locate_z_keycap(&FrameView::new(&f_neg).unwrap()),
+        None,
+        "colored + scaled-contrast distractors without real [Z] keycap must return None"
+    );
+
+    // Real `[Z]` keycap at `(1081, 595)` with mild `±5` sensor noise (so its ZNCC < 0.999, strictly
+    // below both the colored distractor's 1-ch gray ZNCC and the scaled decoy's 3-ch ZNCC) MUST
+    // still be located accurately at center `(1081 + 11, 595 + 9) = (1092, 604)`.
+    let mut with_real_z = distractors_only;
+    for y in 0..tpl.height() {
+        for x in 0..tpl.width() {
+            let px = tpl.pixel(x, y).unwrap();
+            let delta: i16 = if (x + y) % 2 == 0 { 5 } else { -5 };
+            let jitter = |v: u8| -> u8 { (i16::from(v) + delta).clamp(0, 255) as u8 };
+            with_real_z.set_pixel(
+                1081 + x,
+                595 + y,
+                [jitter(px[0]), jitter(px[1]), jitter(px[2])],
+            );
+        }
+    }
+    let f_pos = frame_from_bgr(2, Instant::now(), &with_real_z);
+    let hit = stamina
+        .locate_z_keycap(&FrameView::new(&f_pos).unwrap())
+        .expect("real [Z] keycap must be located despite coexisting colored & grayscale distractors");
+    assert_eq!(hit, RefPoint::new(1081 + tpl.width() / 2, 595 + tpl.height() / 2));
+}
+
+/// PR-3 F2:
+/// - Step 5 refreshes `eat_frame` via `current_or_fresh_frame` instead of reusing an aged cached
+///   `latest_frame` beyond `FRESH_ACTION_FRAME_MAX_AGE` / `DEFAULT_INTENT_TTL`.
+/// - Step 6 requires `!stamina.has_center_toast_pill(&view)` before confirming recovery whenever
+///   `stop_guard.policy().stamina_policy.stop_on_center_toast_pill` is explicitly enabled.
+#[test]
+fn pr3_f2_auto_eat_step5_refreshes_stale_frame_and_step6_waits_for_center_toast_pill() {
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    // Subcase A: `stop_on_center_toast_pill == true` — Step 6 MUST NOT declare recovery while the
+    // top-center dark toast pill remains on screen (even after eating animation hides/restores HUD
+    // and `toast_fade_guard_ms` has passed), and succeeds once the pill actually clears for
+    // `recovery_confirm_frames` consecutive frames (or fails with `stamina_eat_failed` if persistent).
+    for pill_clears_after_polls in [None, Some(4usize)] {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_pressed = Arc::new(AtomicBool::new(false));
+        let z_obs = Arc::clone(&z_pressed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))) {
+                z_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let post_z_polls = Arc::new(AtomicUsize::new(0));
+        let polls_prod = Arc::clone(&post_z_polls);
+        let z_prod = Arc::clone(&z_pressed);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if !z_prod.load(Ordering::SeqCst) {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    draw_food_equipped(&mut img);
+                    draw_center_toast_pill(&mut img);
+                } else {
+                    let poll_idx = polls_prod.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Poll 1: eating animation hides idle HUD (`saw_animation = true`).
+                    // Poll 2+: idle HUD returns, while center toast pill persists until `clear_at`.
+                    if poll_idx >= 2 {
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                        draw_food_equipped(&mut img);
+                    }
+                    let keep_pill = match pill_clears_after_polls {
+                        None => true,
+                        Some(clear_at) => poll_idx <= clear_at,
+                    };
+                    if keep_pill {
+                        draw_center_toast_pill(&mut img);
+                    }
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let strict_policy = StaminaGuardPolicy {
+            stop_on_center_toast_pill: true,
+            ..Default::default()
+        };
+        let pre_emit =
+            FishingPreEmitGuard::new(Arc::clone(&dialogue), Arc::clone(&stamina), strict_policy);
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                stamina_policy: strict_policy,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let f0 = ctx.latest_frame().unwrap();
+        let res = recover_stamina_via_auto_eat(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            &pre_emit,
+            &mut tracker,
+            &AutoEatConfig {
+                settle_timeout_ms: 900,
+                poll_interval_ms: 100,
+                toast_fade_guard_ms: 150,
+                recovery_confirm_frames: 2,
+                ..Default::default()
+            },
+            &f0,
+            "stamina_center_toast",
+        );
+
+        match pill_clears_after_polls {
+            None => {
+                let err = res.expect_err(
+                    "persistent center_toast_pill under stop_on_center_toast_pill=true must NOT be accepted as recovered",
+                );
+                assert!(
+                    matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_eat_failed"),
+                    "expected SafetyStop(stamina_eat_failed), got {err:?}"
+                );
+                assert_eq!(guard.stats().auto_eats, 0);
+            }
+            Some(clear_at) => {
+                let out = res.expect(
+                    "auto_eat must confirm recovery once center_toast_pill clears for 2 settled frames",
+                );
+                assert!(out.saw_animation);
+                assert!(
+                    post_z_polls.load(Ordering::SeqCst) >= clear_at + 2,
+                    "must wait until center_toast_pill clears plus 2 confirm frames"
+                );
+                assert_eq!(guard.stats().auto_eats, 1);
+            }
+        }
+        input.assert_zero_move_abs();
+    }
+
+    // Subcase B: Step 5 calls `current_or_fresh_frame(ctx, frame_timeout)` — if the clock stalls
+    // by `300 ms` (`> DEFAULT_INTENT_TTL = 250 ms`) between Step 4's frame inspection and Step 5's
+    // `latest_frame` lookup, Step 5 captures a fresh frame instead of handing the expired cached
+    // frame to `ctx.key_tap(QuickFood, ...)`.
+    {
+        struct StaleBeforeStep5Frames {
+            clock: Arc<MockClock>,
+            seq: AtomicU64,
+            latest_calls: AtomicUsize,
+            stalled_once: AtomicBool,
+            z_pressed: Arc<AtomicBool>,
+            post_z: AtomicUsize,
+            latest: Mutex<Option<Arc<Frame>>>,
+        }
+        impl StaleBeforeStep5Frames {
+            fn build_frame(&self) -> Arc<Frame> {
+                let s = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut img = base_water_scene();
+                if !self.z_pressed.load(Ordering::SeqCst) {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    draw_zero_hunger(&mut img);
+                    draw_food_equipped(&mut img);
+                } else if self.post_z.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    draw_food_equipped(&mut img);
+                }
+                let f = Arc::new(frame_from_bgr(s, self.clock.now(), &img));
+                *self.latest.lock().unwrap() = Some(Arc::clone(&f));
+                f
+            }
+        }
+        impl FrameSource for StaleBeforeStep5Frames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let call = self.latest_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    return Some(self.build_frame());
+                }
+                // Call 3 is Step 5's `current_or_fresh_frame` -> `ctx.latest_frame()`: simulate a
+                // 300 ms scheduling/GC pause so the cached frame is older than `DEFAULT_INTENT_TTL`.
+                if call == 3 && !self.stalled_once.swap(true, Ordering::SeqCst) {
+                    self.clock.advance(Duration::from_millis(300));
+                }
+                self.latest.lock().unwrap().clone()
+            }
+            fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(20));
+                Ok(self.build_frame())
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(
+                        after.saturating_duration_since(self.clock.now())
+                            + Duration::from_millis(10),
+                    );
+                }
+                Ok(self.build_frame())
+            }
+            fn close(&self) {}
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_pressed = Arc::new(AtomicBool::new(false));
+        let z_obs = Arc::clone(&z_pressed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(rec, RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))) {
+                z_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let frames = Arc::new(StaleBeforeStep5Frames {
+            clock: Arc::clone(&clock),
+            seq: AtomicU64::new(0),
+            latest_calls: AtomicUsize::new(0),
+            stalled_once: AtomicBool::new(false),
+            z_pressed: Arc::clone(&z_pressed),
+            post_z: AtomicUsize::new(0),
+            latest: Mutex::new(None),
+        });
+        let ctx = TaskContext::new(
+            1,
+            frames.clone(),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let mut tracker = AutoEatTracker::new();
+        let f0 = ctx.latest_frame().unwrap();
+        let out = recover_stamina_via_auto_eat(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            &pre_emit,
+            &mut tracker,
+            &AutoEatConfig {
+                poll_interval_ms: 60,
+                ..Default::default()
+            },
+            &f0,
+            "stamina_zero_hunger",
+        )
+        .expect("Step 5 must refresh an aged cached frame via current_or_fresh_frame and tap Z cleanly");
+        assert!(frames.stalled_once.load(Ordering::SeqCst));
+        assert_eq!(out.total_eats, 1);
+        input.assert_zero_move_abs();
+    }
+}
+
+/// PR-3 F3: `FishingStopGuard::trigger_stamina_safety_stop` logs `INFO` (not `WARN`) when
+/// `auto_eat && is_recoverable_stamina_alert(alert)` routes internally to auto-eat, and logs
+/// `WARN` only on a true safety stop (`auto_eat == false` or non-recoverable `FoodSlotEmpty`).
+#[test]
+fn pr3_f3_stamina_guard_logs_info_on_auto_eat_routing_and_warn_on_true_stop() {
+    use crate::runtime::{LogRing, LogRingLayer};
+    use crate::tasks::fishing::guard::{StaminaAlert, StaminaSnapshot};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let clock = Arc::new(MockClock::new());
+    let input = TimedMockInput::new(Arc::clone(&clock));
+    let frames = ResponsiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Box::new(|seq, now, _| frame_from_bgr(seq, now, &base_water_scene())),
+    );
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+    let f = ctx.latest_frame().unwrap();
+    let ring = Arc::new(LogRing::new(32));
+    let subscriber = tracing_subscriber::registry().with(LogRingLayer::new(Arc::clone(&ring)));
+
+    tracing::subscriber::with_default(subscriber, || {
+        let auto_eat_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let _ = auto_eat_guard.trigger_stamina_safety_stop(
+            &ctx,
+            StaminaAlert::NoStaminaIcon,
+            StaminaSnapshot::default(),
+            &f,
+        );
+        let logs = ring.recent(10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, "INFO");
+        assert!(logs[0]
+            .message
+            .contains("routing to auto-eat recovery"));
+
+        let _ = auto_eat_guard.trigger_stamina_safety_stop(
+            &ctx,
+            StaminaAlert::FoodSlotEmpty,
+            StaminaSnapshot::default(),
+            &f,
+        );
+        let logs = ring.recent(10);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[1].level, "WARN");
+        assert!(logs[1]
+            .message
+            .contains("fishing stamina safety stop triggered"));
+    });
+}

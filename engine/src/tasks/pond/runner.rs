@@ -558,6 +558,10 @@ fn execute_light_pitch_self_heal(
     aim_strategy: &mut dyn PondAimStrategy,
 ) -> Result<(), RuntimeError> {
     if runtime_cfg.light_pitch.steps == 0 {
+        *prev_patrol_720 = None;
+        *last_step_walked = false;
+        aim_strategy.reset_patrol_tracking();
+        *cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
         return Ok(());
     }
     release_all_held_best_effort(ctx, cur_frame);
@@ -646,13 +650,13 @@ fn require_idle_rod_recovery(
                     return Ok(true);
                 }
                 if vision.is_fishing_rod_active(&after_view) {
-                    let retry_ok = reset_active_rod_with_guard(
+                    let retry_ok = defer_dialogue_emit_block(reset_active_rod_with_guard(
                         ctx,
                         vision,
                         Some(guard),
                         Some(pre_emit_guard),
                         &runtime_cfg.rod,
-                    )?;
+                    ))?;
                     if let Some(latest) = ctx.latest_frame() {
                         *cur_frame = latest;
                     }
@@ -698,7 +702,13 @@ fn require_idle_rod_recovery(
             let elapsed = ctx.now().saturating_duration_since(occluded_since);
             if elapsed >= occlusion_limit {
                 release_all_held_best_effort(ctx, cur_frame);
-                save_pond_safety_diagnostic(ctx, true, "hud_occluded", cur_frame, diag_seq);
+                save_pond_safety_diagnostic(
+                    ctx,
+                    runtime_cfg.save_safety_diagnostics,
+                    "hud_occluded",
+                    cur_frame,
+                    diag_seq,
+                );
                 tracing::warn!(
                     context,
                     elapsed_ms = elapsed.as_millis() as u64,
@@ -1456,7 +1466,13 @@ pub fn run_pond_fishing_with_backend(
             let elapsed = now.saturating_duration_since(since);
             let occlusion_limit = Duration::from_millis(runtime_cfg.hud_occlusion_timeout_ms.max(1));
             if elapsed >= occlusion_limit {
-                save_pond_safety_diagnostic(ctx, true, "hud_occluded", &cur_frame, &mut diag_seq);
+                save_pond_safety_diagnostic(
+                    ctx,
+                    runtime_cfg.save_safety_diagnostics,
+                    "hud_occluded",
+                    &cur_frame,
+                    &mut diag_seq,
+                );
                 tracing::warn!(
                     elapsed_ms = elapsed.as_millis() as u64,
                     frame_seq = cur_frame.seq,

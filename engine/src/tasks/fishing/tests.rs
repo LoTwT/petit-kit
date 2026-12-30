@@ -92,12 +92,12 @@ fn draw_line_bgr(img: &mut BgrImage, x0: i32, y0: i32, x1: i32, y1: i32, color: 
 }
 
 // ===========================================================================
-// 1. All 14 Embedded Templates Decode Cleanly
+// 1. All 16 Embedded Templates Decode Cleanly
 // ===========================================================================
 
 #[test]
-fn all_14_embedded_fishing_templates_decode_cleanly() {
-    let templates: [(&str, &[u8], u32, u32); 14] = [
+fn all_16_embedded_fishing_templates_decode_cleanly() {
+    let templates: [(&str, &[u8], u32, u32); 16] = [
         ("bite_icon.png", include_bytes!("../../../../assets/templates/fishing/bite_icon.png"), 21, 22),
         ("cast_bobber_hit.png", include_bytes!("../../../../assets/templates/fishing/cast_bobber_hit.png"), 30, 36),
         ("cast_bobber_miss.png", include_bytes!("../../../../assets/templates/fishing/cast_bobber_miss.png"), 30, 36),
@@ -112,6 +112,8 @@ fn all_14_embedded_fishing_templates_decode_cleanly() {
         ("food_no_stamina.png", include_bytes!("../../../../assets/templates/fishing/food_no_stamina.png"), 66, 24),
         ("food_zero_mask.png", include_bytes!("../../../../assets/templates/fishing/food_zero_mask.png"), 15, 20),
         ("food_empty.png", include_bytes!("../../../../assets/templates/fishing/food_empty.png"), 33, 30),
+        ("food_z_key.png", include_bytes!("../../../../assets/templates/fishing/food_z_key.png"), 23, 19),
+        ("food_ui_blocked.png", include_bytes!("../../../../assets/templates/fishing/food_ui_blocked.png"), 182, 27),
     ];
 
     for (name, bytes, exp_w, exp_h) in templates {
@@ -133,6 +135,9 @@ fn all_14_embedded_fishing_templates_decode_cleanly() {
     assert!(report.dialogue.is_none());
     assert!(!report.zero_hunger);
     assert!(!report.no_stamina_icon);
+    assert!(!report.food_hud_visible);
+    assert!(!report.food_slot_empty);
+    assert!(!report.food_ui_blocked);
 }
 
 // ===========================================================================

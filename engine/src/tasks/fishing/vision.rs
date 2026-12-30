@@ -2974,10 +2974,14 @@ impl FishingVision {
 
         const BAND_H: usize = 40;
         const EXT_PAD: usize = 10;
+        const EDGE_BAR_H: usize = 14;
         const ICON_W: usize = 48;
         const MIN_PILL_W: usize = 100;
         const MAX_PILL_W: usize = 365;
         let mut best: Option<(f64, CatchToastHit)> = None;
+        let mut bar_grays = Vec::with_capacity(MAX_PILL_W * BAND_H / 2);
+        let mut top_bar_grays = Vec::with_capacity(MAX_PILL_W * EDGE_BAR_H / 2);
+        let mut bot_bar_grays = Vec::with_capacity(MAX_PILL_W * EDGE_BAR_H / 2);
 
         // Require exterior padding rows above and below the candidate pill for local boundary contrast.
         for y0 in (EXT_PAD..=h - BAND_H - EXT_PAD).step_by(4) {
@@ -3048,12 +3052,14 @@ impl FishingVision {
                     continue;
                 }
 
-                // 1. Estimate the candidate pill's own blended bar background (gray & BGR) from
-                //    non-white pixels inside the text half, plus verify uniform dark-bar coverage.
+                // 1. Estimate the candidate pill's own blended bar background (gray & BGR) plus
+                //    upper/lower edge-adjacent interior bands, and verify uniform dark-bar coverage.
                 let pill_area = pw * BAND_H;
                 let mut bar_px = 0usize;
                 let mut bar_cols = 0usize;
-                let mut bar_grays = Vec::with_capacity(pill_area / 2);
+                bar_grays.clear();
+                top_bar_grays.clear();
+                bot_bar_grays.clear();
                 for cx in pill_x0..pill_x1 {
                     let mut col_bar = 0usize;
                     for y in y0..y1 {
@@ -3061,7 +3067,14 @@ impl FishingVision {
                         if bar_px_ok[idx] && !white_text[idx] {
                             bar_px += 1;
                             col_bar += 1;
-                            bar_grays.push(gray[idx]);
+                            let gy = gray[idx];
+                            bar_grays.push(gy);
+                            if y < y0 + EDGE_BAR_H {
+                                top_bar_grays.push(gy);
+                            }
+                            if y >= y1 - EDGE_BAR_H {
+                                bot_bar_grays.push(gy);
+                            }
                         }
                     }
                     if col_bar * 4 >= BAND_H {
@@ -3081,10 +3094,22 @@ impl FishingVision {
                 if pill_bg_med > 136.0 {
                     continue;
                 }
+                let top_bar_med = if top_bar_grays.is_empty() {
+                    pill_bg_med
+                } else {
+                    percentile_u8_slice(&top_bar_grays, 50.0)
+                };
+                let bot_bar_med = if bot_bar_grays.is_empty() {
+                    pill_bg_med
+                } else {
+                    percentile_u8_slice(&bot_bar_grays, 50.0)
+                };
 
-                // 1b. Per-edge local vertical boundary check against exterior strips above & below
-                //     the pill (handles bright-water/dark-shadow shoreline seams and deep-night
-                //     dark-on-dark fixed points without losing rejection of seamless night ground).
+                // 1b. Per-edge local vertical boundary check comparing exterior strips above &
+                //     below the pill (`top_med` / `bot_med`) against the pill's own upper / lower
+                //     band background medians (`top_bar_med` / `bot_bar_med`), handling skewed
+                //     bright-water/dark-shadow shoreline seams (even in the bottom ~10–15 px) and
+                //     deep-night dark-on-dark fixed points while still rejecting seamless night ground.
                 let mut top_grays = Vec::with_capacity(pw * EXT_PAD);
                 let mut bot_grays = Vec::with_capacity(pw * EXT_PAD);
                 let mut ext_white_in_text = 0usize;
@@ -3116,19 +3141,19 @@ impl FishingVision {
                 if pill_bg_iqr > iqr_limit {
                     continue;
                 }
-                let edge_ok = |edge_med: f64| -> bool {
+                let edge_ok = |edge_med: f64, local_bar_med: f64| -> bool {
                     if edge_med >= 52.0 {
-                        edge_med - pill_bg_med >= 10.0 && pill_bg_med <= edge_med * 0.84
+                        edge_med - local_bar_med >= 10.0 && local_bar_med <= edge_med * 0.84
                     } else {
-                        pill_bg_med <= 55.0 && pill_bg_med <= edge_med + 12.0
+                        local_bar_med <= 55.0 && local_bar_med <= edge_med + 12.0
                     }
                 };
-                if !edge_ok(top_med) || !edge_ok(bot_med) {
+                if !edge_ok(top_med, top_bar_med) || !edge_ok(bot_med, bot_bar_med) {
                     continue;
                 }
                 let both_edges_dark = top_med < 52.0 && bot_med < 52.0;
                 let has_dark_boundary_step =
-                    (top_med - pill_bg_med).abs().min((bot_med - pill_bg_med).abs()) >= 5.0;
+                    (top_med - top_bar_med).abs().min((bot_med - bot_bar_med).abs()) >= 5.0;
 
                 // 2. Right white-text zone density, vertical containment, contrast, and horizontal
                 //    stroke alternation (rejects continuous patrol white lines & glare bands).
@@ -3694,7 +3719,7 @@ pub struct StaminaVision {
     ui_blocked_tpls: Vec<GrayImage>,
     zero_shape: GrayImage,
     empty_tpls: Vec<GrayImage>,
-    z_key_tpls: Vec<(BgrImage, GrayImage)>,
+    z_key_tpls: Vec<BgrImage>,
 }
 
 impl StaminaVision {
@@ -3720,7 +3745,7 @@ impl StaminaVision {
         }
 
         let z_base = load_template_bgr_bytes(TPL_FOOD_Z_KEY_PNG)?;
-        let mut z_key_tpls = vec![(z_base.clone(), GrayImage::from_bgr(&z_base))];
+        let mut z_key_tpls = vec![z_base.clone()];
         for &sy in &[0.90_f64, 1.06] {
             let zh = ((z_base.height() as f64 * sy).round() as u32).max(1);
             let scaled = resize_bgr(
@@ -3730,8 +3755,7 @@ impl StaminaVision {
                 z_base.width(),
                 zh,
             )?;
-            let scaled_gray = GrayImage::from_bgr(&scaled);
-            z_key_tpls.push((scaled, scaled_gray));
+            z_key_tpls.push(scaled);
         }
 
         Ok(Self {
@@ -4072,28 +4096,18 @@ impl StaminaVision {
 
     /// Locate the bottom-right `[Z]` quick-eat keycap center in canonical `1280×720` coordinates.
     ///
-    /// Uses dual ZNCC (`>= 0.80`) + normalized SQDIFF similarity (`>= 0.78`) matching against the
-    /// embedded `food_z_key.png` template (with vertical scale variants `0.90` / `1.06`) inside
-    /// `FOOD_KEY_SEARCH_ROI`.
+    /// Runs 3-channel BGR ZNCC (`>= 0.80`) directly across `FOOD_KEY_SEARCH_ROI` followed by
+    /// normalized BGR SQDIFF similarity (`>= 0.78`) against the embedded `food_z_key.png` template
+    /// (with vertical scale variants `0.90` / `1.06`), avoiding grayscale false peaks or 1 px
+    /// chroma-peak shifts masking the real `[Z]` keycap.
     pub fn locate_z_keycap(&self, view: &FrameView<'_>) -> Option<RefPoint> {
         let f720 = view.frame_720();
-        let Ok(gray_720) = view.as_720_gray() else {
-            return None;
-        };
-        for (tpl_bgr, tpl_gray) in &self.z_key_tpls {
+        let mut best_hit: Option<(f64, RefPoint)> = None;
+        for tpl_bgr in &self.z_key_tpls {
             if FOOD_KEY_SEARCH_ROI.w < tpl_bgr.width() || FOOD_KEY_SEARCH_ROI.h < tpl_bgr.height() {
                 continue;
             }
-            // Fast grayscale ZNCC localization on cached 720p gray image, followed by full BGR
-            // ZNCC + SQDIFF verification at the matched patch.
-            let Ok(gm) = match_template_gray_ncc(gray_720, FOOD_KEY_SEARCH_ROI, tpl_gray) else {
-                continue;
-            };
-            if gm.score < FOOD_Z_KEY_CC_THRESHOLD - 0.08 {
-                continue;
-            }
-            let verify_roi = RefRect::new(gm.x, gm.y, tpl_bgr.width(), tpl_bgr.height());
-            let Ok(m) = match_template_ncc(f720, verify_roi, tpl_bgr) else {
+            let Ok(m) = match_template_ncc(f720, FOOD_KEY_SEARCH_ROI, tpl_bgr) else {
                 continue;
             };
             if m.score < FOOD_Z_KEY_CC_THRESHOLD {
@@ -4101,13 +4115,47 @@ impl StaminaVision {
             }
             let sim = eval_bgr_sqdiff_similarity_at(f720, m.x, m.y, tpl_bgr);
             if sim >= FOOD_Z_KEY_SQ_THRESHOLD {
-                return Some(RefPoint::new(
+                let score = m.score + sim;
+                let center = RefPoint::new(
                     m.x + tpl_bgr.width() / 2,
                     m.y + tpl_bgr.height() / 2,
-                ));
+                );
+                if best_hit.is_none_or(|(bs, _)| score > bs) {
+                    best_hit = Some((score, center));
+                }
+                continue;
+            }
+
+            // Fallback when a high-contrast/scaled-luminance decoy inside `FOOD_KEY_SEARCH_ROI`
+            // reached `ZNCC >= FOOD_Z_KEY_CC_THRESHOLD` yet failed `SQDIFF`: evaluate offsets
+            // passing `SQDIFF` first and verify 3-channel `ZNCC` so a contrast decoy never hides
+            // the genuine `[Z]` keycap.
+            let max_x = FOOD_KEY_SEARCH_ROI.x + FOOD_KEY_SEARCH_ROI.w - tpl_bgr.width();
+            let max_y = FOOD_KEY_SEARCH_ROI.y + FOOD_KEY_SEARCH_ROI.h - tpl_bgr.height();
+            for y in FOOD_KEY_SEARCH_ROI.y..=max_y {
+                for x in FOOD_KEY_SEARCH_ROI.x..=max_x {
+                    let sq = eval_bgr_sqdiff_similarity_at(f720, x, y, tpl_bgr);
+                    if sq < FOOD_Z_KEY_SQ_THRESHOLD {
+                        continue;
+                    }
+                    let patch_roi = RefRect::new(x, y, tpl_bgr.width(), tpl_bgr.height());
+                    let Ok(pm) = match_template_ncc(f720, patch_roi, tpl_bgr) else {
+                        continue;
+                    };
+                    if pm.score >= FOOD_Z_KEY_CC_THRESHOLD {
+                        let score = pm.score + sq;
+                        let center = RefPoint::new(
+                            x + tpl_bgr.width() / 2,
+                            y + tpl_bgr.height() / 2,
+                        );
+                        if best_hit.is_none_or(|(bs, _)| score > bs) {
+                            best_hit = Some((score, center));
+                        }
+                    }
+                }
             }
         }
-        None
+        best_hit.map(|(_, pt)| pt)
     }
 
     /// Return `true` when the bottom-right `[Z]` quick-eat keycap HUD widget is visible.

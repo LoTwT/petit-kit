@@ -74,8 +74,9 @@ pub struct AutoEatConfig {
     /// Minimum post-press duration (ms) before accepting recovery from a toast-only trigger
     /// without observed eating animation or `zero_hunger` clearing.
     pub toast_fade_guard_ms: u64,
-    /// Consecutive clean settled frames (`is_settled_idle_hud && !zero_hunger && !no_stamina_icon`)
-    /// required to confirm recovery.
+    /// Consecutive clean settled frames (`is_settled_idle_hud && !zero_hunger && !no_stamina_icon`,
+    /// plus `!has_center_toast_pill` when `stop_on_center_toast_pill` is enabled) required to
+    /// confirm recovery.
     pub recovery_confirm_frames: usize,
     /// Consecutive recoveries without fishing progress before converging to
     /// `SafetyStop("stamina_eat_ineffective")`.
@@ -190,8 +191,9 @@ fn fail_with_safety_stop(
 /// 5. Emit a single short-press `LogicalKey::QuickFood` (`MIN_KEY_PULSE_MS = 70`) under a
 ///    single-use frame-bound `QuickFoodEatPermit`.
 /// 6. Poll strictly causal frames up to `cfg.settle_timeout_ms` (~4.2 s) until confirming
-///    `is_settled_idle_hud && !zero_hunger && !no_stamina_icon` with toast fade-out protection;
-///    never press `F` on unexpected post-eat dialogues/modals.
+///    `is_settled_idle_hud && !zero_hunger && !no_stamina_icon` (and `!has_center_toast_pill`
+///    when `stop_guard.policy().stamina_policy.stop_on_center_toast_pill` is enabled) with toast
+///    fade-out protection; never press `F` on unexpected post-eat dialogues/modals.
 #[allow(clippy::too_many_arguments)]
 pub fn recover_stamina_via_auto_eat(
     ctx: &TaskContext,
@@ -361,6 +363,7 @@ pub fn recover_stamina_via_auto_eat(
 
     // Step 4: Verify on a causal fresh settled idle frame that `[Z]` keycap is visible,
     // UI is not blocked, no dialogue is open, and the quick-food slot is non-empty.
+    let check_center_pill = stop_guard.policy().stamina_policy.stop_on_center_toast_pill;
     let mut pre_idle_deadline =
         ctx.now() + Duration::from_millis(cfg.pre_eat_idle_timeout_ms.max(50));
     let poll_step = Duration::from_millis(cfg.poll_interval_ms.clamp(25, 400));
@@ -413,7 +416,8 @@ pub fn recover_stamina_via_auto_eat(
                 }
                 break (
                     stamina.is_zero_hunger(&view),
-                    stamina.has_no_stamina_icon(&view),
+                    stamina.has_no_stamina_icon(&view)
+                        || (check_center_pill && stamina.has_center_toast_pill(&view)),
                 );
             }
         }
@@ -470,10 +474,7 @@ pub fn recover_stamina_via_auto_eat(
         if ctx.is_stopped() {
             return Err(RuntimeError::Stopped(ctx.stop_reason()));
         }
-        let eat_frame = match ctx.latest_frame() {
-            Some(latest) if latest.seq >= cur_frame.seq => latest,
-            _ => current_or_fresh_frame(ctx, frame_timeout)?,
-        };
+        let eat_frame = current_or_fresh_frame(ctx, frame_timeout)?;
         cur_frame = Arc::clone(&eat_frame);
         let eat_view = FrameView::new(&eat_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
@@ -623,7 +624,8 @@ pub fn recover_stamina_via_auto_eat(
         }
 
         let zero_now = stamina.is_zero_hunger(&view);
-        let toast_now = stamina.has_no_stamina_icon(&view);
+        let toast_now = stamina.has_no_stamina_icon(&view)
+            || (check_center_pill && stamina.has_center_toast_pill(&view));
         let z_visible = stamina.is_food_hud_visible(&view);
         let visible_change = z_visible && pre_zero_hunger && !zero_now;
         let has_evidence = saw_animation || visible_change;

@@ -217,8 +217,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 }
 ```
 - `cooking`：直接复用 `petit_engine::tasks::cooking::validate_prestart`（零 ONNX 检查）；`max_rounds` 默认 `20`，设为 `0`（一直做到材料不足）即使未提供 `cook_bag_full.png` 也允许启动（`valid: true`，仅产出非阻断 `bag_full_template_missing` warning）。
-- `pond`：直接复用 `petit_engine::tasks::pond::validate_prestart` + `validate_pond_model_files` + `validate_ort_dylib_file`（`Bundled`/`Custom` 缺失或 0 字节时产出 `ort_dylib_missing` blocker，`SystemDefault` 不报错）。
-- `coastal`：直接复用 `petit_engine::tasks::coastal::validate_prestart` + `validate_coastal_model_files` + `validate_ort_dylib_file`（同上）。
+- `pond`：直接复用 `petit_engine::tasks::pond::validate_prestart` + `validate_pond_model_files` + `validate_ort_dylib_file`（`Bundled`/`Custom` 缺失或 0 字节时产出 `ort_dylib_missing` blocker，`SystemDefault` 不报错）；当 `target_quality == GoldOnly` 且 `no_catch_timeout_min ∈ 1..=10` 时，额外返回非阻断 `gold_only_short_no_catch_timeout` warning（保持 `valid: blockers.is_empty()`，提示将无鱼超时调大至 15 分钟以上或设为 `0` 并配合最大时长/钓获上限；`no_catch_timeout_min == 0`、`> 10` 或非 `GoldOnly` 不触发）。
+- `coastal`：直接复用 `petit_engine::tasks::coastal::validate_prestart` + `validate_coastal_model_files` + `validate_ort_dylib_file`（同上；当 `target_quality == GoldOnly` 且 `no_catch_timeout_min ∈ 1..=10` 时同样返回非阻断 `gold_only_short_no_catch_timeout` warning）。
 
 ---
 
