@@ -501,11 +501,13 @@ impl FishingStopGuard {
         }
     }
 
-    /// Execute the unified stamina safety stop sequence for a confirmed `alert`:
+    /// Execute the unified stamina safety stop (or auto-eat routing) sequence for a confirmed `alert`:
     /// 1. Immediately releases all held keys & mouse buttons via the TTL-exempt pure-release path
     ///    (never emitting `MoveAbs`).
-    /// 2. Optionally enqueues a UID-masked diagnostic screenshot of the exact triggering `frame`.
-    /// 3. Emits a structured warning and returns `RuntimeError::SafetyStop { code, message }`.
+    /// 2. When routing a recoverable low-stamina alert to `auto_eat`, logs `tracing::info!` without
+    ///    saving a stop diagnostic here; when performing an actual safety stop, optionally enqueues
+    ///    a UID-masked diagnostic screenshot of the exact triggering `frame` and emits `tracing::warn!`.
+    /// 3. Returns `RuntimeError::SafetyStop { code, message }`.
     pub fn trigger_stamina_safety_stop(
         &self,
         ctx: &TaskContext,
@@ -518,24 +520,39 @@ impl FishingStopGuard {
         if let Some(ref pre) = self.pre_emit_guard {
             let _ = pre.take_latched_stamina_alert();
         }
-        // Only save a stop diagnostic immediately when auto-eat is disabled (or the alert is
-        // non-recoverable); when auto-eat is enabled, the recovery loop writes diagnostics if
-        // eating is blocked, empty, ineffective, or fails.
-        if !self.policy.auto_eat || !is_recoverable_stamina_alert(alert) {
+        // Only save a stop diagnostic and emit a `warn` when auto-eat is disabled (or the alert is
+        // non-recoverable); when auto-eat is enabled for a recoverable alert, this return value
+        // routes internally into `recover_stamina_via_auto_eat` (which logs/writes diagnostics if
+        // eating is blocked, empty, ineffective, or fails).
+        let route_to_auto_eat = self.policy.auto_eat && is_recoverable_stamina_alert(alert);
+        if !route_to_auto_eat {
             self.save_safety_diagnostic_png(ctx, alert.code(), frame);
+            tracing::warn!(
+                code = alert.code(),
+                frame_seq = frame.seq,
+                zero_hunger = snap.zero_hunger,
+                no_stamina_icon = snap.no_stamina_icon,
+                center_toast_pill = snap.center_toast_pill,
+                food_hud_visible = snap.food_hud_visible,
+                food_slot_empty = snap.food_slot_empty,
+                food_ui_blocked = snap.food_ui_blocked,
+                auto_eat = self.policy.auto_eat,
+                "fishing stamina safety stop triggered"
+            );
+        } else {
+            tracing::info!(
+                code = alert.code(),
+                frame_seq = frame.seq,
+                zero_hunger = snap.zero_hunger,
+                no_stamina_icon = snap.no_stamina_icon,
+                center_toast_pill = snap.center_toast_pill,
+                food_hud_visible = snap.food_hud_visible,
+                food_slot_empty = snap.food_slot_empty,
+                food_ui_blocked = snap.food_ui_blocked,
+                auto_eat = self.policy.auto_eat,
+                "fishing low-stamina alert detected; routing to auto-eat recovery"
+            );
         }
-        tracing::warn!(
-            code = alert.code(),
-            frame_seq = frame.seq,
-            zero_hunger = snap.zero_hunger,
-            no_stamina_icon = snap.no_stamina_icon,
-            center_toast_pill = snap.center_toast_pill,
-            food_hud_visible = snap.food_hud_visible,
-            food_slot_empty = snap.food_slot_empty,
-            food_ui_blocked = snap.food_ui_blocked,
-            auto_eat = self.policy.auto_eat,
-            "fishing stamina safety stop triggered"
-        );
         RuntimeError::SafetyStop {
             code: alert.code().to_string(),
             message: alert.message(),

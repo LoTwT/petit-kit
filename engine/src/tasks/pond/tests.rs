@@ -6734,3 +6734,428 @@ fn pr3_r4_pond_auto_eat_mid_return_completes_remaining_return_steps() {
     assert!(input.held_inputs().is_empty());
     assert_walk_only_and_zero_move_abs(&recs);
 }
+
+#[test]
+fn pr2_followups_hud_occluded_respects_diag_flag_and_light_pitch_zero_steps_self_heal() {
+    struct NoopBackend {
+        fish_once: bool,
+        reticle: Pr2NoopReticle,
+    }
+    impl PondAiBackend for NoopBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(&mut wl, 634, 120, 646, 640);
+            fill_mask_rect(&mut water, 120, 140, 560, 620);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            _: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            if self.fish_once {
+                self.fish_once = false;
+                Ok(vec![make_fish(480.0, 400.0, false)])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    struct TrackingCancelStrategy {
+        fired: Arc<AtomicBool>,
+        resets: Arc<AtomicUsize>,
+    }
+    impl PondAimStrategy for TrackingCancelStrategy {
+        fn reset_patrol_tracking(&mut self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+        fn aim_and_cast(
+            &mut self,
+            ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            self.fired.store(true, Ordering::SeqCst);
+            let prev_seq = ctx.latest_frame().map_or(0, |f| f.seq);
+            let _ = ctx.wait_frame_after_seq(prev_seq, Duration::from_millis(500))?;
+            guard.note_cancelled();
+            Ok(FlickCastOutcome::Cancelled {
+                reason: FlickCancelReason::ReticleLost,
+                on_red: false,
+                steps: 1,
+            })
+        }
+    }
+
+    // Part A (PR-2 F1): Both patrol `hud_occluded` and rod-recovery `hud_occluded` MUST respect
+    // `runtime_cfg.save_safety_diagnostics = false` (0 diagnostic PNGs written).
+    for rod_recovery_path in [false, true] {
+        struct OccludedCaseWorld {
+            clock: Arc<MockClock>,
+            fired: Arc<AtomicBool>,
+            rod_recovery_path: bool,
+            after_cancel_frames: usize,
+            seq: u64,
+            last_frame: Option<Arc<Frame>>,
+        }
+        impl OccludedCaseWorld {
+            fn render(&mut self) -> Arc<Frame> {
+                self.seq += 1;
+                let mut img = textured_scene(0, 0);
+                if self.rod_recovery_path {
+                    if !self.fired.load(Ordering::SeqCst) {
+                        draw_tool_tab(&mut img);
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                    } else {
+                        self.after_cancel_frames += 1;
+                        if self.after_cancel_frames == 1 {
+                            // Active rod on cancel return frame enters `reset_active_rod_with_guard`
+                            // -> `require_idle_rod_recovery` (`runner.rs:701`).
+                            draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                        }
+                    }
+                } else if self.seq <= 2 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                let f = Arc::new(Frame {
+                    seq: self.seq,
+                    captured_at: self.clock.now(),
+                    captured_at_reliable: true,
+                    system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                    geometry_epoch: 1,
+                    width: REF_WIDTH,
+                    height: REF_HEIGHT,
+                    bgr: img.data().to_vec(),
+                });
+                self.last_frame = Some(Arc::clone(&f));
+                f
+            }
+        }
+        struct OccludedCaseFrames {
+            world: Arc<Mutex<OccludedCaseWorld>>,
+            clock: Arc<MockClock>,
+        }
+        impl FrameSource for OccludedCaseFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let mut w = self.world.lock().unwrap();
+                if let Some(ref f) = w.last_frame {
+                    return Some(Arc::clone(f));
+                }
+                Some(w.render())
+            }
+            fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(40));
+                Ok(self.world.lock().unwrap().render())
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(
+                        after.saturating_duration_since(self.clock.now())
+                            + Duration::from_millis(5),
+                    );
+                }
+                Ok(self.world.lock().unwrap().render())
+            }
+            fn close(&self) {}
+        }
+
+        let tmp = make_temp_dir(if rod_recovery_path {
+            "pr2_f1_hud_occluded_recovery_nodiag"
+        } else {
+            "pr2_f1_hud_occluded_patrol_nodiag"
+        });
+        {
+            let clock = Arc::new(MockClock::new());
+            let input = Arc::new(MockInputController::with_window(WindowState {
+                hwnd: 1,
+                client_origin: [0, 0],
+                client_size: [REF_WIDTH, REF_HEIGHT],
+                is_foreground: true,
+                is_minimized: false,
+                geometry_epoch: 1,
+            }));
+            input.arm(1).unwrap();
+            let fired = Arc::new(AtomicBool::new(false));
+            let world = Arc::new(Mutex::new(OccludedCaseWorld {
+                clock: Arc::clone(&clock),
+                fired: Arc::clone(&fired),
+                rod_recovery_path,
+                after_cancel_frames: 0,
+                seq: 0,
+                last_frame: None,
+            }));
+            let frames: Arc<dyn FrameSource> = Arc::new(OccludedCaseFrames {
+                world,
+                clock: Arc::clone(&clock),
+            });
+            let ctx = TaskContext::new(
+                1,
+                frames,
+                Arc::clone(&input) as Arc<dyn InputController>,
+                Arc::new(StopSignal::new()),
+                Arc::clone(&clock) as Arc<dyn Clock>,
+                Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+                None,
+            );
+            let mut backend = NoopBackend {
+                fish_once: rod_recovery_path,
+                reticle: Pr2NoopReticle,
+            };
+            let mut strategy = TrackingCancelStrategy {
+                fired,
+                resets: Arc::new(AtomicUsize::new(0)),
+            };
+            let cfg = PondFishingConfig {
+                max_catches: 1,
+                no_catch_timeout_min: 5,
+                ..Default::default()
+            };
+            let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+            rcfg.pitch.steps = 1;
+            rcfg.pitch.step_delay_ms = 0;
+            rcfg.pitch.settle_ms = 0;
+            rcfg.rod.active_reset_wait_ms = 20;
+            rcfg.rod.retract_timeout_ms = 60;
+            rcfg.rod.retract_retries = 1;
+            rcfg.max_approach_pulses = 0;
+            rcfg.hud_occlusion_timeout_ms = 60;
+            rcfg.hud_occlusion_poll_ms = 25;
+            rcfg.save_safety_diagnostics = false;
+
+            let err = run_pond_fishing_with_backend(
+                &cfg,
+                &ctx,
+                &mut backend,
+                &mut strategy,
+                CalibrationStore::memory_only(),
+                &rcfg,
+            )
+            .expect_err("persistent HUD occlusion must return SafetyStop(hud_occluded)");
+            match err {
+                RuntimeError::SafetyStop { code, .. } => assert_eq!(code, "hud_occluded"),
+                other => panic!("expected SafetyStop(hud_occluded), got {other:?}"),
+            }
+        }
+        let png_count = fs::read_dir(&tmp.0)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            png_count, 0,
+            "hud_occluded (rod_recovery_path={rod_recovery_path}) must NOT write diagnostic PNG when save_safety_diagnostics=false"
+        );
+    }
+
+    // Part B (PR-2 F2):
+    // 1. When a second delayed dialogue page pops up right as `try_dismiss_delayed_dialogue`'s
+    //    retry `reset_active_rod_with_guard` attempts to emit LMB, `defer_dialogue_emit_block`
+    //    catches the dialogue `EmitBlocked` and self-heals the second dialogue instead of aborting.
+    // 2. Even with `runtime_cfg.light_pitch.steps == 0`, `execute_light_pitch_self_heal` resets
+    //    `aim_strategy.reset_patrol_tracking()` and advances `cur_frame`.
+    {
+        struct ChainedDelayedDlgWorld {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            fired: Arc<AtomicBool>,
+            after_cancel_frames: usize,
+            active_after_first_dlg_frames: usize,
+            second_dlg_active: bool,
+            second_dlg_injected: Arc<AtomicBool>,
+            seq: u64,
+            last_frame: Option<Arc<Frame>>,
+        }
+        impl ChainedDelayedDlgWorld {
+            fn interacts(&self) -> usize {
+                recorded_key_down_count(&self.input.recorded(), LogicalKey::Interact)
+            }
+            fn render(&mut self, force_dialogue: bool) -> Arc<Frame> {
+                self.seq += 1;
+                let mut img = textured_scene(0, 0);
+                let interacts = self.interacts();
+                if force_dialogue {
+                    self.second_dlg_active = true;
+                    draw_catch_dialogue_teardrop(&mut img);
+                } else if self.fired.load(Ordering::SeqCst) && interacts == 0 {
+                    self.after_cancel_frames += 1;
+                    if self.after_cancel_frames == 1 {
+                        // Active rod on cancel return frame enters `reset_active_rod_with_guard`
+                        // -> `require_idle_rod_recovery`.
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    } else {
+                        draw_catch_dialogue_teardrop(&mut img);
+                    }
+                } else if self.fired.load(Ordering::SeqCst) && interacts == 1 {
+                    if self.second_dlg_active {
+                        draw_catch_dialogue_teardrop(&mut img);
+                    } else {
+                        // Allow dialogue #1's clear confirmation + `try_dismiss_delayed_dialogue`'s
+                        // post-dismiss `after_view` to see the active rod and enter retry
+                        // `reset_active_rod_with_guard`.
+                        self.active_after_first_dlg_frames += 1;
+                        draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    }
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                let f = Arc::new(Frame {
+                    seq: self.seq,
+                    captured_at: self.clock.now(),
+                    captured_at_reliable: true,
+                    system_relative_time_100ns: Some((self.seq as i64) * 333_333),
+                    geometry_epoch: 1,
+                    width: REF_WIDTH,
+                    height: REF_HEIGHT,
+                    bgr: img.data().to_vec(),
+                });
+                self.last_frame = Some(Arc::clone(&f));
+                f
+            }
+        }
+        struct ChainedDelayedDlgFrames {
+            world: Arc<Mutex<ChainedDelayedDlgWorld>>,
+            clock: Arc<MockClock>,
+        }
+        impl FrameSource for ChainedDelayedDlgFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                let mut w = self.world.lock().unwrap();
+                // Once `try_dismiss_delayed_dialogue` has observed `after_view` with active rod
+                // (`active_after_first_dlg_frames >= 3`) and calls retry `reset_active_rod_with_guard`,
+                // `reset_active_rod_with_guard` queries `latest_frame()`: pop up dialogue #2 right
+                // here so its LMB press hits `EmitBlocked("fishing_dialogue_blocking_press")` and
+                // must be caught by `defer_dialogue_emit_block`!
+                if w.active_after_first_dlg_frames >= 3
+                    && w.interacts() == 1
+                    && !w.second_dlg_injected.swap(true, Ordering::SeqCst)
+                {
+                    return Some(w.render(true));
+                }
+                if let Some(ref f) = w.last_frame {
+                    return Some(Arc::clone(f));
+                }
+                Some(w.render(false))
+            }
+            fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(25));
+                Ok(self.world.lock().unwrap().render(false))
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(
+                        after.saturating_duration_since(self.clock.now())
+                            + Duration::from_millis(5),
+                    );
+                }
+                Ok(self.world.lock().unwrap().render(false))
+            }
+            fn close(&self) {}
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let fired = Arc::new(AtomicBool::new(false));
+        let second_dlg_injected = Arc::new(AtomicBool::new(false));
+        let world = Arc::new(Mutex::new(ChainedDelayedDlgWorld {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            fired: Arc::clone(&fired),
+            after_cancel_frames: 0,
+            active_after_first_dlg_frames: 0,
+            second_dlg_active: false,
+            second_dlg_injected: Arc::clone(&second_dlg_injected),
+            seq: 0,
+            last_frame: None,
+        }));
+        let frames: Arc<dyn FrameSource> = Arc::new(ChainedDelayedDlgFrames {
+            world: Arc::clone(&world),
+            clock: Arc::clone(&clock),
+        });
+        let tmp = make_temp_dir("pr2_f2_chained_dlg_zero_light_pitch");
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone())),
+            None,
+        );
+        let mut backend = NoopBackend {
+            fish_once: true,
+            reticle: Pr2NoopReticle,
+        };
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut strategy = TrackingCancelStrategy {
+            fired,
+            resets: Arc::clone(&resets),
+        };
+        let cfg = PondFishingConfig {
+            max_catches: 1,
+            no_catch_timeout_min: 5,
+            ..Default::default()
+        };
+        let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+        rcfg.pitch.steps = 1;
+        rcfg.pitch.step_delay_ms = 0;
+        rcfg.pitch.settle_ms = 0;
+        rcfg.light_pitch.steps = 0;
+        rcfg.rod.active_reset_wait_ms = 20;
+        rcfg.rod.retract_timeout_ms = 80;
+        rcfg.rod.retract_retries = 1;
+        rcfg.hud_occlusion_timeout_ms = 200;
+        rcfg.hud_occlusion_poll_ms = 25;
+        rcfg.max_approach_pulses = 0;
+        rcfg.max_patrol_ticks = Some(1);
+        rcfg.save_safety_diagnostics = false;
+
+        let summary = run_pond_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            &mut strategy,
+            CalibrationStore::memory_only(),
+            &rcfg,
+        )
+        .expect("PR-2 F2: chained delayed dialogue during retry rod reset + light_pitch.steps=0 must succeed");
+        let recs = input.recorded();
+        assert!(second_dlg_injected.load(Ordering::SeqCst));
+        assert_eq!(recorded_key_down_count(&recs, LogicalKey::Interact), 2);
+        assert!(summary.core.stats.dialogues_dismissed >= 2);
+        assert!(
+            resets.load(Ordering::SeqCst) >= 1,
+            "execute_light_pitch_self_heal with steps == 0 must still call reset_patrol_tracking()"
+        );
+        assert_walk_only_and_zero_move_abs(&recs);
+    }
+}
