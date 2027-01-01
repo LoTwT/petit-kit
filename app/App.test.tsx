@@ -115,6 +115,7 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   const bridge = new PetitBridge();
   const snap = JSON.parse(bridge.statusSnapshot()) as BridgeEnvelope<{
     phase: { kind: string };
+    telemetry: unknown;
     backend: "live" | "mock";
     starting: boolean;
     wedged: boolean;
@@ -123,10 +124,22 @@ test("real App.tsx verifies live vs mock backend badge, 4 tabs, readiness, and b
   expect(snap.ok).toBe(true);
   if (snap.ok) {
     expect(snap.data.phase.kind).toBe("idle");
+    expect(snap.data.telemetry).toBeNull();
     expect(snap.data.backend).toBe(expectedBackend);
     expect(snap.data.starting).toBe(false);
     expect(snap.data.wedged).toBe(false);
     expect(snap.data.config_load_error).toBeNull();
+  }
+
+  const daily = JSON.parse(bridge.fishingDailyReport()) as BridgeEnvelope<{
+    game_day: string;
+    reset_hour: number;
+    hourly_slots: unknown[];
+  }>;
+  expect(daily.ok).toBe(true);
+  if (daily.ok) {
+    expect(daily.data.reset_hour).toBe(6);
+    expect(Array.isArray(daily.data.hourly_slots)).toBe(true);
   }
 
   const blankVal = JSON.parse(
@@ -1829,4 +1842,162 @@ test("PR1: SettingsTab and LogPanel handle logs_dir dirty guard, openLogsDir fai
   expect(app.shows("logs-dir-dirty-hint")).toBe(false);
   expect(app.enabled("open-logs-btn")).toBe(true);
   expect(app.enabled("log-open-dir-btn")).toBe(true);
+});
+
+test("PR2b: LiveTelemetryStrip and FishingDailyReportCard render fishing/cooking stats cleanly including at WIN_MIN 640x520", async () => {
+  // 1. Idle with no telemetry hides LiveTelemetryStrip cleanly.
+  const idleApp = await open("./src/testing/MockBridgeHarness.tsx", WIN_MIN);
+  await idleApp.wait(80);
+  expect(idleApp.shows("live-telemetry-strip")).toBe(false);
+
+  // 2. Active fishing telemetry + rich daily report with post-midnight slot order & <60s estimate.
+  const sampleReport = {
+    game_day: "2027-01-01",
+    reset_hour: 6,
+    sessions: 2,
+    pond_catches: 14,
+    coastal_catches: 6,
+    stats: {
+      casts: 25,
+      catches: 20,
+      new_catches: 2,
+      gold_shadow_catches: 5,
+      escaped: 3,
+      cancelled: 1,
+      timed_out: 1,
+      red_line_releases: 7,
+      dialogues_dismissed: 2,
+      auto_eats: 3,
+    },
+    active_secs: 1800,
+    catches_per_hour: 40.0,
+    catch_rate_pct: 80.0,
+    current_hour: 1,
+    current_hour_catches: 2,
+    current_hour_active_secs: 35,
+    current_hour_estimated_per_hour: null,
+    previous_hour: 0,
+    previous_hour_catches: 10,
+    previous_hour_active_secs: 900,
+    previous_hour_per_hour: 40.0,
+    hourly_slots: [
+      {
+        hour: 23,
+        label: "23:00",
+        catches: 8,
+        casts: 10,
+        gold_shadow_catches: 2,
+        auto_eats: 1,
+        active_secs: 865,
+        catches_per_hour: 33.3,
+        is_current_hour: false,
+      },
+      {
+        hour: 0,
+        label: "00:00",
+        catches: 10,
+        casts: 12,
+        gold_shadow_catches: 2,
+        auto_eats: 2,
+        active_secs: 900,
+        catches_per_hour: 40.0,
+        is_current_hour: false,
+      },
+      {
+        hour: 1,
+        label: "01:00",
+        catches: 2,
+        casts: 3,
+        gold_shadow_catches: 1,
+        auto_eats: 0,
+        active_secs: 35,
+        catches_per_hour: null,
+        is_current_hour: true,
+      },
+    ],
+  };
+
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_MIN,
+    host: {
+      params: {
+        initialPhase: {
+          kind: "running",
+          run_id: 1,
+          task_name: "pond_fishing",
+          phase_label: "pond_reel",
+          started_ms: Date.now() - 60000,
+        },
+        initialTelemetry: {
+          kind: "fishing",
+          mode: "pond",
+          phase: "reel",
+          danger: true,
+          progress: 0.4,
+          detail: "红线松手避险",
+          stats: {
+            casts: 10,
+            catches: 8,
+            new_catches: 1,
+            gold_shadow_catches: 2,
+            escaped: 1,
+            cancelled: 1,
+            timed_out: 0,
+            red_line_releases: 3,
+            dialogues_dismissed: 1,
+            auto_eats: 1,
+          },
+          elapsed_secs: 600,
+          catches_per_hour: 48.0,
+          catch_rate_pct: 80.0,
+          last_catch_ms: Date.now() - 10000,
+        },
+        initialDailyReport: sampleReport,
+      },
+    },
+  });
+  await app.wait(80);
+
+  // LiveTelemetryStrip shows danger badge, catches, gold shadow, rate, and fits WIN_MIN cleanly.
+  expect(app.shows("live-telemetry-strip")).toBe(true);
+  expect(app.shows("primary-action-btn")).toBe(true);
+  expect(app.shows("log-panel")).toBe(true);
+  const textsRunning = app.texts();
+  expect(textsRunning.some((t) => t.includes("拉线·红线避险"))).toBe(true);
+  expect(textsRunning.some((t) => t.includes("钓获 8 · 金影 2"))).toBe(true);
+
+  // Switch to PondTab -> FishingDailyReportCard shows 06:00 daily report, gold shadow, -- estimate, and 23:00/01:00 slots.
+  await app.press("tab-pond");
+  await app.wait(80);
+  expect(app.shows("pond-daily-report")).toBe(true);
+  const pondTexts = app.texts();
+  expect(pondTexts.some((t) => t.includes("今日钓鱼日报 (2027-01-01 · 06:00 日切)"))).toBe(true);
+  expect(pondTexts.some((t) => t.includes("池塘 14 / 海钓 6"))).toBe(true);
+  expect(pondTexts.some((t) => t.includes("预估 --"))).toBe(true);
+  expect(pondTexts.some((t) => t.includes("23:00  8条"))).toBe(true);
+  expect(pondTexts.some((t) => t.includes("01:00  2条"))).toBe(true);
+
+  // Switch to CoastalTab -> same shared daily report card renders cleanly.
+  await app.press("tab-coastal");
+  await app.wait(80);
+  expect(app.shows("coastal-daily-report")).toBe(true);
+
+  // Switch telemetry dynamically to Cooking -> strip updates to cooking rounds & rate.
+  await app.host.send("mock_cmd", {
+    type: "set_telemetry",
+    telemetry: {
+      kind: "cooking",
+      phase: "cutscene",
+      detail: "跳过过场/结算",
+      rounds_completed: 6,
+      max_rounds: 20,
+      hq_confirmed: 1,
+      elapsed_secs: 180,
+      rounds_per_hour: 120.0,
+    },
+  });
+  await app.wait(100);
+  const cookTexts = app.texts();
+  expect(cookTexts.some((t) => t.includes("6/20 轮 · 120.0 轮/h"))).toBe(true);
+  expect(cookTexts.some((t) => t.includes("高品质确认 1"))).toBe(true);
 });

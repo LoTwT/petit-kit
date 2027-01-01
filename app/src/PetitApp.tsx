@@ -19,6 +19,7 @@ import { CoastalTab } from "./components/CoastalTab";
 import { ControlHeader } from "./components/ControlHeader";
 import { CookingTab } from "./components/CookingTab";
 import { U32_MAX } from "./components/FormPrimitives";
+import { LiveTelemetryStrip } from "./components/LiveTelemetryStrip";
 import { type ClipboardWriteFn, LogPanel } from "./components/LogPanel";
 import { PondTab } from "./components/PondTab";
 import {
@@ -30,6 +31,7 @@ import type {
   BridgeError,
   CookMaxQuality,
   EngineStatusSnapshot,
+  FishingDailyReport,
   LogEntry,
   LogLevelFilter,
   PondAimMode,
@@ -58,6 +60,7 @@ const FALLBACK_STATUS: EngineStatusSnapshot = {
   phase: { kind: "idle" },
   estop_vk: 0x79,
   freeze_threshold_ms: 1500,
+  telemetry: null,
   starting: false,
   wedged: false,
   tracing_degraded: false,
@@ -130,7 +133,13 @@ export function PetitApp(props: PetitAppProps) {
   let logCursorInitialized = initialLogsRes.ok;
   let clearedBeforeSeq = 0;
 
+  const initialDailyRes = bridge.fishingDailyReport();
+  const initialDailyReport: FishingDailyReport | null = initialDailyRes.ok
+    ? initialDailyRes.data
+    : null;
+
   const status = signal<EngineStatusSnapshot>(initialStatus);
+  const dailyReport = signal<FishingDailyReport | null>(initialDailyReport);
   const nowMs = signal<number>(Date.now());
   const activeTab = signal<TabId>("cooking");
   const selectedTask = signal<TaskKind>("cooking");
@@ -202,6 +211,18 @@ export function PetitApp(props: PetitAppProps) {
   let disposed = false;
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let lastStatusJson = JSON.stringify(initialStatus);
+  let lastDailyReportJson = JSON.stringify(initialDailyReport);
+  let dailyReportPollTick = 0;
+
+  const syncDailyReport = () => {
+    const res = bridge.fishingDailyReport();
+    if (!res.ok) return;
+    const nextJson = JSON.stringify(res.data);
+    if (nextJson !== lastDailyReportJson) {
+      lastDailyReportJson = nextJson;
+      dailyReport.set(res.data);
+    }
+  };
 
   const combinedPollError = () => {
     const sErr = statusPollError();
@@ -441,9 +462,14 @@ export function PetitApp(props: PetitAppProps) {
       }
       const next = snapRes.data;
       const nextJson = JSON.stringify(next);
-      if (nextJson !== lastStatusJson) {
+      const statusChanged = nextJson !== lastStatusJson;
+      if (statusChanged) {
         lastStatusJson = nextJson;
         status.set(next);
+      }
+      dailyReportPollTick = (dailyReportPollTick + 1) % 4;
+      if (statusChanged || dailyReportPollTick === 0) {
+        syncDailyReport();
       }
       if (next.config_path !== configPath()) {
         configPath.set(next.config_path);
@@ -1050,6 +1076,11 @@ export function PetitApp(props: PetitAppProps) {
           onDismissAlert={() => alert.set(null)}
         />
 
+        <LiveTelemetryStrip
+          phase={() => status().phase}
+          telemetry={() => status().telemetry}
+        />
+
         <View class="px-4 border-b border-border bg-background">
           <Tabs
             orientation="horizontal"
@@ -1121,6 +1152,7 @@ export function PetitApp(props: PetitAppProps) {
               isEmptyField={isEmptyField}
               readiness={readiness}
               readinessError={readinessError}
+              dailyReport={dailyReport}
               validation={validation}
               validationLoading={validationLoading}
               onNumberChange={(field, value) => {
@@ -1174,6 +1206,7 @@ export function PetitApp(props: PetitAppProps) {
               isEmptyField={isEmptyField}
               readiness={readiness}
               readinessError={readinessError}
+              dailyReport={dailyReport}
               validation={validation}
               validationLoading={validationLoading}
               onNumberChange={(field, value) => {

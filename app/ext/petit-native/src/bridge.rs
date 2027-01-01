@@ -30,16 +30,19 @@ use petit_engine::platform::emergency::{
 };
 use petit_engine::runtime::config::{
     DEFAULT_CONFIG_FILENAME, OrtDylibSource, find_repo_root_ancestor,
-    is_windows_drive_or_root_relative, paths_conflict_for_calibration, validate_output_dir_syntax,
+    is_windows_drive_or_root_relative, paths_conflict_for_calibration, paths_conflict_for_ledger,
+    validate_output_dir_syntax,
 };
 use petit_engine::runtime::{
     AppConfig, AssetPathOverrides, AssetPaths, DEFAULT_LOG_RING_CAPACITY, Engine, EngineError,
     EnginePhase, EngineStopOutcome, FileLogWriter, LogEntry, LogRing, LogRingLayer,
-    ReclaimWorkerOutcome, RuntimeError, StopReason, StopSignal,
+    ReclaimWorkerOutcome, RuntimeError, StopReason, StopSignal, TaskTelemetry,
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::tasks::cooking::vision::CookingVision;
-use petit_engine::tasks::fishing::calibration_path_beside;
+use petit_engine::tasks::fishing::{
+    FishingLedgerMode, FishingLedgerStore, calibration_path_beside, ledger_path_beside,
+};
 use petit_engine::vision::onnx_pool::{
     ALL_COASTAL_MODELS, ALL_POND_MODELS, ModelSpec, validate_coastal_model_files,
     validate_ort_dylib_file, validate_pond_model_files,
@@ -259,6 +262,8 @@ pub struct StatusSnapshotDto {
     pub phase: EnginePhase,
     pub estop_vk: u32,
     pub freeze_threshold_ms: u64,
+    #[serde(default)]
+    pub telemetry: Option<TaskTelemetry>,
     pub starting: bool,
     pub wedged: bool,
     pub tracing_degraded: bool,
@@ -274,6 +279,7 @@ pub struct ResolvedAssetsDto {
     pub models_dir: String,
     pub ort_dylib: Option<String>,
     pub calibration_path: Option<String>,
+    pub ledger_path: Option<String>,
     pub diagnostics_dir: String,
     pub logs_dir: String,
 }
@@ -382,6 +388,7 @@ pub struct ReadinessDto {
     pub coastal_models: ModelPoolReadinessDto,
     pub ort_dylib: OrtDylibReadinessDto,
     pub calibration: PathStatusDto,
+    pub ledger: PathStatusDto,
     pub diagnostics_dir: PathStatusDto,
     pub logs_dir: PathStatusDto,
 }
@@ -492,6 +499,33 @@ fn check_calibration_path_conflict(config_path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+/// R8 / PR 2b: Compute fishing ledger path conflict live against current filesystem state.
+fn check_ledger_path_conflict(config_path: &Path) -> Option<String> {
+    let ledger_path = ledger_path_beside(config_path);
+    if paths_conflict_for_ledger(config_path, &ledger_path) {
+        Some(format!(
+            "config path '{}' conflicts with fishing ledger path '{}'; rename the config file so ledger persistence cannot overwrite it",
+            config_path.display(),
+            ledger_path.display()
+        ))
+    } else {
+        None
+    }
+}
+
+fn open_bridge_fishing_ledger(
+    backend_kind: BackendKind,
+    config_load_error: Option<&str>,
+    assets: &AssetPaths,
+) -> Arc<FishingLedgerStore> {
+    if backend_kind == BackendKind::Live && config_load_error.is_none() {
+        if let Some(ref ledger_path) = assets.ledger_path {
+            return FishingLedgerStore::open_read_write(ledger_path.clone());
+        }
+    }
+    FishingLedgerStore::memory_only()
 }
 
 fn resolve_absolute_assets_with_env(
@@ -1028,6 +1062,9 @@ struct BridgeState {
     /// R1.1b: Monotonically incremented whenever `engine` is replaced.
     engine_gen: u64,
     log_ring: Arc<LogRing>,
+    /// Long-lived shared daily fishing ledger surviving idle `Engine` rebuilds (MemoryOnly in
+    /// Mock / corrupt-config states; lazy ReadWrite in Live mode).
+    fishing_ledger: Arc<FishingLedgerStore>,
     config: AppConfig,
     /// R7: `Some(err)` when an existing `petit-kit.json` failed to read or parse on startup.
     config_load_error: Option<String>,
@@ -1057,6 +1094,7 @@ impl BridgeState {
         config: &AppConfig,
         assets: &AssetPaths,
         log_ring: &Arc<LogRing>,
+        fishing_ledger: &Arc<FishingLedgerStore>,
         #[cfg(any(test, debug_assertions, feature = "mock"))] mock_control: Option<&Arc<MockControl>>,
     ) -> Arc<Engine> {
         let engine_cfg = engine_config_with_abs_paths(config, base_dir);
@@ -1064,19 +1102,21 @@ impl BridgeState {
         if let Some(ctrl) = mock_control {
             let backend = Arc::new(MockEngineBackend::new(Arc::clone(ctrl)));
             let runner = build_mock_runner(Arc::clone(ctrl));
-            return Arc::new(Engine::with_backend(
-                engine_cfg,
-                assets.clone(),
-                backend,
-                Arc::clone(log_ring),
-                runner,
-            ));
+            return Arc::new(
+                Engine::with_backend(
+                    engine_cfg,
+                    assets.clone(),
+                    backend,
+                    Arc::clone(log_ring),
+                    runner,
+                )
+                .with_fishing_ledger(Some(Arc::clone(fishing_ledger))),
+            );
         }
-        Arc::new(Engine::new_with_log_ring(
-            engine_cfg,
-            assets.clone(),
-            Arc::clone(log_ring),
-        ))
+        Arc::new(
+            Engine::new_with_log_ring(engine_cfg, assets.clone(), Arc::clone(log_ring))
+                .with_fishing_ledger(Some(Arc::clone(fishing_ledger))),
+        )
     }
 
     fn rebuild_idle_engine(&self, config: &AppConfig, assets: &AssetPaths) -> Arc<Engine> {
@@ -1085,6 +1125,7 @@ impl BridgeState {
             config,
             assets,
             &self.log_ring,
+            &self.fishing_ledger,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             self.mock_control.as_ref(),
         )
@@ -1111,6 +1152,10 @@ impl BridgeState {
                     .map(|p| p.to_string_lossy().into_owned()),
                 calibration_path: assets
                     .calibration_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                ledger_path: assets
+                    .ledger_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
                 diagnostics_dir: abs_diag.to_string_lossy().into_owned(),
@@ -1200,6 +1245,7 @@ pub struct ReservedStart {
     asset_overrides: AssetPathOverrides,
     env_lookup: EnvLookupFn,
     log_ring: Arc<LogRing>,
+    fishing_ledger: Arc<FishingLedgerStore>,
     backend_kind: BackendKind,
     #[cfg(any(test, debug_assertions, feature = "mock"))]
     mock_control: Option<Arc<MockControl>>,
@@ -1408,11 +1454,15 @@ impl PetitBridgeCore {
             &env_lookup,
         );
 
+        let fishing_ledger =
+            open_bridge_fishing_ledger(backend_kind, config_load_error.as_deref(), &assets);
+
         let engine = BridgeState::build_idle_engine_from_parts(
             &resolved.base_dir,
             &config,
             &assets,
             &log_ring,
+            &fishing_ledger,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             mock_control.as_ref(),
         );
@@ -1430,6 +1480,7 @@ impl PetitBridgeCore {
                 engine,
                 engine_gen: 1,
                 log_ring,
+                fishing_ledger,
                 config,
                 config_load_error,
                 config_path: resolved.config_path,
@@ -1462,6 +1513,7 @@ impl PetitBridgeCore {
             phase: snap.phase,
             estop_vk: snap.estop_vk,
             freeze_threshold_ms: snap.freeze_threshold_ms,
+            telemetry: snap.telemetry,
             starting: guard.pending_start.is_some(),
             wedged: guard.wedged,
             tracing_degraded: guard.tracing_degraded,
@@ -1470,6 +1522,22 @@ impl PetitBridgeCore {
             base_dir: guard.base_dir.to_string_lossy().into_owned(),
             config_load_error: guard.config_load_error.clone(),
         })
+    }
+
+    /// Synchronous zero-disk-I/O daily fishing report from the shared in-memory ledger store.
+    pub fn fishing_daily_report_json(&self) -> String {
+        let ledger = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(&guard.fishing_ledger)
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        ok_json(ledger.daily_report(now_ms))
     }
 
     /// Synchronous config + resolved paths JSON envelope.
@@ -1522,6 +1590,10 @@ impl PetitBridgeCore {
                     .map(|p| p.to_string_lossy().into_owned()),
                 calibration_path: assets
                     .calibration_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                ledger_path: assets
+                    .ledger_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
                 diagnostics_dir: abs_diag.to_string_lossy().into_owned(),
@@ -1597,7 +1669,7 @@ impl PetitBridgeCore {
         }
 
         // Phase 1 (short lock): validate mutability and reserve `config_op_in_flight`.
-        let (old_engine, base_dir, config_path, asset_overrides, env_lookup) = {
+        let (old_engine, base_dir, config_path, asset_overrides, env_lookup, backend_kind, current_ledger) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1612,6 +1684,8 @@ impl PetitBridgeCore {
                 guard.config_path.clone(),
                 guard.asset_overrides.clone(),
                 Arc::clone(&guard.env_lookup),
+                guard.backend_kind,
+                Arc::clone(&guard.fishing_ledger),
             )
         };
         let _op_guard = ConfigOpGuard {
@@ -1678,6 +1752,19 @@ impl PetitBridgeCore {
             ));
         }
 
+        // Upgrade `MemoryOnly` ledger to `ReadWrite` off-lock when recovering from startup
+        // `config_load_error` in Live mode; otherwise preserve the exact shared `Arc<FishingLedgerStore>`.
+        let upgraded_ledger = if backend_kind == BackendKind::Live
+            && matches!(current_ledger.mode(), FishingLedgerMode::MemoryOnly)
+        {
+            assets
+                .ledger_path
+                .clone()
+                .map(FishingLedgerStore::open_read_write)
+        } else {
+            None
+        };
+
         // Phase 4 (short lock, R6): install rebuilt idle Engine, move old Engine out, drop
         // `BridgeState` lock FIRST, then hot-swap file log sink and drop `old_engine` outside lock.
         let (dto, replaced_engine, log_ring, backend_kind, saved_cfg) = {
@@ -1691,6 +1778,9 @@ impl PetitBridgeCore {
                     "engine became wedged during configuration save",
                     Value::Null,
                 ));
+            }
+            if let Some(ledger) = upgraded_ledger {
+                guard.fishing_ledger = ledger;
             }
             let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
             let replaced = guard.replace_engine(rebuilt);
@@ -1940,6 +2030,7 @@ impl PetitBridgeCore {
             asset_overrides: guard.asset_overrides.clone(),
             env_lookup: Arc::clone(&guard.env_lookup),
             log_ring: Arc::clone(&guard.log_ring),
+            fishing_ledger: Arc::clone(&guard.fishing_ledger),
             backend_kind: guard.backend_kind,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             mock_control: guard.mock_control.clone(),
@@ -1975,6 +2066,7 @@ impl PetitBridgeCore {
             asset_overrides,
             env_lookup,
             log_ring,
+            fishing_ledger,
             backend_kind,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             mock_control,
@@ -2102,6 +2194,7 @@ impl PetitBridgeCore {
                 &new_cfg,
                 &live_assets,
                 &log_ring,
+                &fishing_ledger,
                 #[cfg(any(test, debug_assertions, feature = "mock"))]
                 mock_control.as_ref(),
             );
@@ -2150,6 +2243,7 @@ impl PetitBridgeCore {
                 &current_config,
                 &live_assets,
                 &log_ring,
+                &fishing_ledger,
                 #[cfg(any(test, debug_assertions, feature = "mock"))]
                 mock_control.as_ref(),
             );
@@ -2408,7 +2502,7 @@ impl PetitBridgeCore {
     /// Read-only readiness check (ZERO ONNX initialization, ZERO disk writes).
     /// R8 + R10: Re-evaluates calibration path conflict and diagnostics_dir safety live.
     pub fn compute_readiness_json(ctx: ProbeContext) -> String {
-        let (assets, cal_conflict) = resolve_absolute_assets_with_env(
+        let (assets, _sidecar_conflict) = resolve_absolute_assets_with_env(
             &ctx.base_dir,
             &ctx.config_path,
             &ctx.asset_overrides,
@@ -2443,16 +2537,36 @@ impl PetitBridgeCore {
         let ort_dylib =
             probe_ort_dylib_readiness(assets.ort_dylib.as_deref(), assets.ort_dylib_source);
 
-        let calibration = PathStatusDto {
-            path: assets
+        let cal_conflict = check_calibration_path_conflict(&ctx.config_path);
+        let cal_path = if cal_conflict.is_some() {
+            None
+        } else {
+            assets
                 .calibration_path
+                .clone()
+                .or_else(|| Some(calibration_path_beside(&ctx.config_path)))
+        };
+        let calibration = PathStatusDto {
+            path: cal_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            exists: cal_path.as_ref().is_some_and(|p| p.is_file()),
+            conflict: cal_conflict,
+        };
+
+        let ledger_conflict = check_ledger_path_conflict(&ctx.config_path);
+        let ledger_path = if ledger_conflict.is_some() {
+            None
+        } else {
+            assets
+                .ledger_path
+                .clone()
+                .or_else(|| Some(ledger_path_beside(&ctx.config_path)))
+        };
+        let ledger = PathStatusDto {
+            path: ledger_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
-            exists: assets
-                .calibration_path
-                .as_ref()
-                .is_some_and(|p| p.is_file()),
-            conflict: cal_conflict.or_else(|| check_calibration_path_conflict(&ctx.config_path)),
+            exists: ledger_path.as_ref().is_some_and(|p| p.is_file()),
+            conflict: ledger_conflict,
         };
 
         // R10 / R10.1: Share the exact same `validate_and_resolve_output_dir` rule as
@@ -2474,6 +2588,7 @@ impl PetitBridgeCore {
             coastal_models,
             ort_dylib,
             calibration,
+            ledger,
             diagnostics_dir,
             logs_dir,
         })
@@ -3099,6 +3214,7 @@ mod tests {
             "phase",
             "estop_vk",
             "freeze_threshold_ms",
+            "telemetry",
             "starting",
             "wedged",
             "backend",
@@ -3107,6 +3223,26 @@ mod tests {
             "config_load_error",
         ] {
             assert!(snap["data"].get(key).is_some(), "missing statusSnapshot.{key}");
+        }
+
+        let daily = parse_json(&core.fishing_daily_report_json());
+        assert_eq!(daily["ok"], true);
+        for key in [
+            "game_day",
+            "reset_hour",
+            "sessions",
+            "pond_catches",
+            "coastal_catches",
+            "stats",
+            "active_secs",
+            "catches_per_hour",
+            "catch_rate_pct",
+            "hourly_slots",
+        ] {
+            assert!(
+                daily["data"].get(key).is_some(),
+                "missing fishingDailyReport.{key}"
+            );
         }
 
         let expect_bundled_default =
@@ -5507,6 +5643,111 @@ mod tests {
         assert_eq!(live_err["ok"], false);
         assert_eq!(live_err["error"]["code"], "io_error");
         assert!(live_err["error"]["detail"]["path"].is_string());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr2b_fishing_daily_report_shares_store_across_engine_rebuilds_and_isolates_mock() {
+        let dir = temp_workspace("pr2b_daily_report");
+        let cfg_path = dir.join("petit-kit.json");
+        let ring = LogRing::new(32);
+
+        // Mock mode: runs populate in-memory ledger & telemetry, persist across saveConfig rebuild,
+        // and leave ZERO fishing_ledger.json file on disk.
+        let ctrl = MockControl::new(MockScenario::QuickComplete);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            Arc::clone(&ring),
+            Arc::clone(&ctrl),
+        );
+
+        let before = parse_json(&core.fishing_daily_report_json());
+        assert_eq!(before["ok"], true);
+        assert_eq!(before["data"]["stats"]["catches"], 0);
+
+        let reserved = core.reserve_start_task("pond", None).expect("reserve pond");
+        let start_res = parse_json(&PetitBridgeCore::execute_reserved_start(reserved));
+        assert_eq!(start_res["ok"], true);
+        assert!(
+            ctrl.wait_running_entered(Duration::from_secs(2)),
+            "mock worker should enter runner"
+        );
+        let _ = core.stop_with_budget_json(Duration::from_secs(2), false);
+
+        let snap = parse_json(&core.status_snapshot_json());
+        assert_eq!(snap["data"]["telemetry"]["kind"], "fishing");
+        assert_eq!(snap["data"]["telemetry"]["stats"]["gold_shadow_catches"], 1);
+
+        let after_run = parse_json(&core.fishing_daily_report_json());
+        assert_eq!(after_run["data"]["stats"]["catches"], 1);
+        assert_eq!(after_run["data"]["stats"]["gold_shadow_catches"], 1);
+        assert_eq!(after_run["data"]["pond_catches"], 1);
+        assert!(
+            !dir.join("fishing_ledger.json").exists(),
+            "Mock backend must never write fishing_ledger.json to disk"
+        );
+
+        // Rebuilding idle Engine via saveConfig preserves the exact shared in-memory ledger store.
+        let mut cfg = AppConfig::default();
+        cfg.pond.max_catches = 25;
+        let saved = parse_json(&core.save_config_json(&serde_json::to_string(&cfg).unwrap()));
+        assert_eq!(saved["ok"], true);
+        assert!(saved["data"]["resolved_assets"]["ledger_path"].is_string());
+
+        let after_save = parse_json(&core.fishing_daily_report_json());
+        assert_eq!(
+            after_save["data"]["stats"]["catches"], 1,
+            "shared in-memory ledger must survive idle Engine rebuild"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr2b_ledger_path_conflict_reported_independently_in_readiness_and_blocked_in_validate() {
+        let dir = temp_workspace("pr2b_ledger_conflict");
+        let bad_cfg_path = dir.join("fishing_ledger.json");
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            bad_cfg_path,
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+
+        let readiness = parse_json(&PetitBridgeCore::compute_readiness_json(
+            core.probe_context(),
+        ));
+        assert_eq!(readiness["ok"], true);
+        assert!(
+            readiness["data"]["calibration"]["conflict"].is_null(),
+            "calibration conflict must stay null when only ledger path collided"
+        );
+        assert!(
+            readiness["data"]["ledger"]["conflict"]
+                .as_str()
+                .is_some_and(|s| s.contains("fishing ledger")),
+            "ledger conflict must be surfaced independently: {:?}",
+            readiness["data"]["ledger"]
+        );
+
+        let val = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core.probe_context(),
+            "pond",
+            None,
+        ));
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["data"]["valid"], false);
+        assert!(
+            val["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "path_conflict"),
+            "validateTask must block on ledger path_conflict"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,6 @@
 import { Text, View } from "nsh";
 import type {
+  FishingDailyReport,
   PondAimMode,
   PondFishingConfig,
   PondPatrolMode,
@@ -8,6 +9,7 @@ import type {
   TargetFishQuality,
   ValidationReport,
 } from "../types";
+import { FishingDailyReportCard } from "./FishingDailyReportCard";
 import {
   formatOrtSummary,
   NumberField,
@@ -23,6 +25,7 @@ export interface PondTabProps {
   isEmptyField: (key: string) => boolean;
   readiness: () => ReadinessReport | null;
   readinessError: () => string | null;
+  dailyReport: () => FishingDailyReport | null;
   validation: () => ValidationReport | null;
   validationLoading: () => boolean;
   onNumberChange: (
@@ -190,6 +193,11 @@ export function PondTab(props: PondTabProps) {
         checked={() => props.config().auto_eat}
         disabled={props.disabled}
         onChange={props.onAutoEatChange}
+      />
+
+      <FishingDailyReportCard
+        report={props.dailyReport}
+        testIdPrefix="pond"
       />
 
       <View class="pt-3 border-t border-border gap-2">

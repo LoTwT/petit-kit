@@ -92,6 +92,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
     "phase": { "kind": "idle" },
     "estop_vk": 121,
     "freeze_threshold_ms": 1500,
+    "telemetry": null,
     "starting": false,
     "wedged": false,
     "tracing_degraded": false,
@@ -103,8 +104,12 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 }
 ```
 - `phase` 对应 `EnginePhase`：`idle` | `preflight` | `running { run_id, task_name, phase_label, started_ms }` | `stopping` | `stopped { run_id, reason }`。
+- `telemetry` 对应 `Option<TaskTelemetry>`（`fishing` / `cooking` 零 OCR 实时遥测，在 `stopped` 态保留、下次进入 `preflight` 时原子清空）。
 - `tracing_degraded`：若进程内已存在其他全局 `tracing` subscriber 导致 `tracing_subscriber::try_init()` 失败且 `LogRingLayer` 未挂上，桥接层会立即向 `LogRing` 写入一条 `WARN` 日志并将该字段置为 `true`。
 - `backend`：`"live" | "mock"`。
+
+### `fishingDailyReport()`
+- 同步零磁盘 I/O 读取当前进程内共享 `Arc<FishingLedgerStore>` 内存态，返回 06:00 游戏日 `FishingDailyReport` JSON（包含 `game_day`、`sessions`、`pond_catches`、`coastal_catches`、`stats`、`active_secs`、`catches_per_hour`、`catch_rate_pct`、上小时/本小时对比及按 `(hour + 24 - reset_hour) % 24` 排序的 `hourly_slots`）；Mock 与配置损坏态保持 `MemoryOnly` 零落盘，空闲重建 `Engine` 不丢失内存账本。
 
 ### `loadConfig()` / `saveConfig()` / `resetConfig()`
 ```json
@@ -119,6 +124,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
       "models_dir": "/abs/path/to/assets/models",
       "ort_dylib": null,
       "calibration_path": "/abs/path/to/fishing_calibration.json",
+      "ledger_path": "/abs/path/to/fishing_ledger.json",
       "diagnostics_dir": "/abs/path/to/diagnostics",
       "logs_dir": "/abs/path/to/logs"
     }
@@ -194,6 +200,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
       "detail": "Using system/default ONNX Runtime library resolution (no custom override set)"
     },
     "calibration": { "path": "/abs/path/to/fishing_calibration.json", "exists": false, "conflict": null },
+    "ledger": { "path": "/abs/path/to/fishing_ledger.json", "exists": false, "conflict": null },
     "diagnostics_dir": { "path": "/abs/path/to/diagnostics", "exists": false, "conflict": null },
     "logs_dir": { "path": "/abs/path/to/logs", "exists": false, "conflict": null }
   }

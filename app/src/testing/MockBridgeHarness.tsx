@@ -11,6 +11,7 @@ import type {
   EnginePhase,
   EngineStatusSnapshot,
   EnsureDiagnosticsDirData,
+  FishingDailyReport,
   LoadConfigData,
   LogEntry,
   LogsAfterData,
@@ -21,6 +22,7 @@ import type {
   StopReason,
   StopTaskData,
   TaskKind,
+  TaskTelemetry,
   ValidationIssue,
   ValidationReport,
 } from "../types";
@@ -58,6 +60,43 @@ export interface MockScenarioParams {
   ensureDirError?: { code: string; message: string } | null;
   clipboardResult?: "written" | "failed" | "requested" | "throw";
   pollIntervalMs?: number;
+  initialPhase?: EnginePhase;
+  initialTelemetry?: TaskTelemetry | null;
+  initialDailyReport?: FishingDailyReport | null;
+}
+
+function makeEmptyDailyReport(): FishingDailyReport {
+  return {
+    game_day: "2027-01-01",
+    reset_hour: 6,
+    sessions: 0,
+    pond_catches: 0,
+    coastal_catches: 0,
+    stats: {
+      casts: 0,
+      catches: 0,
+      new_catches: 0,
+      gold_shadow_catches: 0,
+      escaped: 0,
+      cancelled: 0,
+      timed_out: 0,
+      red_line_releases: 0,
+      dialogues_dismissed: 0,
+      auto_eats: 0,
+    },
+    active_secs: 0,
+    catches_per_hour: 0,
+    catch_rate_pct: 0,
+    current_hour: 12,
+    current_hour_catches: 0,
+    current_hour_active_secs: 0,
+    current_hour_estimated_per_hour: null,
+    previous_hour: 11,
+    previous_hour_catches: 0,
+    previous_hour_active_secs: 0,
+    previous_hour_per_hour: null,
+    hourly_slots: [],
+  };
 }
 
 interface RecordedCall {
@@ -118,6 +157,11 @@ function makeDefaultReadiness(
       exists: false,
       conflict: null,
     },
+    ledger: {
+      path: "/mock/fishing_ledger.json",
+      exists: false,
+      conflict: null,
+    },
     diagnostics_dir: {
       path: `/mock/${cfg.diagnostics_dir}`,
       exists: true,
@@ -143,7 +187,10 @@ function MockBridgeHarness() {
   let logsError: { code: string; message: string } | null = null;
   let wedged = Boolean(params.wedged);
   let starting = false;
-  let phase: EnginePhase = { kind: "idle" };
+  let phase: EnginePhase = params.initialPhase ?? { kind: "idle" };
+  let telemetry: TaskTelemetry | null = params.initialTelemetry ?? null;
+  let dailyReport: FishingDailyReport =
+    params.initialDailyReport ?? makeEmptyDailyReport();
   let runSeq = 0;
   let nextLogSeq = 0;
   const logEntries: LogEntry[] = [];
@@ -200,6 +247,7 @@ function MockBridgeHarness() {
       models_dir: "/mock/assets/models",
       ort_dylib: null,
       calibration_path: "/mock/fishing_calibration.json",
+      ledger_path: "/mock/fishing_ledger.json",
       diagnostics_dir: `/mock/${config.diagnostics_dir}`,
       logs_dir: `/mock/${config.logs_dir}`,
     },
@@ -209,6 +257,7 @@ function MockBridgeHarness() {
     phase,
     estop_vk: config.estop_vk,
     freeze_threshold_ms: config.freeze_threshold_ms,
+    telemetry,
     starting,
     wedged,
     tracing_degraded: Boolean(params.tracingDegraded),
@@ -238,9 +287,15 @@ function MockBridgeHarness() {
     resolvePrePublish?: BridgeEnvelope<StartTaskData>;
     openPathError?: string | null;
     validateDelayMs?: number;
+    telemetry?: TaskTelemetry | null;
+    dailyReport?: FishingDailyReport;
   }>("mock_cmd", (cmd) => {
     if (!cmd) return;
-    if (cmd.type === "set_stopped" && cmd.reason) {
+    if (cmd.type === "set_telemetry") {
+      telemetry = cmd.telemetry ?? null;
+    } else if (cmd.type === "set_daily_report" && cmd.dailyReport) {
+      dailyReport = cmd.dailyReport;
+    } else if (cmd.type === "set_stopped" && cmd.reason) {
       runSeq += 1;
       starting = false;
       phase = { kind: "stopped", run_id: runSeq, reason: cmd.reason };
@@ -299,6 +354,10 @@ function MockBridgeHarness() {
         };
       }
       return { ok: true, data: makeSnapshot() };
+    },
+
+    fishingDailyReport(): BridgeEnvelope<FishingDailyReport> {
+      return { ok: true, data: dailyReport };
     },
 
     loadConfig(): BridgeEnvelope<LoadConfigData> {

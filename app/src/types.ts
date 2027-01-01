@@ -86,10 +86,84 @@ export type EnginePhase =
   | { kind: "stopping" }
   | { kind: "stopped"; run_id: number; reason: StopReason };
 
+export interface FishingSessionStats {
+  casts: number;
+  catches: number;
+  new_catches: number;
+  gold_shadow_catches: number;
+  escaped: number;
+  cancelled: number;
+  timed_out: number;
+  red_line_releases: number;
+  dialogues_dismissed: number;
+  auto_eats: number;
+}
+
+export interface FishingLiveTelemetry {
+  kind: "fishing";
+  mode: string;
+  phase: string;
+  danger: boolean;
+  progress: number | null;
+  detail: string;
+  stats: FishingSessionStats;
+  elapsed_secs: number;
+  catches_per_hour: number;
+  catch_rate_pct: number;
+  last_catch_ms: number | null;
+}
+
+export interface CookingLiveTelemetry {
+  kind: "cooking";
+  phase: string;
+  detail: string;
+  rounds_completed: number;
+  max_rounds: number;
+  hq_confirmed: number;
+  elapsed_secs: number;
+  rounds_per_hour: number;
+}
+
+export type TaskTelemetry = FishingLiveTelemetry | CookingLiveTelemetry;
+
+export interface HourlySlotReport {
+  hour: number;
+  label: string;
+  catches: number;
+  casts: number;
+  gold_shadow_catches: number;
+  auto_eats: number;
+  active_secs: number;
+  catches_per_hour: number | null;
+  is_current_hour: boolean;
+}
+
+export interface FishingDailyReport {
+  game_day: string;
+  reset_hour: number;
+  sessions: number;
+  pond_catches: number;
+  coastal_catches: number;
+  stats: FishingSessionStats;
+  active_secs: number;
+  catches_per_hour: number;
+  catch_rate_pct: number;
+  current_hour: number;
+  current_hour_catches: number;
+  current_hour_active_secs: number;
+  current_hour_estimated_per_hour: number | null;
+  previous_hour: number;
+  previous_hour_catches: number;
+  previous_hour_active_secs: number;
+  previous_hour_per_hour: number | null;
+  hourly_slots: HourlySlotReport[];
+}
+
 export interface EngineStatusSnapshot {
   phase: EnginePhase;
   estop_vk: number;
   freeze_threshold_ms: number;
+  telemetry: TaskTelemetry | null;
   starting: boolean;
   wedged: boolean;
   tracing_degraded: boolean;
@@ -104,6 +178,7 @@ export interface ResolvedAssets {
   models_dir: string;
   ort_dylib: string | null;
   calibration_path: string | null;
+  ledger_path: string | null;
   diagnostics_dir: string;
   logs_dir: string;
 }
@@ -198,6 +273,7 @@ export interface ReadinessReport {
   coastal_models: ModelPoolReadiness;
   ort_dylib: OrtDylibReadiness;
   calibration: PathStatus;
+  ledger: PathStatus;
   diagnostics_dir: PathStatus;
   logs_dir: PathStatus;
 }
