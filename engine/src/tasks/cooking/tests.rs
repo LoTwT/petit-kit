@@ -4150,3 +4150,282 @@ fn stage2_dismissing_reward_in_flash_runs_multiple_rounds_without_false_no_rewar
         "must observe Stage 2 continue clicks on each round"
     );
 }
+
+#[test]
+fn stage2_respects_human_pacing_press_cap_and_still_dismisses_late_reward() {
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+    let stage2_click_times = Arc::new(Mutex::new(Vec::<(Instant, ClientPoint)>::new()));
+    let stage2_click_times_act = Arc::clone(&stage2_click_times);
+    let stage2_entered_at = Arc::new(Mutex::new(None::<Instant>));
+    let stage2_entered_act = Arc::clone(&stage2_entered_at);
+    let stage2_entered_frame = Arc::clone(&stage2_entered_at);
+    let clock_act = Arc::clone(&clock);
+    let clock_frame = Arc::clone(&clock);
+    let reward_dismissed = Arc::new(AtomicBool::new(false));
+    let reward_dismissed_act = Arc::clone(&reward_dismissed);
+
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::menu_active(&[SWATCH_NORMAL]),
+        Box::new(move |sim, act| match act {
+            InputAction::MouseLeftDown(cp)
+                if is_click_in_start_btn(*cp, sim.width, sim.height) =>
+            {
+                sim.scene = Scene::Skip {
+                    with_bag_full_toast: false,
+                };
+            }
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+                *stage2_entered_act.lock().unwrap() = Some(clock_act.now());
+            }
+            InputAction::MouseLeftDown(cp)
+                if matches!(sim.scene, Scene::Stage2)
+                    && is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                stage2_click_times_act
+                    .lock()
+                    .unwrap()
+                    .push((clock_act.now(), *cp));
+            }
+            InputAction::MouseLeftDown(cp)
+                if matches!(sim.scene, Scene::Reward)
+                    && is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                reward_dismissed_act.store(true, Ordering::SeqCst);
+                sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+            }
+            _ => {}
+        }),
+        Some(Box::new(move |sim, _| {
+            // Keep Stage 2 open for 7.5 s (well past `STAGE2_MAX_PRESSES` clicks) before showing
+            // Reward, proving blind clicking stops at the cap and late Reward is still handled.
+            if matches!(sim.scene, Scene::Stage2) {
+                if let Some(t0) = *stage2_entered_frame.lock().unwrap() {
+                    if clock_frame.now().saturating_duration_since(t0) >= Duration::from_millis(7500)
+                    {
+                        sim.scene = Scene::Reward;
+                    }
+                }
+            }
+        })),
+    );
+
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert_eq!(
+        reason,
+        StopReason::Completed,
+        "round with long Stage2 + late Reward must complete cleanly, got {reason:?}"
+    );
+    assert!(
+        reward_dismissed.load(Ordering::SeqCst),
+        "late Reward screen after Stage2 press cap must still be dismissed"
+    );
+
+    let clicks = stage2_click_times.lock().unwrap();
+    assert_eq!(
+        clicks.len(),
+        STAGE2_MAX_PRESSES as usize,
+        "long Stage2 must stop blind clicking exactly at STAGE2_MAX_PRESSES={STAGE2_MAX_PRESSES}, got {}",
+        clicks.len()
+    );
+
+    let min_gap = Duration::from_secs_f64(STAGE2_COOLDOWN_SEC)
+        + Duration::from_millis(STAGE2_COOLDOWN_JITTER_MS.0 + MIN_KEY_PULSE_MS);
+    for pair in clicks.windows(2) {
+        let gap = pair[1].0.saturating_duration_since(pair[0].0);
+        assert!(
+            gap >= min_gap,
+            "consecutive Stage2 clicks must obey human cooldown floor >= {min_gap:?}, got {gap:?}"
+        );
+    }
+
+    for &(_, cp) in clicks.iter() {
+        assert!(
+            is_click_near_ref(cp, SAFE_CONTINUE_CLICK, 1280, 720, SAFE_CONTINUE_JITTER_DX),
+            "Stage2 click {cp:?} must stay within safe jitter radius of SAFE_CONTINUE_CLICK"
+        );
+    }
+}
+
+#[test]
+fn human_pacer_bounds_and_variation() {
+    let mut pacer = HumanPacer::with_seed(0xC00C_1234_5678_9ABC);
+    let mut continue_pts = std::collections::HashSet::new();
+    let mut start_pts = std::collections::HashSet::new();
+    let mut stage2_cds = std::collections::HashSet::new();
+    let mut esc_holds = std::collections::HashSet::new();
+
+    let btn = CookStartButton {
+        click_point: RefPoint::new(1145, 667),
+        box_rect: RefRect::new(1055, 646, 180, 42),
+        score: 0.99,
+        yellow_ratio: 0.85,
+        enabled: true,
+        kind: CookButtonKind::Start,
+        dimmed_yellow_ratio: 0.0,
+    };
+    let s2_decision = vision::CookingStepDecision {
+        action: SkipAction::Esc,
+        kind: SkipDecisionKind::Stage2,
+        cooldown: STAGE2_COOLDOWN_SEC,
+        primary_score: 1.0,
+        secondary_score: 1.0,
+    };
+
+    for _ in 0..64 {
+        let cp = pacer.continue_click_point();
+        assert!((cp.x as i32 - SAFE_CONTINUE_CLICK.x as i32).abs() <= SAFE_CONTINUE_JITTER_DX);
+        assert!((cp.y as i32 - SAFE_CONTINUE_CLICK.y as i32).abs() <= SAFE_CONTINUE_JITTER_DY);
+        continue_pts.insert((cp.x, cp.y));
+
+        let sp = pacer.start_click_point(&btn);
+        assert!(sp.x >= btn.box_rect.x + 4 && sp.x <= btn.box_rect.x + btn.box_rect.w - 5);
+        assert!(sp.y >= btn.box_rect.y + 4 && sp.y <= btn.box_rect.y + btn.box_rect.h - 5);
+        assert!((sp.x as i32 - btn.click_point.x as i32).abs() <= START_BTN_JITTER_DX);
+        assert!((sp.y as i32 - btn.click_point.y as i32).abs() <= START_BTN_JITTER_DY);
+        start_pts.insert((sp.x, sp.y));
+
+        let cd = pacer.cooldown_for_decision(&s2_decision);
+        let min_cd = Duration::from_secs_f64(STAGE2_COOLDOWN_SEC)
+            + Duration::from_millis(STAGE2_COOLDOWN_JITTER_MS.0);
+        let max_cd = Duration::from_secs_f64(STAGE2_COOLDOWN_SEC)
+            + Duration::from_millis(STAGE2_COOLDOWN_JITTER_MS.1);
+        assert!(cd >= min_cd && cd <= max_cd, "Stage2 cooldown out of bounds: {cd:?}");
+        stage2_cds.insert(cd.as_millis());
+
+        let hold = pacer.esc_hold_ms();
+        assert!(hold >= MIN_KEY_PULSE_MS && hold <= MIN_KEY_PULSE_MS + ESC_HOLD_JITTER_MS);
+        esc_holds.insert(hold);
+    }
+
+    assert!(continue_pts.len() >= 10, "continue clicks must vary naturally");
+    assert!(start_pts.len() >= 10, "start button clicks must vary naturally");
+    assert!(stage2_cds.len() >= 10, "Stage2 cooldowns must vary naturally");
+    assert!(esc_holds.len() >= 5, "Esc hold durations must vary naturally");
+}
+
+#[test]
+fn preflight_long_stage2_respects_cap_and_reaches_menu_without_false_timeout() {
+    let assets = SynthAssets::shared();
+    let clock = Arc::new(MockClock::new());
+    let input = make_input(1280, 720);
+    let preflight_stage2_clicks = Arc::new(AtomicUsize::new(0));
+    let preflight_stage2_clicks_act = Arc::clone(&preflight_stage2_clicks);
+    let preflight_done = Arc::new(AtomicBool::new(false));
+    let preflight_done_act = Arc::clone(&preflight_done);
+    let stage2_entered_at = Arc::new(Mutex::new(None::<Instant>));
+    let stage2_entered_act = Arc::clone(&stage2_entered_at);
+    let stage2_entered_frame = Arc::clone(&stage2_entered_at);
+    let clock_act = Arc::clone(&clock);
+    let clock_frame = Arc::clone(&clock);
+
+    // Start directly on a leftover `[Esc] 跳过` cutscene frame during `cooking_preflight`.
+    let frames = ResponsiveFrameSource::new(
+        assets,
+        Arc::clone(&clock),
+        Arc::clone(&input),
+        1280,
+        720,
+        Scene::Skip {
+            with_bag_full_toast: false,
+        },
+        Box::new(move |sim, act| match act {
+            InputAction::KeyDown(LogicalKey::Cancel)
+                if matches!(sim.scene, Scene::Skip { .. }) =>
+            {
+                sim.scene = Scene::Stage2;
+                if !preflight_done_act.load(Ordering::SeqCst) {
+                    *stage2_entered_act.lock().unwrap() = Some(clock_act.now());
+                }
+            }
+            InputAction::MouseLeftDown(cp)
+                if matches!(sim.scene, Scene::Stage2)
+                    && is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                if !preflight_done_act.load(Ordering::SeqCst) {
+                    preflight_stage2_clicks_act.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    sim.scene = Scene::Reward;
+                }
+            }
+            InputAction::MouseLeftDown(cp)
+                if matches!(sim.scene, Scene::Reward)
+                    && is_click_near_ref(*cp, SAFE_CONTINUE_CLICK, sim.width, sim.height, 25) =>
+            {
+                preflight_done_act.store(true, Ordering::SeqCst);
+                sim.scene = Scene::menu_active(&[SWATCH_NORMAL]);
+            }
+            InputAction::MouseLeftDown(cp)
+                if is_click_in_start_btn(*cp, sim.width, sim.height) =>
+            {
+                sim.scene = Scene::Skip {
+                    with_bag_full_toast: false,
+                };
+            }
+            _ => {}
+        }),
+        Some(Box::new(move |sim, _| {
+            // Keep preflight Stage 2 open for 6.5 s (> old 4 s extension and past 6-click cap)
+            // before showing Reward; startup cleanup must not falsely time out with
+            // `cooking_ui_not_found`.
+            if matches!(sim.scene, Scene::Stage2) {
+                let mut entered = stage2_entered_frame.lock().unwrap();
+                if let Some(t0) = *entered {
+                    if clock_frame.now().saturating_duration_since(t0) >= Duration::from_millis(6500)
+                    {
+                        *entered = None;
+                        sim.scene = Scene::Reward;
+                    }
+                }
+            }
+        })),
+    );
+
+    let cfg = CookingConfig {
+        max_rounds: 1,
+        max_quality: CookMaxQuality::Blue,
+        auto_max_batch: false,
+    };
+    let (reason, _) = run_cooking_engine(
+        cfg,
+        AppConfig::default(),
+        AssetPaths::default(),
+        clock,
+        Arc::clone(&frames) as Arc<dyn FrameSource>,
+        input,
+        [1280, 720],
+    );
+    assert_eq!(
+        reason,
+        StopReason::Completed,
+        "preflight clearing a 6.5 s Stage 2 cutscene must reach menu and complete 1 round, got {reason:?}"
+    );
+    assert_eq!(
+        preflight_stage2_clicks.load(Ordering::SeqCst),
+        STAGE2_MAX_PRESSES as usize,
+        "preflight Stage 2 must stop blind clicking at STAGE2_MAX_PRESSES={STAGE2_MAX_PRESSES}"
+    );
+    assert_eq!(frames.snapshot_counters().0, 1, "must complete 1 cooking round after preflight");
+}

@@ -23,8 +23,9 @@ use crate::vision::cv::FrameView;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vision::{
     CookButtonKind, CookMaxQuality, CookStartButton, CookingSkipController, CookingSkipOptions,
     CookingVision, HighQualityWarningHit, SkipAction, SkipDecisionKind, SkipPhase,
@@ -41,8 +42,8 @@ pub const SLOT_MAX_RETRIES: u32 = 2;
 pub const SLOT_ROW_TOLERANCE: u32 = 12;
 /// Standard polling interval after clicking `开始烹饪`.
 pub const POST_CLICK_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Rapid polling interval during Stage 2 cutscene acceleration or reward fade-in.
-pub const STAGE2_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Polling interval during Stage 2 cutscene advancement or reward fade-in.
+pub const STAGE2_POLL_INTERVAL: Duration = Duration::from_millis(80);
 /// Maximum wait for leaving the cooking main screen after clicking `开始烹饪`.
 pub const POST_CLICK_MODAL_WAIT: Duration = Duration::from_millis(4500);
 /// Delay before issuing a single re-verified retry click if still on the cooking menu.
@@ -66,10 +67,29 @@ pub const ROUND_CLEAR_TIMEOUT: Duration = Duration::from_secs(22);
 pub const HARD_TIMEOUT_EXTRA: Duration = Duration::from_secs(12);
 /// Initial wait budget for finding the cooking UI (or clearing residual cutscene).
 pub const START_UI_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Skip controller cooldowns (seconds, aligned with MaaPetit).
-pub const SKIP_COOLDOWN_SEC: f64 = 0.18;
-pub const STAGE2_COOLDOWN_SEC: f64 = 0.06;
-pub const REWARD_COOLDOWN_SEC: f64 = 0.40;
+/// Skip controller cooldowns & Stage 2 human-pacing bounds (seconds).
+pub const SKIP_COOLDOWN_SEC: f64 = 0.35;
+pub const STAGE2_COOLDOWN_SEC: f64 = 0.35;
+pub const STAGE2_BACKOFF_STEP_SEC: f64 = 0.10;
+pub const STAGE2_MAX_COOLDOWN_SEC: f64 = 0.85;
+pub const STAGE2_MAX_PRESSES: u32 = 6;
+pub const REWARD_COOLDOWN_SEC: f64 = 0.48;
+
+/// Bounded human-like timing jitter (milliseconds, additive on top of base cooldown/settle).
+pub const SKIP_COOLDOWN_JITTER_MS: (u64, u64) = (0, 140);
+pub const STAGE2_COOLDOWN_JITTER_MS: (u64, u64) = (40, 200);
+pub const REWARD_COOLDOWN_JITTER_MS: (u64, u64) = (40, 180);
+pub const POST_RETURN_SETTLE_JITTER_MS: (u64, u64) = (40, 200);
+pub const QUANTITY_STEP_JITTER_MS: (u64, u64) = (30, 110);
+pub const ESC_HOLD_JITTER_MS: u64 = 35;
+pub const SLIDER_DRAG_END_HOLD_JITTER_MS: u64 = 30;
+
+/// Bounded human-like click micro-jitter (in 1280×720 reference pixels).
+pub const SAFE_CONTINUE_JITTER_DX: i32 = 6;
+pub const SAFE_CONTINUE_JITTER_DY: i32 = 5;
+pub const START_BTN_JITTER_DX: i32 = 6;
+pub const START_BTN_JITTER_DY: i32 = 3;
+pub const QUANTITY_PLUS_JITTER_PX: i32 = 2;
 /// Backpack-full toast polling cadence and watch window after clicking `开始烹饪`.
 pub const BACKPACK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const BACKPACK_WATCH_WINDOW: Duration = Duration::from_secs(2);
@@ -110,6 +130,151 @@ const HQ_RACE_RETRY_BACKOFF: Duration = Duration::from_millis(20);
 // Cancel (~531, 588) and Confirm (~753, 588) are ~222 px apart, so ±55 px never overlaps.
 const HQ_BUTTON_TOL_HALF_W_REF: u32 = 55;
 const HQ_BUTTON_TOL_HALF_H_REF: u32 = 28;
+
+static PACER_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Lightweight zero-dependency PRNG providing bounded human-like timing and click-coordinate
+/// micro-jitter without ever weakening safety cooldown minimums or target bounds.
+struct HumanPacer {
+    state: u64,
+}
+
+impl HumanPacer {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let seq = PACER_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let seed = nanos
+            ^ pid.rotate_left(17)
+            ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Self::with_seed(seed)
+    }
+
+    fn with_seed(seed: u64) -> Self {
+        Self {
+            state: seed ^ 0xA076_1D64_78BD_642F,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn range_u64(&mut self, min: u64, max: u64) -> u64 {
+        if max <= min {
+            return min;
+        }
+        let span = max - min + 1;
+        min + (self.next_u64() % span)
+    }
+
+    fn range_i32(&mut self, min: i32, max: i32) -> i32 {
+        if max <= min {
+            return min;
+        }
+        let span = (i64::from(max) - i64::from(min) + 1) as u64;
+        (i64::from(min) + (self.next_u64() % span) as i64) as i32
+    }
+
+    fn duration_with_jitter(&mut self, base: Duration, jitter_ms: (u64, u64)) -> Duration {
+        base + Duration::from_millis(self.range_u64(jitter_ms.0, jitter_ms.1))
+    }
+
+    fn cooldown_for_decision(&mut self, decision: &vision::CookingStepDecision) -> Duration {
+        let base = Duration::from_secs_f64(decision.cooldown.max(0.0));
+        let jitter = match decision.kind {
+            SkipDecisionKind::Skip => SKIP_COOLDOWN_JITTER_MS,
+            SkipDecisionKind::Stage2 => STAGE2_COOLDOWN_JITTER_MS,
+            SkipDecisionKind::Reward => REWARD_COOLDOWN_JITTER_MS,
+            _ => (0, 0),
+        };
+        self.duration_with_jitter(base, jitter)
+    }
+
+    fn esc_hold_ms(&mut self) -> u64 {
+        MIN_KEY_PULSE_MS + self.range_u64(0, ESC_HOLD_JITTER_MS)
+    }
+
+    fn continue_click_point(&mut self) -> RefPoint {
+        let dx = self.range_i32(-SAFE_CONTINUE_JITTER_DX, SAFE_CONTINUE_JITTER_DX);
+        let dy = self.range_i32(-SAFE_CONTINUE_JITTER_DY, SAFE_CONTINUE_JITTER_DY);
+        RefPoint::new(
+            (i64::from(SAFE_CONTINUE_CLICK.x) + i64::from(dx))
+                .clamp(0, i64::from(REF_WIDTH - 1)) as u32,
+            (i64::from(SAFE_CONTINUE_CLICK.y) + i64::from(dy))
+                .clamp(0, i64::from(REF_HEIGHT - 1)) as u32,
+        )
+    }
+
+    fn jitter_point_in_rect(
+        &mut self,
+        center: RefPoint,
+        max_dx: i32,
+        max_dy: i32,
+        bounds: RefRect,
+        inset: u32,
+    ) -> RefPoint {
+        let min_x = bounds.x.saturating_add(inset).min(center.x).min(REF_WIDTH - 1);
+        let max_x = bounds
+            .x
+            .saturating_add(bounds.w.saturating_sub(1))
+            .saturating_sub(inset)
+            .max(center.x)
+            .min(REF_WIDTH - 1)
+            .max(min_x);
+        let min_y = bounds.y.saturating_add(inset).min(center.y).min(REF_HEIGHT - 1);
+        let max_y = bounds
+            .y
+            .saturating_add(bounds.h.saturating_sub(1))
+            .saturating_sub(inset)
+            .max(center.y)
+            .min(REF_HEIGHT - 1)
+            .max(min_y);
+        let dx = self.range_i32(-max_dx, max_dx);
+        let dy = self.range_i32(-max_dy, max_dy);
+        RefPoint::new(
+            (i64::from(center.x) + i64::from(dx)).clamp(i64::from(min_x), i64::from(max_x)) as u32,
+            (i64::from(center.y) + i64::from(dy)).clamp(i64::from(min_y), i64::from(max_y)) as u32,
+        )
+    }
+
+    fn start_click_point(&mut self, btn: &CookStartButton) -> RefPoint {
+        self.jitter_point_in_rect(
+            btn.click_point,
+            START_BTN_JITTER_DX,
+            START_BTN_JITTER_DY,
+            btn.box_rect,
+            4,
+        )
+    }
+
+    fn quantity_plus_click_point(&mut self, plus: &vision::QuantityPlusButton) -> RefPoint {
+        self.jitter_point_in_rect(
+            plus.click_point,
+            QUANTITY_PLUS_JITTER_PX,
+            QUANTITY_PLUS_JITTER_PX,
+            plus.box_rect,
+            2,
+        )
+    }
+}
+
+fn configure_skip_controller(ctrl: &mut CookingSkipController) {
+    ctrl.require_menu_gate = false;
+    ctrl.skip_cooldown = SKIP_COOLDOWN_SEC;
+    ctrl.stage2_cooldown = STAGE2_COOLDOWN_SEC;
+    ctrl.stage2_backoff_step = STAGE2_BACKOFF_STEP_SEC;
+    ctrl.stage2_max_cooldown = STAGE2_MAX_COOLDOWN_SEC;
+    ctrl.max_stage2_presses = STAGE2_MAX_PRESSES;
+    ctrl.reward_cooldown = REWARD_COOLDOWN_SEC;
+}
 
 /// Default maximum cooking rounds (`20`; `0` = cook until ingredients are exhausted).
 pub const DEFAULT_COOK_MAX_ROUNDS: u32 = 20;
@@ -825,6 +990,7 @@ fn settle_park_and_recheck_qty(
     plus_pt: RefPoint,
     source_frame: &Arc<Frame>,
     gesture_elapsed_budget: Duration,
+    extra_post_park: Duration,
     rounds: u32,
 ) -> Result<Option<(Arc<Frame>, CookStartButton, Option<vision::QuantityPlusButton>)>, RuntimeError>
 {
@@ -835,11 +1001,11 @@ fn settle_park_and_recheck_qty(
         source_frame,
         gesture_elapsed_budget + QUANTITY_PRE_PARK_DELAY,
     )?;
-    let park_done = ctx.now();
-    ctx.sleep_interruptible(QUANTITY_REMAINING_DELAY)?;
+    ctx.sleep_interruptible(QUANTITY_REMAINING_DELAY + extra_post_park)?;
+    let settle_done = ctx.now();
 
-    let deadline = ctx.now() + SLOT_CAPTURE_TIMEOUT;
-    let next_frame = capture_fresh_after_until(ctx, last_seq, park_done, deadline)?;
+    let deadline = settle_done + SLOT_CAPTURE_TIMEOUT;
+    let next_frame = capture_fresh_after_until(ctx, last_seq, settle_done, deadline)?;
     let next_view = FrameView::new(&next_frame)
         .map_err(|e| RuntimeError::Internal(format!("invalid frame view: {e}")))?;
 
@@ -885,6 +1051,7 @@ fn settle_park_and_recheck_qty(
 fn maximize_batch_quantity(
     ctx: &TaskContext,
     vision: &CookingVision,
+    pacer: &mut HumanPacer,
     last_seq: &mut u64,
     initial_frame: Arc<Frame>,
     initial_btn: CookStartButton,
@@ -922,17 +1089,19 @@ fn maximize_batch_quantity(
             vision.detect_quantity_slider_knob(&initial_view, Some(&cur_btn), Some(plus))
         {
             if knob.drag_end.x.saturating_sub(knob.center.x) >= QUANTITY_SLIDER_MIN_DRAG_PX {
+                let drag_end_hold_ms = QUANTITY_SLIDER_DRAG_END_HOLD_MS
+                    + pacer.range_u64(0, SLIDER_DRAG_END_HOLD_JITTER_MS);
                 match ctx.drag_left(
                     knob.center,
                     knob.drag_end,
                     QUANTITY_SLIDER_DRAG_DURATION_MS,
-                    QUANTITY_SLIDER_DRAG_END_HOLD_MS,
+                    drag_end_hold_ms,
                     &cur_frame,
                 ) {
                     Ok(()) => {
                         actions_done += 1;
                         let drag_budget = Duration::from_millis(
-                            QUANTITY_SLIDER_DRAG_DURATION_MS + QUANTITY_SLIDER_DRAG_END_HOLD_MS,
+                            QUANTITY_SLIDER_DRAG_DURATION_MS + drag_end_hold_ms,
                         );
                         match settle_park_and_recheck_qty(
                             ctx,
@@ -941,6 +1110,7 @@ fn maximize_batch_quantity(
                             plus.click_point,
                             &cur_frame,
                             drag_budget,
+                            Duration::ZERO,
                             rounds,
                         )? {
                             None => return Ok(MaximizeOutcome::IngredientsExhausted),
@@ -975,10 +1145,14 @@ fn maximize_batch_quantity(
         if !cur_btn.enabled {
             break;
         }
-        match ctx.click_left(plus.click_point, &cur_frame) {
+        let plus_target = pacer.quantity_plus_click_point(&plus);
+        match ctx.click_left(plus_target, &cur_frame) {
             Ok(()) => {
                 actions_done += 1;
                 let click_budget = Duration::from_millis(MIN_KEY_PULSE_MS);
+                let step_jitter = Duration::from_millis(
+                    pacer.range_u64(QUANTITY_STEP_JITTER_MS.0, QUANTITY_STEP_JITTER_MS.1),
+                );
                 match settle_park_and_recheck_qty(
                     ctx,
                     vision,
@@ -986,6 +1160,7 @@ fn maximize_batch_quantity(
                     plus.click_point,
                     &cur_frame,
                     click_budget,
+                    step_jitter,
                     rounds,
                 )? {
                     None => return Ok(MaximizeOutcome::IngredientsExhausted),
@@ -1030,6 +1205,7 @@ fn verify_slots_dual_frame(
     ctx: &TaskContext,
     vision: &CookingVision,
     cfg: &CookingConfig,
+    pacer: &mut HumanPacer,
     last_seq: &mut u64,
     expected_rows: &mut Vec<u32>,
     initial_frame: Arc<Frame>,
@@ -1087,7 +1263,9 @@ fn verify_slots_dual_frame(
         } else {
             if adjust_batch {
                 adjust_batch = false;
-                match maximize_batch_quantity(ctx, vision, last_seq, cur_frame, cur_btn, rounds)? {
+                match maximize_batch_quantity(
+                    ctx, vision, pacer, last_seq, cur_frame, cur_btn, rounds,
+                )? {
                     MaximizeOutcome::IngredientsExhausted => {
                         return Ok(DualCheckOutcome::IngredientsExhausted);
                     }
@@ -1247,16 +1425,14 @@ pub fn run_with_vision(
 
     let run_started = ctx.now();
     let mut last_seq: u64 = 0;
+    let mut pacer = HumanPacer::new();
 
     // 5. Startup wait & leftover cutscene cleanup (3.0 s base, +12.0 s hard cap).
     ctx.set_phase_label("cooking_preflight");
     let mut start_deadline = ctx.now() + START_UI_WAIT_TIMEOUT;
     let hard_start_deadline = start_deadline + HARD_TIMEOUT_EXTRA;
     let mut preflight_ctrl = CookingSkipController::new();
-    preflight_ctrl.require_menu_gate = false;
-    preflight_ctrl.skip_cooldown = SKIP_COOLDOWN_SEC;
-    preflight_ctrl.stage2_cooldown = STAGE2_COOLDOWN_SEC;
-    preflight_ctrl.reward_cooldown = REWARD_COOLDOWN_SEC;
+    configure_skip_controller(&mut preflight_ctrl);
     let mut next_esc_at = ctx.now();
 
     loop {
@@ -1328,9 +1504,9 @@ pub fn run_with_vision(
                     }
                 }
                 let act_res = if decision.kind == SkipDecisionKind::Skip {
-                    ctx.key_tap(LogicalKey::Cancel, MIN_KEY_PULSE_MS, &frame)
+                    ctx.key_tap(LogicalKey::Cancel, pacer.esc_hold_ms(), &frame)
                 } else {
-                    ctx.click_left(SAFE_CONTINUE_CLICK, &frame)
+                    ctx.click_left(pacer.continue_click_point(), &frame)
                 };
                 match act_res {
                     Ok(()) => {
@@ -1338,10 +1514,10 @@ pub fn run_with_vision(
                         let now_done_sec =
                             now_done.saturating_duration_since(run_started).as_secs_f64();
                         preflight_ctrl.on_acted(&decision, now_done_sec);
-                        next_esc_at = now_done + Duration::from_secs_f64(decision.cooldown);
+                        next_esc_at = now_done + pacer.cooldown_for_decision(&decision);
                         if decision.kind != SkipDecisionKind::Stage2 {
                             start_deadline = hard_start_deadline
-                                .min(start_deadline.max(now_done + Duration::from_secs(4)));
+                                .min(start_deadline.max(now_done + Duration::from_secs(10)));
                         }
                         deadline_now = now_done;
                     }
@@ -1454,6 +1630,7 @@ pub fn run_with_vision(
             ctx,
             &vision,
             cfg,
+            &mut pacer,
             &mut last_seq,
             &mut round_expected_rows,
             frame1,
@@ -1469,7 +1646,8 @@ pub fn run_with_vision(
         // then park cursor away from button and wait `POST_CLICK_POST_PARK`.
         ctx.set_phase_label("cooking_fire");
         let mut use_latest_once = false;
-        match ctx.click_left(btn2.click_point, &frame2) {
+        let start_pt = pacer.start_click_point(&btn2);
+        match ctx.click_left(start_pt, &frame2) {
             Ok(()) => {
                 park_cursor_after_start_click(ctx, &frame2)?;
             }
@@ -1502,10 +1680,7 @@ pub fn run_with_vision(
         let mut next_backpack_check = click_started;
 
         let mut skip_ctrl = CookingSkipController::new();
-        skip_ctrl.require_menu_gate = false;
-        skip_ctrl.skip_cooldown = SKIP_COOLDOWN_SEC;
-        skip_ctrl.stage2_cooldown = STAGE2_COOLDOWN_SEC;
-        skip_ctrl.reward_cooldown = REWARD_COOLDOWN_SEC;
+        configure_skip_controller(&mut skip_ctrl);
         let mut next_esc_at = click_started;
 
         loop {
@@ -1684,7 +1859,9 @@ pub fn run_with_vision(
                 tracing::info!(
                     "已完成第 {rounds} 轮烹饪（saw_reward={saw_reward_this_round}, saw_cutscene={saw_cutscene_stage}）。"
                 );
-                ctx.sleep_interruptible(POST_RETURN_SETTLE)?;
+                let settle =
+                    pacer.duration_with_jitter(POST_RETURN_SETTLE, POST_RETURN_SETTLE_JITTER_MS);
+                ctx.sleep_interruptible(settle)?;
                 break;
             }
 
@@ -1761,9 +1938,9 @@ pub fn run_with_vision(
                         }
 
                         let act_res = if decision.kind == SkipDecisionKind::Skip {
-                            ctx.key_tap(LogicalKey::Cancel, MIN_KEY_PULSE_MS, &frame)
+                            ctx.key_tap(LogicalKey::Cancel, pacer.esc_hold_ms(), &frame)
                         } else {
-                            ctx.click_left(SAFE_CONTINUE_CLICK, &frame)
+                            ctx.click_left(pacer.continue_click_point(), &frame)
                         };
                         match act_res {
                             Ok(()) => {
@@ -1772,8 +1949,7 @@ pub fn run_with_vision(
                                     .saturating_duration_since(run_started)
                                     .as_secs_f64();
                                 skip_ctrl.on_acted(&decision, now_done_sec);
-                                next_esc_at =
-                                    now_done + Duration::from_secs_f64(decision.cooldown);
+                                next_esc_at = now_done + pacer.cooldown_for_decision(&decision);
                                 if decision.kind != SkipDecisionKind::Stage2 {
                                     round_deadline = hard_round_deadline.min(
                                         round_deadline.max(now_done + Duration::from_secs(10)),
@@ -1856,6 +2032,7 @@ pub fn run_with_vision(
                                 ctx,
                                 &vision,
                                 cfg,
+                                &mut pacer,
                                 &mut last_seq,
                                 &mut round_expected_rows,
                                 frame,
@@ -1868,7 +2045,8 @@ pub fn run_with_vision(
                                     button: retry_btn,
                                 } => {
                                     click_retries += 1;
-                                    match ctx.click_left(retry_btn.click_point, &retry_frame) {
+                                    let retry_pt = pacer.start_click_point(&retry_btn);
+                                    match ctx.click_left(retry_pt, &retry_frame) {
                                         Ok(()) => {
                                             park_cursor_after_start_click(ctx, &retry_frame)?;
                                             let now_done = ctx.now();
