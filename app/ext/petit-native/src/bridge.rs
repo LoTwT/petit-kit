@@ -30,13 +30,12 @@ use petit_engine::platform::emergency::{
 };
 use petit_engine::runtime::config::{
     DEFAULT_CONFIG_FILENAME, OrtDylibSource, find_repo_root_ancestor,
-    is_windows_drive_or_root_relative, paths_conflict_for_calibration,
-    validate_diagnostics_dir_syntax,
+    is_windows_drive_or_root_relative, paths_conflict_for_calibration, validate_output_dir_syntax,
 };
 use petit_engine::runtime::{
     AppConfig, AssetPathOverrides, AssetPaths, DEFAULT_LOG_RING_CAPACITY, Engine, EngineError,
-    EnginePhase, EngineStopOutcome, LogEntry, LogRing, LogRingLayer, ReclaimWorkerOutcome,
-    RuntimeError, StopReason, StopSignal,
+    EnginePhase, EngineStopOutcome, FileLogWriter, LogEntry, LogRing, LogRingLayer,
+    ReclaimWorkerOutcome, RuntimeError, StopReason, StopSignal,
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::tasks::cooking::vision::CookingVision;
@@ -276,6 +275,7 @@ pub struct ResolvedAssetsDto {
     pub ort_dylib: Option<String>,
     pub calibration_path: Option<String>,
     pub diagnostics_dir: String,
+    pub logs_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,10 +317,18 @@ pub struct OpenDiagnosticsDirDto {
     pub opened: bool,
 }
 
-/// Snapshot of path + backend state for blocking `openDiagnosticsDir()` execution off NSH core.
+/// Snapshot of path + backend state for blocking `openDiagnosticsDir()` / `openLogsDir()`
+/// execution off NSH core.
 pub struct OpenDiagnosticsContext {
     pub base_dir: PathBuf,
     pub raw_diag: PathBuf,
+    pub backend_kind: BackendKind,
+}
+
+/// Snapshot of logs directory path + backend state for blocking `openLogsDir()` off NSH core.
+pub struct OpenLogsContext {
+    pub base_dir: PathBuf,
+    pub raw_logs: PathBuf,
     pub backend_kind: BackendKind,
 }
 
@@ -375,6 +383,7 @@ pub struct ReadinessDto {
     pub ort_dylib: OrtDylibReadinessDto,
     pub calibration: PathStatusDto,
     pub diagnostics_dir: PathStatusDto,
+    pub logs_dir: PathStatusDto,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,20 +550,22 @@ fn is_macos_os_root_symlink(prefix: &Path) -> bool {
     }
 }
 
-/// R10 / R10.1: Validate `diagnostics_dir` across the ENTIRE absolute path chain (including
-/// `base_dir` itself and its ancestors up to the filesystem root, rejecting empty/whitespace
-/// paths, Windows drive-relative (`C:foo`, `D:sub\dir`) and single-leading-backslash (`\foo`)
-/// paths, symlink/Windows reparse-point traversal, and non-directory files).
-fn validate_and_resolve_diagnostics_dir(
+/// R10 / R10.1: Validate an output directory (`diagnostics_dir` / `logs_dir`) across the ENTIRE
+/// absolute path chain (including `base_dir` itself and its ancestors up to the filesystem root,
+/// rejecting empty/whitespace paths, Windows drive-relative (`C:foo`, `D:sub\dir`) and
+/// single-leading-backslash (`\foo`) paths, symlink/Windows reparse-point traversal, and
+/// non-directory files).
+fn validate_and_resolve_output_dir(
+    field_name: &str,
     base_dir: &Path,
-    raw_diag: &Path,
+    raw_dir: &Path,
 ) -> Result<PathBuf, String> {
-    validate_diagnostics_dir_syntax(raw_diag)?;
+    validate_output_dir_syntax(field_name, raw_dir)?;
 
-    let resolved = resolve_path_against_base(base_dir, raw_diag);
+    let resolved = resolve_path_against_base(base_dir, raw_dir);
 
     // Walk every syntactic prefix of the full absolute path from root/prefix down to `resolved`
-    // so symlinks in `base_dir`, its ancestors, or `diagnostics_dir` itself are all caught
+    // so symlinks in `base_dir`, its ancestors, or the target dir itself are all caught
     // (on macOS, only OS-owned root links `/var`, `/tmp`, `/etc` are exempted).
     let mut cur = PathBuf::new();
     let mut has_checked_any = false;
@@ -574,28 +585,35 @@ fn validate_and_resolve_diagnostics_dir(
                 has_checked_any = true;
             }
         }
-        check_existing_dir_segment(&cur)?;
+        check_existing_dir_segment(field_name, &cur)?;
     }
 
     if !has_checked_any {
-        check_existing_dir_segment(&resolved)?;
+        check_existing_dir_segment(field_name, &resolved)?;
     }
 
     Ok(resolved)
 }
 
-fn check_existing_dir_segment(path: &Path) -> Result<(), String> {
+fn validate_and_resolve_diagnostics_dir(
+    base_dir: &Path,
+    raw_diag: &Path,
+) -> Result<PathBuf, String> {
+    validate_and_resolve_output_dir("diagnostics_dir", base_dir, raw_diag)
+}
+
+fn check_existing_dir_segment(field_name: &str, path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) && !is_macos_os_root_symlink(path) {
                 return Err(format!(
-                    "diagnostics_dir refuses symlink or reparse point at '{}'",
+                    "{field_name} refuses symlink or reparse point at '{}'",
                     path.display()
                 ));
             }
             if !meta.is_dir() && !(is_symlink_or_reparse(&meta) && is_macos_os_root_symlink(path)) {
                 return Err(format!(
-                    "diagnostics_dir path component '{}' exists and is not a directory",
+                    "{field_name} path component '{}' exists and is not a directory",
                     path.display()
                 ));
             }
@@ -603,21 +621,25 @@ fn check_existing_dir_segment(path: &Path) -> Result<(), String> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!(
-            "inspect diagnostics_dir component '{}': {err}",
+            "inspect {field_name} component '{}': {err}",
             path.display()
         )),
     }
 }
 
-/// R10 / R10.1: Create `diagnostics_dir` (including any missing non-symlink parent directories
-/// under a not-yet-created `PETIT_CONFIG_PATH` `base_dir`) component-by-component without ever
-/// following a symlink or Windows reparse point.
-fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result<PathBuf, BridgeError> {
-    let resolved = validate_and_resolve_diagnostics_dir(base_dir, raw_diag).map_err(|msg| {
+/// R10 / R10.1: Create an output directory (`diagnostics_dir` / `logs_dir`), including any missing
+/// non-symlink parent directories under a not-yet-created `PETIT_CONFIG_PATH` `base_dir`,
+/// component-by-component without ever following a symlink or Windows reparse point.
+fn ensure_output_dir_no_symlink(
+    field_name: &str,
+    base_dir: &Path,
+    raw_dir: &Path,
+) -> Result<PathBuf, BridgeError> {
+    let resolved = validate_and_resolve_output_dir(field_name, base_dir, raw_dir).map_err(|msg| {
         BridgeError::new(
             "path_conflict",
             msg,
-            serde_json::json!({ "diagnostics_dir": raw_diag.to_string_lossy() }),
+            serde_json::json!({ field_name: raw_dir.to_string_lossy() }),
         )
     })?;
 
@@ -635,7 +657,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
             }
             Component::ParentDir => {
                 cur.push(comp.as_os_str());
-                check_existing_dir_segment(&cur).map_err(|msg| {
+                check_existing_dir_segment(field_name, &cur).map_err(|msg| {
                     BridgeError::new(
                         "path_conflict",
                         msg,
@@ -655,7 +677,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
                     return Err(BridgeError::new(
                         "path_conflict",
                         format!(
-                            "diagnostics_dir refuses symlink or reparse point at '{}'",
+                            "{field_name} refuses symlink or reparse point at '{}'",
                             cur.display()
                         ),
                         serde_json::json!({ "path": cur.to_string_lossy() }),
@@ -666,7 +688,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
                     return Err(BridgeError::new(
                         "path_conflict",
                         format!(
-                            "diagnostics_dir path component '{}' exists and is not a directory",
+                            "{field_name} path component '{}' exists and is not a directory",
                             cur.display()
                         ),
                         serde_json::json!({ "path": cur.to_string_lossy() }),
@@ -677,7 +699,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
                 match fs::create_dir(&cur) {
                     Ok(()) => {}
                     Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                        check_existing_dir_segment(&cur).map_err(|msg| {
+                        check_existing_dir_segment(field_name, &cur).map_err(|msg| {
                             BridgeError::new(
                                 "path_conflict",
                                 msg,
@@ -688,7 +710,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
                     Err(create_err) => {
                         return Err(BridgeError::new(
                             "io_error",
-                            format!("create diagnostics_dir {}: {create_err}", cur.display()),
+                            format!("create {field_name} {}: {create_err}", cur.display()),
                             serde_json::json!({ "path": cur.to_string_lossy() }),
                         ));
                     }
@@ -697,7 +719,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
             Err(err) => {
                 return Err(BridgeError::new(
                     "io_error",
-                    format!("inspect diagnostics_dir {}: {err}", cur.display()),
+                    format!("inspect {field_name} {}: {err}", cur.display()),
                     serde_json::json!({ "path": cur.to_string_lossy() }),
                 ));
             }
@@ -705,7 +727,7 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
     }
 
     // Final post-check on the terminal directory.
-    check_existing_dir_segment(&resolved).map_err(|msg| {
+    check_existing_dir_segment(field_name, &resolved).map_err(|msg| {
         BridgeError::new(
             "path_conflict",
             msg,
@@ -713,6 +735,73 @@ fn ensure_diagnostics_dir_no_symlink(base_dir: &Path, raw_diag: &Path) -> Result
         )
     })?;
     Ok(resolved)
+}
+
+fn ensure_diagnostics_dir_no_symlink(
+    base_dir: &Path,
+    raw_diag: &Path,
+) -> Result<PathBuf, BridgeError> {
+    ensure_output_dir_no_symlink("diagnostics_dir", base_dir, raw_diag)
+}
+
+fn ensure_logs_dir_no_symlink(base_dir: &Path, raw_logs: &Path) -> Result<PathBuf, BridgeError> {
+    ensure_output_dir_no_symlink("logs_dir", base_dir, raw_logs)
+}
+
+/// Attach or hot-swap the rolling file log sink on `log_ring` strictly for healthy `Live`
+/// configurations. Never attaches under `BackendKind::Mock` or when `config_load_error` is set
+/// (R3/R7), and shuts down any replaced sink non-blockingly.
+fn reconfigure_file_log_sink(
+    log_ring: &LogRing,
+    backend_kind: BackendKind,
+    config_load_error: Option<&str>,
+    base_dir: &Path,
+    config: &AppConfig,
+) {
+    let next_sink = if backend_kind == BackendKind::Live && config_load_error.is_none() {
+        validate_and_resolve_output_dir("logs_dir", base_dir, &config.logs_dir)
+            .ok()
+            .map(|abs_logs_dir| FileLogWriter::new(abs_logs_dir, config.log_max_files))
+    } else {
+        None
+    };
+    if let Some(prev) = log_ring.set_file_sink(next_sink) {
+        prev.request_shutdown_nonblocking();
+    }
+}
+
+fn probe_output_dir_status(
+    field_name: &str,
+    base_dir: &Path,
+    raw_dir: &Path,
+) -> PathStatusDto {
+    match validate_and_resolve_output_dir(field_name, base_dir, raw_dir) {
+        Ok(abs_dir) => PathStatusDto {
+            path: Some(abs_dir.to_string_lossy().into_owned()),
+            exists: abs_dir.is_dir(),
+            conflict: None,
+        },
+        Err(msg) => {
+            let raw_str = raw_dir.to_string_lossy();
+            let raw_trimmed = raw_str.trim();
+            let display_path = if raw_trimmed.is_empty() {
+                None
+            } else if is_windows_drive_or_root_relative(raw_trimmed) {
+                Some(raw_trimmed.to_string())
+            } else {
+                Some(
+                    resolve_path_against_base(base_dir, raw_dir)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+            PathStatusDto {
+                path: display_path,
+                exists: false,
+                conflict: Some(msg),
+            }
+        }
+    }
 }
 
 /// Purely lexical normalization of an already-verified diagnostics directory path for OS file
@@ -1006,6 +1095,7 @@ impl BridgeState {
 
     fn load_config_dto_with_assets(&self, assets: &AssetPaths) -> LoadConfigDto {
         let abs_diag = resolve_path_against_base(&self.base_dir, &self.config.diagnostics_dir);
+        let abs_logs = resolve_path_against_base(&self.base_dir, &self.config.logs_dir);
         LoadConfigDto {
             config: self.config.clone(),
             config_path: self.config_path.to_string_lossy().into_owned(),
@@ -1022,6 +1112,7 @@ impl BridgeState {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
                 diagnostics_dir: abs_diag.to_string_lossy().into_owned(),
+                logs_dir: abs_logs.to_string_lossy().into_owned(),
             },
         }
     }
@@ -1107,6 +1198,7 @@ pub struct ReservedStart {
     asset_overrides: AssetPathOverrides,
     env_lookup: EnvLookupFn,
     log_ring: Arc<LogRing>,
+    backend_kind: BackendKind,
     #[cfg(any(test, debug_assertions, feature = "mock"))]
     mock_control: Option<Arc<MockControl>>,
     _guard: PendingStartGuard,
@@ -1323,6 +1415,14 @@ impl PetitBridgeCore {
             mock_control.as_ref(),
         );
 
+        reconfigure_file_log_sink(
+            &log_ring,
+            backend_kind,
+            config_load_error.as_deref(),
+            &resolved.base_dir,
+            &config,
+        );
+
         Self {
             state: Arc::new(Mutex::new(BridgeState {
                 engine,
@@ -1406,6 +1506,7 @@ impl PetitBridgeCore {
             &env_lookup,
         );
         let abs_diag = resolve_path_against_base(&base_dir, &config.diagnostics_dir);
+        let abs_logs = resolve_path_against_base(&base_dir, &config.logs_dir);
         ok_json(LoadConfigDto {
             config,
             config_path: config_path.to_string_lossy().into_owned(),
@@ -1422,6 +1523,7 @@ impl PetitBridgeCore {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
                 diagnostics_dir: abs_diag.to_string_lossy().into_owned(),
+                logs_dir: abs_logs.to_string_lossy().into_owned(),
             },
         })
     }
@@ -1471,7 +1573,7 @@ impl PetitBridgeCore {
     }
 
     fn apply_config_update(&self, new_cfg: AppConfig) -> String {
-        // R10: Reject empty/whitespace diagnostics_dir upfront before touching state or disk.
+        // R10: Reject empty/whitespace diagnostics_dir and logs_dir upfront before touching state or disk.
         if new_cfg
             .diagnostics_dir
             .to_string_lossy()
@@ -1482,6 +1584,13 @@ impl PetitBridgeCore {
                 "invalid_json",
                 "diagnostics_dir must not be empty or whitespace-only",
                 serde_json::json!({ "field": "diagnostics_dir" }),
+            ));
+        }
+        if new_cfg.logs_dir.to_string_lossy().trim().is_empty() {
+            return err_json(BridgeError::new(
+                "invalid_json",
+                "logs_dir must not be empty or whitespace-only",
+                serde_json::json!({ "field": "logs_dir" }),
             ));
         }
 
@@ -1551,6 +1660,14 @@ impl PetitBridgeCore {
                 serde_json::json!({ "diagnostics_dir": new_cfg.diagnostics_dir.to_string_lossy() }),
             ));
         }
+        if let Err(msg) = validate_and_resolve_output_dir("logs_dir", &base_dir, &new_cfg.logs_dir)
+        {
+            return err_json(BridgeError::new(
+                "path_conflict",
+                msg,
+                serde_json::json!({ "logs_dir": new_cfg.logs_dir.to_string_lossy() }),
+            ));
+        }
         if let Err(err) = new_cfg.save(&config_path) {
             return err_json(BridgeError::new(
                 "config_io",
@@ -1560,8 +1677,8 @@ impl PetitBridgeCore {
         }
 
         // Phase 4 (short lock, R6): install rebuilt idle Engine, move old Engine out, drop
-        // `BridgeState` lock FIRST, then drop `old_engine` outside the lock.
-        let (dto, replaced_engine) = {
+        // `BridgeState` lock FIRST, then hot-swap file log sink and drop `old_engine` outside lock.
+        let (dto, replaced_engine, log_ring, backend_kind, saved_cfg) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1575,11 +1692,18 @@ impl PetitBridgeCore {
             }
             let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
             let replaced = guard.replace_engine(rebuilt);
-            guard.config = new_cfg;
+            guard.config = new_cfg.clone();
             guard.assets = assets.clone();
             guard.config_load_error = None;
-            (guard.load_config_dto_with_assets(&assets), replaced)
+            (
+                guard.load_config_dto_with_assets(&assets),
+                replaced,
+                Arc::clone(&guard.log_ring),
+                guard.backend_kind,
+                new_cfg,
+            )
         };
+        reconfigure_file_log_sink(&log_ring, backend_kind, None, &base_dir, &saved_cfg);
         drop(replaced_engine);
         drop(old_engine);
         ok_json(dto)
@@ -1663,6 +1787,81 @@ impl PetitBridgeCore {
         }
     }
 
+    /// Validate and resolve `logs_dir` against `base_dir` (rejecting empty paths and
+    /// symlink/reparse-point traversal), create missing segments safely, and return absolute path.
+    pub fn ensure_logs_dir_json(&self) -> String {
+        let (base_dir, raw_logs) = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (guard.base_dir.clone(), guard.config.logs_dir.clone())
+        };
+        match ensure_logs_dir_no_symlink(&base_dir, &raw_logs) {
+            Ok(abs_dir) => ok_json(EnsureDiagnosticsDirDto {
+                path: abs_dir.to_string_lossy().into_owned(),
+            }),
+            Err(err) => err_json(err),
+        }
+    }
+
+    /// Snapshot the logs directory configuration and active backend for blocking `openLogsDir()`
+    /// execution off the NSH core thread.
+    pub fn open_logs_context(&self) -> OpenLogsContext {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        OpenLogsContext {
+            base_dir: guard.base_dir.clone(),
+            raw_logs: guard.config.logs_dir.clone(),
+            backend_kind: guard.backend_kind,
+        }
+    }
+
+    /// Validate/create `logs_dir` via `ensure_logs_dir_no_symlink` and open it in the OS file
+    /// manager (Live backend only; Mock backend never spawns an OS process).
+    pub fn compute_open_logs_dir_json(ctx: OpenLogsContext) -> String {
+        Self::compute_open_logs_dir_json_with_launcher(ctx, spawn_system_file_manager)
+    }
+
+    fn compute_open_logs_dir_json_with_launcher<F>(ctx: OpenLogsContext, launch: F) -> String
+    where
+        F: FnOnce(&Path) -> io::Result<()>,
+    {
+        let abs_dir = match ensure_logs_dir_no_symlink(&ctx.base_dir, &ctx.raw_logs) {
+            Ok(dir) => dir,
+            Err(err) => return err_json(err),
+        };
+        let open_target = normalize_dir_for_file_manager(&abs_dir);
+        let path_str = open_target.to_string_lossy().into_owned();
+
+        if ctx.backend_kind == BackendKind::Mock {
+            return ok_json(OpenDiagnosticsDirDto {
+                path: path_str,
+                opened: true,
+            });
+        }
+
+        match launch(&open_target) {
+            Ok(()) => ok_json(OpenDiagnosticsDirDto {
+                path: path_str,
+                opened: true,
+            }),
+            Err(err) => err_json(BridgeError::new(
+                "io_error",
+                format!(
+                    "failed to open logs directory '{}': {err}",
+                    open_target.display()
+                ),
+                serde_json::json!({
+                    "path": path_str,
+                    "opened": false
+                }),
+            )),
+        }
+    }
+
     /// R1 + R5 Step 1 (runs on NSH core thread with ZERO disk I/O):
     /// Parse `taskKind` and optional `configJson` (R9 strict), verify mutability & R7 fail-closed
     /// config state, allocate a launch generation + pre-created `Arc<StopSignal>`, and release
@@ -1680,6 +1879,13 @@ impl PetitBridgeCore {
                     "invalid_json",
                     "diagnostics_dir must not be empty or whitespace-only",
                     serde_json::json!({ "field": "diagnostics_dir" }),
+                ));
+            }
+            if cfg.logs_dir.to_string_lossy().trim().is_empty() {
+                return Err(BridgeError::new(
+                    "invalid_json",
+                    "logs_dir must not be empty or whitespace-only",
+                    serde_json::json!({ "field": "logs_dir" }),
                 ));
             }
         }
@@ -1732,6 +1938,7 @@ impl PetitBridgeCore {
             asset_overrides: guard.asset_overrides.clone(),
             env_lookup: Arc::clone(&guard.env_lookup),
             log_ring: Arc::clone(&guard.log_ring),
+            backend_kind: guard.backend_kind,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             mock_control: guard.mock_control.clone(),
             _guard: PendingStartGuard {
@@ -1766,6 +1973,7 @@ impl PetitBridgeCore {
             asset_overrides,
             env_lookup,
             log_ring,
+            backend_kind,
             #[cfg(any(test, debug_assertions, feature = "mock"))]
             mock_control,
             _guard,
@@ -1837,7 +2045,7 @@ impl PetitBridgeCore {
         }
 
         let effective_cfg = parsed_cfg.as_ref().unwrap_or(&current_config);
-        // R10: Validate diagnostics_dir before saving or starting.
+        // R10: Validate diagnostics_dir and logs_dir before saving or starting.
         if let Err(msg) =
             validate_and_resolve_diagnostics_dir(&base_dir, &effective_cfg.diagnostics_dir)
         {
@@ -1847,6 +2055,19 @@ impl PetitBridgeCore {
                     msg,
                     serde_json::json!({
                         "diagnostics_dir": effective_cfg.diagnostics_dir.to_string_lossy()
+                    }),
+                )),
+                _guard,
+            );
+        }
+        if let Err(msg) = validate_and_resolve_output_dir("logs_dir", &base_dir, &effective_cfg.logs_dir)
+        {
+            return (
+                err_json(BridgeError::new(
+                    "path_conflict",
+                    msg,
+                    serde_json::json!({
+                        "logs_dir": effective_cfg.logs_dir.to_string_lossy()
                     }),
                 )),
                 _guard,
@@ -1911,6 +2132,7 @@ impl PetitBridgeCore {
                 };
                 (replaced, abort_err)
             };
+            reconfigure_file_log_sink(&log_ring, backend_kind, None, &base_dir, &new_cfg);
             drop(replaced);
             drop(prev_engine);
 
@@ -2154,8 +2376,19 @@ impl PetitBridgeCore {
 
     /// Synchronous bounded stop dedicated to `Application.on("quit")` / window close
     /// (guaranteed to stay safely inside NSH's 200 ms quit budget).
+    /// Signals a non-blocking flush on the rolling file log sink after the 100 ms input/worker
+    /// stop path finishes so quit never blocks on disk I/O.
     pub fn stop_sync_json(&self) -> String {
-        self.stop_with_budget_json(SYNC_STOP_TIMEOUT, true)
+        let out = self.stop_with_budget_json(SYNC_STOP_TIMEOUT, true);
+        let log_ring = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(&guard.log_ring)
+        };
+        log_ring.request_file_flush();
+        out
     }
 
     /// Snapshot current config/paths under lock for read-only blocking probes.
@@ -2225,36 +2458,11 @@ impl PetitBridgeCore {
             conflict: cal_conflict.or_else(|| check_calibration_path_conflict(&ctx.config_path)),
         };
 
-        // R10 / R10.1: Share the exact same `validate_and_resolve_diagnostics_dir` rule as
-        // `ensureDiagnosticsDir`, populating `diagnostics_dir.conflict` truthfully.
+        // R10 / R10.1: Share the exact same `validate_and_resolve_output_dir` rule as
+        // `ensureDiagnosticsDir` / `ensureLogsDir`, populating conflicts truthfully.
         let diagnostics_dir =
-            match validate_and_resolve_diagnostics_dir(&ctx.base_dir, &ctx.config.diagnostics_dir) {
-                Ok(abs_diag) => PathStatusDto {
-                    path: Some(abs_diag.to_string_lossy().into_owned()),
-                    exists: abs_diag.is_dir(),
-                    conflict: None,
-                },
-                Err(msg) => {
-                    let raw_str = ctx.config.diagnostics_dir.to_string_lossy();
-                    let raw_trimmed = raw_str.trim();
-                    let display_path = if raw_trimmed.is_empty() {
-                        None
-                    } else if is_windows_drive_or_root_relative(raw_trimmed) {
-                        Some(raw_trimmed.to_string())
-                    } else {
-                        Some(
-                            resolve_path_against_base(&ctx.base_dir, &ctx.config.diagnostics_dir)
-                                .to_string_lossy()
-                                .into_owned(),
-                        )
-                    };
-                    PathStatusDto {
-                        path: display_path,
-                        exists: false,
-                        conflict: Some(msg),
-                    }
-                }
-            };
+            probe_output_dir_status("diagnostics_dir", &ctx.base_dir, &ctx.config.diagnostics_dir);
+        let logs_dir = probe_output_dir_status("logs_dir", &ctx.base_dir, &ctx.config.logs_dir);
 
         ok_json(ReadinessDto {
             templates: TemplatesReadinessDto {
@@ -2270,6 +2478,7 @@ impl PetitBridgeCore {
             ort_dylib,
             calibration,
             diagnostics_dir,
+            logs_dir,
         })
     }
 
@@ -2328,10 +2537,17 @@ impl PetitBridgeCore {
             });
         }
 
-        // R10: Live diagnostics_dir validation.
+        // R10: Live diagnostics_dir and logs_dir validation.
         if let Err(msg) = validate_and_resolve_diagnostics_dir(&ctx.base_dir, &cfg.diagnostics_dir) {
             blockers.push(ValidationIssueDto {
                 code: "diagnostics_dir_invalid".into(),
+                message: msg,
+            });
+        }
+        if let Err(msg) = validate_and_resolve_output_dir("logs_dir", &ctx.base_dir, &cfg.logs_dir)
+        {
+            blockers.push(ValidationIssueDto {
+                code: "logs_dir_invalid".into(),
                 message: msg,
             });
         }
@@ -5097,6 +5313,203 @@ mod tests {
         assert_eq!(loaded["ok"], true);
         assert_eq!(loaded["data"]["config"]["pond"]["auto_eat"], false);
         assert_eq!(loaded["data"]["config"]["coastal"]["auto_eat"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr1_file_log_sink_lifecycle_isolation_hot_swap_and_stop_sync_budget() {
+        let dir = temp_workspace("pr1_log_sink");
+
+        // 1. Mock backend MUST NOT attach a file log sink or create logs/.
+        let mock_ws = dir.join("mock_ws");
+        fs::create_dir_all(&mock_ws).unwrap();
+        let mock_ring = LogRing::new(64);
+        let mock_core = PetitBridgeCore::new_mock_for_test(
+            mock_ws.clone(),
+            mock_ws.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            Arc::clone(&mock_ring),
+            MockControl::new(MockScenario::QuickComplete),
+        );
+        assert!(
+            mock_ring.file_sink().is_none(),
+            "Mock bridge must never attach FileLogWriter"
+        );
+        mock_ring.push("INFO", "mock_only_entry");
+        assert!(!dir.join("mock_ws").join("logs").exists());
+        drop(mock_core);
+
+        // 2. Live backend with corrupt petit-kit.json (R7 config_load_error) MUST stay detached
+        //    until explicit saveConfig/resetConfig recovery.
+        let corrupt_ws = dir.join("corrupt_ws");
+        fs::create_dir_all(&corrupt_ws).unwrap();
+        let corrupt_cfg = corrupt_ws.join("petit-kit.json");
+        fs::write(&corrupt_cfg, "{corrupt json").unwrap();
+        let corrupt_ring = LogRing::new(64);
+        let corrupt_core = PetitBridgeCore::build_internal(
+            ResolvedBasePaths {
+                base_dir: corrupt_ws.clone(),
+                config_path: corrupt_cfg,
+            },
+            AssetPathOverrides::default(),
+            Arc::new(|_| None),
+            Arc::clone(&corrupt_ring),
+            false,
+            BackendKind::Live,
+            None,
+        );
+        assert!(
+            corrupt_ring.file_sink().is_none(),
+            "Live bridge must keep file log sink detached while config_load_error is active"
+        );
+        corrupt_ring.push("WARN", "during_corrupt_startup");
+        assert!(!corrupt_ws.join("logs").exists());
+
+        // Explicit resetConfig clears config_load_error and attaches lazy sink.
+        let reset_res = parse_json(&corrupt_core.reset_config_json());
+        assert_eq!(reset_res["ok"], true);
+        assert!(
+            corrupt_ring.file_sink().is_some(),
+            "resetConfig recovery must attach FileLogWriter"
+        );
+        // Lazy: still zero logs/ dir until a log entry is actually pushed!
+        assert!(
+            !corrupt_ws.join("logs").exists(),
+            "newly attached FileLogWriter must stay lazy before first log record"
+        );
+
+        // Push a record -> logs/ created and written.
+        corrupt_ring.push("WARN", "first_persisted_line");
+        let sink1 = corrupt_ring.file_sink().unwrap();
+        assert!(sink1.flush_wait(Duration::from_secs(2)));
+        assert!(corrupt_ws.join("logs").is_dir());
+
+        // 3. Hot-swap to a new logs_dir on saveConfig without breaking LogRing seq continuity.
+        let mut moved_cfg = AppConfig::default();
+        moved_cfg.logs_dir = PathBuf::from("logs_alt");
+        moved_cfg.log_max_files = 7;
+        let save_res =
+            parse_json(&corrupt_core.save_config_json(&serde_json::to_string(&moved_cfg).unwrap()));
+        assert_eq!(save_res["ok"], true);
+        assert_eq!(
+            save_res["data"]["resolved_assets"]["logs_dir"],
+            corrupt_ws.join("logs_alt").to_string_lossy().as_ref()
+        );
+        corrupt_ring.push("ERROR", "second_dir_line");
+        let sink2 = corrupt_ring.file_sink().unwrap();
+        assert!(sink2.flush_wait(Duration::from_secs(2)));
+        assert!(corrupt_ws.join("logs_alt").is_dir());
+
+        // 4. stop_sync_json stays strictly within 100 ms budget even with queued logs.
+        for i in 0..32 {
+            corrupt_ring.push("INFO", format!("queued_{i}"));
+        }
+        let started = Instant::now();
+        let stop_res = parse_json(&corrupt_core.stop_sync_json());
+        assert_eq!(stop_res["ok"], true);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "stop_sync_json must stay well below 100 ms budget"
+        );
+
+        if let Some(prev) = corrupt_ring.set_file_sink(None) {
+            prev.flush_and_shutdown();
+        }
+        drop(corrupt_core);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr1_open_logs_dir_validation_and_bounds() {
+        let dir = temp_workspace("pr1_open_logs");
+        let ring = LogRing::new(32);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            ring,
+            MockControl::new(MockScenario::QuickComplete),
+        );
+
+        // 1. Out-of-range log_max_files (0 / 91) rejected fail-closed by saveConfig.
+        for bad_max in [0usize, 91] {
+            let bad_json = format!(r#"{{"log_max_files": {bad_max}}}"#);
+            let res = parse_json(&core.save_config_json(&bad_json));
+            assert_eq!(res["ok"], false);
+            assert_eq!(res["error"]["code"], "invalid_json");
+        }
+
+        // 2. Empty or Windows drive-relative logs_dir rejected across saveConfig & validateTask.
+        for bad_dir in ["", "   ", "C:rel_logs", "\\root_logs"] {
+            let mut cfg = AppConfig::default();
+            cfg.logs_dir = PathBuf::from(bad_dir);
+            let cfg_json = serde_json::to_string(&cfg).unwrap();
+            let save_res = parse_json(&core.save_config_json(&cfg_json));
+            assert_eq!(save_res["ok"], false);
+            let val_res = parse_json(&PetitBridgeCore::compute_validate_task_json(
+                core.probe_context(),
+                "cooking",
+                Some(&cfg_json),
+            ));
+            assert_eq!(val_res["ok"], true);
+            assert_eq!(val_res["data"]["valid"], false);
+            assert!(
+                val_res["data"]["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b["code"] == "logs_dir_invalid"),
+                "expected logs_dir_invalid blocker for '{bad_dir}', got {val_res}"
+            );
+        }
+
+        // 3. openLogsDir: Live launches launcher, Mock never spawns launcher, failure includes path detail.
+        let launched = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let launched_c = Arc::clone(&launched);
+        let live_ok = parse_json(&PetitBridgeCore::compute_open_logs_dir_json_with_launcher(
+            OpenLogsContext {
+                base_dir: dir.clone(),
+                raw_logs: PathBuf::from("my_logs"),
+                backend_kind: BackendKind::Live,
+            },
+            move |p| {
+                launched_c.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            },
+        ));
+        assert_eq!(live_ok["ok"], true);
+        assert_eq!(live_ok["data"]["opened"], true);
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert!(dir.join("my_logs").is_dir());
+
+        let mock_spawned = Arc::new(Mutex::new(false));
+        let mock_spawned_c = Arc::clone(&mock_spawned);
+        let mock_ok = parse_json(&PetitBridgeCore::compute_open_logs_dir_json_with_launcher(
+            OpenLogsContext {
+                base_dir: dir.clone(),
+                raw_logs: PathBuf::from("mock_logs"),
+                backend_kind: BackendKind::Mock,
+            },
+            move |_| {
+                *mock_spawned_c.lock().unwrap() = true;
+                Ok(())
+            },
+        ));
+        assert_eq!(mock_ok["ok"], true);
+        assert!(!*mock_spawned.lock().unwrap(), "Mock must never spawn OS file manager");
+
+        let live_err = parse_json(&PetitBridgeCore::compute_open_logs_dir_json_with_launcher(
+            OpenLogsContext {
+                base_dir: dir.clone(),
+                raw_logs: PathBuf::from("my_logs"),
+                backend_kind: BackendKind::Live,
+            },
+            |_| Err(io::Error::other("simulated launch error")),
+        ));
+        assert_eq!(live_err["ok"], false);
+        assert_eq!(live_err["error"]["code"], "io_error");
+        assert!(live_err["error"]["detail"]["path"].is_string());
 
         let _ = fs::remove_dir_all(&dir);
     }

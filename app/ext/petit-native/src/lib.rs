@@ -87,6 +87,26 @@ impl PetitBridge {
         }
     }
 
+    /// Validate and resolve `logs_dir` against `base_dir` (rejecting empty paths and
+    /// symlink/reparse traversal), create it if missing, and return its absolute path.
+    pub fn ensure_logs_dir(&self) -> String {
+        self.core.ensure_logs_dir_json()
+    }
+
+    /// Validate/create `logs_dir` off the NSH core thread and open it in the OS native
+    /// file manager (Live backend only; Mock backend never spawns an OS process).
+    pub async fn open_logs_dir(this: Instance<Self>) -> String {
+        let ctx = this.with(|bridge| bridge.core.open_logs_context());
+        match blocking(move || PetitBridgeCore::compute_open_logs_dir_json(ctx)).await {
+            Ok(json) => json,
+            Err(join_err) => err_json(BridgeError::new(
+                "internal",
+                format!("openLogsDir worker panicked or was cancelled: {join_err}"),
+                Value::Null,
+            )),
+        }
+    }
+
     /// Synchronously stop the active run within a single 100 ms bounded deadline (+ immediate
     /// backend-isolated emergency release), fitting safely inside NSH's 200 ms quit budget.
     pub fn stop_sync(&self) -> String {

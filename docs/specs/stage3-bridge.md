@@ -72,6 +72,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 | `recentLogs(limit: number): string` | 同步 | NSH core | 同上 | 兼容窄接口，等价 `logsAfter(0, limit)`。 |
 | `ensureDiagnosticsDir(): string` | 同步 | NSH core | 读路径后释放锁 → 校验非空与逐级防符号链接/Reparse Point 建目录 | 返回绝对路径；空路径、盘符/根相对路径或符号链接穿透返回 `path_conflict`。 |
 | `openDiagnosticsDir(): Promise<string>` | 异步 | `nsh_core::blocking` | 锁内拷贝路径与后端标识后释锁 → 复用 `ensureDiagnosticsDir` 全链校验与建目录 | Live 模式按平台无 shell 拉起系统文件管理器（Windows `explorer.exe` / macOS `open` / Linux `xdg-open`，不放宽 `app/nsh.json` `capabilities.fs.read`）；Mock 模式严禁拉起真实进程。 |
+| `ensureLogsDir(): string` | 同步 | NSH core | 同 `ensureDiagnosticsDir`（作用于 `logs_dir`） | 返回绝对路径；空路径、盘符/根相对路径或符号链接穿透返回 `path_conflict`。 |
+| `openLogsDir(): Promise<string>` | 异步 | `nsh_core::blocking` | 同 `openDiagnosticsDir`（作用于 `logs_dir`） | Live 模式打开运行日志目录；Mock 模式严禁拉起真实进程。 |
 | `stopSync(): string` | 同步 | NSH core | 短锁触发代次 `StopSignal` 并 clone `Arc<Engine>` 后释锁 | **专供 `Application.on("quit")` / 窗口关闭**：入口单 deadline（100 ms）覆盖急停与退出，按后端隔离急停释放（详见第 5 节）。 |
 | `startTask(taskKind: string, configJson?: string \| null): Promise<string>` | 异步 | `nsh_core::blocking` | core 线程零磁盘 I/O（仅严格解析入参并预留启动代次与 `StopSignal`）；落盘、冲突校验、worker 回收、重建与 `Engine::start_with_stop_signal` 全在阻塞线程池执行 | `taskKind` 接受 `"cooking"` / `"pond"` / `"coastal"`；`configJson` 传入空/空白串严格返回 `invalid_json`；`config_load_error` 未恢复时拒绝 `null` 启动。 |
 | `stopTask(): Promise<string>` | 异步 | `nsh_core::blocking` | core 线程同步快照目标 `StopTarget`、锚定 3 s deadline 并取消 `pending_start` 后释锁 → 阻塞线程池调用 `Engine::stop_run_with_outcome_until(expected_run_id, deadline)` | 活跃态超时未停机（含工作线程卡死在 TLS 析构）时标记 `wedged = true`。 |
@@ -117,7 +119,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
       "models_dir": "/abs/path/to/assets/models",
       "ort_dylib": null,
       "calibration_path": "/abs/path/to/fishing_calibration.json",
-      "diagnostics_dir": "/abs/path/to/diagnostics"
+      "diagnostics_dir": "/abs/path/to/diagnostics",
+      "logs_dir": "/abs/path/to/logs"
     }
   }
 }
@@ -191,7 +194,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
       "detail": "Using system/default ONNX Runtime library resolution (no custom override set)"
     },
     "calibration": { "path": "/abs/path/to/fishing_calibration.json", "exists": false, "conflict": null },
-    "diagnostics_dir": { "path": "/abs/path/to/diagnostics", "exists": false, "conflict": null }
+    "diagnostics_dir": { "path": "/abs/path/to/diagnostics", "exists": false, "conflict": null },
+    "logs_dir": { "path": "/abs/path/to/logs", "exists": false, "conflict": null }
   }
 }
 ```
@@ -225,7 +229,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 ## 5. 跨线程并发状态机与 200 ms 退出预算
 
 1. **进程级全局日志与急停初始化**：
-   - `PetitBridgeCore::new()` 通过 `OnceLock` 仅初始化一次 `tracing_subscriber` + `LogRingLayer`，若 `try_init()` 因宿主已安装全局 subscriber 返回 `Err`，立即向 `LogRing` 写入 `WARN` 记录并在 `statusSnapshot()` 中暴露 `tracing_degraded: true`；同一 `Arc<LogRing>` 通过 `Engine::new_with_log_ring` 传入每一代重建的空闲 `Engine`，保证日志 `seq` 跨代连续不断流。
+   - `PetitBridgeCore::new()` 通过 `OnceLock` 仅初始化一次 `tracing_subscriber` + `LogRingLayer`，若 `try_init()` 因宿主已安装全局 subscriber 返回 `Err`，立即向 `LogRing` 写入 `WARN` 记录并在 `statusSnapshot()` 中暴露 `tracing_degraded: true`；同一 `Arc<LogRing>` 通过 `Engine::new_with_log_ring` 传入每一代重建的空闲 `Engine`，保证日志 `seq` 跨代连续不断流。Live 模式且无 `config_load_error` 时向 `LogRing` 挂载懒初始化 `FileLogWriter`（`petit-log-writer` 线程，有界队列 1024，满队丢弃不阻塞；按本地日期落盘 `petit_kit_YYYY-MM-DD.log`、10 MiB 切段、仅裁剪自有前缀至 `log_max_files ∈ 1..=90`），在 `saveConfig` / `resetConfig` / 脏启动保存后原地热切换 sink；Mock 模式、回放与 `config_load_error` 期间保持未挂载（零落盘）。`stopSync()` 在完成 100 ms 输入急停与 worker 停机后仅触发非阻塞 `request_file_flush()`，绝不挤占退出预算。
    - 初始化时立即安装 `install_panic_emergency_hook()` 与 `install_console_ctrl_emergency_handler()`。
 2. **串行化、零取消空窗与零 UI 线程磁盘 I/O（C1 / C2 / R1 / R5 / R6）**：
    - `BridgeState` 互斥锁保护 `engine`、`config`、`config_load_error`、`assets`、`pending_start`（含单调 `launch_gen` 与预创建 `Arc<StopSignal>`）、`config_op_in_flight`、`wedged`。

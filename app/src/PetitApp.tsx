@@ -167,6 +167,7 @@ export function PetitApp(props: PetitAppProps) {
 
   const alert = signal<DismissibleAlert | null>(null);
   const diagnosticsError = signal<DiagnosticsErrorState | null>(null);
+  const logsError = signal<DiagnosticsErrorState | null>(null);
   const saveFeedback = signal<string | null>(null);
 
   const logs = signal<LogEntry[]>(initialLogEntries);
@@ -176,6 +177,7 @@ export function PetitApp(props: PetitAppProps) {
   let readinessReqId = 0;
   let validateReqId = 0;
   let openDiagGen = 0;
+  let openLogsGen = 0;
   let activeStartGen = 0;
   let preemptedStartGen = 0;
   // RR3: Only advance uiEpoch / clear handledStopKey on authoritative new-run proof
@@ -218,6 +220,12 @@ export function PetitApp(props: PetitAppProps) {
     const saved = savedConfig();
     if (!saved) return false;
     return saved.diagnostics_dir !== draftConfig().diagnostics_dir;
+  };
+
+  const isLogsDirDirty = () => {
+    const saved = savedConfig();
+    if (!saved) return false;
+    return saved.logs_dir !== draftConfig().logs_dir;
   };
 
   const hasEmptyFields = () =>
@@ -711,7 +719,9 @@ export function PetitApp(props: PetitAppProps) {
   const handleSaveConfig = () => {
     if (quitting() || !canSave()) return;
     openDiagGen += 1;
+    openLogsGen += 1;
     diagnosticsError.set(null);
+    logsError.set(null);
     const res = bridge.saveConfig(JSON.stringify(draftConfig()));
     syncStatusAndLogs();
     if (res.ok) {
@@ -739,7 +749,9 @@ export function PetitApp(props: PetitAppProps) {
       return;
     }
     openDiagGen += 1;
+    openLogsGen += 1;
     diagnosticsError.set(null);
+    logsError.set(null);
     const res = bridge.resetConfig();
     syncStatusAndLogs();
     if (res.ok) {
@@ -816,6 +828,42 @@ export function PetitApp(props: PetitAppProps) {
     if (!openRes.data.opened) {
       const absPath = openRes.data.path;
       diagnosticsError.set({
+        message: `无法自动打开目录（${absPath}）`,
+        copyablePath: absPath,
+      });
+    }
+  };
+
+  const handleOpenLogsDir = async () => {
+    if (quitting() || isLogsDirDirty()) {
+      return;
+    }
+    const gen = ++openLogsGen;
+    logsError.set(null);
+    const openRes = await bridge.openLogsDir();
+    if (disposed || gen !== openLogsGen) return;
+    if (!openRes.ok) {
+      const fallbackPath = extractCopyablePath(openRes.error);
+      const errMsg = fallbackPath
+        ? `无法自动打开目录（${fallbackPath}）：${openRes.error.message}`
+        : formatErrorSummary(openRes.error);
+      logsError.set({
+        message: errMsg,
+        copyablePath: fallbackPath,
+      });
+      if (activeTab() !== "settings") {
+        alert.set({
+          id: `open-logs-${Date.now()}`,
+          tone: "error",
+          title: "无法打开日志目录",
+          detail: errMsg,
+        });
+      }
+      return;
+    }
+    if (!openRes.data.opened) {
+      const absPath = openRes.data.path;
+      logsError.set({
         message: `无法自动打开目录（${absPath}）`,
         copyablePath: absPath,
       });
@@ -1170,9 +1218,11 @@ export function PetitApp(props: PetitAppProps) {
               disabled={isEditingDisabled}
               isDirty={isDirty}
               diagnosticsDirDirty={isDiagnosticsDirDirty}
+              logsDirDirty={isLogsDirDirty}
               canSave={canSave}
               isEmptyField={isEmptyField}
               diagnosticsError={diagnosticsError}
+              logsError={logsError}
               saveFeedback={saveFeedback}
               refreshingReadiness={refreshingReadiness}
               writeClipboardText={props.writeClipboardText}
@@ -1212,8 +1262,30 @@ export function PetitApp(props: PetitAppProps) {
                   return cfg;
                 });
               }}
+              onLogMaxFilesChange={(value) => {
+                updateNonNegativeIntField(
+                  "settings.log_max_files",
+                  value,
+                  1,
+                  90,
+                  (cfg, v) => {
+                    cfg.log_max_files = v;
+                  },
+                );
+              }}
+              onLogsDirChange={(value: string) => {
+                openLogsGen += 1;
+                logsError.set(null);
+                updateDraft((cfg) => {
+                  cfg.logs_dir = value;
+                  return cfg;
+                });
+              }}
               onOpenDiagnosticsDir={() => {
                 void handleOpenDiagnosticsDir();
+              }}
+              onOpenLogsDir={() => {
+                void handleOpenLogsDir();
               }}
               onSaveConfig={handleSaveConfig}
               onRefreshReadiness={() => triggerReadiness(true)}
@@ -1226,8 +1298,12 @@ export function PetitApp(props: PetitAppProps) {
           entries={logs}
           droppedCount={droppedLogCount}
           filter={logFilter}
+          openLogsDisabled={() => isEditingDisabled() || isLogsDirDirty()}
           writeClipboardText={props.writeClipboardText}
           onFilterChange={(next) => logFilter.set(next)}
+          onOpenLogsDir={() => {
+            void handleOpenLogsDir();
+          }}
           onClearView={handleClearLogView}
         />
       </View>

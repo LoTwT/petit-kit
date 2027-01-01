@@ -1109,6 +1109,32 @@ fn cmd_run(
         Err(err) => return handle_run_start_error(task, err, &engine, &mut last_log_seq),
     };
 
+    struct FileLogDetachGuard(Arc<petit_engine::runtime::LogRing>);
+    impl Drop for FileLogDetachGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.set_file_sink(None) {
+                prev.flush_and_shutdown();
+            }
+        }
+    }
+
+    let log_base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let _file_log_guard = match AssetPaths::resolve_logs_dir(&log_base_dir, &config.logs_dir) {
+        Ok(abs_logs_dir) => {
+            let writer =
+                petit_engine::runtime::FileLogWriter::new(abs_logs_dir, config.log_max_files);
+            for entry in engine.recent_logs(DEFAULT_LOG_RING_CAPACITY) {
+                writer.enqueue(entry);
+            }
+            engine.log_ring().set_file_sink(Some(writer));
+            Some(FileLogDetachGuard(engine.log_ring()))
+        }
+        Err(err) => {
+            eprintln!("warning: file logging disabled ({err})");
+            None
+        }
+    };
+
     println!("started run_id={run_id} task={}", task.as_str());
     print_status_snapshot(&engine);
 

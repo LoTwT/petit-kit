@@ -28,6 +28,8 @@ export interface BridgeClient {
   recentLogs(limit: number): BridgeEnvelope<LogsAfterData>;
   ensureDiagnosticsDir(): BridgeEnvelope<EnsureDiagnosticsDirData>;
   openDiagnosticsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>>;
+  ensureLogsDir(): BridgeEnvelope<EnsureDiagnosticsDirData>;
+  openLogsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>>;
   stopSync(): BridgeEnvelope<StopTaskData>;
   startTask(
     taskKind: TaskKind,
@@ -141,6 +143,26 @@ export class NativeBridgeClient implements BridgeClient {
   async openDiagnosticsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>> {
     try {
       const raw = await this.inner.openDiagnosticsDir();
+      return parseEnvelope<OpenDiagnosticsDirData>(raw);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          code: "internal",
+          message: err instanceof Error ? err.message : String(err),
+          detail: null,
+        },
+      };
+    }
+  }
+
+  ensureLogsDir(): BridgeEnvelope<EnsureDiagnosticsDirData> {
+    return parseEnvelope<EnsureDiagnosticsDirData>(this.inner.ensureLogsDir());
+  }
+
+  async openLogsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>> {
+    try {
+      const raw = await this.inner.openLogsDir();
       return parseEnvelope<OpenDiagnosticsDirData>(raw);
     } catch (err) {
       return {
@@ -553,6 +575,8 @@ export function cloneAppConfig(cfg: AppConfig): AppConfig {
     freeze_threshold_ms: cfg.freeze_threshold_ms,
     diagnostic_max_files: cfg.diagnostic_max_files,
     diagnostics_dir: cfg.diagnostics_dir,
+    logs_dir: cfg.logs_dir,
+    log_max_files: cfg.log_max_files,
     cooking: { ...cfg.cooking },
     pond: { ...cfg.pond },
     coastal: { ...cfg.coastal },
@@ -565,6 +589,8 @@ export function createFallbackConfig(): AppConfig {
     freeze_threshold_ms: 1500,
     diagnostic_max_files: 50,
     diagnostics_dir: "diagnostics",
+    logs_dir: "logs",
+    log_max_files: 14,
     cooking: {
       max_rounds: 20,
       max_quality: "blue",

@@ -11,8 +11,10 @@ export interface LogPanelProps {
   entries: () => LogEntry[];
   droppedCount: () => number;
   filter: () => LogLevelFilter;
+  openLogsDisabled?: () => boolean;
   writeClipboardText?: ClipboardWriteFn;
   onFilterChange: (next: LogLevelFilter) => void;
+  onOpenLogsDir?: () => void;
   onClearView: () => void;
 }
 
@@ -150,6 +152,19 @@ export function LogPanel(props: LogPanelProps) {
               {copyFeedback() ?? "复制"}
             </Text>
           </Button>
+
+          {props.onOpenLogsDir && (
+            <Button
+              testID="log-open-dir-btn"
+              disabled={props.openLogsDisabled ? props.openLogsDisabled() : false}
+              onPress={props.onOpenLogsDir}
+              class="px-2 py-1 rounded-[4px] bg-secondary/70 hover:bg-secondary disabled:opacity-40"
+            >
+              <Text class="text-[12px] font-medium text-secondary-foreground">
+                目录
+              </Text>
+            </Button>
+          )}
 
           <Button
             testID="log-clear-btn"

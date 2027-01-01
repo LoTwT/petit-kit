@@ -1783,3 +1783,50 @@ test("PR-15: 5-state OrtDylibStatus renders accurately in PondTab and SettingsTa
     expect(app.texts().some((t) => t.includes(item.settingsText))).toBe(true);
   }
 });
+
+test("PR1: SettingsTab and LogPanel handle logs_dir dirty guard, openLogsDir failure copy fallback, and log_max_files", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: {
+      params: {
+        openPathError: "cannot launch file manager",
+        clipboardResult: "written",
+      },
+    },
+  });
+  await app.wait(80);
+
+  // Quick open button exists on LogPanel and triggers openLogsDir.
+  expect(app.shows("log-open-dir-btn")).toBe(true);
+  expect(app.enabled("log-open-dir-btn")).toBe(true);
+
+  await app.press("tab-settings");
+  await app.wait(60);
+  expect(app.shows("settings-logs-dir")).toBe(true);
+  expect(app.shows("settings-log-max-files")).toBe(true);
+  expect(app.shows("open-logs-btn")).toBe(true);
+  expect(app.enabled("open-logs-btn")).toBe(true);
+
+  // Open failure surfaces error + copyable path button.
+  await app.press("open-logs-btn");
+  await app.wait(80);
+  expect(app.shows("logs-dir-error")).toBe(true);
+  expect(app.shows("copy-logs-path-btn")).toBe(true);
+  await app.press("copy-logs-path-btn");
+  await app.wait(60);
+  expect(app.texts().some((t) => t.includes("已复制"))).toBe(true);
+
+  // Editing logs_dir marks it dirty and disables both open buttons until saved.
+  await app.type("settings-logs-dir", "custom_logs");
+  await app.wait(60);
+  expect(app.shows("logs-dir-dirty-hint")).toBe(true);
+  expect(app.enabled("open-logs-btn")).toBe(false);
+  expect(app.enabled("log-open-dir-btn")).toBe(false);
+
+  // Saving clears dirty state and re-enables open buttons.
+  await app.press("save-config-btn");
+  await app.wait(80);
+  expect(app.shows("logs-dir-dirty-hint")).toBe(false);
+  expect(app.enabled("open-logs-btn")).toBe(true);
+  expect(app.enabled("log-open-dir-btn")).toBe(true);
+});
