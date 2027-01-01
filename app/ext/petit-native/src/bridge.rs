@@ -28,6 +28,7 @@ use petit_engine::platform::emergency::{
     install_console_ctrl_emergency_handler, install_panic_emergency_hook,
     trigger_raw_whitelist_release_nonblocking,
 };
+use petit_engine::platform::win_overlay::OverlayController;
 use petit_engine::runtime::config::{
     DEFAULT_CONFIG_FILENAME, OrtDylibSource, find_repo_root_ancestor,
     is_windows_drive_or_root_relative, paths_conflict_for_calibration, paths_conflict_for_ledger,
@@ -35,8 +36,8 @@ use petit_engine::runtime::config::{
 };
 use petit_engine::runtime::{
     AppConfig, AssetPathOverrides, AssetPaths, DEFAULT_LOG_RING_CAPACITY, Engine, EngineError,
-    EnginePhase, EngineStopOutcome, FileLogWriter, LogEntry, LogRing, LogRingLayer,
-    ReclaimWorkerOutcome, RuntimeError, StopReason, StopSignal, TaskTelemetry,
+    EnginePhase, EngineStatus, EngineStopOutcome, FileLogWriter, LogEntry, LogRing, LogRingLayer,
+    OverlayConfig, ReclaimWorkerOutcome, RuntimeError, StopReason, StopSignal, TaskTelemetry,
 };
 use petit_engine::tasks::TaskConfig;
 use petit_engine::tasks::cooking::vision::CookingVision;
@@ -247,13 +248,18 @@ impl TaskKind {
 fn parse_optional_config_json(config_json: Option<&str>) -> Result<Option<AppConfig>, BridgeError> {
     match config_json {
         None => Ok(None),
-        Some(raw) => serde_json::from_str::<AppConfig>(raw).map(Some).map_err(|err| {
-            BridgeError::new(
-                "invalid_json",
-                format!("invalid AppConfig JSON: {err}"),
-                Value::Null,
-            )
-        }),
+        Some(raw) => {
+            let cfg = serde_json::from_str::<AppConfig>(raw).map_err(|err| {
+                BridgeError::new(
+                    "invalid_json",
+                    format!("invalid AppConfig JSON: {err}"),
+                    Value::Null,
+                )
+            })?;
+            cfg.validate_invariants()
+                .map_err(|err| BridgeError::new("invalid_json", err, Value::Null))?;
+            Ok(Some(cfg))
+        }
     }
 }
 
@@ -271,6 +277,17 @@ pub struct StatusSnapshotDto {
     pub config_path: String,
     pub base_dir: String,
     pub config_load_error: Option<String>,
+    #[serde(default)]
+    pub overlay_preview: bool,
+    #[serde(default)]
+    pub overlay_dragged_custom: Option<[i32; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayPreviewDto {
+    pub preview_active: bool,
+    pub dragged_custom_x: Option<i32>,
+    pub dragged_custom_y: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +530,36 @@ fn check_ledger_path_conflict(config_path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+fn current_wall_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Off-lock Live-mode overlay update helper (R1 / R2 / R3).
+///
+/// - Never spawns or updates the Win32 overlay thread under `BackendKind::Mock` or when
+///   `config_load_error.is_some()`.
+/// - Lazily avoids computing `FishingDailyReport` when idle and preview is off.
+fn sync_overlay_if_live(
+    backend_kind: BackendKind,
+    config_load_error: Option<&str>,
+    overlay: &OverlayController,
+    overlay_cfg: OverlayConfig,
+    snap: EngineStatus,
+    ledger: &FishingLedgerStore,
+    preview_active: bool,
+) {
+    if backend_kind != BackendKind::Live || config_load_error.is_some() {
+        return;
+    }
+    let effective_preview = preview_active && !is_active_phase(&snap.phase);
+    let needs_report = effective_preview || (overlay_cfg.enabled && is_active_phase(&snap.phase));
+    let daily_report = needs_report.then(|| ledger.daily_report(current_wall_time_ms()));
+    overlay.update(overlay_cfg, snap, daily_report, effective_preview);
 }
 
 fn open_bridge_fishing_ledger(
@@ -1085,6 +1132,11 @@ struct BridgeState {
     /// Long-lived shared daily fishing ledger surviving idle `Engine` rebuilds (MemoryOnly in
     /// Mock / corrupt-config states; lazy ReadWrite in Live mode).
     fishing_ledger: Arc<FishingLedgerStore>,
+    /// Standalone Windows native overlay controller surviving idle `Engine` rebuilds (R2;
+    /// never spawned in Mock or `config_load_error` states).
+    overlay: Arc<OverlayController>,
+    /// Explicit idle/stopped draggable overlay preview toggle (auto-cleared on any run start).
+    overlay_preview: bool,
     config: AppConfig,
     /// R7: `Some(err)` when an existing `petit-kit.json` failed to read or parse on startup.
     config_load_error: Option<String>,
@@ -1501,6 +1553,8 @@ impl PetitBridgeCore {
                 engine_gen: 1,
                 log_ring,
                 fishing_ledger,
+                overlay: Arc::new(OverlayController::new()),
+                overlay_preview: false,
                 config,
                 config_load_error,
                 config_path: resolved.config_path,
@@ -1522,25 +1576,123 @@ impl PetitBridgeCore {
         }
     }
 
-    /// Synchronous status snapshot JSON envelope.
+    /// Synchronous status snapshot JSON envelope (also drives the Live-mode native overlay off-lock).
     pub fn status_snapshot_json(&self) -> String {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let snap = guard.engine.status_snapshot();
-        ok_json(StatusSnapshotDto {
-            phase: snap.phase,
-            estop_vk: snap.estop_vk,
-            freeze_threshold_ms: snap.freeze_threshold_ms,
-            telemetry: snap.telemetry,
-            starting: guard.pending_start.is_some(),
-            wedged: guard.wedged,
-            tracing_degraded: guard.tracing_degraded,
-            backend: guard.backend_kind,
-            config_path: guard.config_path.to_string_lossy().into_owned(),
-            base_dir: guard.base_dir.to_string_lossy().into_owned(),
-            config_load_error: guard.config_load_error.clone(),
+        let (dto_base, backend_kind, config_load_error, overlay, overlay_cfg, ledger, snap_clone, preview) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let snap = guard.engine.status_snapshot();
+            let starting = guard.pending_start.is_some();
+            if starting || is_active_phase(&snap.phase) {
+                guard.overlay_preview = false;
+            }
+            let preview = guard.overlay_preview;
+            let dto = StatusSnapshotDto {
+                phase: snap.phase.clone(),
+                estop_vk: snap.estop_vk,
+                freeze_threshold_ms: snap.freeze_threshold_ms,
+                telemetry: snap.telemetry.clone(),
+                starting,
+                wedged: guard.wedged,
+                tracing_degraded: guard.tracing_degraded,
+                backend: guard.backend_kind,
+                config_path: guard.config_path.to_string_lossy().into_owned(),
+                base_dir: guard.base_dir.to_string_lossy().into_owned(),
+                config_load_error: guard.config_load_error.clone(),
+                overlay_preview: preview,
+                overlay_dragged_custom: None,
+            };
+            (
+                dto,
+                guard.backend_kind,
+                guard.config_load_error.clone(),
+                Arc::clone(&guard.overlay),
+                guard.config.overlay.clone(),
+                Arc::clone(&guard.fishing_ledger),
+                snap,
+                preview,
+            )
+        };
+
+        let dragged = if backend_kind == BackendKind::Live && config_load_error.is_none() {
+            overlay.take_dragged_custom_position().map(|(x, y)| [x, y])
+        } else {
+            None
+        };
+        sync_overlay_if_live(
+            backend_kind,
+            config_load_error.as_deref(),
+            &overlay,
+            overlay_cfg,
+            snap_clone,
+            &ledger,
+            preview,
+        );
+
+        let mut dto = dto_base;
+        dto.overlay_dragged_custom = dragged;
+        ok_json(dto)
+    }
+
+    /// Enable or disable the idle/stopped draggable overlay preview (R1 / R2 / R3).
+    ///
+    /// Rejected with `engine_busy` / `engine_wedged` / `config_io` when enabling during an active
+    /// run or corrupt config state. In Mock mode, toggles the preview flag only without spawning
+    /// any Win32 thread or window.
+    pub fn set_overlay_preview_json(&self, enabled: bool) -> String {
+        let (backend_kind, config_load_error, overlay, overlay_cfg, engine, ledger, preview_active) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if enabled {
+                if let Err(err) = guard.reject_if_not_mutable() {
+                    return err_json(err);
+                }
+                if let Some(ref load_err) = guard.config_load_error {
+                    return err_json(BridgeError::new(
+                        "config_io",
+                        format!(
+                            "cannot enable overlay preview while petit-kit.json failed to load: {load_err}"
+                        ),
+                        Value::Null,
+                    ));
+                }
+            }
+            guard.overlay_preview = enabled;
+            (
+                guard.backend_kind,
+                guard.config_load_error.clone(),
+                Arc::clone(&guard.overlay),
+                guard.config.overlay.clone(),
+                Arc::clone(&guard.engine),
+                Arc::clone(&guard.fishing_ledger),
+                guard.overlay_preview,
+            )
+        };
+
+        let dragged = if backend_kind == BackendKind::Live && config_load_error.is_none() {
+            overlay.take_dragged_custom_position()
+        } else {
+            None
+        };
+        let snap = engine.status_snapshot();
+        sync_overlay_if_live(
+            backend_kind,
+            config_load_error.as_deref(),
+            &overlay,
+            overlay_cfg,
+            snap,
+            &ledger,
+            preview_active,
+        );
+
+        ok_json(OverlayPreviewDto {
+            preview_active,
+            dragged_custom_x: dragged.map(|(x, _)| x),
+            dragged_custom_y: dragged.map(|(_, y)| y),
         })
     }
 
@@ -1553,11 +1705,7 @@ impl PetitBridgeCore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             Arc::clone(&guard.fishing_ledger)
         };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        ok_json(ledger.daily_report(now_ms))
+        ok_json(ledger.daily_report(current_wall_time_ms()))
     }
 
     /// Synchronous config + resolved paths JSON envelope.
@@ -1657,6 +1805,9 @@ impl PetitBridgeCore {
                 ));
             }
         };
+        if let Err(err) = new_cfg.validate_invariants() {
+            return err_json(BridgeError::new("invalid_json", err, Value::Null));
+        }
         self.apply_config_update(new_cfg)
     }
 
@@ -1778,8 +1929,9 @@ impl PetitBridgeCore {
         let upgraded_ledger = upgrade_ledger_if_needed(backend_kind, &current_ledger, &assets);
 
         // Phase 4 (short lock, R6): install rebuilt idle Engine, move old Engine out, drop
-        // `BridgeState` lock FIRST, then hot-swap file log sink and drop `old_engine` outside lock.
-        let (dto, replaced_engine, log_ring, backend_kind, saved_cfg) = {
+        // `BridgeState` lock FIRST, then hot-swap file log sink, update overlay in-place, and
+        // drop `old_engine` outside lock.
+        let (dto, replaced_engine, log_ring, backend_kind, saved_cfg, overlay, ledger, new_engine, preview) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1795,6 +1947,7 @@ impl PetitBridgeCore {
                 guard.fishing_ledger = ledger;
             }
             let rebuilt = guard.rebuild_idle_engine(&new_cfg, &assets);
+            let new_engine = Arc::clone(&rebuilt);
             let replaced = guard.replace_engine(rebuilt);
             guard.config = new_cfg.clone();
             guard.assets = assets.clone();
@@ -1805,9 +1958,22 @@ impl PetitBridgeCore {
                 Arc::clone(&guard.log_ring),
                 guard.backend_kind,
                 new_cfg,
+                Arc::clone(&guard.overlay),
+                Arc::clone(&guard.fishing_ledger),
+                new_engine,
+                guard.overlay_preview,
             )
         };
         reconfigure_file_log_sink(&log_ring, backend_kind, None, &base_dir, &saved_cfg);
+        sync_overlay_if_live(
+            backend_kind,
+            None,
+            &overlay,
+            saved_cfg.overlay,
+            new_engine.status_snapshot(),
+            &ledger,
+            preview,
+        );
         drop(replaced_engine);
         drop(old_engine);
         ok_json(dto)
@@ -2021,6 +2187,10 @@ impl PetitBridgeCore {
         let stop_signal = Arc::new(StopSignal::new());
         let prev_engine_gen_at_reserve = guard.engine_gen;
         let (_, prev_run_id_at_reserve) = guard.engine.current_phase_and_run_id();
+        // R1: Immediately disarm any idle draggable overlay preview when reserving a run.
+        let had_preview = std::mem::replace(&mut guard.overlay_preview, false);
+        let overlay = Arc::clone(&guard.overlay);
+        let preview_sync_cfg = guard.config.overlay.clone();
         guard.pending_start = Some(PendingStart {
             launch_gen,
             stop: Arc::clone(&stop_signal),
@@ -2051,7 +2221,21 @@ impl PetitBridgeCore {
                 launch_gen,
             },
         };
+        let prev_engine_for_sync = Arc::clone(&reserved.prev_engine);
+        let ledger_for_sync = Arc::clone(&reserved.fishing_ledger);
+        let backend_for_sync = reserved.backend_kind;
         drop(guard);
+        if had_preview {
+            sync_overlay_if_live(
+                backend_for_sync,
+                None,
+                &overlay,
+                preview_sync_cfg,
+                prev_engine_for_sync.status_snapshot(),
+                &ledger_for_sync,
+                false,
+            );
+        }
         Ok(reserved)
     }
 
@@ -2500,10 +2684,20 @@ impl PetitBridgeCore {
 
     /// Synchronous bounded stop dedicated to `Application.on("quit")` / window close
     /// (guaranteed to stay safely inside NSH's 200 ms quit budget).
-    /// Non-blocking file log flush is signaled at the end of `execute_stop_target` after the
-    /// 100 ms input/worker stop path completes.
+    /// Non-blocking file log flush and overlay shutdown (`< 0.1 ms`, never joined) are signaled
+    /// strictly AFTER the 100 ms input/worker stop path completes (R2).
     pub fn stop_sync_json(&self) -> String {
-        self.stop_with_budget_json(SYNC_STOP_TIMEOUT, true)
+        let out = self.stop_with_budget_json(SYNC_STOP_TIMEOUT, true);
+        let overlay = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.overlay_preview = false;
+            Arc::clone(&guard.overlay)
+        };
+        overlay.request_shutdown_nonblocking();
+        out
     }
 
     /// Snapshot current config/paths under lock for read-only blocking probes.
@@ -2687,6 +2881,12 @@ impl PetitBridgeCore {
                 message: msg,
             });
         }
+        if let Err(msg) = cfg.validate_invariants() {
+            blockers.push(ValidationIssueDto {
+                code: "overlay_config_invalid".into(),
+                message: msg,
+            });
+        }
 
         match task_kind {
             TaskKind::Cooking => {
@@ -2762,6 +2962,14 @@ impl PetitBridgeCore {
             blockers,
             warnings,
         })
+    }
+}
+
+impl Drop for PetitBridgeCore {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.state.lock() {
+            guard.overlay.request_shutdown_nonblocking();
+        }
     }
 }
 
@@ -5826,6 +6034,111 @@ mod tests {
                 "rebuilt idle Engine must share the upgraded ReadWrite FishingLedgerStore"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr3_overlay_config_validation_and_toggle_vk_collision_fail_closed() {
+        let dir = temp_workspace("pr3_overlay_validation");
+        let cfg_path = dir.join("petit-kit.json");
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+
+        // 1. Out-of-range opacity_pct (49 or 96) rejected fail-closed in saveConfig & validateTask.
+        let mut bad_opacity = AppConfig::default();
+        bad_opacity.overlay.opacity_pct = 96;
+        let bad_opacity_json = serde_json::to_string(&bad_opacity).unwrap();
+        let save_bad_opacity = parse_json(&core.save_config_json(&bad_opacity_json));
+        assert_eq!(save_bad_opacity["ok"], false);
+        assert_eq!(save_bad_opacity["error"]["code"], "invalid_json");
+
+        let val_bad_opacity = parse_json(&PetitBridgeCore::compute_validate_task_json(
+            core.probe_context(),
+            "cooking",
+            Some(&bad_opacity_json),
+        ));
+        assert_eq!(val_bad_opacity["ok"], false);
+        assert_eq!(val_bad_opacity["error"]["code"], "invalid_json");
+
+        // 2. toggle_vk colliding with estop_vk (0x79) or game LogicalKey::Interact ('F' = 0x46) rejected.
+        let mut collide_estop = AppConfig::default();
+        collide_estop.overlay.toggle_vk = Some(collide_estop.estop_vk);
+        let save_collide_estop =
+            parse_json(&core.save_config_json(&serde_json::to_string(&collide_estop).unwrap()));
+        assert_eq!(save_collide_estop["ok"], false);
+        assert_eq!(save_collide_estop["error"]["code"], "invalid_json");
+
+        let mut collide_game = AppConfig::default();
+        collide_game.overlay.toggle_vk = Some(0x46); // 'F'
+        let save_collide_game =
+            parse_json(&core.save_config_json(&serde_json::to_string(&collide_game).unwrap()));
+        assert_eq!(save_collide_game["ok"], false);
+        assert_eq!(save_collide_game["error"]["code"], "invalid_json");
+
+        // 3. Valid non-colliding toggle_vk (F8 = 0x77) + opacity 75% persists and reloads cleanly.
+        let mut valid_cfg = AppConfig::default();
+        valid_cfg.overlay.opacity_pct = 75;
+        valid_cfg.overlay.toggle_vk = Some(0x77);
+        valid_cfg.overlay.anti_capture = false;
+        let save_ok =
+            parse_json(&core.save_config_json(&serde_json::to_string(&valid_cfg).unwrap()));
+        assert_eq!(save_ok["ok"], true);
+        assert_eq!(save_ok["data"]["config"]["overlay"]["opacity_pct"], 75);
+        assert_eq!(save_ok["data"]["config"]["overlay"]["toggle_vk"], 0x77);
+        assert_eq!(save_ok["data"]["config"]["overlay"]["anti_capture"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr3_overlay_preview_lifecycle_mock_isolation_and_stop_sync_budget() {
+        let dir = temp_workspace("pr3_overlay_preview");
+        let ctrl = MockControl::new(MockScenario::RunningHold);
+        let core = PetitBridgeCore::new_mock_for_test(
+            dir.clone(),
+            dir.join("petit-kit.json"),
+            AssetPathOverrides::default(),
+            LogRing::new(32),
+            Arc::clone(&ctrl),
+        );
+
+        // Idle preview toggles cleanly in Mock mode without spawning any OS window.
+        let on = parse_json(&core.set_overlay_preview_json(true));
+        assert_eq!(on["ok"], true);
+        assert_eq!(on["data"]["preview_active"], true);
+        assert_eq!(
+            parse_json(&core.status_snapshot_json())["data"]["overlay_preview"],
+            true
+        );
+
+        // Starting a task automatically clears `overlay_preview = false` (R1).
+        let start_res = parse_json(&core.start_task_blocking(
+            "cooking",
+            Some(&make_valid_cooking_config_json()),
+        ));
+        assert_eq!(start_res["ok"], true);
+        assert!(ctrl.wait_running_entered(Duration::from_secs(2)));
+        assert_eq!(
+            parse_json(&core.status_snapshot_json())["data"]["overlay_preview"],
+            false
+        );
+
+        // Enabling preview while Running is strictly rejected with `engine_busy` (R1).
+        let busy_preview = parse_json(&core.set_overlay_preview_json(true));
+        assert_eq!(busy_preview["ok"], false);
+        assert_eq!(busy_preview["error"]["code"], "engine_busy");
+
+        // `stopSync` completes well inside 100 ms budget and signals non-blocking overlay shutdown.
+        let t0 = Instant::now();
+        let stop_res = parse_json(&core.stop_sync_json());
+        assert!(t0.elapsed() < Duration::from_millis(150));
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["stopped"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

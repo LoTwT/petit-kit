@@ -46,6 +46,12 @@ impl PetitBridge {
         self.core.fishing_daily_report_json()
     }
 
+    /// Enable or disable the idle/stopped draggable native overlay preview (Live mode only;
+    /// Mock mode tracks the preview flag without spawning any Win32 thread or window).
+    pub fn set_overlay_preview(&self, enabled: bool) -> String {
+        self.core.set_overlay_preview_json(enabled)
+    }
+
     /// Return the current `AppConfig`, `config_path`, `base_dir`, and resolved absolute asset paths.
     /// Fails closed with `config_io` when an existing `petit-kit.json` failed to load on startup.
     pub fn load_config(&self) -> String {

@@ -1,5 +1,6 @@
 //! Persistent `petit-kit.json` application configuration and CLI > env > default asset resolution.
 
+use crate::runtime::overlay::{validate_overlay_opacity_pct, validate_overlay_toggle_vk, OverlayConfig};
 use crate::runtime::RuntimeError;
 use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::cooking::CookingConfig;
@@ -56,6 +57,8 @@ pub struct AppConfig {
     pub pond: PondFishingConfig,
     /// Default coastal fishing task settings.
     pub coastal: CoastalFishingConfig,
+    /// Native Windows in-game overlay preferences.
+    pub overlay: OverlayConfig,
 }
 
 impl Default for AppConfig {
@@ -70,11 +73,20 @@ impl Default for AppConfig {
             cooking: CookingConfig::default(),
             pond: PondFishingConfig::default(),
             coastal: CoastalFishingConfig::default(),
+            overlay: OverlayConfig::default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Validate cross-field configuration invariants (fail-closed on load, save, and prestart).
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        validate_log_max_files(self.log_max_files)?;
+        validate_overlay_opacity_pct(self.overlay.opacity_pct)?;
+        validate_overlay_toggle_vk(self.estop_vk, self.overlay.toggle_vk)?;
+        Ok(())
+    }
+
     /// Load `AppConfig` from `path`, returning `AppConfig::default()` ONLY when the file does not
     /// exist (`ErrorKind::NotFound`). Any other I/O error (such as permission denied, directory
     /// occupying the path, or read failure) is returned as `Err(RuntimeError::ConfigIo(...))`.
@@ -89,9 +101,13 @@ impl AppConfig {
                 )));
             }
         };
-        serde_json::from_str(&raw).map_err(|e| {
+        let cfg: Self = serde_json::from_str(&raw).map_err(|e| {
             RuntimeError::ConfigIo(format!("parse {}: {e}", path.display()))
-        })
+        })?;
+        cfg.validate_invariants().map_err(|e| {
+            RuntimeError::ConfigIo(format!("validate {}: {e}", path.display()))
+        })?;
+        Ok(cfg)
     }
 
     /// Atomically persist `AppConfig` as pretty-printed JSON to `path`.
@@ -118,6 +134,9 @@ impl AppConfig {
         FSeq: FnMut() -> u64,
         FRename: FnMut(&Path, &Path) -> io::Result<()>,
     {
+        self.validate_invariants()
+            .map_err(|e| RuntimeError::ConfigIo(format!("validate config before save: {e}")))?;
+
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| RuntimeError::ConfigIo(format!("serialize config: {e}")))?;
 

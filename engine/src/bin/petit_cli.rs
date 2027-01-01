@@ -1104,7 +1104,16 @@ fn cmd_run(
         }
     };
 
-    let engine = Arc::new(Engine::new(config.clone(), asset_paths));
+    let cli_ledger = match task {
+        CliTask::Pond | CliTask::Coastal => asset_paths
+            .ledger_path
+            .clone()
+            .map(petit_engine::tasks::fishing::FishingLedgerStore::open_read_write),
+        CliTask::Cooking => None,
+    };
+    let engine = Arc::new(
+        Engine::new(config.clone(), asset_paths).with_fishing_ledger(cli_ledger.clone()),
+    );
     init_tracing(engine.log_ring());
 
     let mut last_log_seq = 0u64;
@@ -1148,12 +1157,30 @@ fn cmd_run(
         }
     };
 
+    let overlay = petit_engine::platform::OverlayController::new();
+    let push_overlay = |status: &EngineStatus| {
+        if !config.overlay.enabled {
+            return;
+        }
+        let report = cli_ledger.as_ref().map(|store| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            store.daily_report(now_ms)
+        });
+        overlay.update(config.overlay.clone(), status.clone(), report, false);
+    };
+
     println!("started run_id={run_id} task={}", task.as_str());
+    let initial_status = engine.status_snapshot();
+    push_overlay(&initial_status);
     print_status_snapshot(&engine);
 
     let poll_interval = Duration::from_millis(poll_ms.max(50));
     let started = Instant::now();
     let mut last_poll_print = Instant::now();
+    let mut last_overlay_push = Instant::now();
 
     loop {
         if is_cancelled() {
@@ -1173,6 +1200,11 @@ fn cmd_run(
         let logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);
         print_incremental_logs(&logs, &mut last_log_seq);
 
+        if last_overlay_push.elapsed() >= Duration::from_millis(200) {
+            push_overlay(&status);
+            last_overlay_push = Instant::now();
+        }
+
         if matches!(status.phase, EnginePhase::Stopped { .. } | EnginePhase::Idle) {
             engine.stop();
             break;
@@ -1186,6 +1218,7 @@ fn cmd_run(
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    overlay.request_shutdown_nonblocking();
     let final_status = engine.status_snapshot();
     print_status_snapshot(&engine);
     let final_logs = engine.recent_logs(DEFAULT_LOG_RING_CAPACITY);

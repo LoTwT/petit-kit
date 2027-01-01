@@ -16,6 +16,40 @@ export type BackendKind = "live" | "mock";
 
 export type LogLevelFilter = "ALL" | "WARN" | "ERROR";
 
+export type OverlayDisplayMode = "compact" | "expanded";
+
+export type OverlayScope = "today" | "session";
+
+export type OverlayAnchorMode = "game" | "desktop";
+
+export type OverlayPosition =
+  | "top_left"
+  | "top_center"
+  | "top_right"
+  | "bottom_left"
+  | "bottom_center"
+  | "bottom_right"
+  | "custom";
+
+export interface OverlayConfig {
+  enabled: boolean;
+  display_mode: OverlayDisplayMode;
+  scope: OverlayScope;
+  anchor_mode: OverlayAnchorMode;
+  position: OverlayPosition;
+  custom_x: number;
+  custom_y: number;
+  opacity_pct: number;
+  anti_capture: boolean;
+  toggle_vk: number | null;
+}
+
+export interface OverlayPreviewData {
+  preview_active: boolean;
+  dragged_custom_x: number | null;
+  dragged_custom_y: number | null;
+}
+
 export interface CookingConfig {
   max_rounds: number;
   max_quality: CookMaxQuality;
@@ -58,6 +92,7 @@ export interface AppConfig {
   cooking: CookingConfig;
   pond: PondFishingConfig;
   coastal: CoastalFishingConfig;
+  overlay: OverlayConfig;
 }
 
 export type StopReason =
@@ -171,6 +206,8 @@ export interface EngineStatusSnapshot {
   config_path: string;
   base_dir: string;
   config_load_error: string | null;
+  overlay_preview?: boolean;
+  overlay_dragged_custom?: [number, number] | null;
 }
 
 export interface ResolvedAssets {

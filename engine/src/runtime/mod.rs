@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod localtime;
 pub mod log_file;
+pub mod overlay;
 pub mod telemetry;
 
 use crate::game::mask_uid_bgr24;
@@ -58,6 +59,14 @@ pub use localtime::LocalDateTime;
 pub use log_file::{
     prune_owned_log_files, FileLogConfig, FileLogWriter, DEFAULT_LOG_FLUSH_INTERVAL,
     DEFAULT_LOG_MAX_FILE_BYTES, DEFAULT_LOG_QUEUE_CAPACITY, LOG_FILE_PREFIX,
+};
+pub use overlay::{
+    build_overlay_view_model, compute_overlay_rect, fixup_gdi_premultiplied_bgra, px_offset_to_dp,
+    scale_dp_offset_to_px, scale_dp_to_px, validate_overlay_opacity_pct,
+    validate_overlay_toggle_vk, OverlayAnchorMode, OverlayConfig, OverlayDetailRow,
+    OverlayDisplayMode, OverlayPosition, OverlayScope, OverlayViewModel, RectI32, COMPACT_DP_SIZE,
+    DEFAULT_OVERLAY_MARGIN_DP, DEFAULT_OVERLAY_OPACITY_PCT, EXPANDED_COOKING_DP_SIZE,
+    EXPANDED_FISHING_DP_SIZE, MAX_OVERLAY_OPACITY_PCT, MIN_OVERLAY_OPACITY_PCT,
 };
 pub use telemetry::{
     compute_catch_rate_pct, compute_fishing_progress, compute_rate_per_hour, CookingLiveTelemetry,

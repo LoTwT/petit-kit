@@ -11,8 +11,10 @@
 pub mod crop;
 pub mod emergency;
 pub mod power;
+pub mod win_overlay;
 
 pub use power::DisplayAwakeGuard;
+pub use win_overlay::OverlayController;
 
 #[cfg(windows)]
 pub mod win_display;

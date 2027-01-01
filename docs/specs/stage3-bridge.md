@@ -66,6 +66,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 | `new PetitBridge()` | 同步 | NSH core | 初始化 `OnceLock` `LogRing` + 急停钩子 | 永不暴露 mock 构造参数。 |
 | `statusSnapshot(): string` | 同步 | NSH core | 短暂加锁读取快照 | 毫秒级返回，阻塞启动期可观测 `phase="preflight", starting=true`，并透传 `telemetry`。 |
 | `fishingDailyReport(): string` | 同步 | NSH core | 仅 clone `Arc<FishingLedgerStore>` 后释锁，零磁盘 I/O 读取内存态 | 返回 06:00 游戏日 `FishingDailyReport`；跨空闲 `Engine` 重建共享同一账本实例，Mock / 配置损坏态为 `MemoryOnly` 零落盘。 |
+| `setOverlayPreview(enabled: boolean): string` | 同步 | NSH core | 短锁校验可变更状态并更新 `overlay_preview` 后释锁，Live 态锁外驱动 `OverlayController` | 仅空闲/停止态允许开启可拖拽预览；活跃态启用返回 `engine_busy`；启动任务时自动置 `false`；Mock / 配置损坏态绝不拉起 Win32 线程或窗口。 |
 | `loadConfig(): string` | 同步 | NSH core | 短暂加锁读取内存配置并实时解析路径 | 若已有 `petit-kit.json` 启动加载失败，fail-closed 返回 `config_io`（含 `recoverable_with_reset: true`）。 |
 | `saveConfig(configJson: string): string` | 同步 | NSH core | 短锁预占 → 锁外有界回收旧 worker、实时冲突/目录校验与原子写盘 → 短锁替换并锁外 `drop` 旧 `Engine` | 运行/启动中或 `wedged` 时立即返回 `engine_busy` / `engine_wedged`；成功写入后清除 `config_load_error`。 |
 | `resetConfig(): string` | 同步 | NSH core | 同 `saveConfig`，写入 `AppConfig::default()` | 同上；显式恢复损坏/废弃配置文件。 |
@@ -100,14 +101,20 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
     "backend": "live",
     "config_path": "/abs/path/to/petit-kit.json",
     "base_dir": "/abs/path/to",
-    "config_load_error": null
+    "config_load_error": null,
+    "overlay_preview": false,
+    "overlay_dragged_custom": null
   }
 }
 ```
 - `phase` 对应 `EnginePhase`：`idle` | `preflight` | `running { run_id, task_name, phase_label, started_ms }` | `stopping` | `stopped { run_id, reason }`。
 - `telemetry` 对应 `Option<TaskTelemetry>`（`fishing` / `cooking` 零 OCR 实时遥测，在 `stopped` 态保留、下次进入 `preflight` 时原子清空）。
+- `overlay_preview` / `overlay_dragged_custom`：当前空闲拖拽预览状态及用户最近一次拖拽后的自定义坐标 `[x, y]`（消费一次即清空）。
 - `tracing_degraded`：若进程内已存在其他全局 `tracing` subscriber 导致 `tracing_subscriber::try_init()` 失败且 `LogRingLayer` 未挂上，桥接层会立即向 `LogRing` 写入一条 `WARN` 日志并将该字段置为 `true`。
 - `backend`：`"live" | "mock"`。
+
+### `setOverlayPreview(enabled)`
+- 返回 `{ "preview_active": boolean, "dragged_custom_x": number | null, "dragged_custom_y": number | null }`；开启预览时若引擎处于活跃/`wedged`/配置加载失败态则 fail-closed 拒绝。Live 模式关闭预览或轮询 `statusSnapshot()` 时返回最新拖拽坐标供前端回填 `AppConfig.overlay.custom_x/y`。
 
 ### `fishingDailyReport()`
 - 同步零磁盘 I/O 读取当前进程内共享 `Arc<FishingLedgerStore>` 内存态，返回 06:00 游戏日 `FishingDailyReport` JSON（包含 `game_day`、`sessions`、`pond_catches`、`coastal_catches`、`stats`、`active_secs`、`catches_per_hour`、`catch_rate_pct`、上小时/本小时对比及按 `(hour + 24 - reset_hour) % 24` 排序的 `hourly_slots`）；Mock 与配置损坏态保持 `MemoryOnly` 零落盘，空闲重建 `Engine` 不丢失内存账本。
@@ -240,7 +247,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    - `PetitBridgeCore::new()` 通过 `OnceLock` 仅初始化一次 `tracing_subscriber` + `LogRingLayer`，若 `try_init()` 因宿主已安装全局 subscriber 返回 `Err`，立即向 `LogRing` 写入 `WARN` 记录并在 `statusSnapshot()` 中暴露 `tracing_degraded: true`；同一 `Arc<LogRing>` 通过 `Engine::new_with_log_ring` 传入每一代重建的空闲 `Engine`，保证日志 `seq` 跨代连续不断流。Live 模式且无 `config_load_error` 时向 `LogRing` 挂载懒初始化 `FileLogWriter`（`petit-log-writer` 线程，有界队列 1024，满队丢弃不阻塞；按本地日期落盘 `petit_kit_YYYY-MM-DD.log`、10 MiB 切段、仅裁剪自有前缀至 `log_max_files ∈ 1..=90`），在 `saveConfig` / `resetConfig` / 脏启动保存后原地热切换 sink；Mock 模式、回放与 `config_load_error` 期间保持未挂载（零落盘）。`stopSync()` 在完成 100 ms 输入急停与 worker 停机后仅触发非阻塞 `request_file_flush()`，绝不挤占退出预算。
    - 初始化时立即安装 `install_panic_emergency_hook()` 与 `install_console_ctrl_emergency_handler()`。
 2. **串行化、零取消空窗与零 UI 线程磁盘 I/O（C1 / C2 / R1 / R5 / R6）**：
-   - `BridgeState` 互斥锁保护 `engine`、`fishing_ledger`（跨空闲重建共享的 `Arc<FishingLedgerStore>`，Live 模式 R8 冲突解除或配置恢复后在锁外升级为 `ReadWrite`）、`config`、`config_load_error`、`assets`、`pending_start`（含单调 `launch_gen` 与预创建 `Arc<StopSignal>`）、`config_op_in_flight`、`wedged`。
+   - `BridgeState` 互斥锁保护 `engine`、`fishing_ledger`（跨空闲重建共享的 `Arc<FishingLedgerStore>`，Live 模式 R8 冲突解除或配置恢复后在锁外升级为 `ReadWrite`）、`overlay`（跨空闲重建共享的 `Arc<OverlayController>`，Live 态按配置原地更新，Mock / 配置损坏态零启动，`stopSync()` 在 100 ms 停机预算完成后仅发非阻塞 `WM_CLOSE`）、`overlay_preview`、`config`、`config_load_error`、`assets`、`pending_start`（含单调 `launch_gen` 与预创建 `Arc<StopSignal>`）、`config_op_in_flight`、`wedged`。
    - `startTask` 在 NSH core 线程**仅**校验入参（R9 严格校验，含 `AppConfig` `deny_unknown_fields` 与拒绝空白串）并预留 `PendingStart { launch_gen, stop }`（零磁盘 I/O，R5）；随后在 `nsh_core::prelude::blocking` 阻塞线程池执行旧 worker 有界回收（`try_reclaim_exited_worker`，R6）、实时路径冲突与 `diagnostics_dir` 校验（R8/R10）、可选原子写盘与空闲 `Engine` 重建（替换出的旧 `Engine` 严格在释锁后 `drop`，R6），并将同一 `Arc<StopSignal>` 直接传入 `Engine::start_with_stop_signal`（R1：从预留启动到 `RunHandle` 发布全程零取消空窗）。
    - 只要 `pending_start.is_some() || config_op_in_flight || wedged || phase ∉ {Idle, Stopped}`，`saveConfig`、`resetConfig` 与并发 `startTask` 一律以 `engine_busy` / `engine_wedged` 拒绝。
 3. **单 deadline 200 ms 退出预算、后端隔离急停与 `wedged` 保护（C3 / M5 / R2 / R3 / R4）**：

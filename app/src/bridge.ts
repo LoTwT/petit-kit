@@ -12,6 +12,8 @@ import type {
   LogLevelFilter,
   LogsAfterData,
   OpenDiagnosticsDirData,
+  OverlayConfig,
+  OverlayPreviewData,
   ReadinessReport,
   StartTaskData,
   StopReason,
@@ -23,6 +25,7 @@ import type {
 export interface BridgeClient {
   statusSnapshot(): BridgeEnvelope<EngineStatusSnapshot>;
   fishingDailyReport(): BridgeEnvelope<FishingDailyReport>;
+  setOverlayPreview(enabled: boolean): BridgeEnvelope<OverlayPreviewData>;
   loadConfig(): BridgeEnvelope<LoadConfigData>;
   saveConfig(configJson: string): BridgeEnvelope<LoadConfigData>;
   resetConfig(): BridgeEnvelope<LoadConfigData>;
@@ -118,6 +121,12 @@ export class NativeBridgeClient implements BridgeClient {
 
   fishingDailyReport(): BridgeEnvelope<FishingDailyReport> {
     return parseEnvelope<FishingDailyReport>(this.inner.fishingDailyReport());
+  }
+
+  setOverlayPreview(enabled: boolean): BridgeEnvelope<OverlayPreviewData> {
+    return parseEnvelope<OverlayPreviewData>(
+      this.inner.setOverlayPreview(enabled),
+    );
   }
 
   loadConfig(): BridgeEnvelope<LoadConfigData> {
@@ -575,6 +584,19 @@ export function matchesLogFilter(
   return lvl === "WARN" || lvl === "WARNING" || lvl === "ERROR";
 }
 
+export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
+  enabled: true,
+  display_mode: "compact",
+  scope: "today",
+  anchor_mode: "game",
+  position: "top_left",
+  custom_x: 24,
+  custom_y: 24,
+  opacity_pct: 88,
+  anti_capture: true,
+  toggle_vk: null,
+};
+
 export function cloneAppConfig(cfg: AppConfig): AppConfig {
   return {
     estop_vk: cfg.estop_vk,
@@ -586,6 +608,7 @@ export function cloneAppConfig(cfg: AppConfig): AppConfig {
     cooking: { ...cfg.cooking },
     pond: { ...cfg.pond },
     coastal: { ...cfg.coastal },
+    overlay: { ...(cfg.overlay ?? DEFAULT_OVERLAY_CONFIG) },
   };
 }
 
@@ -626,6 +649,7 @@ export function createFallbackConfig(): AppConfig {
       pier_bypass_enabled: true,
       auto_eat: true,
     },
+    overlay: { ...DEFAULT_OVERLAY_CONFIG },
   };
 }
 

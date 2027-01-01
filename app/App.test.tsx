@@ -2056,3 +2056,68 @@ test("PR2b: LiveTelemetryStrip and FishingDailyReportCard render fishing/cooking
   expect(cookTexts.some((t) => t.includes("6/20 轮 · 120.0 轮/h"))).toBe(true);
   expect(cookTexts.some((t) => t.includes("高品质确认 1"))).toBe(true);
 });
+
+test("PR3: SettingsTab overlay controls, DesktopTwin anti_capture hint, custom coords, and idle preview drag sync", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: { params: {} },
+  });
+  await app.wait(80);
+
+  await app.press("tab-settings");
+  await app.wait(80);
+
+  expect(app.shows("settings-overlay-section")).toBe(true);
+  expect(app.shows("settings-overlay-anti-capture-hint")).toBe(true);
+  expect(app.shows("settings-overlay-custom-coords")).toBe(false);
+  expect(
+    app.texts().some((t) => t.includes("DesktopTwin") && t.includes("WGC")),
+  ).toBe(true);
+
+  // Switch overlay position to Custom -> reveals custom_x/custom_y and marks overlay dirty (blocks preview until saved).
+  await app.press("settings-overlay-pos-custom");
+  await app.wait(60);
+  expect(app.shows("settings-overlay-custom-coords")).toBe(true);
+  expect(app.shows("overlay-preview-dirty-hint")).toBe(true);
+
+  // Save config -> clears dirty hint and persists custom position.
+  await app.press("save-config-btn");
+  await app.wait(80);
+  expect(app.shows("overlay-preview-dirty-hint")).toBe(false);
+
+  // Enable idle overlay preview -> calls setOverlayPreview(true) and shows active hint.
+  await app.press("overlay-preview-btn");
+  await app.wait(80);
+  expect(app.shows("overlay-preview-active-hint")).toBe(true);
+
+  // Simulate dragging the native overlay in idle preview -> syncs coordinates into draft and marks dirty.
+  await app.host.send("mock_cmd", {
+    type: "set_overlay_dragged",
+    draggedCustom: [120, 88],
+  });
+  await app.wait(100);
+  expect(app.shows("dirty-indicator")).toBe(true);
+
+  // Turning preview OFF stays enabled even while dragged coords made overlay dirty.
+  await app.press("overlay-preview-btn");
+  await app.wait(80);
+  expect(app.shows("overlay-preview-active-hint")).toBe(false);
+
+  // Choosing toggle_vk matching estop_vk shows inline conflict warning.
+  await app.press("settings-estop-f9");
+  await app.press("settings-overlay-toggle-f9");
+  await app.wait(60);
+  expect(app.shows("overlay-toggle-vk-conflict")).toBe(true);
+
+  const callsRaw = app.storage()["mock_calls"];
+  const calls = JSON.parse(callsRaw ?? "[]") as Array<{
+    method: string;
+    args: unknown[];
+  }>;
+  expect(
+    calls.some((c) => c.method === "setOverlayPreview" && c.args[0] === true),
+  ).toBe(true);
+  expect(
+    calls.some((c) => c.method === "setOverlayPreview" && c.args[0] === false),
+  ).toBe(true);
+});
