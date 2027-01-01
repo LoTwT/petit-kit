@@ -10,9 +10,10 @@
 app/dist/
 app/node_modules/
 
-# Local captures, replays, diagnostics, and probe outputs (privacy & repo hygiene)
+# Local captures, replays, diagnostics, logs, and probe outputs (privacy & repo hygiene)
 captures/
 diagnostics/
+logs/
 replays/
 screenshots/
 probe-out/

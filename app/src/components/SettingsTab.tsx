@@ -23,9 +23,11 @@ export interface SettingsTabProps {
   disabled: () => boolean;
   isDirty: () => boolean;
   diagnosticsDirDirty: () => boolean;
+  logsDirDirty: () => boolean;
   canSave: () => boolean;
   isEmptyField: (key: string) => boolean;
   diagnosticsError: () => DiagnosticsErrorState | null;
+  logsError: () => DiagnosticsErrorState | null;
   saveFeedback: () => string | null;
   refreshingReadiness: () => boolean;
   writeClipboardText?: ClipboardWriteFn;
@@ -33,7 +35,10 @@ export interface SettingsTabProps {
   onFreezeThresholdChange: (value: number | null) => void;
   onDiagnosticMaxFilesChange: (value: number | null) => void;
   onDiagnosticsDirChange: (value: string) => void;
+  onLogMaxFilesChange: (value: number | null) => void;
+  onLogsDirChange: (value: string) => void;
   onOpenDiagnosticsDir: () => void;
+  onOpenLogsDir: () => void;
   onSaveConfig: () => void;
   onRefreshReadiness: () => void;
   onResetConfig: () => void;
@@ -172,6 +177,22 @@ export function SettingsTab(props: SettingsTabProps) {
           invalid={() => props.isEmptyField("settings.diagnostic_max_files")}
           onChange={props.onDiagnosticMaxFilesChange}
         />
+        <NumberField
+          label="日志保留上限"
+          unit="个"
+          testID="settings-log-max-files"
+          value={() =>
+            props.isEmptyField("settings.log_max_files")
+              ? null
+              : props.config().log_max_files
+          }
+          min={1}
+          max={90}
+          step={1}
+          disabled={props.disabled}
+          invalid={() => props.isEmptyField("settings.log_max_files")}
+          onChange={props.onLogMaxFilesChange}
+        />
       </View>
 
       <View class="gap-1">
@@ -217,6 +238,62 @@ export function SettingsTab(props: SettingsTabProps) {
                 testID="copy-diagnostics-path-btn"
                 onPress={() => {
                   const p = props.diagnosticsError()?.copyablePath;
+                  if (p) void handleCopyPath(p);
+                }}
+                class="px-2 py-1 rounded-[4px] bg-secondary border border-border hover:bg-secondary/80"
+              >
+                <Text class="text-[12px] font-medium text-secondary-foreground">
+                  {pathCopyFeedback() ?? "复制路径"}
+                </Text>
+              </Button>
+            )}
+          </View>
+        )}
+      </View>
+
+      <View class="gap-1">
+        <Text class="text-[13px] font-medium text-foreground">运行日志目录</Text>
+        <View class="flex-row items-center gap-2">
+          <Input
+            testID="settings-logs-dir"
+            value={props.config().logs_dir}
+            readonly={props.disabled()}
+            placeholder="logs"
+            onChange={(e) => props.onLogsDirChange(e.value)}
+            class="flex-1 px-3 py-2 rounded-[4px] border border-input bg-background text-[13px] text-foreground"
+          />
+          <Button
+            testID="open-logs-btn"
+            disabled={props.disabled() || props.logsDirDirty()}
+            onPress={props.onOpenLogsDir}
+            class="px-3 py-2 rounded-[4px] bg-secondary border border-border hover:bg-secondary/80 disabled:opacity-50"
+          >
+            <Text class="text-[13px] font-medium text-secondary-foreground">
+              打开目录
+            </Text>
+          </Button>
+        </View>
+        {props.logsDirDirty() && (
+          <Text
+            testID="logs-dir-dirty-hint"
+            class="text-[12px] text-amber-700 dark:text-amber-300"
+          >
+            日志目录尚未保存，请先保存配置后再打开
+          </Text>
+        )}
+        {props.logsError() !== null && (
+          <View class="flex-row items-center justify-between gap-2 pt-1">
+            <Text
+              testID="logs-dir-error"
+              class="flex-1 text-[12px] text-destructive"
+            >
+              {props.logsError()!.message}
+            </Text>
+            {props.logsError()!.copyablePath !== null && (
+              <Button
+                testID="copy-logs-path-btn"
+                onPress={() => {
+                  const p = props.logsError()?.copyablePath;
                   if (p) void handleCopyPath(p);
                 }}
                 class="px-2 py-1 rounded-[4px] bg-secondary border border-border hover:bg-secondary/80"
@@ -300,6 +377,15 @@ export function SettingsTab(props: SettingsTabProps) {
           label="petit-kit.json"
           testID="path-config"
           value={props.configPath}
+        />
+        <PathRow
+          label="logs_dir"
+          testID="path-logs"
+          value={() =>
+            props.readiness()?.logs_dir.path ??
+            props.resolvedAssets()?.logs_dir ??
+            "未解析"
+          }
         />
         <PathRow
           label="fishing_calibration.json"

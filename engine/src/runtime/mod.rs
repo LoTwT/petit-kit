@@ -12,6 +12,8 @@ pub mod config;
 pub mod context;
 pub mod diagnostics;
 pub mod engine;
+pub mod localtime;
+pub mod log_file;
 
 use crate::game::mask_uid_bgr24;
 use crate::platform::{Frame, InputIntent, PlatformError, WindowState};
@@ -33,8 +35,10 @@ use tracing_subscriber::Layer;
 pub use config::{
     discover_assets_base_dir, find_repo_root_ancestor, is_repo_root_fingerprint,
     is_windows_drive_or_root_relative, is_windows_drive_or_root_relative_for_platform,
-    validate_diagnostics_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths, OrtDylibSource,
-    BUNDLED_WIN_X64_ORT_REL_PATH,
+    validate_diagnostics_dir_syntax, validate_log_max_files, validate_logs_dir_syntax,
+    validate_output_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths, OrtDylibSource,
+    BUNDLED_WIN_X64_ORT_REL_PATH, DEFAULT_LOGS_DIR, DEFAULT_LOG_MAX_FILES, MAX_LOG_MAX_FILES,
+    MIN_LOG_MAX_FILES,
 };
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
@@ -48,6 +52,11 @@ pub use engine::{
     default_task_runner, load_task_models, validate_task_model_kind, validate_task_models_match,
     ActiveSessionGuards, Engine, EngineBackend, EngineError, EnginePhase, EngineStatus,
     EngineStopOutcome, PreflightResult, PreparedRun, ReclaimWorkerOutcome, TaskRunnerFn,
+};
+pub use localtime::LocalDateTime;
+pub use log_file::{
+    prune_owned_log_files, FileLogConfig, FileLogWriter, DEFAULT_LOG_FLUSH_INTERVAL,
+    DEFAULT_LOG_MAX_FILE_BYTES, DEFAULT_LOG_QUEUE_CAPACITY, LOG_FILE_PREFIX,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -326,11 +335,12 @@ pub struct LogEntry {
     pub message: String,
 }
 
-/// Thread-safe bounded ring buffer for runtime logs.
+/// Thread-safe bounded ring buffer for runtime logs with an optional hot-swappable async file sink.
 pub struct LogRing {
     cap: usize,
     next_seq: AtomicU64,
     entries: Mutex<VecDeque<LogEntry>>,
+    file_sink: Mutex<Option<Arc<FileLogWriter>>>,
 }
 
 impl LogRing {
@@ -340,7 +350,54 @@ impl LogRing {
             cap,
             next_seq: AtomicU64::new(1),
             entries: Mutex::new(VecDeque::with_capacity(cap)),
+            file_sink: Mutex::new(None),
         })
+    }
+
+    /// Hot-swap the optional rolling file log sink, returning any previous sink so callers can
+    /// drop or shut it down outside hot locks.
+    pub fn set_file_sink(&self, sink: Option<Arc<FileLogWriter>>) -> Option<Arc<FileLogWriter>> {
+        let mut guard = self
+            .file_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *guard, sink)
+    }
+
+    /// Atomically snapshot existing ring entries, install `sink`, and enqueue the snapshot into
+    /// `sink` under lock order `entries -> file_sink` so concurrent `push()` calls cannot drop
+    /// or duplicate startup entries across the replay-to-attach boundary.
+    pub fn attach_file_sink_with_replay(
+        &self,
+        sink: Arc<FileLogWriter>,
+    ) -> Option<Arc<FileLogWriter>> {
+        let entries_guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sink_guard = self
+            .file_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in entries_guard.iter() {
+            sink.enqueue(entry.clone());
+        }
+        std::mem::replace(&mut *sink_guard, Some(sink))
+    }
+
+    /// Return the currently attached file log sink (if any).
+    pub fn file_sink(&self) -> Option<Arc<FileLogWriter>> {
+        self.file_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Signal the currently attached file log sink to flush buffered entries without blocking.
+    pub fn request_file_flush(&self) {
+        if let Some(sink) = self.file_sink() {
+            sink.request_flush();
+        }
     }
 
     pub fn push(&self, level: &str, message: impl Into<String>) {
@@ -348,20 +405,34 @@ impl LogRing {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        if guard.len() >= self.cap {
-            guard.pop_front();
+        let (entry, sink) = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            if guard.len() >= self.cap {
+                guard.pop_front();
+            }
+            let entry = LogEntry {
+                seq,
+                timestamp_ms,
+                level: level.to_string(),
+                message: message.into(),
+            };
+            guard.push_back(entry.clone());
+            // Acquire `file_sink` under `entries` (strict DAG `entries -> file_sink`) so
+            // `attach_file_sink_with_replay` is atomic relative to concurrent `push` calls.
+            let sink = self
+                .file_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (entry, sink)
+        };
+        if let Some(sink) = sink {
+            sink.enqueue(entry);
         }
-        guard.push_back(LogEntry {
-            seq,
-            timestamp_ms,
-            level: level.to_string(),
-            message: message.into(),
-        });
     }
 
     pub fn recent(&self, limit: usize) -> Vec<LogEntry> {
@@ -5049,5 +5120,90 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn log_ring_hot_swaps_file_sink_and_flushes_without_losing_seq_continuity() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_ring_sink_{}_{nanos}",
+            std::process::id()
+        ));
+        let dir_a = root.join("logs_a");
+        let dir_b = root.join("logs_b");
+
+        let ring = LogRing::new(64);
+        ring.push("INFO", "before_sink");
+
+        let mut cfg_a = FileLogConfig::new(dir_a.clone(), 4);
+        cfg_a.use_utc = true;
+        let sink_a = FileLogWriter::with_config(cfg_a);
+        assert!(ring.set_file_sink(Some(Arc::clone(&sink_a))).is_none());
+        ring.push("INFO", "in_sink_a");
+        ring.request_file_flush();
+
+        let mut cfg_b = FileLogConfig::new(dir_b.clone(), 4);
+        cfg_b.use_utc = true;
+        let sink_b = FileLogWriter::with_config(cfg_b);
+        let prev = ring
+            .set_file_sink(Some(Arc::clone(&sink_b)))
+            .expect("must return previous sink");
+        prev.flush_and_shutdown();
+        ring.push("WARN", "in_sink_b");
+        let prev_b = ring.set_file_sink(None).expect("must return second sink");
+        prev_b.flush_and_shutdown();
+
+        assert_eq!(ring.latest_seq(), 3);
+        assert_eq!(sink_a.written_count(), 1);
+        assert_eq!(sink_b.written_count(), 1);
+
+        let a_files: Vec<_> = fs::read_dir(&dir_a).unwrap().filter_map(|e| e.ok()).collect();
+        let b_files: Vec<_> = fs::read_dir(&dir_b).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(a_files.len(), 1);
+        assert_eq!(b_files.len(), 1);
+        assert!(fs::read_to_string(a_files[0].path()).unwrap().contains("in_sink_a"));
+        assert!(fs::read_to_string(b_files[0].path()).unwrap().contains("in_sink_b"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_ring_attach_file_sink_with_replay_captures_startup_and_post_attach_atomically() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_ring_replay_{}_{nanos}",
+            std::process::id()
+        ));
+        let dir = root.join("logs");
+
+        let ring = LogRing::new(64);
+        ring.push("INFO", "startup_1");
+        ring.push("INFO", "startup_2");
+
+        let mut cfg = FileLogConfig::new(dir.clone(), 4);
+        cfg.use_utc = true;
+        let sink = FileLogWriter::with_config(cfg);
+        assert!(ring.attach_file_sink_with_replay(Arc::clone(&sink)).is_none());
+        ring.push("WARN", "after_attach_3");
+        let prev = ring.set_file_sink(None).expect("sink attached");
+        prev.flush_and_shutdown();
+
+        assert_eq!(sink.written_count(), 3);
+        let files: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(files.len(), 1);
+        let content = fs::read_to_string(files[0].path()).unwrap();
+        let lines: Vec<_> = content.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 exact lines, got: {lines:?}");
+        assert!(lines[0].contains("startup_1"));
+        assert!(lines[1].contains("startup_2"));
+        assert!(lines[2].contains("after_attach_3"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -123,6 +123,11 @@ function makeDefaultReadiness(
       exists: true,
       conflict: null,
     },
+    logs_dir: {
+      path: `/mock/${cfg.logs_dir}`,
+      exists: true,
+      conflict: null,
+    },
   };
 }
 
@@ -196,6 +201,7 @@ function MockBridgeHarness() {
       ort_dylib: null,
       calibration_path: "/mock/fishing_calibration.json",
       diagnostics_dir: `/mock/${config.diagnostics_dir}`,
+      logs_dir: `/mock/${config.logs_dir}`,
     },
   });
 
@@ -416,6 +422,47 @@ function MockBridgeHarness() {
     async openDiagnosticsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>> {
       const absPath = `/mock/${config.diagnostics_dir}`;
       record("openDiagnosticsDir", absPath);
+      if (params.ensureDirError) {
+        return {
+          ok: false,
+          error: {
+            code: params.ensureDirError.code,
+            message: params.ensureDirError.message,
+            detail: null,
+          },
+        };
+      }
+      if (openPathError) {
+        return {
+          ok: false,
+          error: {
+            code: "io_error",
+            message: openPathError,
+            detail: { path: absPath, opened: false },
+          },
+        };
+      }
+      return { ok: true, data: { path: absPath, opened: true } };
+    },
+
+    ensureLogsDir(): BridgeEnvelope<EnsureDiagnosticsDirData> {
+      record("ensureLogsDir");
+      if (params.ensureDirError) {
+        return {
+          ok: false,
+          error: {
+            code: params.ensureDirError.code,
+            message: params.ensureDirError.message,
+            detail: null,
+          },
+        };
+      }
+      return { ok: true, data: { path: `/mock/${config.logs_dir}` } };
+    },
+
+    async openLogsDir(): Promise<BridgeEnvelope<OpenDiagnosticsDirData>> {
+      const absPath = `/mock/${config.logs_dir}`;
+      record("openLogsDir", absPath);
       if (params.ensureDirError) {
         return {
           ok: false,

@@ -18,6 +18,14 @@ pub const DEFAULT_ESTOP_VK: u32 = 0x79;
 pub const DEFAULT_FREEZE_THRESHOLD_MS: u64 = 1500;
 /// Default rolling diagnostic PNG retention cap per directory.
 pub const DEFAULT_DIAGNOSTIC_MAX_FILES: usize = 50;
+/// Default rolling runtime log file retention cap per directory.
+pub const DEFAULT_LOG_MAX_FILES: usize = 14;
+/// Minimum allowed rolling runtime log file retention cap.
+pub const MIN_LOG_MAX_FILES: usize = 1;
+/// Maximum allowed rolling runtime log file retention cap.
+pub const MAX_LOG_MAX_FILES: usize = 90;
+/// Default runtime logs directory name (resolved relative to `base_dir`).
+pub const DEFAULT_LOGS_DIR: &str = "logs";
 /// Default config file name.
 pub const DEFAULT_CONFIG_FILENAME: &str = "petit-kit.json";
 /// Repository-relative path to the bundled pure-CPU Windows x64 ONNX Runtime dynamic library.
@@ -37,6 +45,11 @@ pub struct AppConfig {
     pub diagnostic_max_files: usize,
     /// Directory where UID-masked diagnostic screenshots are stored.
     pub diagnostics_dir: PathBuf,
+    /// Directory where rolling runtime log files (`petit_kit_*.log`) are persisted (default `"logs"`).
+    pub logs_dir: PathBuf,
+    /// Maximum number of rolling runtime log files retained (`1..=90`, default `14`).
+    #[serde(deserialize_with = "deserialize_log_max_files")]
+    pub log_max_files: usize,
     /// Default cooking task settings.
     pub cooking: CookingConfig,
     /// Default pond fishing task settings.
@@ -52,6 +65,8 @@ impl Default for AppConfig {
             freeze_threshold_ms: DEFAULT_FREEZE_THRESHOLD_MS,
             diagnostic_max_files: DEFAULT_DIAGNOSTIC_MAX_FILES,
             diagnostics_dir: PathBuf::from("diagnostics"),
+            logs_dir: PathBuf::from(DEFAULT_LOGS_DIR),
+            log_max_files: DEFAULT_LOG_MAX_FILES,
             cooking: CookingConfig::default(),
             pond: PondFishingConfig::default(),
             coastal: CoastalFishingConfig::default(),
@@ -356,11 +371,26 @@ impl AssetPaths {
         base_dir: &Path,
         raw_diag: &Path,
     ) -> Result<PathBuf, RuntimeError> {
-        validate_diagnostics_dir_syntax(raw_diag).map_err(RuntimeError::PreflightFailed)?;
-        if raw_diag.is_absolute() {
-            Ok(raw_diag.to_path_buf())
+        Self::resolve_output_dir("diagnostics_dir", base_dir, raw_diag)
+    }
+
+    /// Resolve a configured `logs_dir` against `base_dir` using the exact same syntax and
+    /// drive/root-relative safety checks as `resolve_diagnostics_dir`.
+    pub fn resolve_logs_dir(base_dir: &Path, raw_logs: &Path) -> Result<PathBuf, RuntimeError> {
+        Self::resolve_output_dir("logs_dir", base_dir, raw_logs)
+    }
+
+    /// Resolve a configured output directory (`diagnostics_dir` / `logs_dir`) against `base_dir`.
+    pub fn resolve_output_dir(
+        field_name: &str,
+        base_dir: &Path,
+        raw_dir: &Path,
+    ) -> Result<PathBuf, RuntimeError> {
+        validate_output_dir_syntax(field_name, raw_dir).map_err(RuntimeError::PreflightFailed)?;
+        if raw_dir.is_absolute() {
+            Ok(raw_dir.to_path_buf())
         } else {
-            Ok(base_dir.join(raw_diag))
+            Ok(base_dir.join(raw_dir))
         }
     }
 
@@ -513,27 +543,56 @@ pub fn is_windows_drive_or_root_relative(raw: &str) -> bool {
     is_windows_drive_or_root_relative_for_platform(raw, cfg!(windows))
 }
 
-/// Validate that a `diagnostics_dir` path is non-empty/non-whitespace and is neither a Windows
-/// drive-relative path (`C:foo`, `D:sub\dir`) nor a drive-less root-relative path (`\foo`, and on
-/// Windows also `/foo` / `has_root() && !is_absolute()`).
-pub fn validate_diagnostics_dir_syntax(raw_diag: &Path) -> Result<(), String> {
-    let raw_str = raw_diag.to_string_lossy();
-    let trimmed = raw_str.trim();
-    if trimmed.is_empty() {
-        return Err("diagnostics_dir must not be empty or whitespace-only".into());
-    }
-    if is_windows_drive_or_root_relative(trimmed) {
+/// Validate that `log_max_files` lies within `[MIN_LOG_MAX_FILES, MAX_LOG_MAX_FILES]` (`1..=90`).
+pub fn validate_log_max_files(value: usize) -> Result<(), String> {
+    if !(MIN_LOG_MAX_FILES..=MAX_LOG_MAX_FILES).contains(&value) {
         return Err(format!(
-            "diagnostics_dir refuses Windows drive-relative or root-relative path '{trimmed}'"
-        ));
-    }
-    #[cfg(windows)]
-    if raw_diag.has_root() && !raw_diag.is_absolute() {
-        return Err(format!(
-            "diagnostics_dir refuses Windows drive-less root-relative path '{trimmed}'"
+            "log_max_files must be between {MIN_LOG_MAX_FILES} and {MAX_LOG_MAX_FILES} (got {value})"
         ));
     }
     Ok(())
+}
+
+fn deserialize_log_max_files<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = usize::deserialize(deserializer)?;
+    validate_log_max_files(value).map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
+/// Validate that an output directory (`diagnostics_dir` / `logs_dir`) is non-empty/non-whitespace
+/// and is neither a Windows drive-relative path (`C:foo`, `D:sub\dir`) nor a drive-less
+/// root-relative path (`\foo`, and on Windows also `/foo` / `has_root() && !is_absolute()`).
+pub fn validate_output_dir_syntax(field_name: &str, raw_dir: &Path) -> Result<(), String> {
+    let raw_str = raw_dir.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field_name} must not be empty or whitespace-only"));
+    }
+    if is_windows_drive_or_root_relative(trimmed) {
+        return Err(format!(
+            "{field_name} refuses Windows drive-relative or root-relative path '{trimmed}'"
+        ));
+    }
+    #[cfg(windows)]
+    if raw_dir.has_root() && !raw_dir.is_absolute() {
+        return Err(format!(
+            "{field_name} refuses Windows drive-less root-relative path '{trimmed}'"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `diagnostics_dir` syntax (wrapper over [`validate_output_dir_syntax`]).
+pub fn validate_diagnostics_dir_syntax(raw_diag: &Path) -> Result<(), String> {
+    validate_output_dir_syntax("diagnostics_dir", raw_diag)
+}
+
+/// Validate `logs_dir` syntax (wrapper over [`validate_output_dir_syntax`]).
+pub fn validate_logs_dir_syntax(raw_logs: &Path) -> Result<(), String> {
+    validate_output_dir_syntax("logs_dir", raw_logs)
 }
 
 /// Returns `true` if `config_path` and `calibration_path` could refer to the same file on either
@@ -915,5 +974,37 @@ mod tests {
         assert_eq!(discover_assets_base_dir(None, &fake_sub), fake_sub);
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn app_config_validates_log_max_files_and_logs_dir_fail_closed() {
+        // Defaults & backward compatibility when new fields are omitted.
+        let legacy: AppConfig = serde_json::from_str(r#"{"estop_vk": 121}"#).unwrap();
+        assert_eq!(legacy.logs_dir, PathBuf::from(DEFAULT_LOGS_DIR));
+        assert_eq!(legacy.log_max_files, DEFAULT_LOG_MAX_FILES);
+
+        // Bounds check: 1 and 90 are valid; 0 and 91 must fail closed.
+        let ok_min: AppConfig = serde_json::from_str(r#"{"log_max_files": 1}"#).unwrap();
+        assert_eq!(ok_min.log_max_files, 1);
+        let ok_max: AppConfig = serde_json::from_str(r#"{"log_max_files": 90}"#).unwrap();
+        assert_eq!(ok_max.log_max_files, 90);
+
+        for invalid in [0usize, 91, 999] {
+            let err = serde_json::from_str::<AppConfig>(&format!(
+                r#"{{"log_max_files": {invalid}}}"#
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("log_max_files"),
+                "expected log_max_files range error for {invalid}, got: {err}"
+            );
+        }
+
+        // logs_dir syntax validation mirrors diagnostics_dir.
+        assert!(validate_logs_dir_syntax(Path::new("")).is_err());
+        assert!(validate_logs_dir_syntax(Path::new("   ")).is_err());
+        assert!(validate_logs_dir_syntax(Path::new("C:rel")).is_err());
+        assert!(validate_logs_dir_syntax(Path::new("\\root_rel")).is_err());
+        assert!(validate_logs_dir_syntax(Path::new("logs")).is_ok());
     }
 }

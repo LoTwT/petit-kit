@@ -53,6 +53,8 @@ export interface AppConfig {
   freeze_threshold_ms: number;
   diagnostic_max_files: number;
   diagnostics_dir: string;
+  logs_dir: string;
+  log_max_files: number;
   cooking: CookingConfig;
   pond: PondFishingConfig;
   coastal: CoastalFishingConfig;
@@ -103,6 +105,7 @@ export interface ResolvedAssets {
   ort_dylib: string | null;
   calibration_path: string | null;
   diagnostics_dir: string;
+  logs_dir: string;
 }
 
 export interface LoadConfigData {
@@ -196,6 +199,7 @@ export interface ReadinessReport {
   ort_dylib: OrtDylibReadiness;
   calibration: PathStatus;
   diagnostics_dir: PathStatus;
+  logs_dir: PathStatus;
 }
 
 export interface ValidationIssue {
