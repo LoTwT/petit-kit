@@ -1617,7 +1617,8 @@ impl Default for CookingSkipOptions {
 ///
 /// Mirrors MaaPetit's `CookingSkipController` (`skip` -> `stage2` -> `reward` / `reward_fade` /
 /// `reward_closing` -> `done`) using purely functional `(view, now_sec)` inputs and never
-/// emitting OS input directly.
+/// emitting OS input directly. Stage 2 advancement is human-paced with progressive backoff
+/// and a hard per-sequence click cap (`max_stage2_presses`) so it never spams clicks.
 #[derive(Debug, Clone)]
 pub struct CookingSkipController {
     pub require_menu_gate: bool,
@@ -1628,11 +1629,15 @@ pub struct CookingSkipController {
     pub skip_cooldown: f64,
     pub stage2_cooldown: f64,
     pub stage2_bg_cooldown: f64,
+    pub stage2_backoff_step: f64,
+    pub stage2_max_cooldown: f64,
     pub reward_cooldown: f64,
+    pub max_stage2_presses: u32,
     pub max_reward_presses: u32,
     phase: SkipPhase,
     cook_menu_armed_until: Option<f64>,
     armed_until: Option<f64>,
+    stage2_presses: u32,
     reward_miss: u32,
     reward_presses: u32,
     reward_fade_since: Option<f64>,
@@ -1652,14 +1657,18 @@ impl CookingSkipController {
             post_skip_window: 10.0,
             reward_close_window: 4.0,
             reward_fade_hold: 0.70,
-            skip_cooldown: 0.18,
-            stage2_cooldown: 0.06,
-            stage2_bg_cooldown: 0.25,
-            reward_cooldown: 0.40,
+            skip_cooldown: 0.35,
+            stage2_cooldown: 0.35,
+            stage2_bg_cooldown: 0.55,
+            stage2_backoff_step: 0.10,
+            stage2_max_cooldown: 0.85,
+            reward_cooldown: 0.48,
+            max_stage2_presses: 6,
             max_reward_presses: 5,
             phase: SkipPhase::Idle,
             cook_menu_armed_until: None,
             armed_until: None,
+            stage2_presses: 0,
             reward_miss: 0,
             reward_presses: 0,
             reward_fade_since: None,
@@ -1688,6 +1697,7 @@ impl CookingSkipController {
     fn disarm_sequence(&mut self) {
         self.phase = SkipPhase::Idle;
         self.armed_until = None;
+        self.stage2_presses = 0;
         self.reward_miss = 0;
         self.reward_presses = 0;
         self.reward_fade_since = None;
@@ -1891,12 +1901,23 @@ impl CookingSkipController {
         }
         self.reward_fade_since = None;
 
-        // Unconditional Stage 2 rapid Esc acceleration.
-        let cd = if opts.foreground {
+        // Bounded, progressively-paced Stage 2 cutscene advancement:
+        // once `max_stage2_presses` blind clicks have been emitted, stop clicking and wait
+        // passively for `Reward` / `RewardFade` / menu return / `post_skip_window` expiry.
+        if self.stage2_presses >= self.max_stage2_presses {
+            return CookingStepDecision::none(SkipDecisionKind::Stage2);
+        }
+
+        let base_cd = if opts.foreground {
             self.stage2_cooldown
         } else {
             self.stage2_bg_cooldown
         };
+        // First two Stage 2 clicks share `base_cd`; subsequent clicks back off by
+        // `stage2_backoff_step` per click (capped at `stage2_max_cooldown` for larger caps).
+        let extra_clicks = self.stage2_presses.saturating_sub(1);
+        let cd = (base_cd + f64::from(extra_clicks) * self.stage2_backoff_step)
+            .min(self.stage2_max_cooldown.max(base_cd));
         CookingStepDecision {
             action: SkipAction::Esc,
             kind: SkipDecisionKind::Stage2,
@@ -1915,6 +1936,7 @@ impl CookingSkipController {
             SkipDecisionKind::Skip => {
                 self.phase = SkipPhase::Stage2;
                 self.armed_until = Some(now_sec + self.post_skip_window);
+                self.stage2_presses = 0;
                 self.reward_miss = 0;
                 self.reward_presses = 0;
                 self.reward_fade_since = None;
@@ -1937,6 +1959,7 @@ impl CookingSkipController {
             }
             SkipDecisionKind::Stage2 => {
                 self.phase = SkipPhase::Stage2;
+                self.stage2_presses = self.stage2_presses.saturating_add(1);
                 self.reward_fade_since = None;
             }
             _ => {}
@@ -3797,6 +3820,82 @@ mod tests {
         let d_dlg_after = ctrl_dlg.step(&vision, &v_skip, 15.5);
         assert_eq!(d_dlg_after.action, SkipAction::None);
         assert_eq!(d_dlg_after.kind, SkipDecisionKind::Idle);
+    }
+
+    #[test]
+    fn skip_controller_stage2_progressive_backoff_and_press_cap() {
+        let vision = CookingVision::new().unwrap();
+        let start_bgr = load_template_bgr_bytes(TPL_START_BTN_PNG).unwrap();
+        let skip_esc = load_template_rgba_bytes(TPL_SKIP_ESC_PNG).unwrap();
+        let skip_icon = load_template_rgba_bytes(TPL_SKIP_ICON_PNG).unwrap();
+        let reward_title_bgr = load_template_bgr_bytes(TPL_REWARD_TITLE_PNG).unwrap();
+        let reward_cont_bgr = load_template_bgr_bytes(TPL_REWARD_CONTINUE_PNG).unwrap();
+
+        let mut menu_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [42, 46, 52]).unwrap();
+        paste_bgr(&mut menu_img, &start_bgr, 1055, 646);
+        let f_menu = make_frame_from_bgr(&menu_img);
+        let v_menu = FrameView::new(&f_menu).unwrap();
+
+        let mut skip_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [28, 30, 34]).unwrap();
+        paste_rgba(&mut skip_img, &skip_esc, 1127, 31, false);
+        paste_rgba(&mut skip_img, &skip_icon, 1221, 31, false);
+        let f_skip = make_frame_from_bgr(&skip_img);
+        let v_skip = FrameView::new(&f_skip).unwrap();
+
+        let cut_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [30, 32, 36]).unwrap();
+        let f_cut = make_frame_from_bgr(&cut_img);
+        let v_cut = FrameView::new(&f_cut).unwrap();
+
+        let mut rew_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [55, 78, 84]).unwrap();
+        paste_bgr(&mut rew_img, &reward_title_bgr, 600, 158);
+        paste_bgr(&mut rew_img, &reward_cont_bgr, 589, 649);
+        let f_rew = make_frame_from_bgr(&rew_img);
+        let v_rew = FrameView::new(&f_rew).unwrap();
+
+        let mut ctrl = CookingSkipController::new();
+        assert_eq!(ctrl.step(&vision, &v_menu, 10.0).kind, SkipDecisionKind::CookMenu);
+        let d_skip = ctrl.step(&vision, &v_skip, 10.5);
+        assert_eq!(d_skip.action, SkipAction::Esc);
+        assert_eq!(d_skip.kind, SkipDecisionKind::Skip);
+        ctrl.on_acted(&d_skip, 10.5);
+
+        let mut cooldowns = Vec::new();
+        let mut now = 11.0;
+        for _ in 0..ctrl.max_stage2_presses {
+            let d = ctrl.step(&vision, &v_cut, now);
+            assert_eq!(d.action, SkipAction::Esc);
+            assert_eq!(d.kind, SkipDecisionKind::Stage2);
+            assert!(d.cooldown >= ctrl.stage2_cooldown);
+            assert!(d.cooldown <= ctrl.stage2_max_cooldown);
+            cooldowns.push(d.cooldown);
+            ctrl.on_acted(&d, now);
+            now += d.cooldown;
+        }
+
+        // Progressive backoff: later Stage 2 clicks slow down relative to initial clicks.
+        assert!(
+            cooldowns.last().unwrap() > cooldowns.first().unwrap(),
+            "expected progressive Stage 2 backoff, got {cooldowns:?}"
+        );
+        for w in cooldowns.windows(2) {
+            assert!(
+                w[1] >= w[0],
+                "Stage 2 backoff must be non-decreasing: {cooldowns:?}"
+            );
+        }
+
+        // Once `max_stage2_presses` is reached, blind clicking MUST stop immediately.
+        let d_capped = ctrl.step(&vision, &v_cut, now + 0.5);
+        assert_eq!(d_capped.action, SkipAction::None);
+        assert_eq!(d_capped.kind, SkipDecisionKind::Stage2);
+        assert_eq!(ctrl.phase(), SkipPhase::Stage2);
+
+        // Even after hitting the blind Stage 2 click cap, a late Reward screen MUST still be dismissed.
+        let d_rew = ctrl.step(&vision, &v_rew, now + 1.0);
+        assert_eq!(d_rew.action, SkipAction::Esc);
+        assert_eq!(d_rew.kind, SkipDecisionKind::Reward);
+        ctrl.on_acted(&d_rew, now + 1.0);
+        assert_eq!(ctrl.phase(), SkipPhase::RewardClosing);
     }
 
     fn draw_quantity_plus(img: &mut BgrImage, cx: i32, cy: i32, active: bool) {
