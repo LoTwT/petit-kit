@@ -17,6 +17,7 @@ import type {
   LogsAfterData,
   OpenDiagnosticsDirData,
   OrtDylibReadiness,
+  OverlayPreviewData,
   ReadinessReport,
   StartTaskData,
   StopReason,
@@ -191,6 +192,8 @@ function MockBridgeHarness() {
   let telemetry: TaskTelemetry | null = params.initialTelemetry ?? null;
   let dailyReport: FishingDailyReport =
     params.initialDailyReport ?? makeEmptyDailyReport();
+  let overlayPreview = false;
+  let overlayDraggedCustom: [number, number] | null = null;
   let runSeq = 0;
   let nextLogSeq = 0;
   const logEntries: LogEntry[] = [];
@@ -253,19 +256,25 @@ function MockBridgeHarness() {
     },
   });
 
-  const makeSnapshot = (): EngineStatusSnapshot => ({
-    phase,
-    estop_vk: config.estop_vk,
-    freeze_threshold_ms: config.freeze_threshold_ms,
-    telemetry,
-    starting,
-    wedged,
-    tracing_degraded: Boolean(params.tracingDegraded),
-    backend: params.backend ?? "mock",
-    config_path: "/mock/petit-kit.json",
-    base_dir: "/mock",
-    config_load_error: configLoadError,
-  });
+  const makeSnapshot = (): EngineStatusSnapshot => {
+    const dragged = overlayDraggedCustom;
+    overlayDraggedCustom = null;
+    return {
+      phase,
+      estop_vk: config.estop_vk,
+      freeze_threshold_ms: config.freeze_threshold_ms,
+      telemetry,
+      starting,
+      wedged,
+      tracing_degraded: Boolean(params.tracingDegraded),
+      backend: params.backend ?? "mock",
+      config_path: "/mock/petit-kit.json",
+      base_dir: "/mock",
+      config_load_error: configLoadError,
+      overlay_preview: overlayPreview,
+      overlay_dragged_custom: dragged,
+    };
+  };
 
   // Live host command channel for deterministic state-machine transitions in tests.
   host.on<{
@@ -289,12 +298,15 @@ function MockBridgeHarness() {
     validateDelayMs?: number;
     telemetry?: TaskTelemetry | null;
     dailyReport?: FishingDailyReport;
+    draggedCustom?: [number, number] | null;
   }>("mock_cmd", (cmd) => {
     if (!cmd) return;
     if (cmd.type === "set_telemetry") {
       telemetry = cmd.telemetry ?? null;
     } else if (cmd.type === "set_daily_report" && cmd.dailyReport) {
       dailyReport = cmd.dailyReport;
+    } else if (cmd.type === "set_overlay_dragged") {
+      overlayDraggedCustom = cmd.draggedCustom ?? null;
     } else if (cmd.type === "set_stopped" && cmd.reason) {
       runSeq += 1;
       starting = false;
@@ -358,6 +370,31 @@ function MockBridgeHarness() {
 
     fishingDailyReport(): BridgeEnvelope<FishingDailyReport> {
       return { ok: true, data: dailyReport };
+    },
+
+    setOverlayPreview(enabled: boolean): BridgeEnvelope<OverlayPreviewData> {
+      record("setOverlayPreview", enabled);
+      if (enabled && (wedged || starting || phase.kind === "running" || phase.kind === "preflight")) {
+        return {
+          ok: false,
+          error: {
+            code: wedged ? "engine_wedged" : "engine_busy",
+            message: "engine busy",
+            detail: null,
+          },
+        };
+      }
+      overlayPreview = enabled;
+      const dragged = overlayDraggedCustom;
+      overlayDraggedCustom = null;
+      return {
+        ok: true,
+        data: {
+          preview_active: overlayPreview,
+          dragged_custom_x: dragged ? dragged[0] : null,
+          dragged_custom_y: dragged ? dragged[1] : null,
+        },
+      };
     },
 
     loadConfig(): BridgeEnvelope<LoadConfigData> {
@@ -641,6 +678,7 @@ function MockBridgeHarness() {
         config = JSON.parse(configJson) as AppConfig;
         configLoadError = null;
       }
+      overlayPreview = false;
       runSeq += 1;
       if (immediateStopOnStart) {
         phase = {

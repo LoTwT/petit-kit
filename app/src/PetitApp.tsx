@@ -34,6 +34,10 @@ import type {
   FishingDailyReport,
   LogEntry,
   LogLevelFilter,
+  OverlayAnchorMode,
+  OverlayDisplayMode,
+  OverlayPosition,
+  OverlayScope,
   PondAimMode,
   PondPatrolMode,
   PondRouteMode,
@@ -178,6 +182,9 @@ export function PetitApp(props: PetitAppProps) {
   const diagnosticsError = signal<DiagnosticsErrorState | null>(null);
   const logsError = signal<DiagnosticsErrorState | null>(null);
   const saveFeedback = signal<string | null>(null);
+  const overlayPreview = signal<boolean>(
+    Boolean(initialStatus.overlay_preview),
+  );
 
   const logs = signal<LogEntry[]>(initialLogEntries);
   const droppedLogCount = signal<number>(0);
@@ -249,6 +256,12 @@ export function PetitApp(props: PetitAppProps) {
     return saved.logs_dir !== draftConfig().logs_dir;
   };
 
+  const isOverlayDirty = () => {
+    const saved = savedConfig();
+    if (!saved) return false;
+    return JSON.stringify(saved.overlay) !== JSON.stringify(draftConfig().overlay);
+  };
+
   const hasEmptyFields = () =>
     Object.values(emptyFields()).some((isEmpty) => isEmpty);
 
@@ -301,6 +314,11 @@ export function PetitApp(props: PetitAppProps) {
     return v !== null && v.valid;
   };
 
+  const hasOverlayToggleConflict = () => {
+    const cfg = draftConfig();
+    return cfg.overlay.toggle_vk !== null && cfg.overlay.toggle_vk === cfg.estop_vk;
+  };
+
   const canSave = () => {
     const s = status();
     if (quitting() || s.wedged || statusPollError() !== null || isConfigBlocked()) {
@@ -311,6 +329,7 @@ export function PetitApp(props: PetitAppProps) {
     }
     if (isEngineActivePhase(s.phase, s.starting)) return false;
     if (hasEmptyFields()) return false;
+    if (hasOverlayToggleConflict()) return false;
     return true;
   };
 
@@ -467,6 +486,14 @@ export function PetitApp(props: PetitAppProps) {
         lastStatusJson = nextJson;
         status.set(next);
       }
+      const nextPreview = Boolean(next.overlay_preview);
+      if (nextPreview !== overlayPreview()) {
+        overlayPreview.set(nextPreview);
+      }
+      if (next.overlay_dragged_custom) {
+        const [dx, dy] = next.overlay_dragged_custom;
+        applyDraggedOverlayPosition(dx, dy);
+      }
       dailyReportPollTick = (dailyReportPollTick + 1) % 4;
       if (statusChanged || dailyReportPollTick === 0) {
         syncDailyReport();
@@ -537,6 +564,39 @@ export function PetitApp(props: PetitAppProps) {
         logsPollError.set(nextErr);
       }
     }
+  };
+
+  const applyDraggedOverlayPosition = (dx: number, dy: number) => {
+    setFieldEmpty("settings.overlay.custom_x", false);
+    setFieldEmpty("settings.overlay.custom_y", false);
+    updateDraft((cfg) => {
+      cfg.overlay.position = "custom";
+      cfg.overlay.custom_x = dx;
+      cfg.overlay.custom_y = dy;
+      return cfg;
+    });
+  };
+
+  const handleToggleOverlayPreview = () => {
+    if (quitting() || isEditingDisabled()) return;
+    const nextEnabled = !overlayPreview();
+    if (nextEnabled && isOverlayDirty()) return;
+    const res = bridge.setOverlayPreview(nextEnabled);
+    if (res.ok) {
+      overlayPreview.set(res.data.preview_active);
+      if (
+        res.data.dragged_custom_x !== null &&
+        res.data.dragged_custom_y !== null
+      ) {
+        applyDraggedOverlayPosition(
+          res.data.dragged_custom_x,
+          res.data.dragged_custom_y,
+        );
+      }
+    } else {
+      showBridgeErrorBanner(res.error, "overlay-preview");
+    }
+    syncStatusAndLogs();
   };
 
   const updateDraft = (updater: (cfg: AppConfig) => AppConfig) => {
@@ -904,7 +964,15 @@ export function PetitApp(props: PetitAppProps) {
 
   // R3 + RR1 + RR2: Unified, idempotent exit emergency-stop entry point that never relies solely
   // on stale 250ms polled `status()` and runs before listener teardown or `bridge.dispose()`.
+  const clearOverlayPreviewIfActive = () => {
+    if (overlayPreview()) {
+      overlayPreview.set(false);
+      bridge.setOverlayPreview(false);
+    }
+  };
+
   const ensureStoppedOnExit = () => {
+    clearOverlayPreviewIfActive();
     if (exitStopDone) return;
     let needsStop =
       startInFlight() ||
@@ -924,6 +992,19 @@ export function PetitApp(props: PetitAppProps) {
     exitStopDone = true;
     if (needsStop) {
       bridge.stopSync();
+    }
+  };
+
+  const teardownOnQuit = () => {
+    disposed = true;
+    clearInterval(pollTimer);
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
+    ensureStoppedOnExit();
+    if (ownsBridge) {
+      bridge.dispose();
     }
   };
 
@@ -959,7 +1040,7 @@ export function PetitApp(props: PetitAppProps) {
   try {
     unsubHooks.push(
       Application.on("quit", () => {
-        ensureStoppedOnExit();
+        teardownOnQuit();
       }),
     );
   } catch {
@@ -975,6 +1056,7 @@ export function PetitApp(props: PetitAppProps) {
         // in while stopTask() is awaiting.
         quitting.set(true);
         stopInFlight.set(true);
+        clearOverlayPreviewIfActive();
         const startGenAtQuit = activeStartGen;
         const hadInFlightStart = startInFlight();
         try {
@@ -1253,6 +1335,8 @@ export function PetitApp(props: PetitAppProps) {
               isDirty={isDirty}
               diagnosticsDirDirty={isDiagnosticsDirDirty}
               logsDirDirty={isLogsDirDirty}
+              overlayDirty={isOverlayDirty}
+              overlayPreview={overlayPreview}
               canSave={canSave}
               isEmptyField={isEmptyField}
               diagnosticsError={diagnosticsError}
@@ -1315,6 +1399,86 @@ export function PetitApp(props: PetitAppProps) {
                   return cfg;
                 });
               }}
+              onOverlayEnabledChange={(enabled: boolean) => {
+                updateDraft((cfg) => {
+                  cfg.overlay.enabled = enabled;
+                  return cfg;
+                });
+              }}
+              onOverlayDisplayModeChange={(mode: OverlayDisplayMode) => {
+                updateDraft((cfg) => {
+                  cfg.overlay.display_mode = mode;
+                  return cfg;
+                });
+              }}
+              onOverlayScopeChange={(scope: OverlayScope) => {
+                updateDraft((cfg) => {
+                  cfg.overlay.scope = scope;
+                  return cfg;
+                });
+              }}
+              onOverlayAnchorModeChange={(mode: OverlayAnchorMode) => {
+                updateDraft((cfg) => {
+                  cfg.overlay.anchor_mode = mode;
+                  return cfg;
+                });
+              }}
+              onOverlayPositionChange={(pos: OverlayPosition) => {
+                if (pos !== "custom") {
+                  setFieldEmpty("settings.overlay.custom_x", false);
+                  setFieldEmpty("settings.overlay.custom_y", false);
+                }
+                updateDraft((cfg) => {
+                  cfg.overlay.position = pos;
+                  return cfg;
+                });
+              }}
+              onOverlayCustomXChange={(value) => {
+                updateNonNegativeIntField(
+                  "settings.overlay.custom_x",
+                  value,
+                  -15360,
+                  15360,
+                  (cfg, v) => {
+                    cfg.overlay.custom_x = v;
+                  },
+                );
+              }}
+              onOverlayCustomYChange={(value) => {
+                updateNonNegativeIntField(
+                  "settings.overlay.custom_y",
+                  value,
+                  -8640,
+                  8640,
+                  (cfg, v) => {
+                    cfg.overlay.custom_y = v;
+                  },
+                );
+              }}
+              onOverlayOpacityChange={(value) => {
+                updateNonNegativeIntField(
+                  "settings.overlay.opacity_pct",
+                  value,
+                  50,
+                  95,
+                  (cfg, v) => {
+                    cfg.overlay.opacity_pct = v;
+                  },
+                );
+              }}
+              onOverlayAntiCaptureChange={(enabled: boolean) => {
+                updateDraft((cfg) => {
+                  cfg.overlay.anti_capture = enabled;
+                  return cfg;
+                });
+              }}
+              onOverlayToggleVkChange={(vk: number | null) => {
+                updateDraft((cfg) => {
+                  cfg.overlay.toggle_vk = vk;
+                  return cfg;
+                });
+              }}
+              onToggleOverlayPreview={handleToggleOverlayPreview}
               onOpenDiagnosticsDir={() => {
                 void handleOpenDiagnosticsDir();
               }}
