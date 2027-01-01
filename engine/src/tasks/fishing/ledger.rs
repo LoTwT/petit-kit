@@ -49,6 +49,10 @@ pub const MIN_CURRENT_HOUR_ESTIMATE_SECS: u64 = 60;
 /// Bounded retention for corrupt-ledger `.corrupt.*.bak` backup files.
 const MAX_CORRUPT_BACKUPS: usize = 3;
 
+/// Maximum on-disk ledger file size accepted on load (prevents unbounded memory/backup copies
+/// from corrupted or foreign files).
+const MAX_LEDGER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -110,7 +114,7 @@ impl HourlyBucket {
     }
 
     fn is_active(&self) -> bool {
-        self.active_secs > 0 || self.casts > 0 || self.catches > 0 || self.auto_eats > 0
+        *self != Self::default()
     }
 }
 
@@ -184,14 +188,33 @@ impl Default for FishingLedgerFile {
     }
 }
 
+fn is_valid_date_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(month) = key[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = key[8..10].parse::<u8>() else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
 impl FishingLedgerFile {
     fn is_valid(&self) -> bool {
         self.version == FISHING_LEDGER_VERSION
             && self.reset_hour < 24
-            && self
-                .days
-                .values()
-                .all(|d| d.hourly.keys().all(|&h| h < 24))
+            && self.days.iter().all(|(day_key, d)| {
+                is_valid_date_key(day_key) && d.hourly.keys().all(|&h| h < 24)
+            })
     }
 
     fn prune_old_days(&mut self, max_days: usize) {
@@ -255,16 +278,26 @@ pub const fn game_day_hour_slot_index(hour: u8, reset_hour: u8) -> u8 {
 
 struct LedgerState {
     file: FishingLedgerFile,
-    dirty: bool,
+    /// Monotonic counter incremented on every in-memory mutation; dirty iff `revision > persisted_revision`.
+    revision: u64,
+    /// Highest `revision` confirmed persisted to disk via `save_ledger_json_atomic`.
+    persisted_revision: u64,
+    /// Timestamp of the last confirmed disk save (never advanced optimistically before write succeeds).
     last_persisted_wall_ms: Option<u64>,
+    /// Timestamp when the current unpersisted dirty window began (used before the first confirmed save).
+    first_dirty_wall_ms: Option<u64>,
     persist_interval_ms: u64,
     use_utc: bool,
 }
 
 /// Thread-safe shared fishing daily ledger store.
 ///
-/// Uses a two-lock architecture (`state` for fast in-memory updates/reads, `io_lock` strictly for
-/// atomic disk saves) so `daily_report()` never performs disk I/O or waits behind filesystem syncs.
+/// Uses a strict acyclic two-lock architecture (`io_lock -> state`):
+/// - `daily_report()` acquires ONLY `state` for microseconds (zero disk I/O, never blocks NSH UI).
+/// - `record_delta()` updates `state` in microseconds (zero JSON serialization under `state`), then
+///   acquires `io_lock` and snapshots `(file, revision)` under `io_lock -> state` so concurrent
+///   writers can NEVER overwrite a newer revision with an older snapshot (zero ABA lost updates),
+///   and failed saves preserve dirty state and retry eligibility without 30 s suppression.
 pub struct FishingLedgerStore {
     mode: FishingLedgerMode,
     state: Mutex<LedgerState>,
@@ -313,8 +346,10 @@ impl FishingLedgerStore {
             mode,
             state: Mutex::new(LedgerState {
                 file: loaded,
-                dirty: false,
+                revision: 0,
+                persisted_revision: 0,
                 last_persisted_wall_ms: None,
+                first_dirty_wall_ms: None,
                 persist_interval_ms,
                 use_utc,
             }),
@@ -342,7 +377,7 @@ impl FishingLedgerStore {
         force_persist: bool,
     ) -> Result<bool, RuntimeError> {
         let has_change = !delta.is_zero() || delta_active_secs > 0 || new_session;
-        let payload_to_write: Option<String> = {
+        let target_rev_to_persist: Option<u64> = {
             let mut st = self
                 .state
                 .lock()
@@ -362,31 +397,26 @@ impl FishingLedgerStore {
                     .or_insert_with(|| DailyLedgerRecord::new(game_day));
                 rec.apply_delta(dt.hour, mode, delta, delta_active_secs, new_session);
                 st.file.prune_old_days(DEFAULT_LEDGER_RETENTION_DAYS);
-                st.dirty = true;
-                st.last_persisted_wall_ms.get_or_insert(wall_ms);
+                st.revision = st.revision.saturating_add(1);
+                st.first_dirty_wall_ms.get_or_insert(wall_ms);
             }
 
+            let is_dirty = st.revision > st.persisted_revision;
+            let anchor_ms = st.last_persisted_wall_ms.or(st.first_dirty_wall_ms);
+            let interval_due =
+                anchor_ms.is_some_and(|prev| wall_ms.saturating_sub(prev) >= st.persist_interval_ms);
             let should_persist = matches!(self.mode, FishingLedgerMode::ReadWrite(_))
-                && st.dirty
-                && (force_persist
-                    || delta.catches > 0
-                    || st.last_persisted_wall_ms.is_some_and(|prev| {
-                        wall_ms.saturating_sub(prev) >= st.persist_interval_ms
-                    }));
+                && is_dirty
+                && (force_persist || delta.catches > 0 || interval_due);
 
             if should_persist {
-                let json = serde_json::to_string_pretty(&st.file).map_err(|e| {
-                    RuntimeError::ConfigIo(format!("serialize fishing ledger: {e}"))
-                })?;
-                st.dirty = false;
-                st.last_persisted_wall_ms = Some(wall_ms);
-                Some(json)
+                Some(st.revision)
             } else {
                 None
             }
         };
 
-        let Some(json) = payload_to_write else {
+        let Some(target_rev) = target_rev_to_persist else {
             return Ok(false);
         };
 
@@ -394,20 +424,41 @@ impl FishingLedgerStore {
             return Ok(false);
         };
 
-        let write_res = {
-            let _io = self
-                .io_lock
+        // Acquire `io_lock` BEFORE snapshotting `state` (strict DAG `io_lock -> state`) so disk
+        // writes are strictly serialized in monotonic revision order and never overwrite a newer
+        // revision with an older snapshot.
+        let _io = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (snapshot, snap_rev) = {
+            let st = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            save_ledger_json_atomic(target, &json)
+            if st.persisted_revision >= target_rev {
+                return Ok(false);
+            }
+            (st.file.clone(), st.revision)
         };
-        if let Err(err) = write_res {
+
+        let json = serde_json::to_string_pretty(&snapshot)
+            .map_err(|e| RuntimeError::ConfigIo(format!("serialize fishing ledger: {e}")))?;
+        save_ledger_json_atomic(target, &json)?;
+
+        {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.dirty = true;
-            return Err(err);
+            if snap_rev > st.persisted_revision {
+                st.persisted_revision = snap_rev;
+            }
+            st.last_persisted_wall_ms = Some(wall_ms);
+            if st.persisted_revision >= st.revision {
+                st.first_dirty_wall_ms = None;
+            }
         }
         Ok(true)
     }
@@ -560,6 +611,15 @@ fn load_initial_ledger(mode: &FishingLedgerMode) -> FishingLedgerFile {
                 );
                 return FishingLedgerFile::default();
             }
+            if meta.len() > MAX_LEDGER_FILE_BYTES {
+                tracing::warn!(
+                    path = %path.display(),
+                    bytes = meta.len(),
+                    limit = MAX_LEDGER_FILE_BYTES,
+                    "refusing to load oversized fishing ledger; starting empty in memory"
+                );
+                return FishingLedgerFile::default();
+            }
         }
     }
 
@@ -660,7 +720,11 @@ fn backup_corrupt_ledger_bounded(target: &Path, corrupt_bytes: &[u8]) {
         backups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let remove_count = backups.len() - MAX_CORRUPT_BACKUPS;
         for (_, _, p) in backups.into_iter().take(remove_count) {
-            let _ = fs::remove_file(p);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if !is_symlink_or_reparse(&meta) && meta.is_file() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
     }
 }
@@ -1035,6 +1099,69 @@ mod tests {
             "corrupt backups must stay bounded <= {MAX_CORRUPT_BACKUPS}, got {}",
             backups.len()
         );
+
+        // Invalid date key (e.g. "foo" > "2027-...") must fail schema validation and reset cleanly.
+        fs::write(
+            &path,
+            r#"{"version":1,"reset_hour":6,"days":{"foo":{"game_day":"foo","sessions":1}}}"#,
+        )
+        .unwrap();
+        let store_invalid_key = FishingLedgerStore::new_with_options(
+            FishingLedgerMode::ReadOnly(path.clone()),
+            0,
+            true,
+        );
+        assert!(store_invalid_key
+            .state
+            .lock()
+            .unwrap()
+            .file
+            .days
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_disk_save_preserves_dirty_state_and_retries_without_30s_suppression() {
+        let root = make_temp_dir("retry_after_err");
+        let path = root.join(DEFAULT_LEDGER_FILENAME);
+        // Block the target path with a directory so `save_ledger_json_atomic` fails cleanly.
+        fs::create_dir_all(&path).unwrap();
+
+        let store = FishingLedgerStore::new_with_options(
+            FishingLedgerMode::ReadWrite(path.clone()),
+            30_000,
+            true,
+        );
+
+        let t0 = utc_ms(2027, 1, 1, 10, 0, 0);
+        // Initial non-catch delta sets first_dirty_wall_ms = t0 without writing yet.
+        assert!(!store
+            .record_delta(t0, "pond", &FishingSessionStats::default(), 10, true, false)
+            .unwrap());
+
+        // At t0 + 35s, interval is due -> attempts save -> fails because `path` is a dir.
+        let t1 = t0 + 35_000;
+        assert!(store
+            .record_delta(t1, "pond", &FishingSessionStats::default(), 35, false, false)
+            .is_err());
+
+        // Unblock path; 1 second later (NOT waiting another 30s!) non-catch delta MUST retry
+        // and persist immediately because `last_persisted_wall_ms` was never advanced on failure!
+        fs::remove_dir(&path).unwrap();
+        let t2 = t1 + 1_000;
+        assert!(
+            store
+                .record_delta(t2, "pond", &FishingSessionStats::default(), 1, false, false)
+                .unwrap(),
+            "failed save must not suppress retry for 30s"
+        );
+        assert!(path.is_file());
+        let reloaded =
+            FishingLedgerStore::new_with_options(FishingLedgerMode::ReadOnly(path), 30_000, true);
+        assert_eq!(reloaded.daily_report(t2).active_secs, 46);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

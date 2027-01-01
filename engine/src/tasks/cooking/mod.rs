@@ -1427,6 +1427,10 @@ pub fn run_with_vision(
     let run_started = ctx.now();
     let mut last_seq: u64 = 0;
     let mut pacer = HumanPacer::new();
+    let mut rounds: u32 = 0;
+    let mut total_hq_confirmed: u32 = 0;
+    let mut last_phase: &'static str = "preflight";
+    let mut exit_detail: Option<&'static str> = None;
 
 fn publish_cooking_telemetry(
     ctx: &TaskContext,
@@ -1452,6 +1456,8 @@ fn publish_cooking_telemetry(
     // 5. Startup wait & leftover cutscene cleanup (3.0 s base, +12.0 s hard cap).
     ctx.set_phase_label("cooking_preflight");
     publish_cooking_telemetry(ctx, run_started, "preflight", "等待烹饪界面", 0, cfg.max_rounds, 0);
+
+    let run_res: Result<(), RuntimeError> = (|| {
     let mut start_deadline = ctx.now() + START_UI_WAIT_TIMEOUT;
     let hard_start_deadline = start_deadline + HARD_TIMEOUT_EXTRA;
     let mut preflight_ctrl = CookingSkipController::new();
@@ -1597,21 +1603,12 @@ fn publish_cooking_telemetry(
     }
 
     // 6. Main per-round loop.
-    let mut rounds: u32 = 0;
-    let mut total_hq_confirmed: u32 = 0;
     let mut consecutive_no_reward_rounds: u32 = 0;
 
     while !ctx.is_stopped() {
         if cfg.max_rounds > 0 && rounds >= cfg.max_rounds {
-            publish_cooking_telemetry(
-                ctx,
-                run_started,
-                "menu",
-                "已完成设定轮次",
-                rounds,
-                cfg.max_rounds,
-                total_hq_confirmed,
-            );
+            last_phase = "menu";
+            exit_detail = Some("已完成设定轮次");
             tracing::info!("已完成设定的 {rounds} 轮自动做菜，任务正常结束。");
             return Ok(());
         }
@@ -1620,6 +1617,7 @@ fn publish_cooking_telemetry(
         // R5: Persist expected slot rows across initial pre-fire check AND 1.8 s retry within this round.
         let mut round_expected_rows: Vec<u32> = Vec::new();
         ctx.set_phase_label("cooking_menu");
+        last_phase = "menu";
         publish_cooking_telemetry(
             ctx,
             run_started,
@@ -1660,15 +1658,8 @@ fn publish_cooking_telemetry(
                         "「开始烹饪」按钮当前不可用（{:?}，材料已耗尽，共完成 {rounds} 轮），自动做菜正常结束。",
                         button.kind
                     );
-                    publish_cooking_telemetry(
-                        ctx,
-                        run_started,
-                        "menu",
-                        "材料已耗尽",
-                        rounds,
-                        cfg.max_rounds,
-                        total_hq_confirmed,
-                    );
+                    last_phase = "menu";
+                    exit_detail = Some("材料已耗尽");
                     return Ok(());
                 }
                 (frame, button)
@@ -1690,12 +1681,17 @@ fn publish_cooking_telemetry(
             cfg.auto_max_batch,
         )? {
             DualCheckOutcome::Ready { frame, button } => (frame, button),
-            DualCheckOutcome::IngredientsExhausted => return Ok(()),
+            DualCheckOutcome::IngredientsExhausted => {
+                last_phase = "menu";
+                exit_detail = Some("材料已耗尽");
+                return Ok(());
+            }
         };
 
         // Click `开始烹饪` using `frame2` as `source_frame`, wait `POST_CLICK_PRE_PARK`,
         // then park cursor away from button and wait `POST_CLICK_POST_PARK`.
         ctx.set_phase_label("cooking_fire");
+        last_phase = "fire";
         publish_cooking_telemetry(
             ctx,
             run_started,
@@ -1983,6 +1979,7 @@ fn publish_cooking_telemetry(
                     if !left_main_screen {
                         left_main_screen = true;
                         ctx.set_phase_label("cooking_cutscene");
+                        last_phase = "cutscene";
                         publish_cooking_telemetry(
                             ctx,
                             run_started,
@@ -2092,6 +2089,8 @@ fn publish_cooking_telemetry(
                             tracing::info!(
                                 "「开始烹饪」按钮连续 {insufficient_streak} 帧显示食材不足（已完成 {rounds} 轮），自动做菜正常结束。"
                             );
+                            last_phase = "menu";
+                            exit_detail = Some("材料已耗尽");
                             return Ok(());
                         }
                     } else {
@@ -2106,6 +2105,8 @@ fn publish_cooking_telemetry(
                                 "「开始烹饪」按钮变为灰态不可用（{:?}，已完成 {rounds} 轮），材料已耗尽，自动做菜正常结束。",
                                 cur_btn.kind
                             );
+                            last_phase = "menu";
+                            exit_detail = Some("材料已耗尽");
                             return Ok(());
                         }
                     }
@@ -2154,7 +2155,11 @@ fn publish_cooking_telemetry(
                                         Err(err) => return Err(err),
                                     }
                                 }
-                                DualCheckOutcome::IngredientsExhausted => return Ok(()),
+                                DualCheckOutcome::IngredientsExhausted => {
+                                    last_phase = "menu";
+                                    exit_detail = Some("材料已耗尽");
+                                    return Ok(());
+                                }
                             }
                         }
 
@@ -2186,4 +2191,22 @@ fn publish_cooking_telemetry(
     }
 
     Err(RuntimeError::Stopped(ctx.stop_reason()))
+    })();
+
+    let final_detail = match (&run_res, exit_detail) {
+        (Ok(()), Some(detail)) => detail,
+        (Ok(()), None) => "烹饪完成",
+        (Err(_), _) => "任务结束",
+    };
+    let final_phase = if run_res.is_ok() { "menu" } else { last_phase };
+    publish_cooking_telemetry(
+        ctx,
+        run_started,
+        final_phase,
+        final_detail,
+        rounds,
+        cfg.max_rounds,
+        total_hq_confirmed,
+    );
+    run_res
 }

@@ -334,6 +334,8 @@ where
             }
         }
 
+        guard.publish_telemetry(ctx, "wait_bite", false, "等待咬钩", false);
+
         if cfg.poll_interval_ms > 0 {
             ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
         }
@@ -760,6 +762,7 @@ fn settle_reel_dialogue(
         unsettled @ (DialogueDismissOutcome::StepLimitReached { .. }
         | DialogueDismissOutcome::TimedOut { .. }) => {
             guard.clear_active_cast_target();
+            guard.publish_telemetry(ctx, "reel", false, "收获对话未结算", true);
             Ok(ReelOutcome::DialogueUnsettled {
                 outcome: unsettled,
                 red_releases,
@@ -1270,6 +1273,7 @@ pub fn run_reel_loop(
         InternalReelExit::TimedOut { red_releases } => {
             guard.note_red_line_releases(red_releases);
             guard.note_timed_out();
+            guard.publish_telemetry(ctx, "reel", false, "收线超时", true);
             Ok(ReelOutcome::TimedOut { red_releases })
         }
         InternalReelExit::Stopped {

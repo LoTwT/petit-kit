@@ -2017,6 +2017,7 @@ pub fn run_coastal_fishing_with_policy(
                                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                                     }
                                     other => {
+                                        stop_guard.clear_active_cast_target();
                                         tracing::warn!(
                                             ?other,
                                             "coastal early catch dialogue unsettled"

@@ -1144,6 +1144,21 @@ impl Engine {
             }
         };
 
+        // Resolve or open the fishing daily ledger BEFORE acquiring `self.state.lifecycle` so
+        // `status_snapshot()` and `initiate_stop_bounded()` (`stopSync <= 100 ms`) never wait
+        // behind filesystem I/O or corrupt-ledger backup `sync_all()`.
+        let fishing_ledger = match &task {
+            TaskConfig::PondFishing(_) | TaskConfig::CoastalFishing(_) => {
+                self.fishing_ledger.clone().or_else(|| {
+                    self.asset_paths
+                        .ledger_path
+                        .clone()
+                        .map(FishingLedgerStore::open_read_write)
+                })
+            }
+            TaskConfig::Cooking(_) => None,
+        };
+
         // 5. Atomic `Preflight -> Running` transition under `lifecycle` lock:
         //    verifies `current == handle && phase == Preflight && !handle.stop.is_stopped()`
         //    in the exact same critical section that `stop()` uses to trigger `StopSignal`.
@@ -1185,17 +1200,6 @@ impl Engine {
         let label_handle = Arc::clone(&handle);
         let telemetry_state = Arc::clone(&self.state);
         let telemetry_handle = Arc::clone(&handle);
-        let fishing_ledger = match &task {
-            TaskConfig::PondFishing(_) | TaskConfig::CoastalFishing(_) => {
-                self.fishing_ledger.clone().or_else(|| {
-                    asset_paths
-                        .ledger_path
-                        .clone()
-                        .map(FishingLedgerStore::open_read_write)
-                })
-            }
-            TaskConfig::Cooking(_) => None,
-        };
         let keep_display_awake = self.backend.register_process_emergency_hook();
         let phase_updater = Arc::new(move |label: &str| {
             label_state.update_running_label(&label_handle, label);

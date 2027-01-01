@@ -2228,6 +2228,7 @@ pub fn run_pond_fishing_with_backend(
                                         }
                                     }
                                     other => {
+                                        stop_guard.clear_active_cast_target();
                                         tracing::warn!(
                                             ?other,
                                             "early catch dialogue remained unsettled; catch count not incremented"
