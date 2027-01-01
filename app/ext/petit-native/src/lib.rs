@@ -40,6 +40,12 @@ impl PetitBridge {
         self.core.status_snapshot_json()
     }
 
+    /// Return the current 06:00 game-day fishing daily report from the shared in-memory
+    /// `FishingLedgerStore` (zero disk I/O on the NSH core thread).
+    pub fn fishing_daily_report(&self) -> String {
+        self.core.fishing_daily_report_json()
+    }
+
     /// Return the current `AppConfig`, `config_path`, `base_dir`, and resolved absolute asset paths.
     /// Fails closed with `config_io` when an existing `petit-kit.json` failed to load on startup.
     pub fn load_config(&self) -> String {

@@ -6,6 +6,7 @@ import type {
   EnginePhase,
   EngineStatusSnapshot,
   EnsureDiagnosticsDirData,
+  FishingDailyReport,
   LoadConfigData,
   LogEntry,
   LogLevelFilter,
@@ -21,6 +22,7 @@ import type {
 
 export interface BridgeClient {
   statusSnapshot(): BridgeEnvelope<EngineStatusSnapshot>;
+  fishingDailyReport(): BridgeEnvelope<FishingDailyReport>;
   loadConfig(): BridgeEnvelope<LoadConfigData>;
   saveConfig(configJson: string): BridgeEnvelope<LoadConfigData>;
   resetConfig(): BridgeEnvelope<LoadConfigData>;
@@ -112,6 +114,10 @@ export class NativeBridgeClient implements BridgeClient {
 
   statusSnapshot(): BridgeEnvelope<EngineStatusSnapshot> {
     return parseEnvelope<EngineStatusSnapshot>(this.inner.statusSnapshot());
+  }
+
+  fishingDailyReport(): BridgeEnvelope<FishingDailyReport> {
+    return parseEnvelope<FishingDailyReport>(this.inner.fishingDailyReport());
   }
 
   loadConfig(): BridgeEnvelope<LoadConfigData> {

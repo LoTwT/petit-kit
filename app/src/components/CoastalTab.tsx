@@ -1,10 +1,12 @@
 import { Text, View } from "nsh";
 import type {
   CoastalFishingConfig,
+  FishingDailyReport,
   ReadinessReport,
   TargetFishQuality,
   ValidationReport,
 } from "../types";
+import { FishingDailyReportCard } from "./FishingDailyReportCard";
 import {
   formatOrtSummary,
   NumberField,
@@ -20,6 +22,7 @@ export interface CoastalTabProps {
   isEmptyField: (key: string) => boolean;
   readiness: () => ReadinessReport | null;
   readinessError: () => string | null;
+  dailyReport: () => FishingDailyReport | null;
   validation: () => ValidationReport | null;
   validationLoading: () => boolean;
   onNumberChange: (
@@ -133,6 +136,11 @@ export function CoastalTab(props: CoastalTabProps) {
           onChange={props.onAutoEatChange}
         />
       </View>
+
+      <FishingDailyReportCard
+        report={props.dailyReport}
+        testIdPrefix="coastal"
+      />
 
       <View class="pt-3 border-t border-border gap-2">
         {props.readinessError() !== null ? (

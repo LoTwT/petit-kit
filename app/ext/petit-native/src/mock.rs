@@ -15,10 +15,12 @@ use petit_engine::platform::{
     ReplayFrameSource, SystemClock,
 };
 use petit_engine::runtime::{
-    ActiveSessionGuards, AppConfig, AssetPaths, EngineBackend, PreflightResult, PreparedRun,
-    RuntimeError, StopReason, StopSignal, TaskRunnerFn,
+    ActiveSessionGuards, AppConfig, AssetPaths, CookingLiveTelemetry, EngineBackend,
+    FishingLiveTelemetry, PreflightResult, PreparedRun, RuntimeError, StopReason, StopSignal,
+    TaskRunnerFn, TaskTelemetry,
 };
 use petit_engine::tasks::TaskConfig;
+use petit_engine::tasks::fishing::FishingSessionStats;
 use petit_engine::vision::onnx_pool::TaskModels;
 #[cfg(test)]
 use std::cell::RefCell;
@@ -441,6 +443,47 @@ pub fn build_mock_runner(control: Arc<MockControl>) -> TaskRunnerFn {
             TaskConfig::CoastalFishing(_) => "coastal_fishing",
         };
         ctx.set_phase_label(&format!("mock_{task_label}"));
+        match task {
+            TaskConfig::Cooking(cfg) => {
+                ctx.update_telemetry(TaskTelemetry::Cooking(CookingLiveTelemetry {
+                    phase: "menu".into(),
+                    detail: "模拟烹饪中".into(),
+                    rounds_completed: 1,
+                    max_rounds: cfg.max_rounds,
+                    hq_confirmed: 0,
+                    elapsed_secs: 10,
+                    rounds_per_hour: 360.0,
+                }));
+            }
+            TaskConfig::PondFishing(_) | TaskConfig::CoastalFishing(_) => {
+                let mode = if matches!(task, TaskConfig::PondFishing(_)) {
+                    "pond"
+                } else {
+                    "coastal"
+                };
+                let stats = FishingSessionStats {
+                    casts: 2,
+                    catches: 1,
+                    gold_shadow_catches: 1,
+                    ..Default::default()
+                };
+                if let Some(ledger) = ctx.fishing_ledger() {
+                    let _ = ledger.record_delta(ctx.system_time_ms(), mode, &stats, 60, true, false);
+                }
+                ctx.update_telemetry(TaskTelemetry::Fishing(FishingLiveTelemetry {
+                    mode: mode.into(),
+                    phase: "patrol".into(),
+                    danger: false,
+                    progress: None,
+                    detail: "模拟钓鱼中".into(),
+                    stats,
+                    elapsed_secs: 60,
+                    catches_per_hour: 60.0,
+                    catch_rate_pct: 50.0,
+                    last_catch_ms: Some(ctx.system_time_ms()),
+                }));
+            }
+        }
         tracing::info!(
             task = task_label,
             scenario = ?control.scenario(),

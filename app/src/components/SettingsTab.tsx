@@ -397,6 +397,15 @@ export function SettingsTab(props: SettingsTabProps) {
           }
         />
         <PathRow
+          label="fishing_ledger.json"
+          testID="path-ledger"
+          value={() =>
+            props.readiness()?.ledger.path ??
+            props.resolvedAssets()?.ledger_path ??
+            "未解析"
+          }
+        />
+        <PathRow
           label="templates_dir"
           testID="path-templates"
           value={() =>
