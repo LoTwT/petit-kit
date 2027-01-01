@@ -528,6 +528,26 @@ fn open_bridge_fishing_ledger(
     FishingLedgerStore::memory_only()
 }
 
+/// Off-lock Live-mode ledger upgrade helper shared by `apply_config_update` and
+/// `execute_reserved_start_inner`: promotes a `MemoryOnly` store (e.g. after recovering from
+/// startup `config_load_error` or an R8 symlink path conflict) to `ReadWrite` once `ledger_path`
+/// resolves cleanly, while preserving any existing `ReadWrite` store across Engine rebuilds.
+fn upgrade_ledger_if_needed(
+    backend_kind: BackendKind,
+    current: &Arc<FishingLedgerStore>,
+    assets: &AssetPaths,
+) -> Option<Arc<FishingLedgerStore>> {
+    if backend_kind == BackendKind::Live && matches!(current.mode(), FishingLedgerMode::MemoryOnly)
+    {
+        assets
+            .ledger_path
+            .clone()
+            .map(FishingLedgerStore::open_read_write)
+    } else {
+        None
+    }
+}
+
 fn resolve_absolute_assets_with_env(
     base_dir: &Path,
     config_path: &Path,
@@ -1753,17 +1773,9 @@ impl PetitBridgeCore {
         }
 
         // Upgrade `MemoryOnly` ledger to `ReadWrite` off-lock when recovering from startup
-        // `config_load_error` in Live mode; otherwise preserve the exact shared `Arc<FishingLedgerStore>`.
-        let upgraded_ledger = if backend_kind == BackendKind::Live
-            && matches!(current_ledger.mode(), FishingLedgerMode::MemoryOnly)
-        {
-            assets
-                .ledger_path
-                .clone()
-                .map(FishingLedgerStore::open_read_write)
-        } else {
-            None
-        };
+        // `config_load_error` or an R8 conflict in Live mode; otherwise preserve the exact shared
+        // `Arc<FishingLedgerStore>`.
+        let upgraded_ledger = upgrade_ledger_if_needed(backend_kind, &current_ledger, &assets);
 
         // Phase 4 (short lock, R6): install rebuilt idle Engine, move old Engine out, drop
         // `BridgeState` lock FIRST, then hot-swap file log sink and drop `old_engine` outside lock.
@@ -2168,6 +2180,11 @@ impl PetitBridgeCore {
             );
         }
 
+        // R5 + R8: Off-lock Live-mode ledger upgrade if startup began in `MemoryOnly` due to a
+        // now-resolved R8 symlink/path conflict (without requiring a prior `saveConfig`).
+        let upgraded_ledger = upgrade_ledger_if_needed(backend_kind, &fishing_ledger, &live_assets);
+        let effective_ledger = upgraded_ledger.as_ref().unwrap_or(&fishing_ledger);
+
         // R5: Atomic disk save + idle Engine rebuild happens off the NSH core thread.
         let target_engine = if let Some(new_cfg) = parsed_cfg {
             if stop_signal.is_stopped() {
@@ -2194,7 +2211,7 @@ impl PetitBridgeCore {
                 &new_cfg,
                 &live_assets,
                 &log_ring,
-                &fishing_ledger,
+                effective_ledger,
                 #[cfg(any(test, debug_assertions, feature = "mock"))]
                 mock_control.as_ref(),
             );
@@ -2209,6 +2226,9 @@ impl PetitBridgeCore {
                     .as_ref()
                     .is_some_and(|p| p.launch_gen == launch_gen);
                 let replaced = guard.replace_engine(Arc::clone(&rebuilt));
+                if let Some(ledger) = upgraded_ledger {
+                    guard.fishing_ledger = ledger;
+                }
                 guard.config = new_cfg.clone();
                 guard.assets = live_assets.clone();
                 guard.config_load_error = None;
@@ -2235,15 +2255,16 @@ impl PetitBridgeCore {
                 return (err_json(err), _guard);
             }
             rebuilt
-        } else if live_assets != current_assets {
-            // R8: If asset paths (e.g. resolved calibration_path) changed since startup, refresh
-            // the idle Engine before starting so it uses live resolved assets.
+        } else if live_assets != current_assets || upgraded_ledger.is_some() {
+            // R8: If asset paths (e.g. resolved calibration_path / ledger_path) changed since
+            // startup or the Live ledger upgraded from `MemoryOnly` -> `ReadWrite`, refresh the
+            // idle Engine and shared ledger before starting.
             let rebuilt = BridgeState::build_idle_engine_from_parts(
                 &base_dir,
                 &current_config,
                 &live_assets,
                 &log_ring,
-                &fishing_ledger,
+                effective_ledger,
                 #[cfg(any(test, debug_assertions, feature = "mock"))]
                 mock_control.as_ref(),
             );
@@ -2256,6 +2277,9 @@ impl PetitBridgeCore {
                     .as_ref()
                     .is_some_and(|p| p.launch_gen == launch_gen);
                 let replaced = guard.replace_engine(Arc::clone(&rebuilt));
+                if let Some(ledger) = upgraded_ledger {
+                    guard.fishing_ledger = ledger;
+                }
                 guard.assets = live_assets.clone();
                 let err = if guard.wedged {
                     Some(BridgeError::new(
@@ -5748,6 +5772,60 @@ mod tests {
                 .any(|b| b["code"] == "path_conflict"),
             "validateTask must block on ledger path_conflict"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr2b_live_start_upgrades_memory_only_ledger_after_symlink_conflict_cleared() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_workspace("pr2b_live_ledger_upgrade");
+        let cfg_path = dir.join("petit-kit.json");
+        AppConfig::default().save(&cfg_path).unwrap();
+        let ledger_path = dir.join("fishing_ledger.json");
+        // Startup conflict: symlink `fishing_ledger.json -> petit-kit.json` forces `MemoryOnly`.
+        symlink(&cfg_path, &ledger_path).unwrap();
+
+        let core = PetitBridgeCore::new_live_for_test(
+            dir.clone(),
+            cfg_path.clone(),
+            AssetPathOverrides::default(),
+            LogRing::new(16),
+        );
+        {
+            let guard = core.state.lock().unwrap();
+            assert!(
+                matches!(guard.fishing_ledger.mode(), FishingLedgerMode::MemoryOnly),
+                "startup conflict must initialize fishing_ledger as MemoryOnly"
+            );
+        }
+
+        // Remove conflict symlink and invoke `startTask` directly WITHOUT calling `saveConfig`.
+        // Even if `Engine::start` fails later on macOS (`UnsupportedOs`) or missing models, the
+        // off-lock ledger upgrade must have promoted `BridgeState.fishing_ledger` to `ReadWrite`.
+        fs::remove_file(&ledger_path).unwrap();
+        let reserved = core.reserve_start_task("pond", None).expect("reserve pond");
+        let _ = PetitBridgeCore::execute_reserved_start(reserved);
+
+        {
+            let guard = core.state.lock().unwrap();
+            assert_eq!(
+                guard.fishing_ledger.mode(),
+                &FishingLedgerMode::ReadWrite(ledger_path.clone()),
+                "direct Live startTask after R8 conflict removal must upgrade fishing_ledger to ReadWrite"
+            );
+            assert_eq!(
+                guard
+                    .engine
+                    .fishing_ledger()
+                    .as_ref()
+                    .map(|l| l.mode().clone()),
+                Some(FishingLedgerMode::ReadWrite(ledger_path)),
+                "rebuilt idle Engine must share the upgraded ReadWrite FishingLedgerStore"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

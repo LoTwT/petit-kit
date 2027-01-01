@@ -1078,6 +1078,7 @@ export function PetitApp(props: PetitAppProps) {
 
         <LiveTelemetryStrip
           phase={() => status().phase}
+          starting={() => status().starting || startInFlight()}
           telemetry={() => status().telemetry}
         />
 

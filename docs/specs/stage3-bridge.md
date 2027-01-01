@@ -50,7 +50,7 @@
 | `engine_busy` | 桥接层 | `starting == true`、配置更新进行中或 `phase` 不在 `{idle, stopped}` 时调用 `startTask` / `saveConfig` / `resetConfig`。 |
 | `engine_wedged` | 桥接层 | 活跃任务在 `stopTask` / `stopSync` 超时未退出（含发布 `Stopped` 后 OS 线程/TLS 析构卡死或在途输入排空超时），或配置重建前 `try_reclaim_exited_worker` 超时，已标记 `wedged = true`；拒绝后续启动与配置修改，需重启应用。 |
 | `config_io` | 桥接层 | 已有 `petit-kit.json` 启动加载失败（fail-closed，`loadConfig` 与无论是否传参的 `startTask` 均返回此码，仅显式 `saveConfig` 或 `resetConfig` 可恢复），或 `AppConfig::save()` 原子写盘失败（原有 `petit-kit.json` 保持完整）。 |
-| `path_conflict` | 桥接层 | `config_path` 与同级 `fishing_calibration.json` 实时解析为同一文件（含大小写与符号链接冲突），或 `diagnostics_dir` 为空/纯空白、为 Windows 盘符相对路径（如 `C:foo` / `D:sub\dir`）或无盘符根相对路径（`\foo` 及 Windows 下的 `/foo`）、包含符号链接 / Windows Reparse Point 或非目录路径段。 |
+| `path_conflict` | 桥接层 | `config_path` 与同级 `fishing_calibration.json` 或 `fishing_ledger.json` 实时解析为同一文件（含大小写与符号链接冲突），或 `diagnostics_dir` / `logs_dir` 为空/纯空白、为 Windows 盘符相对路径（如 `C:foo` / `D:sub\dir`）或无盘符根相对路径（`\foo` 及 Windows 下的 `/foo`）、包含符号链接 / Windows Reparse Point 或非目录路径段。 |
 | `io_error` | 桥接层 | `ensureDiagnosticsDir()` / `openDiagnosticsDir()` 创建目录或拉起系统文件管理器失败等文件系统/进程 I/O 错误（拉起文件管理器失败时在 `detail.path` 返回已校验目录路径供前端降级复制）。 |
 | `internal` | 桥接层 / `EngineError` | 阻塞任务线程 panic/取消或其他未归类内部错误。 |
 | `task_already_running` / `preflight_failed` / `window_unavailable` / `window_closed` / `hdr_unsupported` / `invalid_aspect_ratio` / `model_load` / `stopped` / `platform` / `unsupported_os` | `EngineError` 透传 | 原样保留 `EngineError` 的 `snake_case` `code`、`Display` `message` 与结构化 `detail`（如 `{"white_nits": 400.0}` 或 `StopReason`）。 |
@@ -64,7 +64,8 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
 | TSX 方法签名 | 同步/异步 | 执行线程 | 持有 `BridgeState` 锁行为 | 备注 |
 |---|---|---|---|---|
 | `new PetitBridge()` | 同步 | NSH core | 初始化 `OnceLock` `LogRing` + 急停钩子 | 永不暴露 mock 构造参数。 |
-| `statusSnapshot(): string` | 同步 | NSH core | 短暂加锁读取快照 | 毫秒级返回，阻塞启动期可观测 `phase="preflight", starting=true`。 |
+| `statusSnapshot(): string` | 同步 | NSH core | 短暂加锁读取快照 | 毫秒级返回，阻塞启动期可观测 `phase="preflight", starting=true`，并透传 `telemetry`。 |
+| `fishingDailyReport(): string` | 同步 | NSH core | 仅 clone `Arc<FishingLedgerStore>` 后释锁，零磁盘 I/O 读取内存态 | 返回 06:00 游戏日 `FishingDailyReport`；跨空闲 `Engine` 重建共享同一账本实例，Mock / 配置损坏态为 `MemoryOnly` 零落盘。 |
 | `loadConfig(): string` | 同步 | NSH core | 短暂加锁读取内存配置并实时解析路径 | 若已有 `petit-kit.json` 启动加载失败，fail-closed 返回 `config_io`（含 `recoverable_with_reset: true`）。 |
 | `saveConfig(configJson: string): string` | 同步 | NSH core | 短锁预占 → 锁外有界回收旧 worker、实时冲突/目录校验与原子写盘 → 短锁替换并锁外 `drop` 旧 `Engine` | 运行/启动中或 `wedged` 时立即返回 `engine_busy` / `engine_wedged`；成功写入后清除 `config_load_error`。 |
 | `resetConfig(): string` | 同步 | NSH core | 同 `saveConfig`，写入 `AppConfig::default()` | 同上；显式恢复损坏/废弃配置文件。 |
@@ -239,7 +240,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    - `PetitBridgeCore::new()` 通过 `OnceLock` 仅初始化一次 `tracing_subscriber` + `LogRingLayer`，若 `try_init()` 因宿主已安装全局 subscriber 返回 `Err`，立即向 `LogRing` 写入 `WARN` 记录并在 `statusSnapshot()` 中暴露 `tracing_degraded: true`；同一 `Arc<LogRing>` 通过 `Engine::new_with_log_ring` 传入每一代重建的空闲 `Engine`，保证日志 `seq` 跨代连续不断流。Live 模式且无 `config_load_error` 时向 `LogRing` 挂载懒初始化 `FileLogWriter`（`petit-log-writer` 线程，有界队列 1024，满队丢弃不阻塞；按本地日期落盘 `petit_kit_YYYY-MM-DD.log`、10 MiB 切段、仅裁剪自有前缀至 `log_max_files ∈ 1..=90`），在 `saveConfig` / `resetConfig` / 脏启动保存后原地热切换 sink；Mock 模式、回放与 `config_load_error` 期间保持未挂载（零落盘）。`stopSync()` 在完成 100 ms 输入急停与 worker 停机后仅触发非阻塞 `request_file_flush()`，绝不挤占退出预算。
    - 初始化时立即安装 `install_panic_emergency_hook()` 与 `install_console_ctrl_emergency_handler()`。
 2. **串行化、零取消空窗与零 UI 线程磁盘 I/O（C1 / C2 / R1 / R5 / R6）**：
-   - `BridgeState` 互斥锁保护 `engine`、`config`、`config_load_error`、`assets`、`pending_start`（含单调 `launch_gen` 与预创建 `Arc<StopSignal>`）、`config_op_in_flight`、`wedged`。
+   - `BridgeState` 互斥锁保护 `engine`、`fishing_ledger`（跨空闲重建共享的 `Arc<FishingLedgerStore>`，Live 模式 R8 冲突解除或配置恢复后在锁外升级为 `ReadWrite`）、`config`、`config_load_error`、`assets`、`pending_start`（含单调 `launch_gen` 与预创建 `Arc<StopSignal>`）、`config_op_in_flight`、`wedged`。
    - `startTask` 在 NSH core 线程**仅**校验入参（R9 严格校验，含 `AppConfig` `deny_unknown_fields` 与拒绝空白串）并预留 `PendingStart { launch_gen, stop }`（零磁盘 I/O，R5）；随后在 `nsh_core::prelude::blocking` 阻塞线程池执行旧 worker 有界回收（`try_reclaim_exited_worker`，R6）、实时路径冲突与 `diagnostics_dir` 校验（R8/R10）、可选原子写盘与空闲 `Engine` 重建（替换出的旧 `Engine` 严格在释锁后 `drop`，R6），并将同一 `Arc<StopSignal>` 直接传入 `Engine::start_with_stop_signal`（R1：从预留启动到 `RunHandle` 发布全程零取消空窗）。
    - 只要 `pending_start.is_some() || config_op_in_flight || wedged || phase ∉ {Idle, Stopped}`，`saveConfig`、`resetConfig` 与并发 `startTask` 一律以 `engine_busy` / `engine_wedged` 拒绝。
 3. **单 deadline 200 ms 退出预算、后端隔离急停与 `wedged` 保护（C3 / M5 / R2 / R3 / R4）**：
@@ -257,7 +258,7 @@ TypeScript 声明由 NSH 自动生成至 `app/.nsh/types/petit-native.d.ts`（`i
    2. `current_exe()` 所在目录 `exe_dir`：若存在 `exe_dir/petit-kit.json` 或 `exe_dir/assets/`，则 `base_dir = exe_dir`（规避 Windows 快捷方式/开始菜单启动时 `cwd = System32` 的问题）。
    3. 回退发现逻辑：若 `cwd/assets/` 存在则取 `cwd`；否则复用引擎有界 5 层祖先仓库根双指纹探测 `find_repo_root_ancestor`（同时满足 `anc/assets/models/` 为目录且 `anc/engine/Cargo.toml` 为文件），依次从 `cwd` 与 `exe_dir` 向上探测，覆盖 `nsh run app` / `nsh test app`（`cwd == <repo>/app`）与直接启动开发构建产物 `<repo>/app/.nsh/out/petit-kit/petit-kit.exe`；仍未命中时兜底返回 `cwd`。
 2. **相对路径不反向污染磁盘与安全校验（C4 / R7 / R8 / R10）**：
-   - `AssetPaths`（`templates_dir` / `models_dir` / `ort_dylib`）与传给 `Engine` 的 `diagnostics_dir` 均按 `base_dir` 解析为绝对路径；所有启动、校验、保存与就绪探测均**实时**校验 `config_path` 与同级 `fishing_calibration.json` 冲突（R8，零过期缓存），冲突返回 `path_conflict`。
+   - `AssetPaths`（`templates_dir` / `models_dir` / `ort_dylib`）与传给 `Engine` 的 `diagnostics_dir` 均按 `base_dir` 解析为绝对路径；所有启动、校验、保存与就绪探测均**实时**校验 `config_path` 与同级 `fishing_calibration.json` / `fishing_ledger.json` 冲突（R8，零过期缓存），冲突返回 `path_conflict`（且 `refreshReadiness()` 中 `calibration` 与 `ledger` 冲突字段独立上报）。
    - `diagnostics_dir` 统一拒绝空/纯空白字符串、Windows 盘符相对路径（`C:` / `C:foo` / `D:sub\dir`）、无盘符根相对路径（`\` / `\foo`，以及 Windows 下的 `/` / `/logs`）及任何祖先/末段符号链接或 Windows Reparse Point（R10），并在 `refreshReadiness().diagnostics_dir.conflict`、`validateTask`（`diagnostics_dir_invalid`）、`ensureDiagnosticsDir` 与 `openDiagnosticsDir`（`path_conflict`）中保持一致；建目录逐级检验不跟随符号链接，`DiagnosticWriter` 工作线程亦会在写 PNG 前与滚动裁剪前均执行路径级非符号链接/Reparse Point 复核（结合末段 `create_new(true)` 与逐文件 `symlink_metadata` 校验；v1 不承诺抵御本地特权/并发攻击者在编码/裁剪窗口中原子替换父目录的内核级目录句柄 TOCTOU）。
    - `AppConfig::load_or_default()` 仅在 `ErrorKind::NotFound` 时回退默认配置；已有 `petit-kit.json` 读取或解析失败（含权限拒绝、目录占位、废弃字段或未知顶层字段）时，启动期保留 `config_load_error` 且 fail-closed（`loadConfig()` 与无论是否传参的 `startTask` 均返回 `config_io`，`validateTask` 同步报 `config_load_error` blocker），绝不静默以默认值运行或覆盖原文件；仅允许用户显式 `saveConfig` 或 `resetConfig` 后清除（R7 / R7.1）。
    - 写回 `petit-kit.json` 始终保存用户原始 `AppConfig`（例如 `"diagnostics_dir": "diagnostics"`），绝不把展开后的绝对路径反向写回配置文件。

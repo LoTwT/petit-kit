@@ -1845,10 +1845,56 @@ test("PR1: SettingsTab and LogPanel handle logs_dir dirty guard, openLogsDir fai
 });
 
 test("PR2b: LiveTelemetryStrip and FishingDailyReportCard render fishing/cooking stats cleanly including at WIN_MIN 640x520", async () => {
-  // 1. Idle with no telemetry hides LiveTelemetryStrip cleanly.
+  // 1. Idle with no telemetry hides LiveTelemetryStrip cleanly; Stopped with null telemetry
+  //    (e.g. cancelled/failed Preflight) must ALSO hide LiveTelemetryStrip without misleading text.
   const idleApp = await open("./src/testing/MockBridgeHarness.tsx", WIN_MIN);
   await idleApp.wait(80);
   expect(idleApp.shows("live-telemetry-strip")).toBe(false);
+
+  await idleApp.host.send("mock_cmd", {
+    type: "set_stopped",
+    reason: { kind: "user_requested" },
+  });
+  await idleApp.wait(90);
+  expect(idleApp.shows("live-telemetry-strip")).toBe(false);
+
+  // 1b. Clicking Start from Stopped (with stale historical telemetry) during preflightHold must
+  //     immediately show "正在预检并准备采集…" rather than stale previous-session metrics.
+  const preflightApp = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_MIN,
+    host: {
+      params: {
+        preflightHold: true,
+        initialPhase: {
+          kind: "stopped",
+          run_id: 1,
+          reason: { kind: "completed" },
+        },
+        initialTelemetry: {
+          kind: "cooking",
+          phase: "menu",
+          detail: "已完成设定轮次",
+          rounds_completed: 3,
+          max_rounds: 3,
+          hq_confirmed: 0,
+          elapsed_secs: 90,
+          rounds_per_hour: 120.0,
+        },
+      },
+    },
+  });
+  await preflightApp.wait(80);
+  expect(preflightApp.shows("live-telemetry-strip")).toBe(true);
+  expect(preflightApp.texts().some((t) => t.includes("3/3 轮"))).toBe(true);
+  await preflightApp.press("primary-action-btn");
+  await preflightApp.wait(80);
+  expect(preflightApp.shows("live-telemetry-empty")).toBe(true);
+  expect(
+    preflightApp.texts().some((t) => t.includes("正在预检并准备采集…")),
+  ).toBe(true);
+  expect(preflightApp.texts().some((t) => t.includes("3/3 轮"))).toBe(false);
+  await preflightApp.press("primary-action-btn");
+  await preflightApp.wait(80);
 
   // 2. Active fishing telemetry + rich daily report with post-midnight slot order & <60s estimate.
   const sampleReport = {
@@ -1962,6 +2008,15 @@ test("PR2b: LiveTelemetryStrip and FishingDailyReportCard render fishing/cooking
   expect(app.shows("live-telemetry-strip")).toBe(true);
   expect(app.shows("primary-action-btn")).toBe(true);
   expect(app.shows("log-panel")).toBe(true);
+  const stripBox = app.layout("live-telemetry-strip");
+  const logBox = app.layout("log-panel");
+  expect(stripBox).not.toBeNull();
+  expect(logBox).not.toBeNull();
+  if (stripBox && logBox) {
+    expect(stripBox.height).toBe(28);
+    expect(stripBox.x + stripBox.width).toBeLessThanOrEqual(640);
+    expect(logBox.y + logBox.height).toBeLessThanOrEqual(520);
+  }
   const textsRunning = app.texts();
   expect(textsRunning.some((t) => t.includes("拉线·红线避险"))).toBe(true);
   expect(textsRunning.some((t) => t.includes("钓获 8 · 金影 2"))).toBe(true);

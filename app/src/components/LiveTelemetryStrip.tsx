@@ -3,6 +3,7 @@ import type { EnginePhase, TaskTelemetry } from "../types";
 
 export interface LiveTelemetryStripProps {
   phase: () => EnginePhase;
+  starting: () => boolean;
   telemetry: () => TaskTelemetry | null;
 }
 
@@ -39,11 +40,14 @@ export function LiveTelemetryStrip(props: LiveTelemetryStripProps) {
       {() => {
         const t = props.telemetry();
         const phase = props.phase();
-        if (t === null && phase.kind === "idle") {
-          return null;
-        }
+        const isStarting = props.starting();
+        const isPreflightTransition =
+          phase.kind === "preflight" ||
+          (isStarting &&
+            phase.kind !== "running" &&
+            phase.kind !== "stopping");
 
-        if (!t) {
+        if (isPreflightTransition) {
           return (
             <View
               testID="live-telemetry-strip"
@@ -53,9 +57,26 @@ export function LiveTelemetryStrip(props: LiveTelemetryStripProps) {
                 testID="live-telemetry-empty"
                 class="text-[11px] text-muted-foreground tabular-nums"
               >
-                {phase.kind === "preflight"
-                  ? "正在预检并准备采集…"
-                  : "等待任务遥测数据…"}
+                正在预检并准备采集…
+              </Text>
+            </View>
+          );
+        }
+
+        if (t === null) {
+          if (phase.kind !== "running") {
+            return null;
+          }
+          return (
+            <View
+              testID="live-telemetry-strip"
+              class="h-[28px] px-4 border-b border-border bg-muted/40 flex-row items-center justify-between gap-2"
+            >
+              <Text
+                testID="live-telemetry-empty"
+                class="text-[11px] text-muted-foreground tabular-nums"
+              >
+                等待任务遥测数据…
               </Text>
             </View>
           );
