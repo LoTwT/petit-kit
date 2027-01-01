@@ -1927,6 +1927,16 @@ fn absolutize_asset_paths(mut assets: AssetPaths, cwd: &Path) -> AssetPaths {
             assets.ort_dylib = Some(cwd.join(p));
         }
     }
+    if let Some(ref p) = assets.calibration_path {
+        if !p.is_absolute() {
+            assets.calibration_path = Some(cwd.join(p));
+        }
+    }
+    if let Some(ref p) = assets.ledger_path {
+        if !p.is_absolute() {
+            assets.ledger_path = Some(cwd.join(p));
+        }
+    }
     assets
 }
 

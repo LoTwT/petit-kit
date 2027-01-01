@@ -82,6 +82,28 @@ impl PondPhase {
             Self::Reel => "pond_reel",
         }
     }
+
+    /// Canonical phase identifier used in [`crate::runtime::FishingLiveTelemetry`].
+    pub const fn as_telemetry_phase(self) -> &'static str {
+        match self {
+            Self::Patrol => "patrol",
+            Self::Approach => "approach",
+            Self::Aim => "aim",
+            Self::WaitBite => "wait_bite",
+            Self::Reel => "reel",
+        }
+    }
+
+    /// Concise Chinese status detail for live telemetry / overlay display.
+    pub const fn as_telemetry_detail(self) -> &'static str {
+        match self {
+            Self::Patrol => "巡逻找鱼",
+            Self::Approach => "靠近水岸",
+            Self::Aim => "瞄准抛竿",
+            Self::WaitBite => "等待咬钩",
+            Self::Reel => "拉线收竿",
+        }
+    }
 }
 
 /// Inland pond patrol surface tracking mode (`auto` by default).

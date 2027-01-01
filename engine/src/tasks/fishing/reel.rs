@@ -750,6 +750,7 @@ fn settle_reel_dialogue(
                 guard.note_dialogue_dismissed();
             }
             guard.note_catch(ctx.now(), true);
+            guard.publish_telemetry(ctx, "reel", false, "钓获新鱼种", true);
             Ok(ReelOutcome::Caught {
                 is_new_dialogue: true,
                 red_releases,
@@ -757,10 +758,13 @@ fn settle_reel_dialogue(
             })
         }
         unsettled @ (DialogueDismissOutcome::StepLimitReached { .. }
-        | DialogueDismissOutcome::TimedOut { .. }) => Ok(ReelOutcome::DialogueUnsettled {
-            outcome: unsettled,
-            red_releases,
-        }),
+        | DialogueDismissOutcome::TimedOut { .. }) => {
+            guard.clear_active_cast_target();
+            Ok(ReelOutcome::DialogueUnsettled {
+                outcome: unsettled,
+                red_releases,
+            })
+        }
     }
 }
 
@@ -798,7 +802,12 @@ pub fn run_reel_loop(
         });
     }
     let auto_eat = guard.policy().auto_eat;
-    let effective_pre = pre_emit_guard.or_else(|| guard.pre_emit_guard());
+    let owned_pre = if pre_emit_guard.is_none() {
+        guard.pre_emit_guard_arc()
+    } else {
+        None
+    };
+    let effective_pre = pre_emit_guard.or(owned_pre.as_deref());
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let start_frame = current_or_fresh_frame(ctx, frame_timeout)?;
     let start_view = FrameView::new(&start_frame)
@@ -1046,6 +1055,14 @@ pub fn run_reel_loop(
                     if red_hit.is_none() {
                         bg_model.observe_safe(elapsed.as_secs_f64(), &view);
                     }
+                    let danger = red_hit.is_some();
+                    guard.publish_telemetry(
+                        ctx,
+                        "reel",
+                        danger,
+                        if danger { "红线预警" } else { "起竿拉线中" },
+                        false,
+                    );
                     if cfg.poll_interval_ms > 0 {
                         ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
                     }
@@ -1155,6 +1172,17 @@ pub fn run_reel_loop(
                     }
                 }
 
+                // Throttled live telemetry: zero heap allocations on unchanged 22 ms ticks,
+                // immediate emit on red-line `danger` toggle.
+                let danger = !lmb_held || red_streak > 0;
+                guard.publish_telemetry(
+                    ctx,
+                    "reel",
+                    danger,
+                    if danger { "红线松手避险" } else { "拉线中" },
+                    false,
+                );
+
                 if cfg.poll_interval_ms > 0 {
                     ctx.sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms))?;
                 }
@@ -1213,6 +1241,7 @@ pub fn run_reel_loop(
         InternalReelExit::CaughtIdle { red_releases } => {
             guard.note_red_line_releases(red_releases);
             guard.note_catch(ctx.now(), false);
+            guard.publish_telemetry(ctx, "reel", false, "钓获成功", true);
             Ok(ReelOutcome::Caught {
                 is_new_dialogue: false,
                 red_releases,
@@ -1222,6 +1251,7 @@ pub fn run_reel_loop(
         InternalReelExit::LineSnapped { red_releases } => {
             guard.note_red_line_releases(red_releases);
             guard.note_escaped();
+            guard.publish_telemetry(ctx, "reel", false, "脱钩/断线", true);
             Ok(ReelOutcome::LineSnapped { red_releases })
         }
         InternalReelExit::NewCatchDialogue {

@@ -287,11 +287,23 @@ enum TurnaroundOutcome {
     LimitReached(FishingStopTrigger),
 }
 
-fn set_phase(ctx: &TaskContext, phase: CoastalPhase, visited: &mut Vec<CoastalPhase>) {
+fn set_phase(
+    ctx: &TaskContext,
+    phase: CoastalPhase,
+    visited: &mut Vec<CoastalPhase>,
+    stop_guard: &mut FishingStopGuard,
+) {
     ctx.set_phase_label(phase.as_label());
     if visited.last().copied() != Some(phase) {
         visited.push(phase);
     }
+    stop_guard.publish_telemetry(
+        ctx,
+        phase.as_telemetry_phase(),
+        false,
+        phase.as_telemetry_detail(),
+        false,
+    );
 }
 
 fn release_all_held_best_effort(ctx: &TaskContext, fallback_frame: &Arc<Frame>) {
@@ -1273,6 +1285,7 @@ pub fn run_coastal_fishing_with_policy(
     pre_emit_guard.register_on(ctx);
     let mut stop_guard = FishingStopGuard::new(stop_policy, ctx.now())
         .with_pre_emit_guard(Arc::clone(&pre_emit_guard));
+    stop_guard.configure_live_tracking("coastal", ctx.fishing_ledger().cloned());
 
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
     let mut cur_frame = match ctx.latest_frame() {
@@ -1295,8 +1308,9 @@ pub fn run_coastal_fishing_with_policy(
         fallback: Arc::clone(&cur_frame),
     };
 
+    let run_result: Result<CoastalRunSummary, RuntimeError> = (|| {
     let mut phases_visited = Vec::<CoastalPhase>::new();
-    set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+    set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited, &mut stop_guard);
 
     let mut auto_eat_tracker = AutoEatTracker::new();
 
@@ -1454,7 +1468,7 @@ pub fn run_coastal_fishing_with_policy(
             }
         }
 
-        set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+        set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited, &mut stop_guard);
         let view = FrameView::new(&cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &view)?;
@@ -1481,7 +1495,7 @@ pub fn run_coastal_fishing_with_policy(
         // return-to-route while displaced off the coastline contour, finish reversing remaining
         // approach pulses BEFORE resuming regular patrol / fish scanning.
         if !pending_return_trace.moved_pulses.is_empty() {
-            set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+            set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited, &mut stop_guard);
             ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
             if let Some(trigger) = return_to_coastal_route(
                 ctx,
@@ -1588,7 +1602,7 @@ pub fn run_coastal_fishing_with_policy(
                         || shore_dist.is_some_and(|d| d > COASTAL_SHORE_ALREADY_AT_EDGE_PX));
 
                 if needs_approach {
-                    set_phase(ctx, CoastalPhase::Approach, &mut phases_visited);
+                    set_phase(ctx, CoastalPhase::Approach, &mut phases_visited, &mut stop_guard);
                     approach_attempts = approach_attempts.saturating_add(1);
                     let mut airwall_streak = 0usize;
 
@@ -1799,7 +1813,8 @@ pub fn run_coastal_fishing_with_policy(
 
                 // Phase: Aim & Cast using PR-6 `flick_cast_with_provider` with live coastal fish
                 // tracking, pure-Rust `bg_shift` camera-pan compensation, and shoreward cancel pull.
-                set_phase(ctx, CoastalPhase::Aim, &mut phases_visited);
+                set_phase(ctx, CoastalPhase::Aim, &mut phases_visited, &mut stop_guard);
+                stop_guard.set_active_cast_is_gold(target.is_gold);
                 let mut cast_cfg = runtime_cfg.cast;
                 cast_cfg.target = RefPoint::new(
                     target.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
@@ -1828,7 +1843,7 @@ pub fn run_coastal_fishing_with_policy(
 
                 match cast_outcome {
                     FlickCastOutcome::CastReleased { drop_xy, .. } => {
-                        set_phase(ctx, CoastalPhase::WaitBite, &mut phases_visited);
+                        set_phase(ctx, CoastalPhase::WaitBite, &mut phases_visited, &mut stop_guard);
                         let escape_grace = Duration::from_millis(runtime_cfg.escape_grace_ms);
                         let escape_interval =
                             Duration::from_millis(runtime_cfg.escape_check_interval_ms);
@@ -1884,7 +1899,7 @@ pub fn run_coastal_fishing_with_policy(
 
                         match bite_outcome {
                             BiteOutcome::Bitten { .. } => {
-                                set_phase(ctx, CoastalPhase::Reel, &mut phases_visited);
+                                set_phase(ctx, CoastalPhase::Reel, &mut phases_visited, &mut stop_guard);
                                 let reel_outcome = run_reel_loop(
                                     ctx,
                                     &fishing_vision,
@@ -1971,7 +1986,7 @@ pub fn run_coastal_fishing_with_policy(
                                 }
                             }
                             BiteOutcome::EarlyDialogue { frame, .. } => {
-                                set_phase(ctx, CoastalPhase::Reel, &mut phases_visited);
+                                set_phase(ctx, CoastalPhase::Reel, &mut phases_visited, &mut stop_guard);
                                 let dismiss = dismiss_catch_dialogue_with_guard(
                                     ctx,
                                     &fishing_vision,
@@ -1988,6 +2003,13 @@ pub fn run_coastal_fishing_with_policy(
                                             stop_guard.note_dialogue_dismissed();
                                         }
                                         stop_guard.note_catch(ctx.now(), true);
+                                        stop_guard.publish_telemetry(
+                                            ctx,
+                                            "reel",
+                                            false,
+                                            "钓获新鱼种",
+                                            true,
+                                        );
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2093,6 +2115,7 @@ pub fn run_coastal_fishing_with_policy(
                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                     }
                 }
+                stop_guard.clear_active_cast_target();
             } else if let Some(ref unready_tgt) = active_target {
                 skip_zones.record_target_failure(
                     unready_tgt.cx,
@@ -2105,7 +2128,7 @@ pub fn run_coastal_fishing_with_policy(
 
             // Safely reverse walk back onto the coastal contour after shore approach.
             if !trace.moved_pulses.is_empty() {
-                set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited);
+                set_phase(ctx, CoastalPhase::Patrol, &mut phases_visited, &mut stop_guard);
                 ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                 if let Some(trigger) = return_to_coastal_route(
                     ctx,
@@ -2202,7 +2225,7 @@ pub fn run_coastal_fishing_with_policy(
                 settle_ms,
             } => {
                 prev_patrol_720 = None;
-                set_phase(ctx, CoastalPhase::Sidestep, &mut phases_visited);
+                set_phase(ctx, CoastalPhase::Sidestep, &mut phases_visited, &mut stop_guard);
                 match execute_coastal_sidestep(
                     ctx,
                     &stamina_arc,
@@ -2236,7 +2259,7 @@ pub fn run_coastal_fishing_with_policy(
                                 settle_ms: t_settle,
                             } = patrol.make_turnaround_command(side)
                             {
-                                set_phase(ctx, CoastalPhase::Turnaround, &mut phases_visited);
+                                set_phase(ctx, CoastalPhase::Turnaround, &mut phases_visited, &mut stop_guard);
                                 match execute_coastal_turnaround(
                                     ctx,
                                     &stamina_arc,
@@ -2274,7 +2297,7 @@ pub fn run_coastal_fishing_with_policy(
                 settle_ms,
             } => {
                 prev_patrol_720 = None;
-                set_phase(ctx, CoastalPhase::Turnaround, &mut phases_visited);
+                set_phase(ctx, CoastalPhase::Turnaround, &mut phases_visited, &mut stop_guard);
                 match execute_coastal_turnaround(
                     ctx,
                     &stamina_arc,
@@ -2374,4 +2397,15 @@ pub fn run_coastal_fishing_with_policy(
         skip_zones_recorded,
         phases_visited,
     })
+    })();
+
+    stop_guard.finish_live_tracking(
+        ctx,
+        if run_result.is_ok() {
+            "任务完成"
+        } else {
+            "任务结束"
+        },
+    );
+    run_result
 }

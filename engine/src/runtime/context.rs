@@ -19,8 +19,10 @@ use crate::platform::{
 };
 use crate::runtime::config::{AssetPaths, DEFAULT_FREEZE_THRESHOLD_MS};
 use crate::runtime::diagnostics::{DiagBox, DiagDrawFn, DiagnosticRequest, DiagnosticWriter};
+use crate::runtime::telemetry::TaskTelemetry;
 use crate::runtime::{validate_intent, RuntimeError, StopReason, StopSignal};
 use crate::tasks::cooking::vision::CookingVision;
+use crate::tasks::fishing::FishingLedgerStore;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -85,6 +87,9 @@ pub type PreEmitHook = Arc<dyn Fn(&Frame, &InputAction) -> EmitGuardDecision + S
 
 /// Phase-label callback allowing a running task to update `EnginePhase::Running { phase_label, .. }`.
 pub type PhaseUpdater = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Telemetry callback allowing a running task to publish [`TaskTelemetry`] into `EngineStatus`.
+pub type TelemetryUpdater = Arc<dyn Fn(TaskTelemetry) + Send + Sync>;
 
 /// RAII cleanup guard covering a multi-step orchestrated press/hold gesture.
 /// If any intermediate step OR the final release (`MouseLeftUp`/`MouseRightUp`/`KeyUp`) fails
@@ -191,9 +196,11 @@ pub struct TaskContext {
     diagnostics: Arc<DiagnosticWriter>,
     asset_paths: AssetPaths,
     preloaded_cooking_vision: Option<Arc<CookingVision>>,
+    fishing_ledger: Option<Arc<FishingLedgerStore>>,
     pre_emit_hooks: Mutex<Vec<PreEmitHook>>,
     held_scopes: Mutex<HashMap<HeldTarget, HeldScopeEntry>>,
     phase_updater: Option<PhaseUpdater>,
+    telemetry_updater: Option<TelemetryUpdater>,
 }
 
 impl TaskContext {
@@ -216,9 +223,11 @@ impl TaskContext {
             diagnostics,
             asset_paths: AssetPaths::default(),
             preloaded_cooking_vision: None,
+            fishing_ledger: None,
             pre_emit_hooks: Mutex::new(Vec::new()),
             held_scopes: Mutex::new(HashMap::new()),
             phase_updater,
+            telemetry_updater: None,
         }
     }
 
@@ -232,8 +241,22 @@ impl TaskContext {
         self
     }
 
+    pub fn with_telemetry_updater(mut self, updater: Option<TelemetryUpdater>) -> Self {
+        self.telemetry_updater = updater;
+        self
+    }
+
+    pub fn with_fishing_ledger(mut self, ledger: Option<Arc<FishingLedgerStore>>) -> Self {
+        self.fishing_ledger = ledger;
+        self
+    }
+
     pub fn preloaded_cooking_vision(&self) -> Option<Arc<CookingVision>> {
         self.preloaded_cooking_vision.clone()
+    }
+
+    pub fn fishing_ledger(&self) -> Option<&Arc<FishingLedgerStore>> {
+        self.fishing_ledger.as_ref()
     }
 
     pub fn asset_paths(&self) -> &AssetPaths {
@@ -252,6 +275,11 @@ impl TaskContext {
         self.clock.now()
     }
 
+    /// Wall-clock Unix timestamp in milliseconds derived from `self.clock`.
+    pub fn system_time_ms(&self) -> u64 {
+        self.clock.system_time_ms()
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.stop.is_stopped()
     }
@@ -263,6 +291,13 @@ impl TaskContext {
     pub fn set_phase_label(&self, label: &str) {
         if let Some(ref updater) = self.phase_updater {
             updater(label);
+        }
+    }
+
+    /// Publish an updated live [`TaskTelemetry`] snapshot to `EngineStatus.telemetry`.
+    pub fn update_telemetry(&self, telemetry: TaskTelemetry) {
+        if let Some(ref updater) = self.telemetry_updater {
+            updater(telemetry);
         }
     }
 

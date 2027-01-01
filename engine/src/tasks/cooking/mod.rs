@@ -16,8 +16,9 @@ mod tests;
 use crate::game::{ClientPoint, LogicalKey, RefPoint, RefRect, REF_HEIGHT, REF_WIDTH};
 use crate::platform::{Clock, Frame, InputAction, PlatformError, MIN_KEY_PULSE_MS};
 use crate::runtime::{
-    is_press_action, AssetPaths, DiagBox, EmitBlockReason, EmitGuardDecision, RuntimeError,
-    TaskContext, DEFAULT_INTENT_TTL,
+    compute_rate_per_hour, is_press_action, AssetPaths, CookingLiveTelemetry, DiagBox,
+    EmitBlockReason, EmitGuardDecision, RuntimeError, TaskContext, TaskTelemetry,
+    DEFAULT_INTENT_TTL,
 };
 use crate::vision::cv::FrameView;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -1427,8 +1428,30 @@ pub fn run_with_vision(
     let mut last_seq: u64 = 0;
     let mut pacer = HumanPacer::new();
 
+fn publish_cooking_telemetry(
+    ctx: &TaskContext,
+    run_started: Instant,
+    phase: &str,
+    detail: &str,
+    rounds_completed: u32,
+    max_rounds: u32,
+    hq_confirmed: u32,
+) {
+    let elapsed_secs = ctx.now().saturating_duration_since(run_started).as_secs();
+    ctx.update_telemetry(TaskTelemetry::Cooking(CookingLiveTelemetry {
+        phase: phase.to_string(),
+        detail: detail.to_string(),
+        rounds_completed,
+        max_rounds,
+        hq_confirmed,
+        elapsed_secs,
+        rounds_per_hour: compute_rate_per_hour(rounds_completed, elapsed_secs),
+    }));
+}
+
     // 5. Startup wait & leftover cutscene cleanup (3.0 s base, +12.0 s hard cap).
     ctx.set_phase_label("cooking_preflight");
+    publish_cooking_telemetry(ctx, run_started, "preflight", "等待烹饪界面", 0, cfg.max_rounds, 0);
     let mut start_deadline = ctx.now() + START_UI_WAIT_TIMEOUT;
     let hard_start_deadline = start_deadline + HARD_TIMEOUT_EXTRA;
     let mut preflight_ctrl = CookingSkipController::new();
@@ -1575,10 +1598,20 @@ pub fn run_with_vision(
 
     // 6. Main per-round loop.
     let mut rounds: u32 = 0;
+    let mut total_hq_confirmed: u32 = 0;
     let mut consecutive_no_reward_rounds: u32 = 0;
 
     while !ctx.is_stopped() {
         if cfg.max_rounds > 0 && rounds >= cfg.max_rounds {
+            publish_cooking_telemetry(
+                ctx,
+                run_started,
+                "menu",
+                "已完成设定轮次",
+                rounds,
+                cfg.max_rounds,
+                total_hq_confirmed,
+            );
             tracing::info!("已完成设定的 {rounds} 轮自动做菜，任务正常结束。");
             return Ok(());
         }
@@ -1587,6 +1620,15 @@ pub fn run_with_vision(
         // R5: Persist expected slot rows across initial pre-fire check AND 1.8 s retry within this round.
         let mut round_expected_rows: Vec<u32> = Vec::new();
         ctx.set_phase_label("cooking_menu");
+        publish_cooking_telemetry(
+            ctx,
+            run_started,
+            "menu",
+            "核验食材品质",
+            rounds,
+            cfg.max_rounds,
+            total_hq_confirmed,
+        );
 
         let (frame1, btn1) = match read_settled_menu(ctx, &vision, &mut last_seq)? {
             SettledMenu::HqWarning { frame, hit } => {
@@ -1618,6 +1660,15 @@ pub fn run_with_vision(
                         "「开始烹饪」按钮当前不可用（{:?}，材料已耗尽，共完成 {rounds} 轮），自动做菜正常结束。",
                         button.kind
                     );
+                    publish_cooking_telemetry(
+                        ctx,
+                        run_started,
+                        "menu",
+                        "材料已耗尽",
+                        rounds,
+                        cfg.max_rounds,
+                        total_hq_confirmed,
+                    );
                     return Ok(());
                 }
                 (frame, button)
@@ -1645,6 +1696,15 @@ pub fn run_with_vision(
         // Click `开始烹饪` using `frame2` as `source_frame`, wait `POST_CLICK_PRE_PARK`,
         // then park cursor away from button and wait `POST_CLICK_POST_PARK`.
         ctx.set_phase_label("cooking_fire");
+        publish_cooking_telemetry(
+            ctx,
+            run_started,
+            "fire",
+            "点击开始烹饪",
+            rounds,
+            cfg.max_rounds,
+            total_hq_confirmed,
+        );
         let mut use_latest_once = false;
         let start_pt = pacer.start_click_point(&btn2);
         match ctx.click_left(start_pt, &frame2) {
@@ -1772,6 +1832,16 @@ pub fn run_with_vision(
                     match confirm_res {
                         Ok(()) => {
                             hq_confirm_attempts += 1;
+                            total_hq_confirmed = total_hq_confirmed.saturating_add(1);
+                            publish_cooking_telemetry(
+                                ctx,
+                                run_started,
+                                "fire",
+                                "确认高品质食材",
+                                rounds,
+                                cfg.max_rounds,
+                                total_hq_confirmed,
+                            );
                             tracing::info!(
                                 "检测到双模板确认的高品质食材弹窗，当前品质档位 {:?} 允许使用，已点击确认（{hq_confirm_attempts}/{HQ_CONFIRM_MAX_ATTEMPTS}）。",
                                 cfg.max_quality
@@ -1836,6 +1906,15 @@ pub fn run_with_vision(
             // Returned to cooking menu after confirmed departure -> round complete.
             if returned {
                 rounds += 1;
+                publish_cooking_telemetry(
+                    ctx,
+                    run_started,
+                    "menu",
+                    "完成本轮烹饪",
+                    rounds,
+                    cfg.max_rounds,
+                    total_hq_confirmed,
+                );
                 // Stage 2 rapid clicks can dismiss the Stage 3 reward banner before a readable
                 // frame arrives (aligned with MaaPetit cooking.py:660). Reset the abnormal-return
                 // counter whenever this round observed either Stage 3 reward OR genuine cutscene
@@ -1901,8 +1980,19 @@ pub fn run_with_vision(
                 if has_cutscene_or_reward_evidence
                     || missing_btn_streak >= LEFT_MAIN_SCREEN_CONFIRM_FRAMES
                 {
-                    left_main_screen = true;
-                    ctx.set_phase_label("cooking_cutscene");
+                    if !left_main_screen {
+                        left_main_screen = true;
+                        ctx.set_phase_label("cooking_cutscene");
+                        publish_cooking_telemetry(
+                            ctx,
+                            run_started,
+                            "cutscene",
+                            "跳过过场/结算",
+                            rounds,
+                            cfg.max_rounds,
+                            total_hq_confirmed,
+                        );
+                    }
                 }
                 if matches!(
                     decision.kind,

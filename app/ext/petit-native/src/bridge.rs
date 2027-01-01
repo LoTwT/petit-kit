@@ -510,11 +510,13 @@ fn resolve_absolute_assets_with_env(
             .map(|p| resolve_path_against_base(base_dir, p)),
         ort_dylib_source: raw.ort_dylib_source,
         calibration_path: None,
+        ledger_path: None,
     };
     match abs.clone().try_with_config_path(config_path) {
         Ok(updated) => (updated, None),
         Err(err) => {
             abs.calibration_path = None;
+            abs.ledger_path = None;
             (abs, Some(err.to_string()))
         }
     }

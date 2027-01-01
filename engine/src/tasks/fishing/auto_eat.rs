@@ -214,6 +214,7 @@ pub fn recover_stamina_via_auto_eat(
     // Step 1: Pure-release all keys/mouse & clear any latched stamina alert BEFORE entering recovery.
     release_all_best_effort(ctx, fallback_frame);
     let _ = pre_emit_guard.take_latched_stamina_alert();
+    stop_guard.publish_telemetry(ctx, "auto_eat", false, "自动进食恢复体力", true);
 
     let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(50));
     let mut cur_frame = ctx
@@ -651,6 +652,7 @@ pub fn recover_stamina_via_auto_eat(
             if clean_streak >= confirm_needed {
                 tracker.record_recovery();
                 stop_guard.note_auto_eat();
+                stop_guard.publish_telemetry(ctx, "auto_eat", false, "体力已恢复", true);
                 let _ = pre_emit_guard.take_latched_stamina_alert();
                 tracing::info!(
                     trigger_code,

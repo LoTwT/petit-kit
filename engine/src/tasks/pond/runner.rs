@@ -436,11 +436,23 @@ struct ApproachTrace {
     pre_approach_plan: Option<PatrolPlan>,
 }
 
-fn set_phase(ctx: &TaskContext, phase: PondPhase, visited: &mut Vec<PondPhase>) {
+fn set_phase(
+    ctx: &TaskContext,
+    phase: PondPhase,
+    visited: &mut Vec<PondPhase>,
+    stop_guard: &mut FishingStopGuard,
+) {
     ctx.set_phase_label(phase.as_label());
     if visited.last().copied() != Some(phase) {
         visited.push(phase);
     }
+    stop_guard.publish_telemetry(
+        ctx,
+        phase.as_telemetry_phase(),
+        false,
+        phase.as_telemetry_detail(),
+        false,
+    );
 }
 
 fn release_all_held_best_effort(ctx: &TaskContext, fallback_frame: &Arc<Frame>) {
@@ -1277,6 +1289,7 @@ pub fn run_pond_fishing_with_backend(
     pre_emit_guard.register_on(ctx);
     let mut stop_guard = FishingStopGuard::new(stop_policy, ctx.now())
         .with_pre_emit_guard(Arc::clone(&pre_emit_guard));
+    stop_guard.configure_live_tracking("pond", ctx.fishing_ledger().cloned());
 
     let frame_timeout = Duration::from_millis(runtime_cfg.frame_timeout_ms.max(50));
     let mut cur_frame = match ctx.latest_frame() {
@@ -1299,8 +1312,9 @@ pub fn run_pond_fishing_with_backend(
         fallback: Arc::clone(&cur_frame),
     };
 
+    let run_result: Result<PondRunSummary, RuntimeError> = (|| {
     let mut phases_visited = Vec::<PondPhase>::new();
-    set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+    set_phase(ctx, PondPhase::Patrol, &mut phases_visited, &mut stop_guard);
 
     let mut auto_eat_tracker = AutoEatTracker::new();
 
@@ -1419,7 +1433,7 @@ pub fn run_pond_fishing_with_backend(
             }
         }
 
-        set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+        set_phase(ctx, PondPhase::Patrol, &mut phases_visited, &mut stop_guard);
         let view = FrameView::new(&cur_frame)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
         stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &view)?;
@@ -1569,7 +1583,7 @@ pub fn run_pond_fishing_with_backend(
         // return-to-route while displaced off the patrol strip, finish reversing the remaining
         // approach pulses BEFORE resuming regular patrol / fish scanning.
         if !pending_return_trace.moved_pulses.is_empty() {
-            set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+            set_phase(ctx, PondPhase::Patrol, &mut phases_visited, &mut stop_guard);
             ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
             return_to_patrol_route(
                 ctx,
@@ -1712,7 +1726,7 @@ pub fn run_pond_fishing_with_backend(
                     && (!ready_now || shore_dist.is_some_and(|d| d > SHORE_ALREADY_AT_EDGE_PX));
 
                 if needs_approach {
-                    set_phase(ctx, PondPhase::Approach, &mut phases_visited);
+                    set_phase(ctx, PondPhase::Approach, &mut phases_visited, &mut stop_guard);
                     approach_attempts = approach_attempts.saturating_add(1);
                     let mut airwall_streak = 0usize;
                     let mut unmeasured_streak = 0usize;
@@ -1966,7 +1980,8 @@ pub fn run_pond_fishing_with_backend(
 
                 // Phase: Aim & Cast (pluggable `PondAimStrategy`: PR-7b `PredictiveFlickAimStrategy`
                 // default or PR-7a `DirectFlickAimStrategy`)
-                set_phase(ctx, PondPhase::Aim, &mut phases_visited);
+                set_phase(ctx, PondPhase::Aim, &mut phases_visited, &mut stop_guard);
+                stop_guard.set_active_cast_is_gold(target.is_gold);
                 let cast_outcome = aim_strategy.aim_and_cast_with_backend(
                     ctx,
                     &fishing_vision,
@@ -1987,7 +2002,7 @@ pub fn run_pond_fishing_with_backend(
                         casts_since_last_pitch = casts_since_last_pitch.saturating_add(1);
                         // Phase: WaitBite (PR-7b `InlandPredictiveEscapeMonitor` when escape context
                         // is synced, else PR-7a `InlandBobberEscapeMonitor`)
-                        set_phase(ctx, PondPhase::WaitBite, &mut phases_visited);
+                        set_phase(ctx, PondPhase::WaitBite, &mut phases_visited, &mut stop_guard);
                         let bite_outcome = if let Some(escape_ctx) =
                             aim_strategy.last_cast_escape_context()
                         {
@@ -2044,7 +2059,7 @@ pub fn run_pond_fishing_with_backend(
 
                         match bite_outcome {
                             BiteOutcome::Bitten { .. } => {
-                                set_phase(ctx, PondPhase::Reel, &mut phases_visited);
+                                set_phase(ctx, PondPhase::Reel, &mut phases_visited, &mut stop_guard);
                                 let reel_outcome = run_reel_loop(
                                     ctx,
                                     &fishing_vision,
@@ -2182,7 +2197,7 @@ pub fn run_pond_fishing_with_backend(
                                 }
                             }
                             BiteOutcome::EarlyDialogue { frame, .. } => {
-                                set_phase(ctx, PondPhase::Reel, &mut phases_visited);
+                                set_phase(ctx, PondPhase::Reel, &mut phases_visited, &mut stop_guard);
                                 need_light_pitch_recovery = true;
                                 let dismiss = dismiss_catch_dialogue_with_guard(
                                     ctx,
@@ -2200,6 +2215,13 @@ pub fn run_pond_fishing_with_backend(
                                             stop_guard.note_dialogue_dismissed();
                                         }
                                         stop_guard.note_catch(ctx.now(), true);
+                                        stop_guard.publish_telemetry(
+                                            ctx,
+                                            "reel",
+                                            false,
+                                            "钓获新鱼种",
+                                            true,
+                                        );
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2346,6 +2368,7 @@ pub fn run_pond_fishing_with_backend(
                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                     }
                 }
+                stop_guard.clear_active_cast_target();
             } else if let Some(ref unready_tgt) = active_target {
                 // R5: Approach ended (air wall, pulse/displacement budget, or off-line abort)
                 // without bringing the fish into castable reach -> record skip zone & return.
@@ -2360,7 +2383,7 @@ pub fn run_pond_fishing_with_backend(
 
             // Return to patrol line if approach displaced us off the white line / water-edge band.
             if !trace.moved_pulses.is_empty() {
-                set_phase(ctx, PondPhase::Patrol, &mut phases_visited);
+                set_phase(ctx, PondPhase::Patrol, &mut phases_visited, &mut stop_guard);
                 ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                 return_to_patrol_route(
                     ctx,
@@ -2563,4 +2586,15 @@ pub fn run_pond_fishing_with_backend(
         turnarounds: patrol.turnaround_count(),
         phases_visited,
     })
+    })();
+
+    stop_guard.finish_live_tracking(
+        ctx,
+        if run_result.is_ok() {
+            "任务完成"
+        } else {
+            "任务结束"
+        },
+    );
+    run_result
 }
