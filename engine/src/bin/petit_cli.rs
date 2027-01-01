@@ -1927,7 +1927,40 @@ fn absolutize_asset_paths(mut assets: AssetPaths, cwd: &Path) -> AssetPaths {
             assets.ort_dylib = Some(cwd.join(p));
         }
     }
+    if let Some(ref p) = assets.calibration_path {
+        if !p.is_absolute() {
+            assets.calibration_path = Some(cwd.join(p));
+        }
+    }
+    if let Some(ref p) = assets.ledger_path {
+        if !p.is_absolute() {
+            assets.ledger_path = Some(cwd.join(p));
+        }
+    }
     assets
+}
+
+fn resolve_live_run_assets(
+    task: CliTask,
+    asset_paths: AssetPaths,
+    config_path: &Path,
+    cwd: &Path,
+) -> Result<(AssetPaths, PathBuf), String> {
+    let abs_config_path = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        cwd.join(config_path)
+    };
+    let live_assets = match task {
+        CliTask::Pond | CliTask::Coastal => {
+            let with_sidecars = asset_paths
+                .try_with_config_path(&abs_config_path)
+                .map_err(|e| e.to_string())?;
+            absolutize_asset_paths(with_sidecars, cwd)
+        }
+        CliTask::Cooking => absolutize_asset_paths(asset_paths, cwd),
+    };
+    Ok((live_assets, abs_config_path))
 }
 
 fn main() -> ExitCode {
@@ -1946,10 +1979,15 @@ fn main() -> ExitCode {
     };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let abs_config_path = if cli.config.is_absolute() {
+        cli.config.clone()
+    } else {
+        cwd.join(&cli.config)
+    };
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let assets_base_dir = resolve_cli_assets_base_dir(&cli.config, exe_dir.as_deref(), &cwd);
+    let assets_base_dir = resolve_cli_assets_base_dir(&abs_config_path, exe_dir.as_deref(), &cwd);
     let asset_paths = absolutize_asset_paths(
         AssetPaths::resolve(
             &AssetPathOverrides {
@@ -1979,21 +2017,17 @@ fn main() -> ExitCode {
             aim_mode,
             no_auto_eat,
         } => {
-            // Live fishing runs persist `fishing_calibration.json` atomically beside `petit-kit.json`.
-            // Fail closed BEFORE any OS/model/disk side effects if `--config` itself points at the
-            // calibration filename (case-insensitive to cover Windows filesystems).
-            let live_assets = match task {
-                CliTask::Pond | CliTask::Coastal => {
-                    match asset_paths.try_with_config_path(&cli.config) {
-                        Ok(assets) => assets,
-                        Err(err) => {
-                            eprintln!("invalid run configuration: {err}");
-                            return ExitCode::FAILURE;
-                        }
+            // Live fishing runs persist `fishing_calibration.json` and `fishing_ledger.json`
+            // atomically beside `petit-kit.json`. Always resolve `abs_config_path` first so both
+            // sidecar paths are absolute and ancestor symlink/reparse checks walk from root.
+            let (live_assets, resolved_config) =
+                match resolve_live_run_assets(task, asset_paths, &cli.config, &cwd) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("invalid run configuration: {err}");
+                        return ExitCode::FAILURE;
                     }
-                }
-                CliTask::Cooking => asset_paths,
-            };
+                };
             cmd_run(
                 task,
                 poll_ms,
@@ -2013,7 +2047,7 @@ fn main() -> ExitCode {
                 },
                 config,
                 live_assets,
-                &cli.config,
+                &resolved_config,
             )
         }
         Commands::Record {
@@ -3366,5 +3400,37 @@ mod tests {
         )
         .expect_err("replay --load-models must fail fast on 0-byte ort_dylib");
         assert!(err.contains("empty"), "got: {err}");
+    }
+
+    #[test]
+    fn resolve_live_run_assets_produces_absolute_sidecar_paths_for_relative_config() {
+        let ws = make_temp_dir("cli_abs_sidecars");
+        let base = AssetPaths::default();
+
+        // Relative config filename `petit-kit.json` and nested `sub/petit-kit.json` must resolve
+        // both `calibration_path` and `ledger_path` to absolute paths under `ws.0`.
+        for rel in [Path::new("petit-kit.json"), Path::new("sub/petit-kit.json")] {
+            let (assets, abs_cfg) =
+                resolve_live_run_assets(CliTask::Pond, base.clone(), rel, &ws.0)
+                    .expect("pond live assets should resolve");
+            assert!(abs_cfg.is_absolute());
+            let cal = assets.calibration_path.expect("calibration_path must be set");
+            let ledger = assets.ledger_path.expect("ledger_path must be set");
+            assert!(cal.is_absolute(), "calibration_path must be absolute: {cal:?}");
+            assert!(ledger.is_absolute(), "ledger_path must be absolute: {ledger:?}");
+            assert_eq!(cal.parent(), abs_cfg.parent());
+            assert_eq!(ledger.parent(), abs_cfg.parent());
+        }
+
+        // Cooking keeps sidecar paths `None`.
+        let (cook_assets, _) = resolve_live_run_assets(
+            CliTask::Cooking,
+            base,
+            Path::new("petit-kit.json"),
+            &ws.0,
+        )
+        .expect("cooking live assets should resolve");
+        assert!(cook_assets.calibration_path.is_none());
+        assert!(cook_assets.ledger_path.is_none());
     }
 }

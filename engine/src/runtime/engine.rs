@@ -16,10 +16,12 @@ use crate::platform::{Clock, FrameSource, HdrStatus, InputController, PlatformEr
 use crate::runtime::config::{AppConfig, AssetPaths};
 use crate::runtime::context::TaskContext;
 use crate::runtime::diagnostics::{DiagnosticWriter, DEFAULT_DIAGNOSTIC_QUEUE_CAPACITY};
+use crate::runtime::telemetry::TaskTelemetry;
 use crate::runtime::{
     LogEntry, LogRing, OwnedRunGuard, RunLock, RuntimeError, StopReason, StopSignal,
     DEFAULT_LOG_RING_CAPACITY,
 };
+use crate::tasks::fishing::FishingLedgerStore;
 use crate::tasks::TaskConfig;
 use crate::vision::onnx_pool::{
     create_ort_environment, CoastalModelPool, OrtPoolConfig, PondModelPool, TaskModelKind,
@@ -149,11 +151,15 @@ pub enum ReclaimWorkerOutcome {
 }
 
 /// Serializable status snapshot returned by `Engine::status_snapshot()`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub phase: EnginePhase,
     pub estop_vk: u32,
     pub freeze_threshold_ms: u64,
+    /// Optional zero-OCR live telemetry for the active or most recently stopped run.
+    /// Cleared atomically when the next run enters `Preflight`.
+    #[serde(default)]
+    pub telemetry: Option<TaskTelemetry>,
 }
 
 /// Opaque handle holding live capture / hotkey / focus-watcher threads owned by an active run.
@@ -627,6 +633,7 @@ impl RunHandle {
 struct EngineLifecycle {
     phase: EnginePhase,
     current: Option<Arc<RunHandle>>,
+    telemetry: Option<TaskTelemetry>,
 }
 
 struct EngineSharedState {
@@ -639,6 +646,7 @@ impl EngineSharedState {
             lifecycle: Mutex::new(EngineLifecycle {
                 phase: EnginePhase::Idle,
                 current: None,
+                telemetry: None,
             }),
         }
     }
@@ -666,6 +674,20 @@ impl EngineSharedState {
         }
     }
 
+    fn update_telemetry(&self, handle: &Arc<RunHandle>, telemetry: TaskTelemetry) {
+        let mut guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, handle))
+        {
+            guard.telemetry = Some(telemetry);
+        }
+    }
+
     fn set_phase_if_current(&self, handle: &Arc<RunHandle>, new_phase: EnginePhase) {
         let mut guard = self
             .lifecycle
@@ -680,12 +702,28 @@ impl EngineSharedState {
         }
     }
 
-    fn phase_snapshot(&self) -> EnginePhase {
-        self.lifecycle
+    fn status_fields_snapshot(&self) -> (EnginePhase, Option<TaskTelemetry>) {
+        let guard = self
+            .lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .phase
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.phase.clone(), guard.telemetry.clone())
+    }
+
+    fn telemetry_if_current(&self, handle: &Arc<RunHandle>) -> Option<TaskTelemetry> {
+        let guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, handle))
+        {
+            guard.telemetry.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -696,6 +734,7 @@ pub struct Engine {
     backend: Arc<dyn EngineBackend>,
     run_lock: Arc<RunLock>,
     log_ring: Arc<LogRing>,
+    fishing_ledger: Option<Arc<FishingLedgerStore>>,
     runner: TaskRunnerFn,
     state: Arc<EngineSharedState>,
     #[cfg(test)]
@@ -780,6 +819,7 @@ impl Engine {
             backend,
             run_lock,
             log_ring,
+            fishing_ledger: None,
             runner,
             state: Arc::new(EngineSharedState::new()),
             #[cfg(test)]
@@ -787,6 +827,17 @@ impl Engine {
             #[cfg(test)]
             fail_emergency_drain_spawn: AtomicBool::new(false),
         }
+    }
+
+    /// Attach a long-lived shared [`FishingLedgerStore`] so live fishing runs commit incremental
+    /// deltas directly into the host's in-memory daily ledger (e.g. `PetitBridgeCore` or CLI).
+    pub fn with_fishing_ledger(mut self, ledger: Option<Arc<FishingLedgerStore>>) -> Self {
+        self.fishing_ledger = ledger;
+        self
+    }
+
+    pub fn fishing_ledger(&self) -> Option<Arc<FishingLedgerStore>> {
+        self.fishing_ledger.clone()
     }
 
     #[cfg(test)]
@@ -846,8 +897,8 @@ impl Engine {
         let task_name = task_name_for(&task).to_string();
         let handle = Arc::new(RunHandle::with_stop_signal(run_id, stop_signal));
 
-        // Atomically install the new `Arc<RunHandle>` and publish `Preflight`, returning any
-        // previous run's handle so its already-finished worker thread can be joined outside the lock.
+        // Atomically install the new `Arc<RunHandle>`, publish `Preflight`, and clear any
+        // previous run's telemetry (R2) so a new task's preflight never exposes stale telemetry.
         let prev_handle = {
             let mut lc = self
                 .state
@@ -856,6 +907,7 @@ impl Engine {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let prev = lc.current.replace(Arc::clone(&handle));
             lc.phase = EnginePhase::Preflight;
+            lc.telemetry = None;
             prev
         };
         if let Some(prev) = prev_handle {
@@ -1092,6 +1144,21 @@ impl Engine {
             }
         };
 
+        // Resolve or open the fishing daily ledger BEFORE acquiring `self.state.lifecycle` so
+        // `status_snapshot()` and `initiate_stop_bounded()` (`stopSync <= 100 ms`) never wait
+        // behind filesystem I/O or corrupt-ledger backup `sync_all()`.
+        let fishing_ledger = match &task {
+            TaskConfig::PondFishing(_) | TaskConfig::CoastalFishing(_) => {
+                self.fishing_ledger.clone().or_else(|| {
+                    self.asset_paths
+                        .ledger_path
+                        .clone()
+                        .map(FishingLedgerStore::open_read_write)
+                })
+            }
+            TaskConfig::Cooking(_) => None,
+        };
+
         // 5. Atomic `Preflight -> Running` transition under `lifecycle` lock:
         //    verifies `current == handle && phase == Preflight && !handle.stop.is_stopped()`
         //    in the exact same critical section that `stop()` uses to trigger `StopSignal`.
@@ -1131,9 +1198,14 @@ impl Engine {
         let worker_handle = Arc::clone(&handle);
         let label_state = Arc::clone(&self.state);
         let label_handle = Arc::clone(&handle);
+        let telemetry_state = Arc::clone(&self.state);
+        let telemetry_handle = Arc::clone(&handle);
         let keep_display_awake = self.backend.register_process_emergency_hook();
         let phase_updater = Arc::new(move |label: &str| {
             label_state.update_running_label(&label_handle, label);
+        });
+        let telemetry_updater = Arc::new(move |telemetry: TaskTelemetry| {
+            telemetry_state.update_telemetry(&telemetry_handle, telemetry);
         });
 
         let spawn_res = thread::Builder::new()
@@ -1162,7 +1234,9 @@ impl Engine {
                     Some(phase_updater),
                 )
                 .with_asset_paths(asset_paths)
-                .with_preloaded_cooking_vision(preloaded_cooking_vision);
+                .with_preloaded_cooking_vision(preloaded_cooking_vision)
+                .with_telemetry_updater(Some(telemetry_updater))
+                .with_fishing_ledger(fishing_ledger);
 
                 // Re-check cancellation right before invoking the user runner in case an OS
                 // safety guard fired between `spawn` and the worker's first instruction.
@@ -1486,10 +1560,12 @@ impl Engine {
 
     /// Narrow serde API #3: serializable engine status snapshot.
     pub fn status_snapshot(&self) -> EngineStatus {
+        let (phase, telemetry) = self.state.status_fields_snapshot();
         EngineStatus {
-            phase: self.state.phase_snapshot(),
+            phase,
             estop_vk: self.config.estop_vk,
             freeze_threshold_ms: self.config.freeze_threshold_ms,
+            telemetry,
         }
     }
 
@@ -1513,6 +1589,7 @@ impl Engine {
                     phase: EnginePhase::Idle,
                     estop_vk: self.config.estop_vk,
                     freeze_threshold_ms: self.config.freeze_threshold_ms,
+                    telemetry: lc.telemetry.clone(),
                 });
             }
             lc.current.clone()?
@@ -1526,6 +1603,7 @@ impl Engine {
             },
             estop_vk: self.config.estop_vk,
             freeze_threshold_ms: self.config.freeze_threshold_ms,
+            telemetry: self.state.telemetry_if_current(&handle),
         })
     }
 
@@ -1539,6 +1617,7 @@ impl Engine {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             lc.current.clone()?
         };
+        let state = Arc::clone(&self.state);
         let estop_vk = self.config.estop_vk;
         let freeze_threshold_ms = self.config.freeze_threshold_ms;
         Some(move |timeout: Duration| {
@@ -1550,6 +1629,7 @@ impl Engine {
                 },
                 estop_vk,
                 freeze_threshold_ms,
+                telemetry: state.telemetry_if_current(&handle),
             })
         })
     }

@@ -27,6 +27,7 @@ pub mod auto_eat;
 pub mod calibration;
 pub mod cast;
 pub mod guard;
+pub mod ledger;
 pub mod reel;
 pub mod rod;
 pub mod vision;
@@ -54,6 +55,12 @@ pub use guard::{
     FishingStopGuard, FishingStopPolicy, FishingStopTrigger, QuickFoodEatPermit, StaminaAlert,
     StaminaAlertEvent, StaminaGuardPolicy, StaminaRecoveryRetractPermit, StaminaSnapshot,
     TargetFishQuality, FISHING_STAMINA_EMIT_BLOCK_PREFIX,
+};
+pub use ledger::{
+    game_day_hour_slot_index, ledger_path_beside, DailyLedgerRecord, FishingDailyReport,
+    FishingLedgerFile, FishingLedgerMode, FishingLedgerStore, HourlyBucket, HourlySlotReport,
+    DEFAULT_GAME_DAY_RESET_HOUR, DEFAULT_LEDGER_FILENAME, DEFAULT_LEDGER_PERSIST_INTERVAL_MS,
+    DEFAULT_LEDGER_RETENTION_DAYS, FISHING_LEDGER_VERSION, MIN_CURRENT_HOUR_ESTIMATE_SECS,
 };
 pub use reel::{
     dismiss_catch_dialogue, dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite,

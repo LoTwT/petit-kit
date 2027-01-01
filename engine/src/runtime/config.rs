@@ -221,7 +221,7 @@ where
     )))
 }
 
-fn rename_with_transient_retry(
+pub(crate) fn rename_with_transient_retry(
     src: &Path,
     dst: &Path,
     max_attempts: usize,
@@ -277,6 +277,10 @@ pub struct AssetPaths {
     /// `None` in offline replays and default test contexts so no disk writes occur).
     #[serde(default)]
     pub calibration_path: Option<PathBuf>,
+    /// Optional path to `fishing_ledger.json` (beside `petit-kit.json` in live runs;
+    /// `None` in offline replays and default test contexts so no disk writes occur).
+    #[serde(default)]
+    pub ledger_path: Option<PathBuf>,
 }
 
 /// Returns `true` when `dir` matches the strong repository root fingerprint:
@@ -335,10 +339,16 @@ impl AssetPaths {
         self
     }
 
-    /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`),
-    /// refusing when `config_path` itself resolves to that same calibration file (including
-    /// Windows case-insensitive filename collisions and symlinks) so calibration persistence can
-    /// never overwrite the user's configuration file.
+    /// Attach an explicit fishing ledger JSON file path (`None` keeps ledger in memory only).
+    pub fn with_ledger_path(mut self, path: Option<PathBuf>) -> Self {
+        self.ledger_path = path;
+        self
+    }
+
+    /// Derive the default `fishing_calibration.json` and `fishing_ledger.json` paths beside
+    /// `config_path` (`petit-kit.json`), refusing when `config_path` itself resolves to either
+    /// sidecar file (including Windows case-insensitive filename collisions and symlinks) so
+    /// persistence can never overwrite the user's configuration file.
     pub fn try_with_config_path(mut self, config_path: &Path) -> Result<Self, RuntimeError> {
         let cal_path = crate::tasks::fishing::calibration_path_beside(config_path);
         if paths_conflict_for_calibration(config_path, &cal_path) {
@@ -348,17 +358,27 @@ impl AssetPaths {
                 cal_path.display()
             )));
         }
+        let ledger_path = crate::tasks::fishing::ledger_path_beside(config_path);
+        if paths_conflict_for_ledger(config_path, &ledger_path) {
+            return Err(RuntimeError::PreflightFailed(format!(
+                "config path '{}' conflicts with fishing ledger path '{}'; rename the config file so ledger persistence cannot overwrite it",
+                config_path.display(),
+                ledger_path.display()
+            )));
+        }
         self.calibration_path = Some(cal_path);
+        self.ledger_path = Some(ledger_path);
         Ok(self)
     }
 
-    /// Derive the default `fishing_calibration.json` path beside `config_path` (`petit-kit.json`),
-    /// explicitly clearing `calibration_path` to `None` if the two paths conflict.
+    /// Derive the default `fishing_calibration.json` and `fishing_ledger.json` paths beside
+    /// `config_path` (`petit-kit.json`), explicitly clearing both to `None` if either conflicts.
     pub fn with_config_path(mut self, config_path: &Path) -> Self {
         match self.clone().try_with_config_path(config_path) {
             Ok(updated) => updated,
             Err(_) => {
                 self.calibration_path = None;
+                self.ledger_path = None;
                 self
             }
         }
@@ -479,6 +499,7 @@ impl AssetPaths {
             ort_dylib,
             ort_dylib_source,
             calibration_path: None,
+            ledger_path: None,
         }
     }
 }
@@ -598,12 +619,22 @@ pub fn validate_logs_dir_syntax(raw_logs: &Path) -> Result<(), String> {
 /// Returns `true` if `config_path` and `calibration_path` could refer to the same file on either
 /// case-sensitive Unix or case-insensitive Windows filesystems (including symlinks).
 pub fn paths_conflict_for_calibration(config_path: &Path, calibration_path: &Path) -> bool {
-    if let (Ok(c1), Ok(c2)) = (fs::canonicalize(config_path), fs::canonicalize(calibration_path)) {
+    paths_conflict_for_sidecar(config_path, calibration_path)
+}
+
+/// Returns `true` if `config_path` and `ledger_path` could refer to the same file on either
+/// case-sensitive Unix or case-insensitive Windows filesystems (including symlinks).
+pub fn paths_conflict_for_ledger(config_path: &Path, ledger_path: &Path) -> bool {
+    paths_conflict_for_sidecar(config_path, ledger_path)
+}
+
+fn paths_conflict_for_sidecar(config_path: &Path, sidecar_path: &Path) -> bool {
+    if let (Ok(c1), Ok(c2)) = (fs::canonicalize(config_path), fs::canonicalize(sidecar_path)) {
         if c1 == c2 || normalize_path_components(&c1) == normalize_path_components(&c2) {
             return true;
         }
     }
-    normalize_path_components(config_path) == normalize_path_components(calibration_path)
+    normalize_path_components(config_path) == normalize_path_components(sidecar_path)
 }
 
 #[cfg(test)]
@@ -1006,5 +1037,35 @@ mod tests {
         assert!(validate_logs_dir_syntax(Path::new("C:rel")).is_err());
         assert!(validate_logs_dir_syntax(Path::new("\\root_rel")).is_err());
         assert!(validate_logs_dir_syntax(Path::new("logs")).is_ok());
+    }
+
+    #[test]
+    fn try_with_config_path_derives_and_guards_fishing_ledger_collision() {
+        let dir = unique_temp_dir("ledger_conflict");
+
+        let ok = AssetPaths::default()
+            .try_with_config_path(&dir.join("petit-kit.json"))
+            .expect("normal config path must succeed");
+        assert_eq!(ok.calibration_path, Some(dir.join("fishing_calibration.json")));
+        assert_eq!(ok.ledger_path, Some(dir.join("fishing_ledger.json")));
+
+        let err_ledger = AssetPaths::default()
+            .try_with_config_path(&dir.join("fishing_ledger.json"))
+            .expect_err("fishing_ledger.json as config_path must fail closed");
+        assert!(
+            err_ledger.to_string().contains("fishing ledger"),
+            "unexpected error: {err_ledger}"
+        );
+
+        let err_case = AssetPaths::default()
+            .try_with_config_path(&dir.join("FISHING_LEDGER.JSON"))
+            .expect_err("case-variant FISHING_LEDGER.JSON must fail closed");
+        assert!(err_case.to_string().contains("fishing ledger"));
+
+        let cleared = AssetPaths::default().with_config_path(&dir.join("fishing_ledger.json"));
+        assert!(cleared.calibration_path.is_none());
+        assert!(cleared.ledger_path.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

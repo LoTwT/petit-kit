@@ -89,6 +89,32 @@ impl CoastalPhase {
             Self::Reel => "coastal_reel",
         }
     }
+
+    /// Canonical phase identifier used in [`crate::runtime::FishingLiveTelemetry`].
+    pub const fn as_telemetry_phase(self) -> &'static str {
+        match self {
+            Self::Patrol => "patrol",
+            Self::Sidestep => "sidestep",
+            Self::Turnaround => "turnaround",
+            Self::Approach => "approach",
+            Self::Aim => "aim",
+            Self::WaitBite => "wait_bite",
+            Self::Reel => "reel",
+        }
+    }
+
+    /// Concise Chinese status detail for live telemetry / overlay display.
+    pub const fn as_telemetry_detail(self) -> &'static str {
+        match self {
+            Self::Patrol => "海岸巡逻",
+            Self::Sidestep => "侧移绕障",
+            Self::Turnaround => "海岸掉头",
+            Self::Approach => "靠近海岸",
+            Self::Aim => "瞄准抛竿",
+            Self::WaitBite => "等待咬钩",
+            Self::Reel => "拉线收竿",
+        }
+    }
 }
 
 /// Strongly-typed configuration for coastal automatic fishing (`petit-kit.json`).

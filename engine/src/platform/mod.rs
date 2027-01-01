@@ -789,10 +789,20 @@ pub enum PlatformError {
     UnsupportedOs,
 }
 
-/// Lightweight monotonic clock abstraction for deterministic offline testing.
+/// Lightweight monotonic + wall-clock abstraction for deterministic offline testing.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
     fn sleep(&self, dur: Duration);
+
+    /// Current Unix wall-clock timestamp in milliseconds (used by daily fishing ledger rollover
+    /// and live telemetry timestamps). `MockClock` overrides this to advance deterministically
+    /// alongside virtual monotonic time.
+    fn system_time_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
 
     /// Wait for `dur` or until `stop` triggers. Returns `true` if stopped.
     fn wait_interruptible(&self, stop: &StopSignal, dur: Duration) -> bool {
@@ -822,10 +832,12 @@ impl Clock for SystemClock {
     }
 }
 
-/// Deterministic mock clock whose virtual time advances immediately on `advance()` / `sleep()`.
+/// Deterministic mock clock whose virtual monotonic and wall-clock times advance together
+/// immediately on `advance()` / `sleep()`.
 pub struct MockClock {
     base: Instant,
     offset_ns: AtomicU64,
+    base_system_time_ms: AtomicU64,
 }
 
 impl Default for MockClock {
@@ -840,10 +852,30 @@ impl MockClock {
     }
 
     pub fn with_base(base: Instant) -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         Self {
             base,
             offset_ns: AtomicU64::new(0),
+            base_system_time_ms: AtomicU64::new(now_ms),
         }
+    }
+
+    /// Construct a deterministic `MockClock` anchored at a fixed Unix wall-clock timestamp `ms`.
+    pub fn with_system_time_ms(base_system_time_ms: u64) -> Self {
+        Self {
+            base: Instant::now(),
+            offset_ns: AtomicU64::new(0),
+            base_system_time_ms: AtomicU64::new(base_system_time_ms),
+        }
+    }
+
+    /// Override the base Unix wall-clock timestamp (virtual `offset_ns` continues to add on top).
+    pub fn set_system_time_ms(&self, base_system_time_ms: u64) {
+        self.base_system_time_ms
+            .store(base_system_time_ms, Ordering::SeqCst);
     }
 
     pub fn advance(&self, dur: Duration) {
@@ -863,6 +895,13 @@ impl Clock for MockClock {
 
     fn sleep(&self, dur: Duration) {
         self.advance(dur);
+    }
+
+    fn system_time_ms(&self) -> u64 {
+        let elapsed_ms = self.elapsed_since_base().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.base_system_time_ms
+            .load(Ordering::SeqCst)
+            .saturating_add(elapsed_ms)
     }
 }
 

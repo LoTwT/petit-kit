@@ -4,10 +4,12 @@
 use crate::game::LogicalKey;
 use crate::platform::{Frame, HeldInputs, InputAction};
 use crate::runtime::{
-    EmitBlockReason, EmitGuardDecision, PreEmitHook, RuntimeError, TaskContext,
+    compute_catch_rate_pct, compute_fishing_progress, compute_rate_per_hour, EmitBlockReason,
+    EmitGuardDecision, FishingLiveTelemetry, PreEmitHook, RuntimeError, TaskContext, TaskTelemetry,
 };
 use crate::tasks::coastal::CoastalFishingConfig;
 use crate::tasks::fishing::ai::FishDetection;
+use crate::tasks::fishing::ledger::FishingLedgerStore;
 use crate::tasks::fishing::vision::{
     DialogueDetector, DialogueKind, StaminaVision, EMPTY_SLOT_GRAY_CC_THRESHOLD,
 };
@@ -342,6 +344,8 @@ pub struct FishingSessionStats {
     pub casts: u32,
     pub catches: u32,
     pub new_catches: u32,
+    #[serde(default)]
+    pub gold_shadow_catches: u32,
     pub escaped: u32,
     pub cancelled: u32,
     pub timed_out: u32,
@@ -349,6 +353,82 @@ pub struct FishingSessionStats {
     pub dialogues_dismissed: u32,
     #[serde(default)]
     pub auto_eats: u32,
+}
+
+impl FishingSessionStats {
+    /// Compute monotonic per-field increments since `prev` (for incremental ledger accounting).
+    pub fn delta_since(&self, prev: &Self) -> Self {
+        Self {
+            casts: self.casts.saturating_sub(prev.casts),
+            catches: self.catches.saturating_sub(prev.catches),
+            new_catches: self.new_catches.saturating_sub(prev.new_catches),
+            gold_shadow_catches: self
+                .gold_shadow_catches
+                .saturating_sub(prev.gold_shadow_catches),
+            escaped: self.escaped.saturating_sub(prev.escaped),
+            cancelled: self.cancelled.saturating_sub(prev.cancelled),
+            timed_out: self.timed_out.saturating_sub(prev.timed_out),
+            red_line_releases: self
+                .red_line_releases
+                .saturating_sub(prev.red_line_releases),
+            dialogues_dismissed: self
+                .dialogues_dismissed
+                .saturating_sub(prev.dialogues_dismissed),
+            auto_eats: self.auto_eats.saturating_sub(prev.auto_eats),
+        }
+    }
+
+    /// Add incremental `delta` into `self` with saturating arithmetic.
+    pub fn add_assign_delta(&mut self, delta: &Self) {
+        self.casts = self.casts.saturating_add(delta.casts);
+        self.catches = self.catches.saturating_add(delta.catches);
+        self.new_catches = self.new_catches.saturating_add(delta.new_catches);
+        self.gold_shadow_catches = self
+            .gold_shadow_catches
+            .saturating_add(delta.gold_shadow_catches);
+        self.escaped = self.escaped.saturating_add(delta.escaped);
+        self.cancelled = self.cancelled.saturating_add(delta.cancelled);
+        self.timed_out = self.timed_out.saturating_add(delta.timed_out);
+        self.red_line_releases = self
+            .red_line_releases
+            .saturating_add(delta.red_line_releases);
+        self.dialogues_dismissed = self
+            .dialogues_dismissed
+            .saturating_add(delta.dialogues_dismissed);
+        self.auto_eats = self.auto_eats.saturating_add(delta.auto_eats);
+    }
+
+    /// Returns `true` when every counter is zero.
+    pub const fn is_zero(&self) -> bool {
+        self.casts == 0
+            && self.catches == 0
+            && self.new_catches == 0
+            && self.gold_shadow_catches == 0
+            && self.escaped == 0
+            && self.cancelled == 0
+            && self.timed_out == 0
+            && self.red_line_releases == 0
+            && self.dialogues_dismissed == 0
+            && self.auto_eats == 0
+    }
+}
+
+/// Minimum interval between pure timer/progress telemetry updates (phase, `danger`, and counter
+/// transitions bypass this throttle and publish immediately).
+const TELEMETRY_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
+
+struct LiveTrackingState {
+    mode: &'static str,
+    ledger: Option<Arc<FishingLedgerStore>>,
+    session_registered: bool,
+    synced_stats: FishingSessionStats,
+    last_ledger_sync_at: Instant,
+    last_catch_wall_ms: Option<u64>,
+    last_emitted_at: Option<Instant>,
+    last_emitted_phase: &'static str,
+    last_emitted_danger: bool,
+    last_emitted_stats: FishingSessionStats,
+    last_catches_seen: u32,
 }
 
 /// Summary outcome returned by shared fishing session orchestrators.
@@ -364,6 +444,8 @@ pub struct FishingStopGuard {
     started_at: Instant,
     last_catch_at: Instant,
     stats: FishingSessionStats,
+    active_cast_is_gold: Option<bool>,
+    live_tracking: Option<LiveTrackingState>,
     diag_counter: AtomicU64,
     pre_emit_guard: Option<Arc<FishingPreEmitGuard>>,
 }
@@ -376,9 +458,147 @@ impl FishingStopGuard {
             started_at,
             last_catch_at: started_at,
             stats: FishingSessionStats::default(),
+            active_cast_is_gold: None,
+            live_tracking: None,
             diag_counter: AtomicU64::new(0),
             pre_emit_guard: None,
         }
+    }
+
+    /// Enable throttled live telemetry publishing (`TaskContext::update_telemetry`) and incremental
+    /// daily ledger accounting (`FishingLedgerStore`) for this fishing session (`"pond"` / `"coastal"`).
+    pub fn configure_live_tracking(
+        &mut self,
+        mode: &'static str,
+        ledger: Option<Arc<FishingLedgerStore>>,
+    ) {
+        self.live_tracking = Some(LiveTrackingState {
+            mode,
+            ledger,
+            session_registered: false,
+            synced_stats: self.stats.clone(),
+            last_ledger_sync_at: self.started_at,
+            last_catch_wall_ms: None,
+            last_emitted_at: None,
+            last_emitted_phase: "",
+            last_emitted_danger: false,
+            last_emitted_stats: self.stats.clone(),
+            last_catches_seen: self.stats.catches,
+        });
+    }
+
+    /// Record whether the currently aimed/cast target is a gold-shadow fish (`fish_det.is_gold`).
+    /// Consumed and cleared automatically in `note_catch`, `note_escaped`, `note_cancelled`, and
+    /// `note_timed_out` so all catch paths (`CaughtIdle`, `NewCatchDialogue`, `EarlyDialogue`) stay
+    /// consistent without widening `run_reel_loop`'s signature (R7).
+    pub fn set_active_cast_is_gold(&mut self, is_gold: bool) {
+        self.active_cast_is_gold = Some(is_gold);
+    }
+
+    /// Clear any pending active-cast gold-shadow tag without incrementing a counter.
+    pub fn clear_active_cast_target(&mut self) {
+        self.active_cast_is_gold = None;
+    }
+
+    /// Publish a live fishing telemetry snapshot and commit incremental deltas to the ledger.
+    ///
+    /// - Emits immediately on phase change, `danger` toggle, counter change, or `force == true`.
+    /// - Throttles unchanged timer-only refreshes (e.g. `22 ms` `run_reel_loop` polls) to
+    ///   `150 ms` so unchanged frames perform zero heap allocations.
+    pub fn publish_telemetry(
+        &mut self,
+        ctx: &TaskContext,
+        phase: &'static str,
+        danger: bool,
+        detail: &str,
+        force: bool,
+    ) {
+        let Some(ref mut lt) = self.live_tracking else {
+            return;
+        };
+        let now = ctx.now();
+        let phase_changed = lt.last_emitted_phase != phase;
+        let danger_changed = lt.last_emitted_danger != danger;
+        let stats_changed = lt.last_emitted_stats != self.stats;
+        let interval_due = lt
+            .last_emitted_at
+            .map_or(true, |prev| now.saturating_duration_since(prev) >= TELEMETRY_THROTTLE_INTERVAL);
+
+        if !force && !phase_changed && !danger_changed && !stats_changed && !interval_due {
+            return;
+        }
+
+        let wall_ms = ctx.system_time_ms();
+        if self.stats.catches > lt.last_catches_seen {
+            lt.last_catch_wall_ms = Some(wall_ms);
+            lt.last_catches_seen = self.stats.catches;
+        }
+
+        let elapsed_secs = now.saturating_duration_since(self.started_at).as_secs();
+        let telemetry = TaskTelemetry::Fishing(FishingLiveTelemetry {
+            mode: lt.mode.to_string(),
+            phase: phase.to_string(),
+            danger,
+            progress: compute_fishing_progress(
+                self.stats.catches,
+                self.policy.max_catches,
+                elapsed_secs,
+                self.policy.max_duration_min,
+            ),
+            detail: detail.to_string(),
+            stats: self.stats.clone(),
+            elapsed_secs,
+            catches_per_hour: compute_rate_per_hour(self.stats.catches, elapsed_secs),
+            catch_rate_pct: compute_catch_rate_pct(self.stats.catches, self.stats.casts),
+            last_catch_ms: lt.last_catch_wall_ms,
+        });
+        ctx.update_telemetry(telemetry);
+
+        lt.last_emitted_at = Some(now);
+        lt.last_emitted_phase = phase;
+        lt.last_emitted_danger = danger;
+        lt.last_emitted_stats = self.stats.clone();
+
+        if let Some(ref ledger) = lt.ledger {
+            let delta = self.stats.delta_since(&lt.synced_stats);
+            let whole_secs = now
+                .saturating_duration_since(lt.last_ledger_sync_at)
+                .as_secs();
+            let new_session = !lt.session_registered;
+            if !delta.is_zero() || whole_secs > 0 || new_session || force {
+                if let Err(err) = ledger.record_delta(
+                    wall_ms,
+                    lt.mode,
+                    &delta,
+                    whole_secs,
+                    new_session,
+                    force,
+                ) {
+                    tracing::warn!(error = %err, "failed to persist fishing ledger checkpoint");
+                }
+                lt.session_registered = true;
+                lt.synced_stats = self.stats.clone();
+                if whole_secs > 0 {
+                    lt.last_ledger_sync_at += Duration::from_secs(whole_secs);
+                }
+            }
+        }
+    }
+
+    /// Force a final telemetry snapshot and synchronous ledger persistence checkpoint on exit.
+    pub fn finish_live_tracking(&mut self, ctx: &TaskContext, detail: &str) {
+        let phase = self
+            .live_tracking
+            .as_ref()
+            .map(|lt| {
+                if lt.last_emitted_phase.is_empty() {
+                    "patrol"
+                } else {
+                    lt.last_emitted_phase
+                }
+            })
+            .unwrap_or("patrol");
+        self.publish_telemetry(ctx, phase, false, detail, true);
     }
 
     /// Attach the shared [`FishingPreEmitGuard`] so every fishing press entry point (`rod`, `cast`,
@@ -391,6 +611,12 @@ impl FishingStopGuard {
     /// Return the attached shared [`FishingPreEmitGuard`], if any.
     pub fn pre_emit_guard(&self) -> Option<&FishingPreEmitGuard> {
         self.pre_emit_guard.as_deref()
+    }
+
+    /// Clone the attached shared [`Arc<FishingPreEmitGuard>`], if any (avoids holding an immutable
+    /// borrow on `self` when `&mut FishingStopGuard` is also needed for telemetry updates).
+    pub fn pre_emit_guard_arc(&self) -> Option<Arc<FishingPreEmitGuard>> {
+        self.pre_emit_guard.clone()
     }
 
     pub const fn policy(&self) -> &FishingStopPolicy {
@@ -422,18 +648,24 @@ impl FishingStopGuard {
         if is_new {
             self.stats.new_catches = self.stats.new_catches.saturating_add(1);
         }
+        if self.active_cast_is_gold.take() == Some(true) {
+            self.stats.gold_shadow_catches = self.stats.gold_shadow_catches.saturating_add(1);
+        }
         self.last_catch_at = now;
     }
 
     pub fn note_escaped(&mut self) {
+        self.active_cast_is_gold = None;
         self.stats.escaped = self.stats.escaped.saturating_add(1);
     }
 
     pub fn note_cancelled(&mut self) {
+        self.active_cast_is_gold = None;
         self.stats.cancelled = self.stats.cancelled.saturating_add(1);
     }
 
     pub fn note_timed_out(&mut self) {
+        self.active_cast_is_gold = None;
         self.stats.timed_out = self.stats.timed_out.saturating_add(1);
     }
 
@@ -1135,4 +1367,120 @@ pub fn resolve_stamina_emit_block(
         }
     }
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Clock, FrameSlot, MockClock, MockInputController};
+    use crate::runtime::{DiagnosticWriter, StopSignal, TaskTelemetry};
+    use crate::tasks::fishing::ledger::FishingLedgerMode;
+
+    fn utc_ms(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> u64 {
+        let y = i64::from(year) - i64::from(month <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = (y - era * 400) as u64;
+        let m = u64::from(month);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + (doe as i64) - 719_468;
+        let secs = (days as u64) * 86_400
+            + u64::from(hour) * 3_600
+            + u64::from(minute) * 60
+            + u64::from(second);
+        secs * 1_000
+    }
+
+    #[test]
+    fn stop_guard_gold_shadow_throttled_telemetry_and_mock_clock_cutover() {
+        // Anchor MockClock at 2027-01-02 05:59:40 UTC (20s before 06:00 game-day rollover).
+        let t0_ms = utc_ms(2027, 1, 2, 5, 59, 40);
+        let clock = Arc::new(MockClock::with_system_time_ms(t0_ms));
+        let ledger = FishingLedgerStore::new_with_options(FishingLedgerMode::MemoryOnly, 30_000, true);
+        let published: Arc<Mutex<Vec<TaskTelemetry>>> = Arc::new(Mutex::new(Vec::new()));
+        let pub_clone = Arc::clone(&published);
+
+        let ctx = TaskContext::new(
+            1,
+            Arc::new(FrameSlot::new()),
+            Arc::new(MockInputController::new()),
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        )
+        .with_telemetry_updater(Some(Arc::new(move |t| {
+            pub_clone.lock().unwrap().push(t);
+        })))
+        .with_fishing_ledger(Some(Arc::clone(&ledger)));
+
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), ctx.now());
+        guard.configure_live_tracking("pond", ctx.fishing_ledger().cloned());
+
+        // 1. Gold target caught via CaughtIdle (`is_new = false`) -> gold_shadow_catches = 1.
+        guard.set_active_cast_is_gold(true);
+        guard.note_cast();
+        guard.note_catch(ctx.now(), false);
+        guard.publish_telemetry(&ctx, "reel", false, "钓获成功", false);
+        assert_eq!(guard.stats().catches, 1);
+        assert_eq!(guard.stats().gold_shadow_catches, 1);
+
+        // 2. Gold target escapes -> clears gold tag; next normal catch must NOT increment gold.
+        guard.set_active_cast_is_gold(true);
+        guard.note_cast();
+        guard.note_escaped();
+        guard.note_cast();
+        guard.note_catch(ctx.now(), true); // normal fish (`is_new = true`, no gold tag set)
+        assert_eq!(guard.stats().catches, 2);
+        assert_eq!(guard.stats().new_catches, 1);
+        assert_eq!(guard.stats().gold_shadow_catches, 1);
+
+        // 3. Throttling on 22 ms reel polls: 5 unchanged polls emit only once (after stats change),
+        //    while toggling `danger: false -> true` emits IMMEDIATELY 22 ms later.
+        published.lock().unwrap().clear();
+        guard.publish_telemetry(&ctx, "reel", false, "拉线中", false);
+        assert_eq!(published.lock().unwrap().len(), 1);
+        for _ in 0..4 {
+            clock.advance(Duration::from_millis(22));
+            guard.publish_telemetry(&ctx, "reel", false, "拉线中", false);
+        }
+        assert_eq!(
+            published.lock().unwrap().len(),
+            1,
+            "unchanged 22 ms reel polls within 150 ms must throttle without emitting"
+        );
+        clock.advance(Duration::from_millis(22));
+        guard.publish_telemetry(&ctx, "reel", true, "红线松手避险", false);
+        assert_eq!(
+            published.lock().unwrap().len(),
+            2,
+            "danger toggle must bypass throttle and emit immediately"
+        );
+
+        // 4. Advance MockClock past 06:00:00 UTC (+30s -> 06:00:10) and catch another gold fish.
+        clock.advance(Duration::from_secs(30));
+        guard.set_active_cast_is_gold(true);
+        guard.note_cast();
+        guard.note_catch(ctx.now(), true);
+        guard.finish_live_tracking(&ctx, "任务完成");
+
+        assert_eq!(guard.stats().catches, 3);
+        assert_eq!(guard.stats().gold_shadow_catches, 2);
+
+        // Verify ledger attribution across 05:59 -> 06:00 with ZERO double-counting:
+        let before_cut = ledger.daily_report(t0_ms);
+        assert_eq!(before_cut.game_day, "2027-01-01");
+        assert_eq!(before_cut.stats.catches, 2);
+        assert_eq!(before_cut.stats.gold_shadow_catches, 1);
+
+        let after_cut = ledger.daily_report(ctx.system_time_ms());
+        assert_eq!(after_cut.game_day, "2027-01-02");
+        assert_eq!(after_cut.stats.catches, 1);
+        assert_eq!(after_cut.stats.gold_shadow_catches, 1);
+        assert_eq!(
+            before_cut.stats.catches + after_cut.stats.catches,
+            guard.stats().catches,
+            "total catches across rollover must match session catches with zero double-counting"
+        );
+    }
 }

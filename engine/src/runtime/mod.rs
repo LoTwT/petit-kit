@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod localtime;
 pub mod log_file;
+pub mod telemetry;
 
 use crate::game::mask_uid_bgr24;
 use crate::platform::{Frame, InputIntent, PlatformError, WindowState};
@@ -35,10 +36,10 @@ use tracing_subscriber::Layer;
 pub use config::{
     discover_assets_base_dir, find_repo_root_ancestor, is_repo_root_fingerprint,
     is_windows_drive_or_root_relative, is_windows_drive_or_root_relative_for_platform,
-    validate_diagnostics_dir_syntax, validate_log_max_files, validate_logs_dir_syntax,
-    validate_output_dir_syntax, AppConfig, AssetPathOverrides, AssetPaths, OrtDylibSource,
-    BUNDLED_WIN_X64_ORT_REL_PATH, DEFAULT_LOGS_DIR, DEFAULT_LOG_MAX_FILES, MAX_LOG_MAX_FILES,
-    MIN_LOG_MAX_FILES,
+    paths_conflict_for_calibration, paths_conflict_for_ledger, validate_diagnostics_dir_syntax,
+    validate_log_max_files, validate_logs_dir_syntax, validate_output_dir_syntax, AppConfig,
+    AssetPathOverrides, AssetPaths, OrtDylibSource, BUNDLED_WIN_X64_ORT_REL_PATH,
+    DEFAULT_LOGS_DIR, DEFAULT_LOG_MAX_FILES, MAX_LOG_MAX_FILES, MIN_LOG_MAX_FILES,
 };
 pub use context::{
     is_press_action, EmitBlockReason, EmitGuardDecision, PreEmitHook, TaskContext,
@@ -57,6 +58,10 @@ pub use localtime::LocalDateTime;
 pub use log_file::{
     prune_owned_log_files, FileLogConfig, FileLogWriter, DEFAULT_LOG_FLUSH_INTERVAL,
     DEFAULT_LOG_MAX_FILE_BYTES, DEFAULT_LOG_QUEUE_CAPACITY, LOG_FILE_PREFIX,
+};
+pub use telemetry::{
+    compute_catch_rate_pct, compute_fishing_progress, compute_rate_per_hour, CookingLiveTelemetry,
+    FishingLiveTelemetry, TaskTelemetry,
 };
 
 /// Maximum number of log entries retained in the bounded in-memory ring.
@@ -5205,5 +5210,112 @@ mod tests {
         assert!(lines[2].contains("after_attach_3"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_status_telemetry_persists_in_stopped_and_clears_atomically_on_next_preflight() {
+        let clock = Arc::new(MockClock::new());
+        let frames = Arc::new(ReplayFrameSource::from_frames(vec![make_frame(
+            1,
+            clock.now(),
+            1280,
+            720,
+            0,
+        )]));
+        let backend = Arc::new(TestBackend {
+            clock: Arc::clone(&clock),
+            frames,
+            input: Arc::new(MockInputController::new()),
+            residual_releases: Arc::new(AtomicUsize::new(0)),
+            guards_shutdown_count: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let runner: TaskRunnerFn = Arc::new(|task, ctx, _| {
+            match task {
+                TaskConfig::PondFishing(_) => {
+                    ctx.update_telemetry(TaskTelemetry::Fishing(FishingLiveTelemetry {
+                        mode: "pond".into(),
+                        phase: "reel".into(),
+                        danger: false,
+                        progress: Some(0.5),
+                        detail: "钓获成功".into(),
+                        stats: crate::tasks::fishing::FishingSessionStats {
+                            casts: 2,
+                            catches: 1,
+                            gold_shadow_catches: 1,
+                            ..Default::default()
+                        },
+                        elapsed_secs: 60,
+                        catches_per_hour: 60.0,
+                        catch_rate_pct: 50.0,
+                        last_catch_ms: Some(1_798_761_600_000),
+                    }));
+                }
+                TaskConfig::Cooking(_) => {
+                    ctx.update_telemetry(TaskTelemetry::Cooking(CookingLiveTelemetry {
+                        phase: "menu".into(),
+                        detail: "完成本轮烹饪".into(),
+                        rounds_completed: 2,
+                        max_rounds: 5,
+                        hq_confirmed: 0,
+                        elapsed_secs: 30,
+                        rounds_per_hour: 240.0,
+                    }));
+                }
+                TaskConfig::CoastalFishing(_) => {}
+            }
+            Ok(())
+        });
+
+        let engine = Arc::new(Engine::with_backend(
+            AppConfig::default(),
+            AssetPaths::default(),
+            backend,
+            LogRing::new(32),
+            runner,
+        ));
+        assert!(engine.status_snapshot().telemetry.is_none());
+
+        // Run 1: Fishing publishes telemetry, and Stopped retains it.
+        engine
+            .start(TaskConfig::PondFishing(PondFishingConfig::default()))
+            .expect("fishing run 1 starts");
+        let stopped1 = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("fishing run 1 completes");
+        assert!(matches!(stopped1.phase, EnginePhase::Stopped { run_id: 1, .. }));
+        assert!(
+            matches!(stopped1.telemetry, Some(TaskTelemetry::Fishing(ref f)) if f.stats.gold_shadow_catches == 1),
+            "Stopped snapshot must retain final fishing telemetry: {:?}",
+            stopped1.telemetry
+        );
+        assert_eq!(engine.status_snapshot().telemetry, stopped1.telemetry);
+
+        // Run 2: Pause inside Preflight via prestart hook and assert telemetry was cleared atomically.
+        let saw_cleared_in_preflight = Arc::new(AtomicBool::new(false));
+        let saw_clone = Arc::clone(&saw_cleared_in_preflight);
+        let eng_clone = Arc::clone(&engine);
+        engine.set_prestart_test_hook(Some(Arc::new(move || {
+            let snap = eng_clone.status_snapshot();
+            if snap.phase == EnginePhase::Preflight && snap.telemetry.is_none() {
+                saw_clone.store(true, Ordering::SeqCst);
+            }
+        })));
+
+        engine
+            .start(dummy_cooking_task())
+            .expect("cooking run 2 starts");
+        assert!(
+            saw_cleared_in_preflight.load(Ordering::SeqCst),
+            "Preflight entry must atomically clear previous run's telemetry (R2)"
+        );
+        let stopped2 = engine
+            .wait_until_stopped(Duration::from_secs(2))
+            .expect("cooking run 2 completes");
+        assert!(
+            matches!(stopped2.telemetry, Some(TaskTelemetry::Cooking(ref c)) if c.rounds_completed == 2),
+            "Run 2 must publish fresh cooking telemetry: {:?}",
+            stopped2.telemetry
+        );
     }
 }
