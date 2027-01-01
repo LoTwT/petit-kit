@@ -2347,7 +2347,7 @@ impl PetitBridgeCore {
             EngineStopOutcome::TimedOut { .. } => (false, true, None),
         };
 
-        let wedged = {
+        let (wedged, log_ring) = {
             let mut guard = self
                 .state
                 .lock()
@@ -2355,8 +2355,12 @@ impl PetitBridgeCore {
             if timed_out {
                 guard.wedged = true;
             }
-            guard.wedged
+            (guard.wedged, Arc::clone(&guard.log_ring))
         };
+
+        // Non-blocking flush covers both async graceful stops (`stopTask` / `quitRequest`) and
+        // synchronous `stopSync` without ever consuming the 100 ms stop deadline.
+        log_ring.request_file_flush();
 
         ok_json(StopTaskDto {
             stopped,
@@ -2376,19 +2380,10 @@ impl PetitBridgeCore {
 
     /// Synchronous bounded stop dedicated to `Application.on("quit")` / window close
     /// (guaranteed to stay safely inside NSH's 200 ms quit budget).
-    /// Signals a non-blocking flush on the rolling file log sink after the 100 ms input/worker
-    /// stop path finishes so quit never blocks on disk I/O.
+    /// Non-blocking file log flush is signaled at the end of `execute_stop_target` after the
+    /// 100 ms input/worker stop path completes.
     pub fn stop_sync_json(&self) -> String {
-        let out = self.stop_with_budget_json(SYNC_STOP_TIMEOUT, true);
-        let log_ring = {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(&guard.log_ring)
-        };
-        log_ring.request_file_flush();
-        out
+        self.stop_with_budget_json(SYNC_STOP_TIMEOUT, true)
     }
 
     /// Snapshot current config/paths under lock for read-only blocking probes.

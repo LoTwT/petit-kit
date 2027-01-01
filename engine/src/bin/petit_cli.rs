@@ -1072,6 +1072,21 @@ fn handle_run_start_error(
     }
 }
 
+fn resolve_cli_log_base_dir(config_path: &Path) -> PathBuf {
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            return if parent.is_absolute() {
+                parent.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(parent)
+            };
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn cmd_run(
     task: CliTask,
     poll_ms: u64,
@@ -1079,6 +1094,7 @@ fn cmd_run(
     overrides: RunTaskOverrides,
     config: AppConfig,
     asset_paths: AssetPaths,
+    config_path: &Path,
 ) -> ExitCode {
     let task_cfg = match resolve_run_task_config(task, &config, overrides) {
         Ok(cfg) => cfg,
@@ -1118,15 +1134,12 @@ fn cmd_run(
         }
     }
 
-    let log_base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let log_base_dir = resolve_cli_log_base_dir(config_path);
     let _file_log_guard = match AssetPaths::resolve_logs_dir(&log_base_dir, &config.logs_dir) {
         Ok(abs_logs_dir) => {
             let writer =
                 petit_engine::runtime::FileLogWriter::new(abs_logs_dir, config.log_max_files);
-            for entry in engine.recent_logs(DEFAULT_LOG_RING_CAPACITY) {
-                writer.enqueue(entry);
-            }
-            engine.log_ring().set_file_sink(Some(writer));
+            let _ = engine.log_ring().attach_file_sink_with_replay(writer);
             Some(FileLogDetachGuard(engine.log_ring()))
         }
         Err(err) => {
@@ -2000,6 +2013,7 @@ fn main() -> ExitCode {
                 },
                 config,
                 live_assets,
+                &cli.config,
             )
         }
         Commands::Record {
@@ -2700,6 +2714,7 @@ mod tests {
                 ov_cook_no_eat,
                 cfg.clone(),
                 AssetPaths::default(),
+                Path::new("petit-kit.json"),
             ),
             ExitCode::FAILURE
         );
@@ -2719,7 +2734,15 @@ mod tests {
                 err.contains(expected_word),
                 "unexpected error for {bad_task:?}: {err}"
             );
-            let code = cmd_run(bad_task, 500, None, ov_aim, cfg.clone(), AssetPaths::default());
+            let code = cmd_run(
+                bad_task,
+                500,
+                None,
+                ov_aim,
+                cfg.clone(),
+                AssetPaths::default(),
+                Path::new("petit-kit.json"),
+            );
             assert_eq!(code, ExitCode::FAILURE);
         }
 
@@ -2744,7 +2767,15 @@ mod tests {
                 let err = resolve_run_task_config(task, &cfg, ov)
                     .expect_err("pond + --max-rounds must be rejected");
                 assert!(err.contains("cooking"), "unexpected error: {err}");
-                let code = cmd_run(task, 500, None, ov, cfg.clone(), AssetPaths::default());
+                let code = cmd_run(
+                    task,
+                    500,
+                    None,
+                    ov,
+                    cfg.clone(),
+                    AssetPaths::default(),
+                    Path::new("petit-kit.json"),
+                );
                 assert_eq!(code, ExitCode::FAILURE);
             }
             _ => panic!("expected Commands::Run"),
@@ -2779,6 +2810,7 @@ mod tests {
             ov_batch,
             cfg.clone(),
             AssetPaths::default(),
+            Path::new("petit-kit.json"),
         );
         assert_eq!(code_batch, ExitCode::FAILURE);
 

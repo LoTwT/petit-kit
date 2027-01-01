@@ -170,9 +170,7 @@ impl FileLogWriter {
         }
     }
 
-    /// Signal graceful shutdown without blocking the calling thread; the background worker drains
-    /// pending entries, flushes, and exits asynchronously.
-    pub fn request_shutdown_nonblocking(&self) {
+    fn send_shutdown_signal(&self) {
         let tx = self
             .tx
             .lock()
@@ -181,6 +179,19 @@ impl FileLogWriter {
         if let Some(tx) = tx {
             let _ = tx.try_send(FileLogCommand::Shutdown);
         }
+    }
+
+    /// Signal graceful shutdown and detach the worker `JoinHandle` without blocking the calling
+    /// thread. The background worker drains pending entries, flushes, and exits asynchronously, so
+    /// dropping this `FileLogWriter` after hot-swapping out of `LogRing` will never block the
+    /// caller (e.g. NSH core/UI thread during `saveConfig` / `resetConfig`).
+    pub fn request_shutdown_nonblocking(&self) {
+        self.send_shutdown_signal();
+        let _detached = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 
     /// Wait up to `timeout` for all currently queued log entries to be flushed to disk.
@@ -204,7 +215,7 @@ impl FileLogWriter {
 
     /// Flush pending records and join the worker thread (for deterministic teardown / tests).
     pub fn flush_and_shutdown(&self) {
-        self.request_shutdown_nonblocking();
+        self.send_shutdown_signal();
         let handle = self
             .worker
             .lock()
@@ -361,7 +372,12 @@ fn write_log_entry(
         )?;
 
         if created_new {
-            let _ = prune_owned_log_files(&cfg.output_dir, cfg.max_files);
+            let active_name = segment_filename(&date_key, seg_idx);
+            let _ = prune_owned_log_files_preserving(
+                &cfg.output_dir,
+                cfg.max_files,
+                Some(&active_name),
+            );
         }
 
         *active = Some(ActiveSegment {
@@ -487,6 +503,12 @@ fn open_safe_log_segment(
     )))
 }
 
+/// Win32 `FILE_FLAG_OPEN_REPARSE_POINT`: instructs `CreateFileW` not to follow a terminal
+/// symlink/junction/reparse point (ignored for normal files), so post-open `file.metadata()`
+/// reliably observes `FILE_ATTRIBUTE_REPARSE_POINT` and rejects it without touching the target.
+#[cfg(any(windows, test))]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 fn open_existing_append_nofollow(path: &Path) -> io::Result<(File, u64)> {
     let mut opts = OpenOptions::new();
     opts.write(true).append(true);
@@ -495,14 +517,13 @@ fn open_existing_append_nofollow(path: &Path) -> io::Result<(File, u64)> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "opened log path is not a regular file",
-        ));
-    }
     #[cfg(windows)]
     {
         if is_symlink_or_reparse(&meta) {
@@ -511,6 +532,12 @@ fn open_existing_append_nofollow(path: &Path) -> io::Result<(File, u64)> {
                 "opened log path is a symlink or reparse point",
             ));
         }
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "opened log path is not a regular file",
+        ));
     }
     Ok((file, meta.len()))
 }
@@ -523,16 +550,40 @@ fn is_symlink_open_rejection(err: &io::Error) -> bool {
     err.kind() == ErrorKind::InvalidInput
 }
 
+/// Parse owned filename `petit_kit_<date>[_<seg>].log` into `(date_part, segment_idx)` so equal
+/// filesystem `mtime` ties sort numerically (`_99.log < _100.log`) rather than lexicographically.
+fn parse_owned_segment_key(name: &str) -> Option<(String, u32)> {
+    let stem = name.strip_prefix(LOG_FILE_PREFIX)?.strip_suffix(".log")?;
+    if let Some((date_part, seg_part)) = stem.split_once('_') {
+        let seg_idx = seg_part.parse::<u32>().ok()?;
+        Some((date_part.to_string(), seg_idx))
+    } else {
+        Some((stem.to_string(), 0))
+    }
+}
+
 /// Prune only owned regular log files (`petit_kit_*.log`) inside `output_dir`, retaining the
 /// newest `max_files`. Re-verifies `output_dir` against symlinks/Reparse Points first and skips
 /// any symlink or unrelated file.
 pub fn prune_owned_log_files(output_dir: &Path, max_files: usize) -> Result<usize, RuntimeError> {
+    prune_owned_log_files_preserving(output_dir, max_files, None)
+}
+
+/// Internal rolling prune that counts `protected_name` (the newly opened active log segment)
+/// toward `max_files` while guaranteeing it is never deleted, even under clock rollback or equal
+/// `mtime` ties.
+fn prune_owned_log_files_preserving(
+    output_dir: &Path,
+    max_files: usize,
+    protected_name: Option<&str>,
+) -> Result<usize, RuntimeError> {
     if max_files == 0 {
         return Ok(0);
     }
     ensure_output_dir_safe_for_write(output_dir, "logs_dir")?;
 
-    let mut owned: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    let mut protected_present = false;
+    let mut candidates: Vec<(SystemTime, Option<(String, u32)>, String, PathBuf)> = Vec::new();
     let entries = match fs::read_dir(output_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
@@ -559,19 +610,34 @@ pub fn prune_owned_log_files(output_dir: &Path, max_files: usize) -> Result<usiz
         if is_symlink_or_reparse(&meta) || !meta.is_file() {
             continue;
         }
+        if protected_name.is_some_and(|p| p == name) {
+            protected_present = true;
+            continue;
+        }
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        owned.push((mtime, name.to_string(), path));
+        candidates.push((
+            mtime,
+            parse_owned_segment_key(name),
+            name.to_string(),
+            path,
+        ));
     }
 
-    if owned.len() <= max_files {
+    let total_owned = candidates.len() + usize::from(protected_present);
+    if total_owned <= max_files {
         return Ok(0);
     }
 
-    // Oldest first; tie-break lexicographically by filename so deterministic segment ordering wins.
-    owned.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let to_remove = owned.len() - max_files;
+    // Oldest first; tie-break by numeric `(date_key, segment_idx)` then filename so `_100.log`
+    // is strictly newer than `_99.log` even on coarse-granularity filesystems.
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let to_remove = total_owned - max_files;
     let mut removed = 0usize;
-    for (_, _, path) in owned.into_iter().take(to_remove) {
+    for (_, _, _, path) in candidates.into_iter().take(to_remove) {
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if is_symlink_or_reparse(&meta) || !meta.is_file() {
                 continue;
@@ -746,6 +812,109 @@ mod tests {
             fs::read_dir(&real_target).unwrap().count(),
             0,
             "must never write inside symlinked target dir"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_reparse_open_flag_matches_win32_constant() {
+        assert_eq!(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT, 0x0020_0000);
+    }
+
+    #[test]
+    fn request_shutdown_nonblocking_detaches_worker_before_drop() {
+        let root = make_temp_dir("nonblocking_drop");
+        let logs_dir = root.join("logs");
+
+        let mut cfg = FileLogConfig::new(logs_dir.clone(), 4);
+        cfg.use_utc = true;
+        let writer = FileLogWriter::with_config(cfg);
+        assert!(writer.enqueue(entry(1, 1_798_761_600_000, "INFO", "async drain line")));
+
+        writer.request_shutdown_nonblocking();
+        assert!(
+            writer.worker.lock().unwrap().is_none(),
+            "request_shutdown_nonblocking must detach JoinHandle so Drop never joins on UI thread"
+        );
+        assert!(writer.tx.lock().unwrap().is_none());
+
+        let drop_start = Instant::now();
+        drop(writer);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(50),
+            "Drop after request_shutdown_nonblocking must be immediate"
+        );
+
+        // Give detached worker a brief moment to finish flushing before cleaning temp dir.
+        let target = logs_dir.join("petit_kit_2027-01-01.log");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if fs::read_to_string(&target)
+                .map(|s| s.contains("async drain line"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap_or_default()
+                .contains("async drain line"),
+            "detached worker should still drain and flush queued entries asynchronously"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_protects_active_segment_under_clock_rollback_and_tie_breaks_numerically() {
+        let root = make_temp_dir("prune_protect");
+        let logs_dir = root.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        // 1. Pre-existing owned log with a future mtime (clock rollback scenario) + max_files = 1.
+        let future_file = logs_dir.join("petit_kit_2099-12-31.log");
+        let f = File::create(&future_file).unwrap();
+        let future_time = SystemTime::now() + Duration::from_secs(3600);
+        f.set_modified(future_time).unwrap();
+        drop(f);
+
+        let mut cfg = FileLogConfig::new(logs_dir.clone(), 1);
+        cfg.use_utc = true;
+        let writer = FileLogWriter::with_config(cfg);
+        assert!(writer.enqueue(entry(1, 1_798_761_600_000, "WARN", "active must survive")));
+        writer.flush_and_shutdown();
+
+        let active_path = logs_dir.join("petit_kit_2027-01-01.log");
+        assert!(
+            active_path.exists(),
+            "newly opened active log segment must never be deleted by rolling prune"
+        );
+        assert!(
+            !future_file.exists(),
+            "older non-active owned file should be pruned to honor max_files=1"
+        );
+        assert!(
+            fs::read_to_string(&active_path)
+                .unwrap()
+                .contains("active must survive")
+        );
+
+        // 2. Equal-mtime tie between `_99.log` and `_100.log` must keep `_100.log` (numeric order).
+        let _ = fs::remove_file(&active_path);
+        let seg99 = logs_dir.join("petit_kit_2027-01-01_99.log");
+        let seg100 = logs_dir.join("petit_kit_2027-01-01_100.log");
+        let same_time = SystemTime::now() - Duration::from_secs(10);
+        for p in [&seg99, &seg100] {
+            let f = File::create(p).unwrap();
+            f.set_modified(same_time).unwrap();
+        }
+        let removed = prune_owned_log_files(&logs_dir, 1).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            seg100.exists() && !seg99.exists(),
+            "_100.log must outrank _99.log on equal mtime tie"
         );
 
         let _ = fs::remove_dir_all(&root);

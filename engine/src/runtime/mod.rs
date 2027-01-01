@@ -364,6 +364,27 @@ impl LogRing {
         std::mem::replace(&mut *guard, sink)
     }
 
+    /// Atomically snapshot existing ring entries, install `sink`, and enqueue the snapshot into
+    /// `sink` under lock order `entries -> file_sink` so concurrent `push()` calls cannot drop
+    /// or duplicate startup entries across the replay-to-attach boundary.
+    pub fn attach_file_sink_with_replay(
+        &self,
+        sink: Arc<FileLogWriter>,
+    ) -> Option<Arc<FileLogWriter>> {
+        let entries_guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sink_guard = self
+            .file_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in entries_guard.iter() {
+            sink.enqueue(entry.clone());
+        }
+        std::mem::replace(&mut *sink_guard, Some(sink))
+    }
+
     /// Return the currently attached file log sink (if any).
     pub fn file_sink(&self) -> Option<Arc<FileLogWriter>> {
         self.file_sink
@@ -384,7 +405,7 @@ impl LogRing {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let entry = {
+        let (entry, sink) = {
             let mut guard = self
                 .entries
                 .lock()
@@ -400,9 +421,16 @@ impl LogRing {
                 message: message.into(),
             };
             guard.push_back(entry.clone());
-            entry
+            // Acquire `file_sink` under `entries` (strict DAG `entries -> file_sink`) so
+            // `attach_file_sink_with_replay` is atomic relative to concurrent `push` calls.
+            let sink = self
+                .file_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (entry, sink)
         };
-        if let Some(sink) = self.file_sink() {
+        if let Some(sink) = sink {
             sink.enqueue(entry);
         }
     }
@@ -5138,6 +5166,43 @@ mod tests {
         assert_eq!(b_files.len(), 1);
         assert!(fs::read_to_string(a_files[0].path()).unwrap().contains("in_sink_a"));
         assert!(fs::read_to_string(b_files[0].path()).unwrap().contains("in_sink_b"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_ring_attach_file_sink_with_replay_captures_startup_and_post_attach_atomically() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "petit_ring_replay_{}_{nanos}",
+            std::process::id()
+        ));
+        let dir = root.join("logs");
+
+        let ring = LogRing::new(64);
+        ring.push("INFO", "startup_1");
+        ring.push("INFO", "startup_2");
+
+        let mut cfg = FileLogConfig::new(dir.clone(), 4);
+        cfg.use_utc = true;
+        let sink = FileLogWriter::with_config(cfg);
+        assert!(ring.attach_file_sink_with_replay(Arc::clone(&sink)).is_none());
+        ring.push("WARN", "after_attach_3");
+        let prev = ring.set_file_sink(None).expect("sink attached");
+        prev.flush_and_shutdown();
+
+        assert_eq!(sink.written_count(), 3);
+        let files: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(files.len(), 1);
+        let content = fs::read_to_string(files[0].path()).unwrap();
+        let lines: Vec<_> = content.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 exact lines, got: {lines:?}");
+        assert!(lines[0].contains("startup_1"));
+        assert!(lines[1].contains("startup_2"));
+        assert!(lines[2].contains("after_attach_3"));
 
         let _ = fs::remove_dir_all(&root);
     }
