@@ -29,6 +29,8 @@ pub const DEFAULT_OVERLAY_MARGIN_DP: u32 = 16;
 pub const COMPACT_DP_SIZE: [u32; 2] = [380, 58];
 /// Expanded fishing daily-report card logical dimensions (`dp`).
 pub const EXPANDED_FISHING_DP_SIZE: [u32; 2] = [436, 256];
+/// Expanded fishing session-only card logical dimensions (`dp`).
+pub const EXPANDED_FISHING_SESSION_DP_SIZE: [u32; 2] = [400, 174];
 /// Expanded cooking summary card logical dimensions (`dp`).
 pub const EXPANDED_COOKING_DP_SIZE: [u32; 2] = [380, 128];
 
@@ -219,6 +221,51 @@ pub fn scale_dp_offset_to_px(dp: i32, dpi: u32) -> i32 {
 pub fn px_offset_to_dp(px: i32, dpi: u32) -> i32 {
     let eff_dpi = dpi.max(96) as f64;
     ((px as f64) * 96.0 / eff_dpi).round() as i32
+}
+
+/// Inverse of [`compute_overlay_rect`]'s `Custom` branch: convert a dragged window's top-left
+/// physical-pixel origin `(win_left, win_top)` back into persisted `(custom_x, custom_y)` values.
+///
+/// - `Game` anchor mode: logical `dp` offset relative to `game_client.unwrap_or(monitor_work)`.
+/// - `Desktop` anchor mode: virtual-screen physical pixel coordinates `(win_left, win_top)`.
+pub fn drag_window_origin_to_custom_coords(
+    anchor_mode: OverlayAnchorMode,
+    win_left: i32,
+    win_top: i32,
+    dpi: u32,
+    game_client: Option<RectI32>,
+    monitor_work: RectI32,
+) -> (i32, i32) {
+    match anchor_mode {
+        OverlayAnchorMode::Game => {
+            let anchor = game_client.unwrap_or(monitor_work);
+            (
+                px_offset_to_dp(win_left - anchor.left, dpi),
+                px_offset_to_dp(win_top - anchor.top, dpi),
+            )
+        }
+        OverlayAnchorMode::Desktop => (win_left, win_top),
+    }
+}
+
+/// Choose the probe rectangle passed to `MonitorFromRect(..., MONITOR_DEFAULTTONEAREST)` to
+/// resolve the target monitor's `rcWork`.
+///
+/// When `anchor_mode == Desktop` and `position == Custom`, probes at `(cfg.custom_x, cfg.custom_y)`
+/// so secondary-monitor custom coordinates stay on their intended display instead of being
+/// clamped back to the primary monitor where the HWND was initially created.
+pub fn select_monitor_probe_rect(
+    cfg: &OverlayConfig,
+    game_client: Option<RectI32>,
+    fallback_win_rect: RectI32,
+) -> RectI32 {
+    if let Some(gc) = game_client {
+        return gc;
+    }
+    if cfg.anchor_mode == OverlayAnchorMode::Desktop && cfg.position == OverlayPosition::Custom {
+        return RectI32::from_xywh(cfg.custom_x, cfg.custom_y, 1, 1);
+    }
+    fallback_win_rect
 }
 
 /// Compute the final physical-pixel overlay rectangle for `cfg` and `dp_size`, clamped strictly
@@ -418,16 +465,41 @@ pub fn build_overlay_view_model(
             opacity_alpha,
             preview_active,
         ),
-        None => build_fishing_view_model(
-            None,
-            daily_report,
-            cfg.scope,
-            mode,
-            is_active_engine,
-            interactive_drag_allowed,
-            opacity_alpha,
-            preview_active,
-        ),
+        None => {
+            let is_cooking_task = matches!(
+                &status.phase,
+                EnginePhase::Running { task_name, .. } if task_name == "cooking"
+            );
+            if is_cooking_task {
+                let placeholder = CookingLiveTelemetry {
+                    phase: "preflight".into(),
+                    detail: "等待首帧做菜状态".into(),
+                    rounds_completed: 0,
+                    max_rounds: 0,
+                    hq_confirmed: 0,
+                    elapsed_secs: 0,
+                    rounds_per_hour: 0.0,
+                };
+                build_cooking_view_model(
+                    &placeholder,
+                    mode,
+                    interactive_drag_allowed,
+                    opacity_alpha,
+                    preview_active,
+                )
+            } else {
+                build_fishing_view_model(
+                    None,
+                    daily_report,
+                    cfg.scope,
+                    mode,
+                    is_active_engine,
+                    interactive_drag_allowed,
+                    opacity_alpha,
+                    preview_active,
+                )
+            }
+        }
     }
 }
 
@@ -581,7 +653,58 @@ fn build_fishing_view_model(
 
     let (dp_size, detail_rows) = if mode == OverlayDisplayMode::Expanded {
         let mut rows = Vec::new();
-        if let Some(d) = daily {
+        if scope == OverlayScope::Session {
+            if let Some(f) = live {
+                rows.push(OverlayDetailRow {
+                    left: "本次钓获 / 抛竿".into(),
+                    right: format!(
+                        "{} 条 / {} 竿 ({:.0}%)",
+                        f.stats.catches, f.stats.casts, f.catch_rate_pct
+                    ),
+                    highlight: true,
+                });
+                rows.push(OverlayDetailRow {
+                    left: "金影 / 新图鉴".into(),
+                    right: format!(
+                        "金影 {} · 新图鉴 {}",
+                        f.stats.gold_shadow_catches, f.stats.new_catches
+                    ),
+                    highlight: false,
+                });
+                rows.push(OverlayDetailRow {
+                    left: "脱钩 / 取消 / 超时".into(),
+                    right: format!(
+                        "{} / {} / {}",
+                        f.stats.escaped, f.stats.cancelled, f.stats.timed_out
+                    ),
+                    highlight: false,
+                });
+                rows.push(OverlayDetailRow {
+                    left: "红线松手 / 自动进食".into(),
+                    right: format!(
+                        "红线 {} · 进食 {}",
+                        f.stats.red_line_releases, f.stats.auto_eats
+                    ),
+                    highlight: false,
+                });
+                rows.push(OverlayDetailRow {
+                    left: "本次时长 / 效率".into(),
+                    right: format!(
+                        "{} · {:.1} 条/h",
+                        format_mm_ss(f.elapsed_secs),
+                        f.catches_per_hour
+                    ),
+                    highlight: false,
+                });
+            } else {
+                rows.push(OverlayDetailRow {
+                    left: "统计口径".into(),
+                    right: "本次会话实时计数（暂无数据）".into(),
+                    highlight: false,
+                });
+            }
+            (EXPANDED_FISHING_SESSION_DP_SIZE, rows)
+        } else if let Some(d) = daily {
             rows.push(OverlayDetailRow {
                 left: format!("今日 {} ({} 场)", d.game_day, d.sessions),
                 right: format!(
@@ -629,14 +752,15 @@ fn build_fishing_view_model(
                     highlight: false,
                 });
             }
+            (EXPANDED_FISHING_DP_SIZE, rows)
         } else {
             rows.push(OverlayDetailRow {
                 left: "统计口径".into(),
-                right: "本次会话实时计数".into(),
+                right: "今日暂无钓鱼日报数据".into(),
                 highlight: false,
             });
+            (EXPANDED_FISHING_DP_SIZE, rows)
         }
-        (EXPANDED_FISHING_DP_SIZE, rows)
     } else {
         (COMPACT_DP_SIZE, Vec::new())
     };
@@ -869,5 +993,105 @@ mod tests {
         fixup_gdi_premultiplied_bgra(&mut buf, bg, 224);
         assert_eq!(buf[3], 224, "card background must get non-zero alpha");
         assert_eq!(&buf[4..8], &[255, 255, 255, 255], "text pixel must be fully opaque");
+    }
+
+    #[test]
+    fn drag_origin_roundtrip_at_125_dpi_and_secondary_monitor_probe() {
+        let sec_monitor = RectI32::new(1920, 0, 3840, 1040);
+        let dpi = 120; // Stage 0 125% DPI
+
+        // 1. Game anchor with NO game window open: fallback anchor is `monitor_work`, and drag
+        // roundtrips cleanly in dp without 1.25x jump or monitor-origin shift.
+        let (cx, cy) = drag_window_origin_to_custom_coords(
+            OverlayAnchorMode::Game,
+            2045, // 1920 + 125 px = +100 dp at 125% DPI
+            100,  // 0 + 100 px = +80 dp at 125% DPI
+            dpi,
+            None,
+            sec_monitor,
+        );
+        assert_eq!((cx, cy), (100, 80));
+        let mut cfg = OverlayConfig::default();
+        cfg.anchor_mode = OverlayAnchorMode::Game;
+        cfg.position = OverlayPosition::Custom;
+        cfg.custom_x = cx;
+        cfg.custom_y = cy;
+        let placed = compute_overlay_rect(&cfg, COMPACT_DP_SIZE, dpi, None, sec_monitor);
+        assert_eq!((placed.left, placed.top), (2045, 100));
+
+        // 2. Desktop + Custom on secondary monitor probes `(custom_x, custom_y)` rather than (0, 0).
+        let mut desk = OverlayConfig::default();
+        desk.anchor_mode = OverlayAnchorMode::Desktop;
+        desk.position = OverlayPosition::Custom;
+        desk.custom_x = 2200;
+        desk.custom_y = 120;
+        let probe = select_monitor_probe_rect(&desk, None, RectI32::new(0, 0, 380, 58));
+        assert_eq!(probe, RectI32::from_xywh(2200, 120, 1, 1));
+        let desk_rect = compute_overlay_rect(&desk, COMPACT_DP_SIZE, 96, None, sec_monitor);
+        assert_eq!((desk_rect.left, desk_rect.top), (2200, 120));
+    }
+
+    #[test]
+    fn cooking_running_placeholder_and_fishing_session_scope_expanded_rows() {
+        let mut cfg = OverlayConfig::default();
+        cfg.display_mode = OverlayDisplayMode::Expanded;
+        cfg.scope = OverlayScope::Session;
+        let report = sample_daily_report();
+
+        // Cooking Running before first telemetry frame -> cooking placeholder, zero fishing rows.
+        let cooking_boot = EngineStatus {
+            phase: EnginePhase::Running {
+                run_id: 2,
+                task_name: "cooking".into(),
+                phase_label: "preflight".into(),
+                started_ms: 0,
+            },
+            estop_vk: 0x79,
+            freeze_threshold_ms: 1500,
+            telemetry: None,
+        };
+        let vm_cook = build_overlay_view_model(&cfg, &cooking_boot, Some(&report), false, None);
+        assert_eq!(vm_cook.title, "自动做菜");
+        assert_eq!(vm_cook.scope_badge, "本次");
+        assert!(vm_cook.detail_rows.iter().all(|r| !r.left.contains("23:00")));
+
+        // Fishing Expanded with Session scope renders session stats instead of daily hourly table.
+        let fish_running = EngineStatus {
+            phase: EnginePhase::Running {
+                run_id: 3,
+                task_name: "pond_fishing".into(),
+                phase_label: "patrol".into(),
+                started_ms: 0,
+            },
+            estop_vk: 0x79,
+            freeze_threshold_ms: 1500,
+            telemetry: Some(TaskTelemetry::Fishing(FishingLiveTelemetry {
+                mode: "pond".into(),
+                phase: "reel".into(),
+                danger: false,
+                progress: Some(0.5),
+                detail: "持续拉线".into(),
+                stats: FishingSessionStats {
+                    casts: 5,
+                    catches: 4,
+                    new_catches: 1,
+                    gold_shadow_catches: 2,
+                    escaped: 1,
+                    cancelled: 0,
+                    timed_out: 0,
+                    red_line_releases: 3,
+                    dialogues_dismissed: 1,
+                    auto_eats: 1,
+                },
+                elapsed_secs: 300,
+                catches_per_hour: 48.0,
+                catch_rate_pct: 80.0,
+                last_catch_ms: None,
+            })),
+        };
+        let vm_session = build_overlay_view_model(&cfg, &fish_running, Some(&report), false, None);
+        assert_eq!(vm_session.scope_badge, "本次");
+        assert!(vm_session.detail_rows.iter().any(|r| r.left.contains("本次钓获")));
+        assert!(vm_session.detail_rows.iter().all(|r| !r.left.contains("23:00")));
     }
 }

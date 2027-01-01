@@ -314,6 +314,11 @@ export function PetitApp(props: PetitAppProps) {
     return v !== null && v.valid;
   };
 
+  const hasOverlayToggleConflict = () => {
+    const cfg = draftConfig();
+    return cfg.overlay.toggle_vk !== null && cfg.overlay.toggle_vk === cfg.estop_vk;
+  };
+
   const canSave = () => {
     const s = status();
     if (quitting() || s.wedged || statusPollError() !== null || isConfigBlocked()) {
@@ -324,6 +329,7 @@ export function PetitApp(props: PetitAppProps) {
     }
     if (isEngineActivePhase(s.phase, s.starting)) return false;
     if (hasEmptyFields()) return false;
+    if (hasOverlayToggleConflict()) return false;
     return true;
   };
 
@@ -958,7 +964,15 @@ export function PetitApp(props: PetitAppProps) {
 
   // R3 + RR1 + RR2: Unified, idempotent exit emergency-stop entry point that never relies solely
   // on stale 250ms polled `status()` and runs before listener teardown or `bridge.dispose()`.
+  const clearOverlayPreviewIfActive = () => {
+    if (overlayPreview()) {
+      overlayPreview.set(false);
+      bridge.setOverlayPreview(false);
+    }
+  };
+
   const ensureStoppedOnExit = () => {
+    clearOverlayPreviewIfActive();
     if (exitStopDone) return;
     let needsStop =
       startInFlight() ||
@@ -976,12 +990,21 @@ export function PetitApp(props: PetitAppProps) {
       }
     }
     exitStopDone = true;
-    if (overlayPreview()) {
-      overlayPreview.set(false);
-      bridge.setOverlayPreview(false);
-    }
     if (needsStop) {
       bridge.stopSync();
+    }
+  };
+
+  const teardownOnQuit = () => {
+    disposed = true;
+    clearInterval(pollTimer);
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
+    ensureStoppedOnExit();
+    if (ownsBridge) {
+      bridge.dispose();
     }
   };
 
@@ -1017,7 +1040,7 @@ export function PetitApp(props: PetitAppProps) {
   try {
     unsubHooks.push(
       Application.on("quit", () => {
-        ensureStoppedOnExit();
+        teardownOnQuit();
       }),
     );
   } catch {
@@ -1033,6 +1056,7 @@ export function PetitApp(props: PetitAppProps) {
         // in while stopTask() is awaiting.
         quitting.set(true);
         stopInFlight.set(true);
+        clearOverlayPreviewIfActive();
         const startGenAtQuit = activeStartGen;
         const hadInFlightStart = startInFlight();
         try {
@@ -1413,8 +1437,8 @@ export function PetitApp(props: PetitAppProps) {
                 updateNonNegativeIntField(
                   "settings.overlay.custom_x",
                   value,
-                  -3840,
-                  7680,
+                  -15360,
+                  15360,
                   (cfg, v) => {
                     cfg.overlay.custom_x = v;
                   },
@@ -1424,8 +1448,8 @@ export function PetitApp(props: PetitAppProps) {
                 updateNonNegativeIntField(
                   "settings.overlay.custom_y",
                   value,
-                  -2160,
-                  4320,
+                  -8640,
+                  8640,
                   (cfg, v) => {
                     cfg.overlay.custom_y = v;
                   },

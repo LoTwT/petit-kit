@@ -2103,11 +2103,12 @@ test("PR3: SettingsTab overlay controls, DesktopTwin anti_capture hint, custom c
   await app.wait(80);
   expect(app.shows("overlay-preview-active-hint")).toBe(false);
 
-  // Choosing toggle_vk matching estop_vk shows inline conflict warning.
+  // Choosing toggle_vk matching estop_vk shows inline conflict warning and disables save-config-btn.
   await app.press("settings-estop-f9");
   await app.press("settings-overlay-toggle-f9");
   await app.wait(60);
   expect(app.shows("overlay-toggle-vk-conflict")).toBe(true);
+  expect(app.enabled("save-config-btn")).toBe(false);
 
   const callsRaw = app.storage()["mock_calls"];
   const calls = JSON.parse(callsRaw ?? "[]") as Array<{

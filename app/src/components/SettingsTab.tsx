@@ -438,8 +438,8 @@ export function SettingsTab(props: SettingsTabProps) {
                   ? null
                   : props.config().overlay.custom_x
               }
-              min={-3840}
-              max={7680}
+              min={-15360}
+              max={15360}
               step={8}
               disabled={props.disabled}
               invalid={() => props.isEmptyField("settings.overlay.custom_x")}
@@ -454,8 +454,8 @@ export function SettingsTab(props: SettingsTabProps) {
                   ? null
                   : props.config().overlay.custom_y
               }
-              min={-2160}
-              max={4320}
+              min={-8640}
+              max={8640}
               step={8}
               disabled={props.disabled}
               invalid={() => props.isEmptyField("settings.overlay.custom_y")}

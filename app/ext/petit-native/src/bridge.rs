@@ -2967,9 +2967,11 @@ impl PetitBridgeCore {
 
 impl Drop for PetitBridgeCore {
     fn drop(&mut self) {
-        if let Ok(guard) = self.state.lock() {
-            guard.overlay.request_shutdown_nonblocking();
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .overlay
+            .request_shutdown_nonblocking();
     }
 }
 

@@ -31,9 +31,9 @@ mod imp {
         query_window_geometry, resolve_target_hwnd, ThreadDpiGuard,
     };
     use crate::runtime::overlay::{
-        build_overlay_view_model, compute_overlay_rect, fixup_gdi_premultiplied_bgra,
-        px_offset_to_dp, scale_dp_to_px, OverlayAnchorMode, OverlayDisplayMode, OverlayViewModel,
-        RectI32,
+        build_overlay_view_model, compute_overlay_rect, drag_window_origin_to_custom_coords,
+        fixup_gdi_premultiplied_bgra, scale_dp_to_px, select_monitor_probe_rect,
+        OverlayAnchorMode, OverlayDisplayMode, OverlayPosition, OverlayViewModel, RectI32,
     };
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
@@ -99,6 +99,9 @@ mod imp {
         daily_report: Option<FishingDailyReport>,
         preview_active: bool,
         dragged_custom: Option<(i32, i32)>,
+        /// Preserves the dragged preview position across 250 ms `statusSnapshot()` polls carrying
+        /// the unchanged saved `OverlayConfig` until preview ends or `config` actually changes.
+        preview_drag_override: Option<(i32, i32)>,
     }
 
     pub struct OverlayControllerInner {
@@ -122,6 +125,7 @@ mod imp {
                     daily_report: None,
                     preview_active: false,
                     dragged_custom: None,
+                    preview_drag_override: None,
                 })),
                 shutdown: Arc::new(AtomicBool::new(false)),
                 hwnd_raw: Arc::new(AtomicIsize::new(0)),
@@ -153,6 +157,9 @@ mod imp {
                     .shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !preview_active || guard.config != config {
+                    guard.preview_drag_override = None;
+                }
                 guard.config = config;
                 guard.status = status;
                 guard.daily_report = daily_report;
@@ -378,8 +385,12 @@ mod imp {
         drag_start_cursor: POINT,
         drag_start_win: POINT,
         last_game_client: Option<RectI32>,
+        last_game_hwnd: Option<isize>,
+        last_monitor_work: RectI32,
         last_dpi: u32,
         last_anchor_mode: OverlayAnchorMode,
+        applied_affinity: Option<bool>,
+        anti_capture_fail_logged: bool,
     }
 
     impl OverlayWindowState {
@@ -393,8 +404,16 @@ mod imp {
                     .shared
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut cfg = guard.config.clone();
+                if guard.preview_active {
+                    if let Some((cx, cy)) = guard.preview_drag_override {
+                        cfg.position = OverlayPosition::Custom;
+                        cfg.custom_x = cx;
+                        cfg.custom_y = cy;
+                    }
+                }
                 (
-                    guard.config.clone(),
+                    cfg,
                     guard.status.clone(),
                     guard.daily_report.clone(),
                     guard.preview_active,
@@ -406,7 +425,12 @@ mod imp {
                 self.hotkey_override = None;
             }
 
-            self.sync_hotkey(hwnd, cfg.toggle_vk);
+            let is_active_engine = matches!(
+                status.phase,
+                crate::runtime::EnginePhase::Preflight
+                    | crate::runtime::EnginePhase::Running { .. }
+                    | crate::runtime::EnginePhase::Stopping
+            );
 
             let vm = build_overlay_view_model(
                 &cfg,
@@ -427,27 +451,43 @@ mod imp {
             }
 
             // In `Game` anchor mode (outside explicit SettingsTab preview), show ONLY while the
-            // game window exists, is not minimized, and holds foreground focus.
+            // game window exists, is not minimized, and holds foreground focus. Cache valid game
+            // HWND to avoid ~9 Hz full-desktop EnumWindows + QueryDisplayConfig rescans.
             let game_client = if cfg.anchor_mode == OverlayAnchorMode::Game {
-                match resolve_target_hwnd(None, None).ok() {
-                    Some(win) => {
-                        let valid = is_window_valid(win.hwnd);
-                        let iconic = is_window_minimized(win.hwnd);
-                        let fg = is_window_foreground(win.hwnd);
-                        if !valid || iconic || (!preview_active && !fg) {
+                let cached_valid = self.last_game_hwnd.filter(|&h| is_window_valid(h));
+                let target_hwnd = match cached_valid {
+                    Some(h) => Some(h),
+                    None => {
+                        let resolved = resolve_target_hwnd(None, None).ok().map(|w| w.hwnd);
+                        self.last_game_hwnd = resolved;
+                        resolved
+                    }
+                };
+                match target_hwnd {
+                    Some(win_hwnd) => {
+                        let iconic = is_window_minimized(win_hwnd);
+                        let fg = is_window_foreground(win_hwnd);
+                        if iconic {
+                            if !preview_active {
+                                self.hide(hwnd);
+                                return;
+                            }
+                            None
+                        } else if !preview_active && !fg {
                             self.hide(hwnd);
                             return;
+                        } else {
+                            query_window_geometry(hwnd_from_raw(win_hwnd))
+                                .ok()
+                                .map(|g| {
+                                    RectI32::from_xywh(
+                                        g.client_origin[0],
+                                        g.client_origin[1],
+                                        g.client_size[0],
+                                        g.client_size[1],
+                                    )
+                                })
                         }
-                        query_window_geometry(hwnd_from_raw(win.hwnd))
-                            .ok()
-                            .map(|g| {
-                                RectI32::from_xywh(
-                                    g.client_origin[0],
-                                    g.client_origin[1],
-                                    g.client_size[0],
-                                    g.client_size[1],
-                                )
-                            })
                     }
                     None => {
                         if !preview_active {
@@ -461,36 +501,59 @@ mod imp {
                 None
             };
 
-            // Enforce fail-closed `WDA_EXCLUDEFROMCAPTURE` BEFORE any `ShowWindow` (R6).
-            let affinity = if cfg.anti_capture {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            };
-            if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, affinity) } {
-                if cfg.anti_capture {
-                    tracing::warn!(
-                        error = %err,
-                        "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed; refusing to show overlay fail-closed"
-                    );
-                    self.hide(hwnd);
-                    return;
+            // Enforce fail-closed `WDA_EXCLUDEFROMCAPTURE` BEFORE any `ShowWindow` (R6), caching
+            // the applied state and rate-limiting repeated failure logs to once per transition.
+            if self.applied_affinity != Some(cfg.anti_capture) {
+                let affinity = if cfg.anti_capture {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
+                match unsafe { SetWindowDisplayAffinity(hwnd, affinity) } {
+                    Ok(()) => {
+                        self.applied_affinity = Some(cfg.anti_capture);
+                        self.anti_capture_fail_logged = false;
+                    }
+                    Err(err) => {
+                        if cfg.anti_capture {
+                            if !self.anti_capture_fail_logged {
+                                self.anti_capture_fail_logged = true;
+                                tracing::warn!(
+                                    error = %err,
+                                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed; refusing to show overlay fail-closed"
+                                );
+                            }
+                            self.hide(hwnd);
+                            return;
+                        }
+                    }
                 }
             }
 
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let probe_rect = game_client.unwrap_or_else(|| {
+            // R1 / Required-2: Register global `toggle_vk` ONLY while a task is actively running
+            // and the overlay is actually visible (never in Idle/Stopped/preview/hidden states).
+            let desired_hotkey = if is_active_engine && cfg.enabled {
+                cfg.toggle_vk
+            } else {
+                None
+            };
+            self.sync_hotkey(hwnd, desired_hotkey);
+
+            let fallback_win_rect = {
                 let mut wr = RECT::default();
                 if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
                     RectI32::new(wr.left, wr.top, wr.right, wr.bottom)
                 } else {
                     RectI32::new(0, 0, 1920, 1080)
                 }
-            });
+            };
+            let probe_rect = select_monitor_probe_rect(&cfg, game_client, fallback_win_rect);
             let monitor_work = query_nearest_monitor_work(probe_rect);
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let rect = compute_overlay_rect(&cfg, vm.dp_size, dpi, game_client, monitor_work);
 
             self.last_game_client = game_client;
+            self.last_monitor_work = monitor_work;
             self.last_dpi = dpi;
             self.last_anchor_mode = cfg.anchor_mode;
 
@@ -502,6 +565,7 @@ mod imp {
         }
 
         fn hide(&mut self, hwnd: HWND) {
+            self.sync_hotkey(hwnd, None);
             if self.dragging {
                 self.dragging = false;
                 let _ = unsafe { ReleaseCapture() };
@@ -1003,8 +1067,12 @@ mod imp {
             drag_start_cursor: POINT::default(),
             drag_start_win: POINT::default(),
             last_game_client: None,
+            last_game_hwnd: None,
+            last_monitor_work: RectI32::new(0, 0, 1920, 1080),
             last_dpi: 96,
             last_anchor_mode: OverlayAnchorMode::Game,
+            applied_affinity: None,
+            anti_capture_fail_logged: false,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -1058,7 +1126,7 @@ mod imp {
         }
 
         let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1156,19 +1224,17 @@ mod imp {
                             let _ = ReleaseCapture();
                             let mut wr = RECT::default();
                             if GetWindowRect(hwnd, &mut wr).is_ok() {
-                                let (cx, cy) = match (st.last_anchor_mode, st.last_game_client) {
-                                    (OverlayAnchorMode::Game, Some(gc)) => (
-                                        px_offset_to_dp(wr.left - gc.left, st.last_dpi),
-                                        px_offset_to_dp(wr.top - gc.top, st.last_dpi),
-                                    ),
-                                    _ => (wr.left, wr.top),
-                                };
+                                let (cx, cy) = drag_window_origin_to_custom_coords(
+                                    st.last_anchor_mode,
+                                    wr.left,
+                                    wr.top,
+                                    st.last_dpi,
+                                    st.last_game_client,
+                                    st.last_monitor_work,
+                                );
                                 if let Ok(mut shared) = st.shared.lock() {
                                     shared.dragged_custom = Some((cx, cy));
-                                    shared.config.position =
-                                        crate::runtime::overlay::OverlayPosition::Custom;
-                                    shared.config.custom_x = cx;
-                                    shared.config.custom_y = cy;
+                                    shared.preview_drag_override = Some((cx, cy));
                                 }
                             }
                         }
