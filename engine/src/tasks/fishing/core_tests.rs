@@ -8586,11 +8586,12 @@ fn p1_v2_calibration_upgrades_v1_persists_grid_gain_and_plans_segmented_damped_m
     let mut tracker = AdaptiveFlickTracker::new(store.clone());
     tracker.begin_attempt();
     // Sent 100 mickeys at 0.4 px/mickey -> expected 40 px; actual 32 px -> req_mul = 1.25.
+    // Smooths from neutral 1.0 baseline via alpha = 0.20 -> 1.05.
     let _ = tracker.observe_move_at(100, 0, 32.0, 0.0, RefPoint::new(200, 120));
     let cell_mul = tracker.working().grid_multiplier_at(RefPoint::new(200, 120));
     assert!(
-        (cell_mul - 1.25).abs() < 0.01,
-        "3x3 grid cell (0,0) should learn local multiplier 1.25, got {cell_mul}"
+        (cell_mul - 1.05).abs() < 0.01,
+        "3x3 grid cell (0,0) should smooth from 1.0 baseline toward 1.25 (expected ~1.05), got {cell_mul}"
     );
     assert_eq!(
         tracker.working().grid_multiplier_at(RefPoint::new(1100, 600)),
@@ -8601,7 +8602,7 @@ fn p1_v2_calibration_upgrades_v1_persists_grid_gain_and_plans_segmented_damped_m
 
     let reloaded = store.load();
     assert_eq!(reloaded.version, 2);
-    assert!((reloaded.grid_multiplier_at(RefPoint::new(200, 120)) - 1.25).abs() < 0.01);
+    assert!((reloaded.grid_multiplier_at(RefPoint::new(200, 120)) - 1.05).abs() < 0.01);
 
     // 3. Segmented braking & cold-start damping on long moves (> 105 px) vs 1.0 on <= 105 px.
     let cold_tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
@@ -8617,7 +8618,47 @@ fn p1_v2_calibration_upgrades_v1_persists_grid_gain_and_plans_segmented_damped_m
         cold_tracker.plan_move_damped(80.0, 0.0, RefPoint::new(640, 360), 2000, 2000);
     assert_eq!(raw_short, damped_short, "precision <= 105 px move keeps 1.0 direct convergence");
 
-    // 4. Out-of-bounds grid_gain fails validation.
+    // 4. R3: Cold-start global DPI divergence (`0.22 px/mickey` vs default `0.3125`) must NOT
+    //    pollute `grid_gain` during `Cold`/`Probing`; only once `Confirmed` does `observe_move_at`
+    //    smooth local `grid_gain` from the neutral `1.0` baseline.
+    let mut cold_div = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    cold_div.begin_attempt();
+    let corner = RefPoint::new(150, 120);
+    // Step 1 (`Cold -> Probing`) at 0.22 px/mickey:
+    cold_div.observe_move_at(200, 0, 44.0, 0.0, corner);
+    assert_eq!(
+        cold_div.working().grid_multiplier_at(corner),
+        1.0,
+        "Cold move must not pollute 3x3 grid_gain with global DPI divergence"
+    );
+    // Step 2 (`Probing -> Confirmed`) at 0.22 px/mickey:
+    cold_div.observe_move_at(200, 0, 44.0, 0.0, corner);
+    assert_eq!(
+        cold_div.working().x.confidence,
+        CalibrationConfidence::Confirmed
+    );
+    assert_eq!(
+        cold_div.working().grid_multiplier_at(corner),
+        1.0,
+        "Probing->Confirmed move must still keep grid_gain neutral"
+    );
+    // Step 3 (already `Confirmed`) with local perspective foreshortening (actual 35 px vs 44 px expected -> ratio ~1.257):
+    cold_div.observe_move_at(200, 0, 35.0, 0.0, corner);
+    let smoothed = cold_div.working().grid_multiplier_at(corner);
+    assert!(
+        smoothed > 1.02 && smoothed < 1.15,
+        "Confirmed local foreshortening must smooth gently from 1.0 baseline (got {smoothed})"
+    );
+
+    // 5. F1: `landing_bias` EMA update and out-of-bounds validation.
+    let mut cal_bias = FlickCalibration::default();
+    cal_bias.observe_landing_bias(10.0, -8.0);
+    assert!(cal_bias.landing_bias[0] > 0.0 && cal_bias.landing_bias[1] < 0.0);
+    assert!(cal_bias.is_valid());
+    cal_bias.landing_bias[0] = 30.0;
+    assert!(!cal_bias.is_valid());
+
+    // 6. Out-of-bounds grid_gain fails validation.
     let mut bad = FlickCalibration::default();
     bad.grid_gain[1][1] = 3.5;
     assert!(!bad.is_valid());
@@ -8875,6 +8916,93 @@ fn p1_is_clamped_early_exit_and_six_direction_micro_probing() {
         assert!(
             matches!(out, FlickCastOutcome::CastReleased { steps, .. } if steps >= 1),
             "6-direction MicroProbing must locate offset Solid hitbox instead of OnTargetMiss, got {out:?}"
+        );
+    }
+
+    // Part C (R4): Non-zero residual error (`dist = 5 px`, reticle hovering at 635, 320 when
+    // targeting 640, 320 -> `dx != 0`) must still enter 6-direction MicroProbing after 2 near-target
+    // Miss frames AND converge cleanly to `OnTargetMiss` (not `StepLimitReached`) if all 6 fail.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let reticle_xy = Arc::new(Mutex::new((635.0_f64, 320.0_f64)));
+        let r_obs = Arc::clone(&reticle_xy);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                let mut pos = r_obs.lock().unwrap();
+                // Simulate slight quantization keeping the initial center step at (636, 320)
+                // (4 px residual != 0), while allowing 16 px micro-probe hops to move freely.
+                if dx.abs() <= 20 && dy.abs() <= 20 {
+                    pos.0 = 636.0;
+                    pos.1 = 320.0;
+                } else {
+                    pos.0 += f64::from(*dx) / 3.2;
+                    pos.1 += f64::from(*dy) / 3.2;
+                }
+            }
+        }));
+        let r_fr = Arc::clone(&reticle_xy);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let (rx, ry) = *r_fr.lock().unwrap();
+                    draw_cast_reticle(
+                        &mut img,
+                        RefPoint::new(rx.round() as u32, ry.round() as u32),
+                        true,
+                    );
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, _: i32, _: i32| Ok(make_cls(ReticleClass::Miss));
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                tolerance_px: 28.0,
+                max_steps: 20,
+                timeout_ms: 4_000,
+                initial_appear_wait_ms: 20,
+                step_settle_ms: 20,
+                cancel_pull_steps: 0,
+                water_cancel_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OnTargetMiss,
+                    steps,
+                    ..
+                } if steps >= 6 && steps < 20
+            ),
+            "residual near-target Miss must sweep all 6 micro-probes and cancel OnTargetMiss (not StepLimitReached), got {out:?}"
         );
     }
 }

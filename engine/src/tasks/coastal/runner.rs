@@ -730,6 +730,42 @@ fn detect_coastal_fishes(
     detect_coastal_fishes_with_reticle_mask(backend, bgr_720, seg, min_conf, None, None)
 }
 
+/// Single-pass weak-shadow detector for coastal `WaitBite` escape veto: lowers BOTH normal and
+/// gold thresholds to `weak_conf` (`0.16`) so dimmed golden fish shadows (`0.16..0.35`) are not
+/// stripped before the weak-shadow escape veto evaluates them.
+fn detect_coastal_fishes_weak(
+    backend: &mut dyn CoastalAiBackend,
+    bgr_720: &BgrImage,
+    seg: &CoastalSegResult,
+    weak_conf: f32,
+) -> Result<Vec<FishDetection>, RuntimeError> {
+    let hud = build_fish_hud_mask(bgr_720);
+    let water_opt = if seg.ocean_px > 0 {
+        Some(seg.ocean_mask.as_slice())
+    } else {
+        None
+    };
+    let pier_opt = if seg.pier_px > 0 {
+        Some(seg.pier_mask.as_slice())
+    } else {
+        None
+    };
+    let opts = FishDetOptions {
+        conf_fish: weak_conf,
+        conf_gold: weak_conf,
+        max_y: COASTAL_FISH_MAX_Y as i32,
+        hud_mask: Some(&hud),
+        exclude_xy: Some(DEFAULT_PLAYER_XY),
+        water_mask: water_opt,
+        max_water_dist_px: water_opt.map(|_| COASTAL_FISH_MAX_OCEAN_DIST_PX),
+        pier_mask: pier_opt,
+        ..FishDetOptions::default()
+    };
+    backend
+        .detect_fish(bgr_720, &opts)
+        .map_err(|e| RuntimeError::Internal(format!("fish_det failed: {e}")))
+}
+
 #[inline]
 fn point_in_reticle_exclude_ellipse(pt_xy: (f64, f64), reticle_center: RefPoint) -> bool {
     let dx = (pt_xy.0 - f64::from(reticle_center.x)) / FISH_EXCLUDE_ELLIPSE_RX;
@@ -2071,6 +2107,7 @@ pub fn run_coastal_fishing_with_policy(
             }
             if let Some(mut spot_target) = cast_target {
                 let mut chained_catches = 0usize;
+                let mut need_chain_pitch_heal = false;
                 loop {
                     let target = spot_target;
                     let mut caught_this_attempt = false;
@@ -2163,13 +2200,21 @@ pub fn run_coastal_fishing_with_policy(
                                         return false;
                                     };
                                     let weak_thr = min_conf.min(COASTAL_WEAK_SHADOW_CONF);
-                                    let Ok(fishes_b) =
-                                        detect_coastal_fishes(backend, v.frame_720(), &seg_b, weak_thr)
-                                    else {
+                                    let Ok(fishes_b) = detect_coastal_fishes_weak(
+                                        backend,
+                                        v.frame_720(),
+                                        &seg_b,
+                                        weak_thr,
+                                    ) else {
                                         return false;
                                     };
                                     let has_strong = fishes_b.iter().any(|f| {
-                                        f.confidence >= min_conf
+                                        let strong_thr = if f.is_gold {
+                                            min_conf.max(0.35)
+                                        } else {
+                                            min_conf
+                                        };
+                                        f.confidence >= strong_thr
                                             && target_quality.matches_detection(f)
                                             && (f.cx - f64::from(drop_xy.x))
                                                 .hypot(f.cy - f64::from(drop_xy.y))
@@ -2210,8 +2255,11 @@ pub fn run_coastal_fishing_with_policy(
                                 )?;
                                 if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
                                 match reel_outcome {
-                                    ReelOutcome::Caught { .. } => {
+                                    ReelOutcome::Caught { is_new_dialogue, .. } => {
                                         caught_this_attempt = true;
+                                        if is_new_dialogue {
+                                            need_chain_pitch_heal = true;
+                                        }
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2318,6 +2366,7 @@ pub fn run_coastal_fishing_with_policy(
                                             "reel_result: caught"
                                         );
                                         caught_this_attempt = true;
+                                        need_chain_pitch_heal = true;
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2470,7 +2519,19 @@ pub fn run_coastal_fishing_with_policy(
                         && !ctx.is_stopped()
                         && stop_guard.check_limits(ctx.now()).is_none()
                     {
-                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        if need_chain_pitch_heal {
+                            execute_coastal_light_pitch_self_heal(
+                                ctx,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut prev_patrol_720,
+                                &mut last_walk_keys,
+                            )?;
+                            need_chain_pitch_heal = false;
+                        } else {
+                            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        }
                         let chain_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                         if is_settled_idle_hud(&fishing_vision, &chain_view)

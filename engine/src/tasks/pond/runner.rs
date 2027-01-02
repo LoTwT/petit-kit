@@ -826,23 +826,38 @@ fn require_idle_rod_recovery(
             let elapsed = ctx.now().saturating_duration_since(occluded_since);
             if elapsed >= occlusion_limit {
                 release_all_held_best_effort(ctx, cur_frame);
-                save_pond_safety_diagnostic(
+                let occ_kind = FrameView::new(cur_frame)
+                    .ok()
+                    .map(|v| vision.classify_hud_occlusion(&v))
+                    .unwrap_or(crate::tasks::fishing::vision::HudOcclusionKind::Unknown);
+                let occ_code = occ_kind.safety_stop_code();
+                save_pond_diagnostic_with_meta(
                     ctx,
                     runtime_cfg.save_safety_diagnostics,
-                    "hud_occluded",
+                    occ_code,
                     cur_frame,
                     diag_seq,
+                    serde_json::json!({
+                        "mode": "pond",
+                        "code": occ_code,
+                        "occlusion_kind": format!("{occ_kind:?}"),
+                        "context": context,
+                        "elapsed_ms": elapsed.as_millis() as u64,
+                        "frame_seq": cur_frame.seq,
+                    }),
                 );
                 tracing::warn!(
                     context,
+                    code = occ_code,
+                    occlusion_kind = ?occ_kind,
                     elapsed_ms = elapsed.as_millis() as u64,
                     frame_seq = cur_frame.seq,
                     "persistent non-dialogue HUD occlusion during rod recovery; stopping safely"
                 );
                 return Err(RuntimeError::SafetyStop {
-                    code: "hud_occluded".into(),
+                    code: occ_code.into(),
                     message: format!(
-                        "idle HUD remained occluded (non-dialogue) for {} ms after {context}; stopping safely without blind Esc",
+                        "idle HUD remained occluded ({occ_code}, non-dialogue) for {} ms after {context}; stopping safely without blind Esc",
                         elapsed.as_millis()
                     ),
                 });
@@ -1598,17 +1613,26 @@ pub fn run_pond_fishing_with_backend(
             if elapsed >= occlusion_limit {
                 let occ_kind = fishing_vision.classify_hud_occlusion(&view);
                 let occ_code = occ_kind.safety_stop_code();
-                save_pond_safety_diagnostic(
+                save_pond_diagnostic_with_meta(
                     ctx,
                     runtime_cfg.save_safety_diagnostics,
                     occ_code,
                     &cur_frame,
                     &mut diag_seq,
+                    serde_json::json!({
+                        "mode": "pond",
+                        "code": occ_code,
+                        "occlusion_kind": format!("{occ_kind:?}"),
+                        "elapsed_ms": elapsed.as_millis() as u64,
+                        "patrol_ticks": patrol_ticks,
+                        "frame_seq": cur_frame.seq,
+                    }),
                 );
                 tracing::warn!(
                     code = occ_code,
                     occlusion_kind = ?occ_kind,
                     elapsed_ms = elapsed.as_millis() as u64,
+                    patrol_ticks,
                     frame_seq = cur_frame.seq,
                     "persistent non-dialogue HUD occlusion during patrol; stopping safely"
                 );
@@ -2661,7 +2685,27 @@ pub fn run_pond_fishing_with_backend(
                         && !ctx.is_stopped()
                         && stop_guard.check_limits(ctx.now()).is_none()
                     {
-                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        // Self-heal camera pitch in place when the previous cast triggered a
+                        // new-species dialogue, cancel, or periodic pitch threshold, and always
+                        // reset stale cross-cast fish tracks before seeding the fresh bank scan.
+                        let periodic_pitch_due = runtime_cfg.periodic_pitch_every_casts > 0
+                            && casts_since_last_pitch >= runtime_cfg.periodic_pitch_every_casts;
+                        if need_light_pitch_recovery || periodic_pitch_due {
+                            execute_light_pitch_self_heal(
+                                ctx,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut prev_patrol_720,
+                                &mut last_step_walked,
+                                aim_strategy,
+                            )?;
+                            need_light_pitch_recovery = false;
+                            casts_since_last_pitch = 0;
+                        } else {
+                            aim_strategy.reset_patrol_tracking();
+                            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        }
                         let chain_view = FrameView::new(&cur_frame)
                             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                         if is_settled_idle_hud(&fishing_vision, &chain_view)
@@ -2679,7 +2723,7 @@ pub fn run_pond_fishing_with_backend(
                                 chain_view.frame_720(),
                                 &chain_raw,
                                 cur_frame.captured_at,
-                                true,
+                                false,
                             );
                             let w_opt = if chain_seg.water_px > 0 {
                                 Some(chain_seg.water_mask.as_slice())

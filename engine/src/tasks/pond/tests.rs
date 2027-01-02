@@ -7295,15 +7295,83 @@ fn p0_pond_cancel_enforces_forward_patrol_cooldown_and_writes_cancel_streak_diag
 
 #[test]
 fn p1_pond_cam_px_per_deg_ema_and_same_spot_school_chaining_with_adjacent_retry() {
-    // Part A: Online `cam_px_per_deg` EMA updates cleanly on locked turnaround.
-    let mut ctrl = PondPatrolController::new(PatrolControllerConfig::default());
-    let init_yaw = ctrl.cam_px_per_deg();
-    ctrl.observe_turnaround_yaw(1080); // 1080 / 180 = 6.0 mickeys/deg
+    // Part A (R5): Online `cam_px_per_deg` EMA updates BOTH upward and downward (< 5.0) AND
+    // dynamically scales `PatrolCommand::Turnaround` (`min_total_dx`, `step_dx`, `max_total_dx`).
+    let make_dead_end_plan = || PatrolPlan {
+        mode: ActivePatrolMode::WhiteLine,
+        found: true,
+        at_dead_end: true,
+        bearing_deg: 0.0,
+        preview_bearing_deg: 0.0,
+        signed_lateral_px: 0.0,
+        dist_to_line_px: 0.0,
+        reach_px: 20.0,
+        target_xy: (640.0, 400.0),
+        preview_xy: (640.0, 350.0),
+        rear_px: 1000,
+        mask_px: 1200,
+        water_side: -1,
+        water_ahead: false,
+        is_recovery_turn: false,
+    };
+    let mut ctrl_up = PondPatrolController::new(PatrolControllerConfig {
+        route_mode: PondRouteMode::Turnaround,
+        dead_end_confirm_ticks: 1,
+        ..Default::default()
+    });
+    let init_yaw = ctrl_up.cam_px_per_deg();
+    assert!((init_yaw - 7.5).abs() < 1e-6);
+    ctrl_up.observe_turnaround_yaw(2160); // 12.0 mickeys/deg > 7.5
     assert!(
-        ctrl.cam_px_per_deg() > init_yaw,
-        "cam_px_per_deg EMA must increase toward 6.0 (init={init_yaw}, now={})",
-        ctrl.cam_px_per_deg()
+        ctrl_up.cam_px_per_deg() > init_yaw,
+        "cam_px_per_deg EMA must increase toward 12.0 (init={init_yaw}, now={})",
+        ctrl_up.cam_px_per_deg()
     );
+    match ctrl_up.decide_command(&make_dead_end_plan()) {
+        PatrolCommand::Turnaround {
+            min_total_dx,
+            step_dx,
+            max_total_dx,
+            ..
+        } => {
+            assert!(min_total_dx > 900, "scaled min_total_dx must grow above 900, got {min_total_dx}");
+            assert!(step_dx > 180, "scaled step_dx must grow above 180, got {step_dx}");
+            assert!(max_total_dx > 3800, "scaled max_total_dx must grow above 3800, got {max_total_dx}");
+        }
+        other => panic!("expected Turnaround command, got {other:?}"),
+    }
+
+    // Downward contraction below 5.0 mickeys/deg: because min_total_dx = 120 deg * cam_px_per_deg,
+    // high-sensitivity mice smoothly contract below 5.0 instead of being truncated at 900 mickeys.
+    let mut ctrl_down = PondPatrolController::new(PatrolControllerConfig {
+        route_mode: PondRouteMode::Turnaround,
+        dead_end_confirm_ticks: 1,
+        ..Default::default()
+    });
+    for _ in 0..8 {
+        if let PatrolCommand::Turnaround { min_total_dx, .. } =
+            ctrl_down.decide_command(&make_dead_end_plan())
+        {
+            // Simulate a high-sensitivity mouse whose true 180 deg is 540 mickeys (3.0 mickeys/deg):
+            // turnaround locks at max(min_total_dx, 540).
+            ctrl_down.observe_turnaround_yaw(min_total_dx.max(540));
+            ctrl_down.commit_turnaround(true);
+        }
+    }
+    assert!(
+        ctrl_down.cam_px_per_deg() < 4.5,
+        "high-sensitivity mouse must contract cam_px_per_deg smoothly below 4.5, got {}",
+        ctrl_down.cam_px_per_deg()
+    );
+    match ctrl_down.decide_command(&make_dead_end_plan()) {
+        PatrolCommand::Turnaround { min_total_dx, .. } => {
+            assert!(
+                min_total_dx < 600,
+                "contracted Turnaround min_total_dx must drop below 600, got {min_total_dx}"
+            );
+        }
+        other => panic!("expected Turnaround command, got {other:?}"),
+    }
 
     // Part B: Same-spot adjacent-fish retry (>= 90 px) after cancel on fish #1 switches directly
     // to fish #2 at the same shoreline spot without returning to patrol route first.
@@ -7413,4 +7481,83 @@ fn p1_pond_cam_px_per_deg_ema_and_same_spot_school_chaining_with_adjacent_retry(
     );
     assert_eq!(summary.core.stats.cancelled, 1);
     assert_eq!(summary.core.stats.casts, 1);
+
+    // Part C (F3): Same-spot consecutive school chaining catches 2 fish in a row at the same
+    // bank spot with `return_steps == 0` and `patrol_ticks == 0` between catches.
+    {
+        struct AlwaysCastStrategy {
+            world: Arc<Mutex<SimWorld>>,
+        }
+        impl PondAimStrategy for AlwaysCastStrategy {
+            fn aim_and_cast(
+                &mut self,
+                _ctx: &TaskContext,
+                _vision: &FishingVision,
+                _stamina: &StaminaVision,
+                guard: &mut FishingStopGuard,
+                _classifier: &mut dyn ReticleClassifier,
+                _tracker: &mut AdaptiveFlickTracker,
+                target: &FishDetection,
+                _seg: &InlandSegResult,
+                _cast_cfg: &FlickCastConfig,
+            ) -> Result<FlickCastOutcome, RuntimeError> {
+                guard.note_cast();
+                self.world.lock().unwrap().stage = SimStage::WaitingBite;
+                Ok(FlickCastOutcome::CastReleased {
+                    drop_xy: RefPoint::new(target.cx as u32, target.cy as u32),
+                    steps: 1,
+                    calibration_saved: false,
+                })
+            }
+        }
+        let (ctx2, _inp2, _clk2, _stp2, world2, _tmp2) = build_test_harness(|w| {
+            w.stage = SimStage::PatrolClear;
+        });
+        let mut backend2 = TwoFishBackend {
+            reticle: MockReticleClassifier {
+                world: Arc::clone(&world2),
+            },
+        };
+        let mut strat2 = AlwaysCastStrategy {
+            world: Arc::clone(&world2),
+        };
+        let cfg2 = PondFishingConfig {
+            max_catches: 2,
+            patrol_mode: PondPatrolMode::WhiteLine,
+            route_mode: PondRouteMode::Loop,
+            ..PondFishingConfig::default()
+        };
+        let mut rcfg2 = PondRuntimeConfig::from_pond_config(&cfg2);
+        rcfg2.pitch.steps = 1;
+        rcfg2.pitch.step_delay_ms = 0;
+        rcfg2.pitch.settle_ms = 0;
+        rcfg2.light_pitch.steps = 0;
+        rcfg2.max_approach_pulses = 0;
+        rcfg2.post_stop_confirm_ms = 0;
+        rcfg2.wait_bite.poll_interval_ms = 10;
+        rcfg2.reel.poll_interval_ms = 10;
+        rcfg2.reel.dialogue.advance_settle_ms = 20;
+        rcfg2.reel.dialogue.clear_confirm_ms = 20;
+        rcfg2.max_chained_school_catches = 8;
+        rcfg2.save_safety_diagnostics = false;
+
+        let summary2 = run_pond_fishing_with_backend(
+            &cfg2,
+            &ctx2,
+            &mut backend2,
+            &mut strat2,
+            CalibrationStore::memory_only(),
+            &rcfg2,
+        )
+        .expect("pond same-spot 2-fish school chaining must succeed");
+        assert_eq!(summary2.core.stats.catches, 2);
+        assert_eq!(
+            summary2.return_steps, 0,
+            "consecutive same-spot school chaining must not return to route between catches"
+        );
+        assert_eq!(
+            summary2.patrol_ticks, 0,
+            "consecutive same-spot school chaining must catch both fish without resuming patrol"
+        );
+    }
 }

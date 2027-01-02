@@ -277,17 +277,20 @@ impl FlickCalibration {
     }
 
     /// Update the 3×3 perspective grid multiplier at `pt` from an observed ratio `obs_ratio`.
+    /// Uninitialized cells (`0.0`) smooth from the neutral `1.0` baseline rather than snapping
+    /// 100% to a single noisy sample.
     pub fn observe_grid_ratio(&mut self, pt: RefPoint, obs_ratio: f64) {
         if !obs_ratio.is_finite() || !(GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&obs_ratio) {
             return;
         }
         let (r, c) = Self::grid_cell(pt);
         let cur = self.grid_gain[r][c];
-        let next = if cur > 0.0 && (GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&cur) {
-            (1.0 - GRID_GAIN_EMA_ALPHA) * cur + GRID_GAIN_EMA_ALPHA * obs_ratio
+        let baseline = if cur > 0.0 && (GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&cur) {
+            cur
         } else {
-            obs_ratio
+            1.0
         };
+        let next = (1.0 - GRID_GAIN_EMA_ALPHA) * baseline + GRID_GAIN_EMA_ALPHA * obs_ratio;
         self.grid_gain[r][c] = round4(next.clamp(GRID_GAIN_MIN, GRID_GAIN_MAX));
     }
 
@@ -628,7 +631,8 @@ impl AdaptiveFlickTracker {
     }
 
     /// Position-aware variant of [`Self::observe_move`] that also updates the 3×3 perspective
-    /// gain grid cell around `at_xy`.
+    /// gain grid cell around `at_xy` once every participating global axis is already `Confirmed`
+    /// (preventing cold-start global DPI divergence from polluting local perspective cells).
     pub fn observe_move_at(
         &mut self,
         sent_dx: i32,
@@ -637,20 +641,52 @@ impl AdaptiveFlickTracker {
         travel_dy: f64,
         at_xy: RefPoint,
     ) -> (bool, bool) {
-        let expected_x = f64::from(sent_dx) * self.working.x.working_px_per_mickey();
-        let expected_y = f64::from(sent_dy) * self.working.y.working_px_per_mickey();
-        let expected_dist = expected_x.hypot(expected_y);
-        let actual_dist = travel_dx.hypot(travel_dy);
-        if expected_dist >= 16.0 && actual_dist >= 8.0 {
-            let dot = expected_x * travel_dx + expected_y * travel_dy;
-            if dot > 0.0 {
-                // Ratio > 1.0 means actual travel exceeded expected (higher local px/mickey),
-                // so required mickeys/px multiplier is `expected_dist / actual_dist`.
-                let req_mul = expected_dist / actual_dist;
-                self.working.observe_grid_ratio(at_xy, req_mul);
+        let uses_x = sent_dx.abs() >= 10;
+        let uses_y = sent_dy.abs() >= 10;
+        let participating_confirmed = (uses_x || uses_y)
+            && (!uses_x || self.working.x.confidence == CalibrationConfidence::Confirmed)
+            && (!uses_y || self.working.y.confidence == CalibrationConfidence::Confirmed);
+        if participating_confirmed {
+            let expected_x = f64::from(sent_dx) * self.working.x.working_px_per_mickey();
+            let expected_y = f64::from(sent_dy) * self.working.y.working_px_per_mickey();
+            let expected_dist = expected_x.hypot(expected_y);
+            let actual_dist = travel_dx.hypot(travel_dy);
+            if expected_dist >= 16.0 && actual_dist >= 8.0 {
+                let dot = expected_x * travel_dx + expected_y * travel_dy;
+                if dot > 0.0 {
+                    // Ratio > 1.0 means actual travel fell short of expected (lower local
+                    // px/mickey), so required mickeys/px multiplier is `expected_dist / actual_dist`.
+                    let req_mul = expected_dist / actual_dist;
+                    self.working.observe_grid_ratio(at_xy, req_mul);
+                }
             }
         }
         self.observe_move(sent_dx, sent_dy, travel_dx, travel_dy)
+    }
+
+    /// Compute the combined segmented-braking + cold-start + 3×3 perspective-gain scale factor
+    /// for a move of `(err_x, err_y)` starting near `reticle_xy`.
+    pub fn damping_scale_for(&self, err_x: f64, err_y: f64, reticle_xy: RefPoint) -> f64 {
+        if !(err_x.is_finite() && err_y.is_finite()) {
+            return 1.0;
+        }
+        let dist = err_x.hypot(err_y);
+        if dist < 1e-6 {
+            return 1.0;
+        }
+        let is_cold = self.working.x.confidence == CalibrationConfidence::Cold
+            || self.working.y.confidence == CalibrationConfidence::Cold;
+        let brake = if dist <= 105.0 {
+            1.0
+        } else if is_cold {
+            COLD_START_DAMPING
+        } else if dist <= 220.0 {
+            0.86
+        } else {
+            0.90
+        };
+        let grid_mul = self.working.grid_multiplier_at(reticle_xy);
+        brake * grid_mul
     }
 
     /// Convert a 720p pixel error `(err_x, err_y)` into clamped relative mouse mickeys `(dx, dy)`.
@@ -693,19 +729,7 @@ impl AdaptiveFlickTracker {
         if dist < 1e-6 {
             return (0, 0);
         }
-        let is_cold = self.working.x.confidence == CalibrationConfidence::Cold
-            || self.working.y.confidence == CalibrationConfidence::Cold;
-        let brake = if dist <= 105.0 {
-            1.0
-        } else if is_cold {
-            COLD_START_DAMPING
-        } else if dist <= 220.0 {
-            0.86
-        } else {
-            0.90
-        };
-        let grid_mul = self.working.grid_multiplier_at(reticle_xy);
-        let scale = brake * grid_mul;
+        let scale = self.damping_scale_for(err_x, err_y, reticle_xy);
         self.plan_move(err_x * scale, err_y * scale, max_dx, max_dy)
     }
 

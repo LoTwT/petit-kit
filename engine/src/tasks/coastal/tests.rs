@@ -4993,3 +4993,172 @@ fn p1_coastal_same_spot_school_chaining_catches_two_fish_without_returning_to_ro
     );
     assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
 }
+
+#[test]
+fn p1_r2_coastal_weak_golden_shadow_vetoes_early_escape_until_11_5s() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Patrol,
+        AimSolid,
+        WaitBite,
+        IdleAfterRetract,
+    }
+
+    let tmp = make_temp_dir("p1_coastal_weak_gold_veto");
+    let clock = Arc::new(MockClock::new());
+    let input = make_mock_input();
+    let stop = Arc::new(StopSignal::new());
+
+    let stage = Arc::new(Mutex::new(Stage::Patrol));
+    let cast_at = Arc::new(Mutex::new(None::<Instant>));
+    let retract_at = Arc::new(Mutex::new(None::<Instant>));
+    let saw_weak_gold_threshold = Arc::new(AtomicBool::new(false));
+    let processed_inputs = Arc::new(Mutex::new(0usize));
+    let target_xy = RefPoint::new(450, 340);
+
+    let st_f = Arc::clone(&stage);
+    let cast_f = Arc::clone(&cast_at);
+    let ret_f = Arc::clone(&retract_at);
+    let proc_f = Arc::clone(&processed_inputs);
+    let in_f = Arc::clone(&input);
+    let clk_f = Arc::clone(&clock);
+    let stp_f = Arc::clone(&stop);
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(50),
+        move |_seq| {
+            let rec = in_f.recorded();
+            let mut proc_len = proc_f.lock().unwrap();
+            let prev_len = *proc_len;
+            *proc_len = rec.len();
+            drop(proc_len);
+
+            let mut cur = st_f.lock().unwrap();
+            for item in &rec[prev_len..] {
+                if let RecordedInput::SetHeldDiff { left_change, .. } = item {
+                    if *left_change == Some(true) && *cur == Stage::Patrol {
+                        *cur = Stage::AimSolid;
+                    } else if *left_change == Some(false) && *cur == Stage::AimSolid {
+                        *cast_f.lock().unwrap() = Some(clk_f.now());
+                        *cur = Stage::WaitBite;
+                    } else if *left_change == Some(true) && *cur == Stage::WaitBite {
+                        *ret_f.lock().unwrap() = Some(clk_f.now());
+                        *cur = Stage::IdleAfterRetract;
+                        stp_f.trigger(StopReason::UserRequested);
+                    }
+                }
+            }
+            let render_stage = *cur;
+            drop(cur);
+
+            let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [140, 100, 35]).unwrap();
+            match render_stage {
+                Stage::Patrol | Stage::IdleAfterRetract => {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                Stage::AimSolid => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    draw_reticle_template(&mut img, target_xy);
+                }
+                Stage::WaitBite => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                }
+            }
+            img
+        },
+    );
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let st_b = Arc::clone(&stage);
+    let st_b2 = Arc::clone(&stage);
+    let weak_seen_b = Arc::clone(&saw_weak_gold_threshold);
+    let seg_near = {
+        let mut oc = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut oc, 0, 0, 580, REF_HEIGHT);
+        make_coastal_seg(oc, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| seg_near.clone()),
+        fish_fn: Box::new(move |_, opts| {
+            if *st_b2.lock().unwrap() == Stage::WaitBite {
+                // Verify `conf_gold` is genuinely lowered to <= 0.16 in WaitBite weak-shadow check.
+                if opts.conf_gold <= 0.161 {
+                    weak_seen_b.store(true, Ordering::SeqCst);
+                }
+                // Return dimmed golden fish (0.22 < 0.35) ONLY when opts.conf_gold allows it!
+                if 0.22 >= opts.conf_gold {
+                    vec![make_fish(450.0, 340.0, 0.22, true)]
+                } else {
+                    vec![]
+                }
+            } else {
+                vec![make_fish(450.0, 340.0, 0.88, true)]
+            }
+        }),
+        reticle_fn: Box::new(move |_, _, _| match *st_b.lock().unwrap() {
+            Stage::AimSolid => ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.95, 0.02],
+            },
+            _ => ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.99,
+                probs: [0.99, 0.01, 0.0, 0.0],
+            },
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 1,
+        target_quality: TargetFishQuality::GoldOnly,
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 1;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.cast.initial_appear_wait_ms = 20;
+    rt_cfg.cast.step_settle_ms = 20;
+    rt_cfg.cast.initial_hint = Some(target_xy);
+    rt_cfg.wait_bite.timeout_ms = 20_000;
+    rt_cfg.wait_bite.poll_interval_ms = 200;
+    rt_cfg.escape_grace_ms = 3_000;
+    rt_cfg.escape_check_interval_ms = 400;
+    rt_cfg.escape_missing_checks = 2;
+
+    let _ = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    );
+
+    assert!(
+        saw_weak_gold_threshold.load(Ordering::SeqCst),
+        "R2: coastal WaitBite weak-shadow check must pass conf_gold <= 0.16"
+    );
+    let cast_t = cast_at.lock().unwrap().expect("cast must have released");
+    let ret_t = retract_at
+        .lock()
+        .unwrap()
+        .expect("bobber must retract after 11.5 s weak-shadow grace expires");
+    let held_ms = ret_t.saturating_duration_since(cast_t).as_millis();
+    assert!(
+        held_ms >= 11_500 && held_ms < 19_000,
+        "R2: dimmed 0.22 golden fish must veto early escape until >= 11.5 s (not retract at 3.8 s) and retract before 20 s timeout; actual={held_ms} ms"
+    );
+}

@@ -1138,28 +1138,51 @@ pub fn flick_cast_with_provider(
 
                         let (mut dx, mut dy) =
                             tracker.plan_move_damped(err_x, err_y, center, max_dx, max_dy);
-                        let near_target_miss = !solid_ok
-                            && (micro_probe_idx > 0
-                                || (on_target_miss_streak >= 1
-                                    && (dist <= 26.0 || (dx == 0 && dy == 0))));
-                        if near_target_miss
-                            && (dist <= 26.0 || (dx == 0 && dy == 0))
-                            && micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len()
-                        {
-                            // After confirming at least one stationary `Miss` frame on target
-                            // (avoiding premature displacement on 1-frame `Miss -> Solid` settle),
-                            // sweep 6 directions at 16 px to catch angled fish Solid hitboxes.
-                            let (ox, oy) = MICRO_PROBE_OFFSETS_PX[micro_probe_idx];
-                            micro_probe_idx += 1;
-                            let probe_ex = (target_xy.0 + ox) - f64::from(center.x);
-                            let probe_ey = (target_xy.1 + oy) - f64::from(center.y);
-                            let (pdx, pdy) = tracker.plan_move(probe_ex, probe_ey, max_dx, max_dy);
-                            if pdx != 0 || pdy != 0 {
-                                dx = pdx;
-                                dy = pdy;
+                        let in_near_miss_zone = !solid_ok && (dist <= 26.0 || (dx == 0 && dy == 0));
+                        if in_near_miss_zone {
+                            if micro_probe_idx == 0 {
+                                on_target_miss_streak += 1;
+                                // First near-target `Miss`: if already at `dx==0 && dy==0`, wait
+                                // one stationary settle frame (avoiding premature jump on 1-frame
+                                // `Miss -> Solid` transition); otherwise emit the final center step.
+                                // On the second consecutive near-target `Miss` (including residual
+                                // 1..26 px errors), begin 6-direction 16 px MicroProbing.
+                                if on_target_miss_streak >= 2 {
+                                    while micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len() {
+                                        let (ox, oy) = MICRO_PROBE_OFFSETS_PX[micro_probe_idx];
+                                        micro_probe_idx += 1;
+                                        let probe_ex = (target_xy.0 + ox) - f64::from(center.x);
+                                        let probe_ey = (target_xy.1 + oy) - f64::from(center.y);
+                                        let (pdx, pdy) =
+                                            tracker.plan_move(probe_ex, probe_ey, max_dx, max_dy);
+                                        if pdx != 0 || pdy != 0 {
+                                            dx = pdx;
+                                            dy = pdy;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len() {
+                                while micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len() {
+                                    let (ox, oy) = MICRO_PROBE_OFFSETS_PX[micro_probe_idx];
+                                    micro_probe_idx += 1;
+                                    let probe_ex = (target_xy.0 + ox) - f64::from(center.x);
+                                    let probe_ey = (target_xy.1 + oy) - f64::from(center.y);
+                                    let (pdx, pdy) =
+                                        tracker.plan_move(probe_ex, probe_ey, max_dx, max_dy);
+                                    if pdx != 0 || pdy != 0 {
+                                        dx = pdx;
+                                        dy = pdy;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // All 6 probe directions exhausted while still `Miss` near target.
+                                break FlickCancelReason::OnTargetMiss;
                             }
                         } else if dist > 32.0 {
                             micro_probe_idx = 0;
+                            on_target_miss_streak = 0;
                         }
 
                         if dx == 0 && dy == 0 {
@@ -1169,10 +1192,7 @@ pub fn flick_cast_with_provider(
                                     steps,
                                 });
                             }
-                            on_target_miss_streak += 1;
-                            if on_target_miss_streak >= 2
-                                && micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len()
-                            {
+                            if micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len() {
                                 break FlickCancelReason::OnTargetMiss;
                             }
                             if cfg.step_settle_ms > 0 {
@@ -1181,10 +1201,6 @@ pub fn flick_cast_with_provider(
                                 ctx.sleep_interruptible(settle)?;
                             }
                             continue;
-                        }
-
-                        if micro_probe_idx == 0 {
-                            on_target_miss_streak = 0;
                         }
                         ctx.move_rel(dx, dy, &frame)?;
                         let move_at = ctx.now();

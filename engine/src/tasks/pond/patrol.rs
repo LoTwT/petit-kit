@@ -1284,10 +1284,13 @@ impl Default for PatrolControllerConfig {
 }
 
 /// Default camera yaw sensitivity prior (relative mouse mickeys per degree).
-const DEFAULT_CAM_PX_PER_DEG: f64 = 4.0;
+/// `7.5 mickeys/deg` aligns with `TURNAROUND_MIN_DX = 900` (`120°`), `TURNAROUND_STEP_DX = 180`
+/// (`24°`), and `TURNAROUND_MAX_DX = 3800`; `min_total_dx` scales dynamically as `120° × cam_px_per_deg`
+/// so high-sensitivity mice can smoothly contract down to `MIN_CAM_PX_PER_DEG = 1.8`.
+const DEFAULT_CAM_PX_PER_DEG: f64 = 7.5;
 const MIN_CAM_PX_PER_DEG: f64 = 1.8;
-const MAX_CAM_PX_PER_DEG: f64 = 12.0;
-const CAM_PX_PER_DEG_EMA_ALPHA: f64 = 0.25;
+const MAX_CAM_PX_PER_DEG: f64 = 20.0;
+const CAM_PX_PER_DEG_EMA_ALPHA: f64 = 0.35;
 
 /// Stateful walk-only inland pond patrol controller handling white-line tracking, automatic
 /// `water_edge` fallback, `Loop` vs `Turnaround` direction reversal, lost-line recovery,
@@ -1353,6 +1356,11 @@ impl PondPatrolController {
                 + CAM_PX_PER_DEG_EMA_ALPHA * obs)
                 .clamp(MIN_CAM_PX_PER_DEG, MAX_CAM_PX_PER_DEG);
         }
+    }
+
+    /// Relative camera-yaw gain scale (`1.0` at `DEFAULT_CAM_PX_PER_DEG = 7.5`).
+    fn yaw_scale(&self) -> f64 {
+        (self.cam_px_per_deg / DEFAULT_CAM_PX_PER_DEG).clamp(0.24, 2.7)
     }
 
     pub const fn active_mode(&self) -> ActivePatrolMode {
@@ -1556,9 +1564,10 @@ impl PondPatrolController {
 
         // 4. Unattached synthetic recovery turn (`is_recovery_turn`), water blocking forward
         //    corridor, or sharp bearing -> bounded in-place pivot (never spins infinitely!).
+        let yaw_scale = self.yaw_scale();
         if !plan.has_attached_route() || plan.water_ahead || plan.bearing_deg.abs() >= PIVOT_BEARING_DEG {
             let yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
-                let raw = (plan.bearing_deg * PIVOT_GAIN_PX_PER_DEG).round() as i32;
+                let raw = (plan.bearing_deg * PIVOT_GAIN_PX_PER_DEG * yaw_scale).round() as i32;
                 let mag = raw.abs().clamp(PIVOT_MIN_DX, PIVOT_MAX_DX);
                 if raw < 0 {
                     -mag
@@ -1574,7 +1583,8 @@ impl PondPatrolController {
                 } else {
                     1
                 };
-                turn_sign * PIVOT_MAX_DX / 2
+                let base = ((f64::from(PIVOT_MAX_DX / 2)) * yaw_scale).round() as i32;
+                turn_sign * base.clamp(PIVOT_MIN_DX, PIVOT_MAX_DX)
             };
             return self.emit_bounded_pivot(plan, yaw_dx);
         }
@@ -1584,7 +1594,7 @@ impl PondPatrolController {
         self.no_walk_recovery_ticks = 0;
         let keys = bearing_to_patrol_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
         let yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
-            ((plan.bearing_deg * WALK_YAW_GAIN_PX_PER_DEG).round() as i32)
+            ((plan.bearing_deg * WALK_YAW_GAIN_PX_PER_DEG * yaw_scale).round() as i32)
                 .clamp(-WALK_YAW_MAX_DX, WALK_YAW_MAX_DX)
         } else {
             0
@@ -1694,11 +1704,21 @@ impl PondPatrolController {
         } else {
             -self.direction_sign
         };
+        let scale = self.yaw_scale();
+        // Dynamic turnaround geometry driven by online `cam_px_per_deg`:
+        // At default `7.5 mickeys/deg`, reproduces `step_dx = 180`, `min_total_dx = 900` (120°),
+        // `max_total_dx = 3800`. Because `min_total_dx = 120° × cam_px_per_deg` is 2/3 of the
+        // estimated 180° yaw, higher-sensitivity mice smoothly contract down to `1.8 mickeys/deg`
+        // (`min_total_dx = 216`) instead of being truncated at `>= 5.0`.
+        let step_dx = ((f64::from(TURNAROUND_STEP_DX) * scale).round() as i32).clamp(60, 320);
+        let min_total_dx = ((120.0 * self.cam_px_per_deg).round() as i32).clamp(216, 2_400);
+        let max_total_dx =
+            ((f64::from(TURNAROUND_MAX_DX) * scale).round() as i32).clamp(1_080, 6_400);
         PatrolCommand::Turnaround {
             turn_sign,
-            step_dx: TURNAROUND_STEP_DX,
-            min_total_dx: TURNAROUND_MIN_DX,
-            max_total_dx: TURNAROUND_MAX_DX,
+            step_dx,
+            min_total_dx: min_total_dx.min(max_total_dx),
+            max_total_dx,
             settle_ms: self.cfg.pivot_settle_ms,
         }
     }
@@ -1741,7 +1761,9 @@ impl PondPatrolController {
         } else {
             1
         };
-        let yaw_dx = (base_sign * step_mul * SEARCH_SWEEP_DX).clamp(-PIVOT_MAX_DX, PIVOT_MAX_DX);
+        let sweep_step = ((f64::from(SEARCH_SWEEP_DX) * self.yaw_scale()).round() as i32)
+            .clamp(PIVOT_MIN_DX, PIVOT_MAX_DX);
+        let yaw_dx = (base_sign * step_mul * sweep_step).clamp(-PIVOT_MAX_DX, PIVOT_MAX_DX);
         PatrolCommand::SearchSweep {
             yaw_dx,
             settle_ms: self.cfg.pivot_settle_ms,

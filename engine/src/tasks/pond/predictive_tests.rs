@@ -4413,13 +4413,17 @@ fn rrr2_reanchor_conflict_resets_missing_streak_on_alternating_sequence() {
         3, // missing_confirm_frames = 3
     );
 
-    // Anchor bobber at (475, 380).
+    // Anchor bobber statically across 2 frames at (475, 380) (`bobber_confirm_hits >= 2`).
     let mut img_init = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 110, 45]).unwrap();
     draw_floating_bobber(&mut img_init, RefPoint::new(475, 380));
     let t0 = started + Duration::from_millis(1_000);
     let f0 = bgr_to_frame(&img_init, 1, t0);
     let v0 = FrameView::new(&f0).unwrap();
     assert!(!mon.check_escaped(&v0, t0, started, &mut backend));
+    let t1 = started + Duration::from_millis(1_300);
+    let f1 = bgr_to_frame(&img_init, 2, t1);
+    let v1 = FrameView::new(&f1).unwrap();
+    assert!(!mon.check_escaped(&v1, t1, started, &mut backend));
     let initial_anchor = mon
         .anchored_bobber()
         .expect("bobber at (475, 380) must be anchored");
@@ -6634,4 +6638,313 @@ fn p1_weak_shadow_escape_veto_holds_until_11_5s_and_retracts_after_grace() {
         retracted,
         "weak shadow veto must expire after 11.5 s and allow early retract"
     );
+}
+
+#[test]
+fn p1_r1_bobber_two_frame_confirmation_and_predictive_water_safe_micro_probing() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 180, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    struct WeakShadowBackend {
+        water: Vec<u8>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for WeakShadowBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            let mut f = make_fish(560.0, 380.0, false);
+            f.confidence = 0.22;
+            if f.confidence >= opts.conf_fish {
+                Ok(vec![f])
+            } else {
+                Ok(vec![])
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let make_backend = || WeakShadowBackend {
+        water: water.clone(),
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let started = Instant::now();
+    let drop_pt = RefPoint::new(560, 380);
+    let escape_ctx = CastEscapeContext {
+        drop_xy: drop_pt,
+        predicted_target_xy: (560.0, 380.0),
+        last_fish_xy: (560.0, 380.0),
+        fish_velocity: None,
+        target_is_gold: false,
+        resume_after_ripple: true,
+    };
+
+    let scene_empty = aperiodic_pond_scene(0, 0);
+    let mut scene_bobber = aperiodic_pond_scene(0, 0);
+    draw_floating_bobber(&mut scene_bobber, drop_pt);
+
+    // Sanity: verify our synthetic bobber is genuinely detected by `detect_inland_bobber`.
+    let probe_f = bgr_to_frame(&scene_bobber, 99, started);
+    let probe_v = FrameView::new(&probe_f).unwrap();
+    assert!(
+        bundle.fishing.detect_inland_bobber(&probe_v, &water).is_some(),
+        "synthetic inland bobber must be detected"
+    );
+
+    // Part A1 (R1): Single-frame splash/bobber noise (`bobber_confirm_hits == 1`) must NOT arm
+    // bobber-disappearance early exit after 2.6 s grace (weak shadow veto stays in charge).
+    {
+        let mut mon = InlandPredictiveEscapeMonitor::new(
+            &bundle.fishing,
+            &seg,
+            escape_ctx.clone(),
+            TargetFishQuality::All,
+            2_600,
+            2,
+        );
+        let mut backend = make_backend();
+        let f1 = bgr_to_frame(&scene_bobber, 1, started + Duration::from_millis(600));
+        assert!(!mon.check_escaped(
+            &FrameView::new(&f1).unwrap(),
+            started + Duration::from_millis(600),
+            started,
+            &mut backend,
+        ));
+        for i in 0..4u64 {
+            let t = started + Duration::from_millis(3_000 + i * 300);
+            let f = bgr_to_frame(&scene_empty, 2 + i, t);
+            assert!(
+                !mon.check_escaped(&FrameView::new(&f).unwrap(), t, started, &mut backend),
+                "single-frame bobber noise must NOT trigger bobber-disappearance early exit (step {i})"
+            );
+        }
+    }
+
+    // Part A2 (R1): Two static bobber frames (`bobber_confirm_hits >= 2`) followed by disappearance
+    // past grace MUST trigger bobber-disappearance early exit.
+    {
+        let mut mon = InlandPredictiveEscapeMonitor::new(
+            &bundle.fishing,
+            &seg,
+            escape_ctx,
+            TargetFishQuality::All,
+            2_600,
+            2,
+        );
+        let mut backend = make_backend();
+        for (idx, ms) in [(1u64, 600u64), (2, 1_000)] {
+            let t = started + Duration::from_millis(ms);
+            let f = bgr_to_frame(&scene_bobber, idx, t);
+            assert!(!mon.check_escaped(
+                &FrameView::new(&f).unwrap(),
+                t,
+                started,
+                &mut backend,
+            ));
+        }
+        let mut early_exit = false;
+        for i in 0..3u64 {
+            let t = started + Duration::from_millis(3_000 + i * 250);
+            let f = bgr_to_frame(&scene_empty, 10 + i, t);
+            if mon.check_escaped(&FrameView::new(&f).unwrap(), t, started, &mut backend) {
+                early_exit = true;
+                break;
+            }
+        }
+        assert!(
+            early_exit,
+            "2-frame statically confirmed bobber vanishing past grace must trigger early exit"
+        );
+    }
+
+    // Part B (R4): PredictiveFlickAimStrategy water-safe 6-direction MicroProbing on residual
+    // `dist = 5 px` Miss skips unsafe shore-side offsets (`+16, 0`) and finds the water-safe
+    // `(-16, 0)` Solid hitbox.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        // Open pond water (`200..1080`) with a small dry rock at `(568..588, 310..330)` right at
+        // `(+16, 0)` from `target = (560, 320)`: `(+16, 0) -> 576` is DRY ROCK (must be skipped!),
+        // while `(-16, 0) -> 544` is safe open water where the Solid hitbox resides!
+        let mut half_water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut half_water, 200, 180, 1080, 620);
+        for y in 310..330usize {
+            for x in 568..588usize {
+                half_water[y * (REF_WIDTH as usize) + x] = 0;
+            }
+        }
+        let half_seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], half_water);
+
+        let reticle_xy = Arc::new(Mutex::new((556.0_f64, 320.0_f64)));
+
+        struct MicroProbeFrames {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            reticle_xy: Arc<Mutex<(f64, f64)>>,
+            processed: Mutex<usize>,
+            seq: Mutex<u64>,
+            last: Mutex<Option<Arc<Frame>>>,
+        }
+        impl MicroProbeFrames {
+            fn sync_and_render(&self, now: Instant) -> Arc<Frame> {
+                let rec = self.input.recorded();
+                let mut proc_n = self.processed.lock().unwrap();
+                let prev = *proc_n;
+                *proc_n = rec.len();
+                drop(proc_n);
+                let mut pos = self.reticle_xy.lock().unwrap();
+                for item in &rec[prev..] {
+                    if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = item {
+                        pos.0 += f64::from(*dx) / 3.2;
+                        pos.1 += f64::from(*dy) / 3.2;
+                    }
+                }
+                let (rx, ry) = *pos;
+                drop(pos);
+                let mut img = aperiodic_pond_scene(0, 0);
+                if self.input.held_inputs().left_mouse {
+                    draw_active_rod_hud(&mut img);
+                    draw_cast_reticle(
+                        &mut img,
+                        RefPoint::new(rx.round() as u32, ry.round() as u32),
+                    );
+                } else {
+                    draw_idle_hud(&mut img);
+                }
+                let mut s = self.seq.lock().unwrap();
+                *s += 1;
+                let f = bgr_to_frame(&img, *s, now);
+                *self.last.lock().unwrap() = Some(Arc::clone(&f));
+                f
+            }
+        }
+        impl FrameSource for MicroProbeFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                self.last.lock().unwrap().clone()
+            }
+            fn wait_frame_after_seq(&self, _: u64, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                self.clock.advance(Duration::from_millis(5));
+                Ok(self.sync_and_render(self.clock.now()))
+            }
+            fn capture_fresh_after(&self, min_at: Instant, _: Duration) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= min_at {
+                    self.clock.advance(
+                        min_at.saturating_duration_since(self.clock.now())
+                            + Duration::from_millis(5),
+                    );
+                }
+                Ok(self.sync_and_render(self.clock.now()))
+            }
+            fn close(&self) {}
+        }
+
+        let frames: Arc<dyn FrameSource> = Arc::new(MicroProbeFrames {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            reticle_xy: Arc::clone(&reticle_xy),
+            processed: Mutex::new(0),
+            seq: Mutex::new(0),
+            last: Mutex::new(None),
+        });
+        let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "p1_r4_micro");
+
+        struct ProbeBackend {
+            seg: InlandSegResult,
+            fish_polls: usize,
+            reticle: Box<dyn ReticleClassifier>,
+        }
+        impl PondAiBackend for ProbeBackend {
+            fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+                Ok(self.seg.clone())
+            }
+            fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+                self.fish_polls += 1;
+                Ok(vec![make_fish(560.0, 320.0, false)])
+            }
+            fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+                self.reticle.as_mut()
+            }
+        }
+
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut backend = ProbeBackend {
+            seg: half_seg.clone(),
+            fish_polls: 0,
+            reticle: Box::new(move |_: &BgrImage, cx: i32, cy: i32| {
+                if (f64::from(cx) - 544.0).hypot(f64::from(cy) - 320.0) <= 6.0 {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Solid,
+                        confidence: 0.94,
+                        probs: [0.01, 0.03, 0.94, 0.02],
+                    })
+                } else {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Miss,
+                        confidence: 0.90,
+                        probs: [0.02, 0.90, 0.05, 0.03],
+                    })
+                }
+            }),
+        };
+        let mut strategy = PredictiveFlickAimStrategy::new(PredictiveFlickConfig {
+            require_water_safe_lead: true,
+            require_reach_on_release: true,
+            ..Default::default()
+        });
+        let target = make_fish(560.0, 320.0, false);
+        let pre_img = aperiodic_pond_scene(0, 0);
+        let cast_cfg = FlickCastConfig {
+            target: RefPoint::new(560, 320),
+            tolerance_px: 28.0,
+            max_steps: 10,
+            timeout_ms: 4_000,
+            initial_appear_wait_ms: 20,
+            step_settle_ms: 20,
+            ..Default::default()
+        };
+        let out = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &target,
+                &half_seg,
+                &cast_cfg,
+                TargetFishQuality::All,
+                &pre_img,
+            )
+            .unwrap();
+        assert!(
+            matches!(out, FlickCastOutcome::CastReleased { drop_xy, steps, .. } if (f64::from(drop_xy.x) - 544.0).abs() <= 6.0 && steps == 2),
+            "predictive MicroProbing must skip dry-rock (+16,0) and lock water-safe (-16,0) hitbox in 2 steps, got {out:?}"
+        );
+    }
 }

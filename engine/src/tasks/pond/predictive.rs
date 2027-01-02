@@ -1763,10 +1763,11 @@ impl PredictiveFlickAimStrategy {
 
                             let default_gx = tracker.working().x.working_mickeys_per_px();
                             let default_gy = tracker.working().y.working_mickeys_per_px();
+                            let damp_scale = tracker.damping_scale_for(err_x, err_y, center);
                             let (mut cmd_dx, mut cmd_dy) = working_response
                                 .plan_command(
-                                    err_x,
-                                    err_y,
+                                    err_x * damp_scale,
+                                    err_y * damp_scale,
                                     default_gx,
                                     default_gy,
                                     cfg.max_split_packets,
@@ -1778,54 +1779,80 @@ impl PredictiveFlickAimStrategy {
                                 });
 
                             // 6-direction 16 px MicroProbing after confirming at least one
-                            // stationary `Miss` frame on target (avoiding premature displacement
-                            // on 1-frame `Miss -> Solid` settle): test water-safe neighbor offsets
+                            // near-target `Miss` frame (handles both exact 0 px and residual
+                            // 1..26 px quantization/jitter): test water-safe neighbor offsets
                             // around `predicted_xy` before giving up with `OnTargetMiss`.
-                            let near_target_miss = !solid_ok
-                                && (micro_probe_idx > 0
-                                    || (on_target_miss_streak >= 1
-                                        && (dist_pred <= 26.0 || (cmd_dx == 0 && cmd_dy == 0))));
-                            if near_target_miss && (dist_pred <= 26.0 || (cmd_dx == 0 && cmd_dy == 0))
-                            {
-                                while micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len() {
-                                    let (ox, oy) = MICRO_PROBE_OFFSETS_PX[micro_probe_idx];
-                                    micro_probe_idx += 1;
-                                    let px = predicted_xy.0 + ox;
-                                    let py = predicted_xy.1 + oy;
-                                    let probe_reach = !cfg.require_reach_on_release
-                                        || within_pond_cast_reach(px, py);
-                                    let probe_water = !cfg.require_water_safe_lead
-                                        || (live_seg_owned.is_some()
-                                            && point_is_safe_water_with_margin(
-                                                active_seg_ref,
-                                                px - live_seg_shift.0,
-                                                py - live_seg_shift.1,
-                                                RELEASE_WATER_MARGIN_PX,
-                                            ))
-                                        || standalone_water_shift.is_some_and(|(wsx, wsy)| {
-                                            point_is_safe_water_with_margin(
-                                                seg,
-                                                px - wsx,
-                                                py - wsy,
-                                                RELEASE_WATER_MARGIN_PX,
-                                            )
-                                        });
-                                    if probe_reach && probe_water {
-                                        let (pdx, pdy) = tracker.plan_move(
-                                            px - f64::from(center.x),
-                                            py - f64::from(center.y),
-                                            max_dx,
-                                            max_dy,
-                                        );
-                                        if pdx != 0 || pdy != 0 {
-                                            cmd_dx = pdx;
-                                            cmd_dy = pdy;
-                                            break;
+                            let in_near_miss_zone =
+                                !solid_ok && (dist_pred <= 26.0 || (cmd_dx == 0 && cmd_dy == 0));
+                            if in_near_miss_zone {
+                                let try_next_probe =
+                                    |idx: &mut usize, out_dx: &mut i32, out_dy: &mut i32| -> bool {
+                                        while *idx < MICRO_PROBE_OFFSETS_PX.len() {
+                                            let (ox, oy) = MICRO_PROBE_OFFSETS_PX[*idx];
+                                            *idx += 1;
+                                            let px = predicted_xy.0 + ox;
+                                            let py = predicted_xy.1 + oy;
+                                            let probe_reach = !cfg.require_reach_on_release
+                                                || within_pond_cast_reach(px, py);
+                                            let probe_water = !cfg.require_water_safe_lead
+                                                || (live_seg_owned.is_some()
+                                                    && point_is_safe_water_with_margin(
+                                                        active_seg_ref,
+                                                        px - live_seg_shift.0,
+                                                        py - live_seg_shift.1,
+                                                        RELEASE_WATER_MARGIN_PX,
+                                                    ))
+                                                || standalone_water_shift.is_some_and(
+                                                    |(wsx, wsy)| {
+                                                        point_is_safe_water_with_margin(
+                                                            seg,
+                                                            px - wsx,
+                                                            py - wsy,
+                                                            RELEASE_WATER_MARGIN_PX,
+                                                        )
+                                                    },
+                                                );
+                                            if probe_reach && probe_water {
+                                                let (pdx, pdy) = tracker.plan_move(
+                                                    px - f64::from(center.x),
+                                                    py - f64::from(center.y),
+                                                    max_dx,
+                                                    max_dy,
+                                                );
+                                                if pdx != 0 || pdy != 0 {
+                                                    *out_dx = pdx;
+                                                    *out_dy = pdy;
+                                                    return true;
+                                                }
+                                            }
                                         }
+                                        false
+                                    };
+                                if micro_probe_idx == 0 {
+                                    on_target_miss_streak += 1;
+                                    if on_target_miss_streak >= 2
+                                        && !try_next_probe(
+                                            &mut micro_probe_idx,
+                                            &mut cmd_dx,
+                                            &mut cmd_dy,
+                                        )
+                                    {
+                                        break FlickCancelReason::OnTargetMiss;
                                     }
+                                } else if micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len() {
+                                    if !try_next_probe(
+                                        &mut micro_probe_idx,
+                                        &mut cmd_dx,
+                                        &mut cmd_dy,
+                                    ) {
+                                        break FlickCancelReason::OnTargetMiss;
+                                    }
+                                } else {
+                                    break FlickCancelReason::OnTargetMiss;
                                 }
                             } else if dist_pred > 32.0 {
                                 micro_probe_idx = 0;
+                                on_target_miss_streak = 0;
                             }
 
                             if cmd_dx == 0 && cmd_dy == 0 {
@@ -1860,10 +1887,7 @@ impl PredictiveFlickAimStrategy {
                                     min_fresh_after = decision_now;
                                     continue;
                                 }
-                                on_target_miss_streak += 1;
-                                if on_target_miss_streak >= 2
-                                    && micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len()
-                                {
+                                if micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len() {
                                     break FlickCancelReason::OnTargetMiss;
                                 }
                                 if cast_cfg.step_settle_ms > 0 {
@@ -1872,10 +1896,6 @@ impl PredictiveFlickAimStrategy {
                                     ctx.sleep_interruptible(settle)?;
                                 }
                                 continue;
-                            }
-
-                            if micro_probe_idx == 0 {
-                                on_target_miss_streak = 0;
                             }
                             if matches!(first_latency, FirstMoveLatencyState::Idle) {
                                 first_latency = FirstMoveLatencyState::AwaitingFeedback {
@@ -2542,6 +2562,7 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
                 } else if drastic_scene_change {
                     self.anchored_bobber = None;
                     self.anchored_bobber_f = None;
+                    self.bobber_confirm_hits = 0;
                     self.coords_unmapped = true;
                     self.bobber_missing_streak = 0;
                     self.fish_away_streak = 0;
@@ -2686,10 +2707,12 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
             return false;
         }
 
-        // R8 + RR4: Only trigger bobber-disappearance early exit when a previously anchored bobber
-        // is genuinely NOT detected (never on a re-anchor conflict or never-localized side cast).
+        // R8 + RR4 + P1: Only trigger bobber-disappearance early exit when a previously anchored
+        // bobber was confirmed statically across >= 2 frames (`bobber_confirm_hits >= 2`,
+        // rejecting single-frame splash/foam noise) and is now genuinely NOT detected.
         if has_water
             && self.anchored_bobber.is_some()
+            && self.bobber_confirm_hits >= 2
             && matches!(bobber_obs, BobberObservation::NotDetected)
             && !ring
         {

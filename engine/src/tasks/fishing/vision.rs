@@ -1818,8 +1818,8 @@ impl FishingVision {
             return HudOcclusionKind::ModalDialog;
         }
 
-        // 3. Full-screen map overlay: high fraction of warm parchment/cream map surface across
-        //    interior (`x: 160..1120, y: 120..620`) combined with darker decorative border/header.
+        // 3. Full-screen map overlay: high fraction (>= 55%) of warm parchment/cream map surface
+        //    across the interior (`x: 160..1120, y: 120..620`).
         let mut parchment_px = 0usize;
         let mut map_total = 0usize;
         for y in (120..620).step_by(6) {
