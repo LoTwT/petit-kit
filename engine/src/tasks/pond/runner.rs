@@ -34,7 +34,7 @@ use crate::tasks::fishing::guard::{
     FishingStopGuard, FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
 };
 use crate::tasks::fishing::reel::{
-    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
+    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite_with_hint, BiteOutcome,
     DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
 };
 use crate::tasks::fishing::rod::{
@@ -106,6 +106,27 @@ pub const DEFAULT_HUD_OCCLUSION_POLL_MS: u64 = 150;
 /// Inland pond fish detection thresholds aligned with MaaPetit `inland_fishing_vision.py:56-57`.
 pub(crate) const POND_FISH_CONF_THRESHOLD: f32 = 0.35;
 pub(crate) const POND_GOLD_CONF_THRESHOLD: f32 = 0.36;
+
+/// Default maximum consecutive catches chained at the same shoreline spot before returning to
+/// patrol route (aligned with MaaPetit `MAX_CHAINED_SCHOOL_CATCHES = 8`).
+pub const DEFAULT_MAX_CHAINED_SCHOOL_CATCHES: usize = 8;
+/// Minimum distance (720p px) from a just-cancelled fish for an adjacent-fish single retry at the
+/// same spot before returning to patrol route.
+const ADJACENT_FISH_RETRY_MIN_DIST_PX: f64 = 90.0;
+
+/// Scale shore-approach walk pulse dynamically within `150..=360 ms` proportional to shoreline
+/// distance when using production defaults (`base_ms >= 150`); preserves smaller test overrides.
+fn dynamic_pond_approach_pulse_ms(base_ms: u64, shore_dist_px: Option<f64>) -> u64 {
+    if base_ms < 150 {
+        return base_ms;
+    }
+    let Some(dist) = shore_dist_px else {
+        return base_ms;
+    };
+    let span = (280.0 - SHORE_ALREADY_AT_EDGE_PX).max(1.0);
+    let t = ((dist - SHORE_ALREADY_AT_EDGE_PX) / span).clamp(0.0, 1.0);
+    (150.0 + t * (360.0 - 150.0)).round() as u64
+}
 
 /// Build combined HUD + player-sprite exclusion mask (`1280×720`) so shadows beneath the player's
 /// boots/body are never mis-detected as inland pond fish shadows.
@@ -401,6 +422,9 @@ pub struct PondRuntimeConfig {
     pub max_patrol_ticks: Option<usize>,
     /// Whether `run_pond_fishing` saves UID-masked diagnostics on safety stops.
     pub save_safety_diagnostics: bool,
+    /// Maximum consecutive catches chained at the same shoreline spot without returning to patrol
+    /// route (`0` = disable school chaining; default `8`).
+    pub max_chained_school_catches: usize,
 }
 
 impl PondRuntimeConfig {
@@ -444,6 +468,7 @@ impl PondRuntimeConfig {
             frame_timeout_ms: DEFAULT_FISHING_FRAME_TIMEOUT_MS,
             max_patrol_ticks: None,
             save_safety_diagnostics: true,
+            max_chained_school_catches: DEFAULT_MAX_CHAINED_SCHOOL_CATCHES,
         }
     }
 }
@@ -928,6 +953,7 @@ fn execute_turnaround(
             .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
         let candidate_plan = patrol.plan_frame_for_turnaround_check(&seg);
         if patrol.is_turnaround_locked(&candidate_plan) {
+            patrol.observe_turnaround_yaw(total_dx);
             patrol.commit_turnaround(true);
             return Ok((None, true));
         }
@@ -1570,22 +1596,26 @@ pub fn run_pond_fishing_with_backend(
             let elapsed = now.saturating_duration_since(since);
             let occlusion_limit = Duration::from_millis(runtime_cfg.hud_occlusion_timeout_ms.max(1));
             if elapsed >= occlusion_limit {
+                let occ_kind = fishing_vision.classify_hud_occlusion(&view);
+                let occ_code = occ_kind.safety_stop_code();
                 save_pond_safety_diagnostic(
                     ctx,
                     runtime_cfg.save_safety_diagnostics,
-                    "hud_occluded",
+                    occ_code,
                     &cur_frame,
                     &mut diag_seq,
                 );
                 tracing::warn!(
+                    code = occ_code,
+                    occlusion_kind = ?occ_kind,
                     elapsed_ms = elapsed.as_millis() as u64,
                     frame_seq = cur_frame.seq,
                     "persistent non-dialogue HUD occlusion during patrol; stopping safely"
                 );
                 return Err(RuntimeError::SafetyStop {
-                    code: "hud_occluded".into(),
+                    code: occ_code.into(),
                     message: format!(
-                        "idle HUD lost (non-dialogue) for {} ms during patrol; stopping safely without blind Esc",
+                        "idle HUD lost ({occ_code}) for {} ms during patrol; stopping safely without blind Esc",
                         elapsed.as_millis()
                     ),
                 });
@@ -1955,13 +1985,17 @@ pub fn run_pond_fishing_with_backend(
                             .frame_720())
                         .clone();
 
+                        let pulse_ms = dynamic_pond_approach_pulse_ms(
+                            runtime_cfg.approach_pulse_ms,
+                            dist_before,
+                        );
                         let settled_at = execute_walk_pulse(
                             ctx,
                             &stop_guard,
                             &pre_emit_guard,
                             &cur_frame,
                             &step_keys,
-                            runtime_cfg.approach_pulse_ms,
+                            pulse_ms,
                             runtime_cfg.move_settle_ms,
                         )?;
 
@@ -2003,7 +2037,7 @@ pub fn run_pond_fishing_with_backend(
                                     trace.cum_displacement_px += expected_proj;
                                     trace.moved_pulses.push(ApproachPulseRecord {
                                         keys: step_keys,
-                                        pulse_ms: runtime_cfg.approach_pulse_ms,
+                                        pulse_ms,
                                         confirmed_motion: true,
                                     });
                                 }
@@ -2017,7 +2051,7 @@ pub fn run_pond_fishing_with_backend(
                                 trace.unmeasured_pulses = trace.unmeasured_pulses.saturating_add(1);
                                 trace.moved_pulses.push(ApproachPulseRecord {
                                     keys: step_keys,
-                                    pulse_ms: runtime_cfg.approach_pulse_ms,
+                                    pulse_ms,
                                     confirmed_motion: false,
                                 });
                             }
@@ -2143,95 +2177,104 @@ pub fn run_pond_fishing_with_backend(
                     "pond approach_done"
                 );
             }
-            if let Some(target) = cast_target {
-                // Re-check stop limits & stamina right before casting.
-                pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
-                if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                    return Ok(Some(Some(trigger)));
-                }
-                let pre_cast_view = FrameView::new(&cur_frame)
-                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
+            if let Some(mut spot_target) = cast_target {
+                let mut chained_catches = 0usize;
+                let mut spot_cancel_retries = 0usize;
+                loop {
+                    let target = spot_target;
+                    let mut caught_this_attempt = false;
+                    let mut cancelled_at_xy: Option<(f64, f64)> = None;
 
-                // Phase: Aim & Cast (pluggable `PondAimStrategy`: PR-7b `PredictiveFlickAimStrategy`
-                // default or PR-7a `DirectFlickAimStrategy`)
-                set_phase(ctx, PondPhase::Aim, &mut phases_visited, &mut stop_guard);
-                stop_guard.set_active_cast_is_gold(target.is_gold);
-                let cast_outcome = aim_strategy.aim_and_cast_with_backend(
-                    ctx,
-                    &fishing_vision,
-                    &stamina_arc,
-                    &mut stop_guard,
-                    backend,
-                    &mut tracker,
-                    &target,
-                    &active_seg,
-                    &runtime_cfg.cast,
-                    cfg.target_quality,
-                    pre_cast_view.frame_720(),
-                )?;
-                if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
+                    // Re-check stop limits & stamina right before casting.
+                    pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                    if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                        return Ok(Some(Some(trigger)));
+                    }
+                    let pre_cast_view = FrameView::new(&cur_frame)
+                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
 
-                match cast_outcome {
-                    FlickCastOutcome::CastReleased { .. } => {
-                        consecutive_cancels = 0;
-                        casts_since_last_pitch = casts_since_last_pitch.saturating_add(1);
-                        // Phase: WaitBite (PR-7b `InlandPredictiveEscapeMonitor` when escape context
-                        // is synced, else PR-7a `InlandBobberEscapeMonitor`)
-                        set_phase(ctx, PondPhase::WaitBite, &mut phases_visited, &mut stop_guard);
-                        let bite_outcome = if let Some(escape_ctx) =
-                            aim_strategy.last_cast_escape_context()
-                        {
-                            // RRR1: Seed WaitBite escape monitoring with the Aim release-frame
-                            // water segmentation & reference scene (falling back to `active_seg`
-                            // only if the strategy does not supply one).
-                            let wait_bite_seg = aim_strategy
-                                .last_cast_release_seg()
-                                .unwrap_or(&active_seg);
-                            let mut pred_escape_mon = InlandPredictiveEscapeMonitor::new(
-                                &fishing_vision,
-                                wait_bite_seg,
-                                escape_ctx,
-                                cfg.target_quality,
-                                runtime_cfg.bobber_escape_grace_ms,
-                                runtime_cfg.bobber_escape_missing_frames,
-                            )
-                            .with_reference_scene(aim_strategy.last_cast_release_scene().cloned());
-                            wait_for_bite(
-                                ctx,
-                                &fishing_vision,
-                                &dialogue_arc,
-                                &stamina_arc,
-                                &mut stop_guard,
-                                &runtime_cfg.wait_bite,
-                                Some(|v: &FrameView<'_>, now, started| {
-                                    pred_escape_mon.check_escaped(v, now, started, backend)
-                                }),
-                            )?
-                        } else {
-                            let mut escape_mon = InlandBobberEscapeMonitor::new(
-                                &fishing_vision,
-                                &active_seg.water_mask,
-                                runtime_cfg.bobber_escape_grace_ms,
-                                runtime_cfg.bobber_escape_missing_frames,
-                            );
-                            wait_for_bite(
-                                ctx,
-                                &fishing_vision,
-                                &dialogue_arc,
-                                &stamina_arc,
-                                &mut stop_guard,
-                                &runtime_cfg.wait_bite,
-                                if active_seg.water_px > 0 {
+                    // Phase: Aim & Cast (pluggable `PondAimStrategy`: PR-7b `PredictiveFlickAimStrategy`
+                    // default or PR-7a `DirectFlickAimStrategy`)
+                    set_phase(ctx, PondPhase::Aim, &mut phases_visited, &mut stop_guard);
+                    stop_guard.set_active_cast_is_gold(target.is_gold);
+                    let cast_outcome = aim_strategy.aim_and_cast_with_backend(
+                        ctx,
+                        &fishing_vision,
+                        &stamina_arc,
+                        &mut stop_guard,
+                        backend,
+                        &mut tracker,
+                        &target,
+                        &active_seg,
+                        &runtime_cfg.cast,
+                        cfg.target_quality,
+                        pre_cast_view.frame_720(),
+                    )?;
+                    if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
+
+                    match cast_outcome {
+                        FlickCastOutcome::CastReleased { drop_xy, .. } => {
+                            consecutive_cancels = 0;
+                            casts_since_last_pitch = casts_since_last_pitch.saturating_add(1);
+                            // Phase: WaitBite (PR-7b `InlandPredictiveEscapeMonitor` when escape context
+                            // is synced, else PR-7a `InlandBobberEscapeMonitor`)
+                            set_phase(ctx, PondPhase::WaitBite, &mut phases_visited, &mut stop_guard);
+                            let bite_outcome = if let Some(escape_ctx) =
+                                aim_strategy.last_cast_escape_context()
+                            {
+                                // RRR1: Seed WaitBite escape monitoring with the Aim release-frame
+                                // water segmentation & reference scene (falling back to `active_seg`
+                                // only if the strategy does not supply one).
+                                let wait_bite_seg = aim_strategy
+                                    .last_cast_release_seg()
+                                    .unwrap_or(&active_seg);
+                                let mut pred_escape_mon = InlandPredictiveEscapeMonitor::new(
+                                    &fishing_vision,
+                                    wait_bite_seg,
+                                    escape_ctx,
+                                    cfg.target_quality,
+                                    runtime_cfg.bobber_escape_grace_ms,
+                                    runtime_cfg.bobber_escape_missing_frames,
+                                )
+                                .with_reference_scene(aim_strategy.last_cast_release_scene().cloned());
+                                wait_for_bite_with_hint(
+                                    ctx,
+                                    &fishing_vision,
+                                    &dialogue_arc,
+                                    &stamina_arc,
+                                    &mut stop_guard,
+                                    &runtime_cfg.wait_bite,
+                                    Some(drop_xy),
                                     Some(|v: &FrameView<'_>, now, started| {
-                                        escape_mon.check_escaped(v, now, started)
-                                    })
-                                } else {
-                                    None
-                                },
-                            )?
-                        };
-                        if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
+                                        pred_escape_mon.check_escaped(v, now, started, backend)
+                                    }),
+                                )?
+                            } else {
+                                let mut escape_mon = InlandBobberEscapeMonitor::new(
+                                    &fishing_vision,
+                                    &active_seg.water_mask,
+                                    runtime_cfg.bobber_escape_grace_ms,
+                                    runtime_cfg.bobber_escape_missing_frames,
+                                );
+                                wait_for_bite_with_hint(
+                                    ctx,
+                                    &fishing_vision,
+                                    &dialogue_arc,
+                                    &stamina_arc,
+                                    &mut stop_guard,
+                                    &runtime_cfg.wait_bite,
+                                    Some(drop_xy),
+                                    if active_seg.water_px > 0 {
+                                        Some(|v: &FrameView<'_>, now, started| {
+                                            escape_mon.check_escaped(v, now, started)
+                                        })
+                                    } else {
+                                        None
+                                    },
+                                )?
+                            };
+                            if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
 
                         match bite_outcome {
                             BiteOutcome::Bitten { .. } => {
@@ -2248,6 +2291,7 @@ pub fn run_pond_fishing_with_backend(
                                 if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
                                 match reel_outcome {
                                     ReelOutcome::Caught { is_new_dialogue, .. } => {
+                                        caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
                                         if is_new_dialogue {
                                             need_light_pitch_recovery = true;
@@ -2411,6 +2455,7 @@ pub fn run_pond_fishing_with_backend(
                                             catches = stop_guard.stats().catches,
                                             "reel_result: caught"
                                         );
+                                        caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2539,6 +2584,7 @@ pub fn run_pond_fishing_with_backend(
                         skip_zones_recorded = skip_zones_recorded.saturating_add(1);
                         let cooldown_ms = cancel_patrol_cooldown_ms(reason);
                         skip_fish_until = Some(now_cancel + Duration::from_millis(cooldown_ms));
+                        cancelled_at_xy = Some((sx, sy));
 
                         if consecutive_cancels >= 3
                             && consecutive_cancels % 3 == 0
@@ -2596,7 +2642,119 @@ pub fn run_pond_fishing_with_backend(
                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                     }
                 }
-                stop_guard.clear_active_cast_target();
+                    stop_guard.clear_active_cast_target();
+
+                    // Same-spot school chaining (`MAX_CHAINED_SCHOOL_CATCHES = 8`) after a clean
+                    // catch, OR 1 adjacent-fish retry (`>= 90 px`) after a spot cancel, avoiding
+                    // redundant return-to-line -> re-approach round trips while standing on shore.
+                    let try_chain_after_catch = caught_this_attempt
+                        && runtime_cfg.max_chained_school_catches > 0
+                        && {
+                            chained_catches = chained_catches.saturating_add(1);
+                            chained_catches < runtime_cfg.max_chained_school_catches
+                        };
+                    let try_adjacent_after_cancel = cancelled_at_xy.is_some()
+                        && runtime_cfg.max_chained_school_catches > 0
+                        && spot_cancel_retries < 1;
+
+                    if (try_chain_after_catch || try_adjacent_after_cancel)
+                        && !ctx.is_stopped()
+                        && stop_guard.check_limits(ctx.now()).is_none()
+                    {
+                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        let chain_view = FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        if is_settled_idle_hud(&fishing_vision, &chain_view)
+                            && dialogue_arc.detect_dialogue(&chain_view).is_none()
+                        {
+                            stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &chain_view)?;
+                            let chain_seg = backend
+                                .segment_inland(chain_view.frame_720())
+                                .map_err(|e| {
+                                    RuntimeError::Internal(format!("inland_seg failed: {e}"))
+                                })?;
+                            let chain_raw =
+                                detect_pond_fishes(backend, chain_view.frame_720(), &chain_seg)?;
+                            aim_strategy.observe_patrol_frame(
+                                chain_view.frame_720(),
+                                &chain_raw,
+                                cur_frame.captured_at,
+                                true,
+                            );
+                            let w_opt = if chain_seg.water_px > 0 {
+                                Some(chain_seg.water_mask.as_slice())
+                            } else {
+                                None
+                            };
+                            let chain_now = ctx.now();
+                            skip_zones.prune_expired(chain_now);
+                            let chain_cands = filter_castable_pond_fishes_for_aim(
+                                &chain_raw,
+                                cfg.target_quality,
+                                &skip_zones,
+                                chain_now,
+                                w_opt,
+                                chain_seg.width,
+                                chain_seg.height,
+                                true,
+                                predictive_reach,
+                            );
+                            let next_ready = chain_cands.into_iter().find(|cand| {
+                                if let Some((cx, cy)) = cancelled_at_xy {
+                                    if (cand.cx - cx).hypot(cand.cy - cy)
+                                        < ADJACENT_FISH_RETRY_MIN_DIST_PX
+                                    {
+                                        return false;
+                                    }
+                                }
+                                let keys = choose_shore_approach_keys(
+                                    cand,
+                                    w_opt,
+                                    chain_seg.width,
+                                    chain_seg.height,
+                                );
+                                let sd = effective_shore_distance_px(
+                                    (cand.cx, cand.cy),
+                                    &keys,
+                                    w_opt,
+                                    chain_seg.width,
+                                    chain_seg.height,
+                                );
+                                let at_shore = trace.hit_airwall
+                                    || sd.is_some_and(|d| d <= SHORE_ALREADY_AT_EDGE_PX);
+                                is_ready_to_cast_pond_for_aim(
+                                    cand,
+                                    w_opt,
+                                    chain_seg.width,
+                                    chain_seg.height,
+                                    false,
+                                    at_shore,
+                                    approach_preview_deg,
+                                    true,
+                                    predictive_reach,
+                                    false,
+                                )
+                            });
+                            if let Some(next_tgt) = next_ready {
+                                active_seg = chain_seg;
+                                spot_target = next_tgt;
+                                if try_adjacent_after_cancel {
+                                    spot_cancel_retries = spot_cancel_retries.saturating_add(1);
+                                    skip_fish_until = None;
+                                }
+                                tracing::info!(
+                                    chained_catches,
+                                    spot_cancel_retries,
+                                    fish_x = spot_target.cx.round() as i32,
+                                    fish_y = spot_target.cy.round() as i32,
+                                    "pond same_spot_chain_next_fish"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
             } else if let Some(ref unready_tgt) = active_target {
                 // R5: Approach ended (air wall, pulse/displacement budget, or off-line abort)
                 // without bringing the fish into castable reach -> record skip zone & return.

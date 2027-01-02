@@ -6546,3 +6546,92 @@ fn p0_r2_slow_frame_confirm_deadline_frozen_converts_to_timeout_cancel() {
         "expected Timeout cancel on confirm deadline FrozenFrame, got {res:?}"
     );
 }
+
+#[test]
+fn p1_weak_shadow_escape_veto_holds_until_11_5s_and_retracts_after_grace() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 180, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    let started = Instant::now();
+    let escape_ctx = CastEscapeContext {
+        drop_xy: RefPoint::new(560, 380),
+        predicted_target_xy: (560.0, 380.0),
+        last_fish_xy: (560.0, 380.0),
+        fish_velocity: None,
+        target_is_gold: false,
+        resume_after_ripple: true,
+    };
+    let mut mon = InlandPredictiveEscapeMonitor::new(
+        &bundle.fishing,
+        &seg,
+        escape_ctx,
+        TargetFishQuality::All,
+        2_600,
+        3,
+    );
+
+    struct WeakShadowBackend {
+        water: Vec<u8>,
+        weak_conf: f32,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for WeakShadowBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, opts: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            let mut f = make_fish(560.0, 380.0, false);
+            f.confidence = self.weak_conf;
+            if f.confidence >= opts.conf_fish {
+                Ok(vec![f])
+            } else {
+                Ok(vec![])
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let mut backend = WeakShadowBackend {
+        water,
+        weak_conf: 0.22, // weak shadow (0.16 <= 0.22 < 0.35)
+        reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            })
+        }),
+    };
+
+    let scene = aperiodic_pond_scene(0, 0);
+    // At t = 3.0 s..5.0 s (< 11.5 s), weak shadow at 0.22 MUST veto escape across >= 5 checks.
+    for i in 0..5u64 {
+        let now = started + Duration::from_millis(3_000 + i * 400);
+        let f = bgr_to_frame(&scene, i + 1, now);
+        let view = FrameView::new(&f).unwrap();
+        assert!(
+            !mon.check_escaped(&view, now, started, &mut backend),
+            "weak 0.22 shadow near bobber must veto escape before 11.5 s (step {i})"
+        );
+    }
+
+    // Past 11.5 s (`12.0 s`), weak shadow veto expires and consecutive missing-strong checks retract.
+    let mut retracted = false;
+    for i in 0..4u64 {
+        let now = started + Duration::from_millis(12_000 + i * 400);
+        let f = bgr_to_frame(&scene, 20 + i, now);
+        let view = FrameView::new(&f).unwrap();
+        if mon.check_escaped(&view, now, started, &mut backend) {
+            retracted = true;
+            break;
+        }
+    }
+    assert!(
+        retracted,
+        "weak shadow veto must expire after 11.5 s and allow early retract"
+    );
+}

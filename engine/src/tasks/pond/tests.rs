@@ -7242,6 +7242,7 @@ fn p0_pond_cancel_enforces_forward_patrol_cooldown_and_writes_cancel_streak_diag
     rcfg.light_pitch.steps = 0;
     rcfg.max_approach_pulses = 0;
     rcfg.post_stop_confirm_ms = 0;
+    rcfg.max_chained_school_catches = 0;
     rcfg.max_patrol_ticks = Some(28);
     rcfg.save_safety_diagnostics = true;
 
@@ -7290,4 +7291,126 @@ fn p0_pond_cancel_enforces_forward_patrol_cooldown_and_writes_cancel_streak_diag
     assert_eq!(parsed["mode"], "pond");
     assert_eq!(parsed["reason"], "reticle_lost");
     assert!(parsed["consecutive_cancels"].as_u64().unwrap_or(0) >= 3);
+}
+
+#[test]
+fn p1_pond_cam_px_per_deg_ema_and_same_spot_school_chaining_with_adjacent_retry() {
+    // Part A: Online `cam_px_per_deg` EMA updates cleanly on locked turnaround.
+    let mut ctrl = PondPatrolController::new(PatrolControllerConfig::default());
+    let init_yaw = ctrl.cam_px_per_deg();
+    ctrl.observe_turnaround_yaw(1080); // 1080 / 180 = 6.0 mickeys/deg
+    assert!(
+        ctrl.cam_px_per_deg() > init_yaw,
+        "cam_px_per_deg EMA must increase toward 6.0 (init={init_yaw}, now={})",
+        ctrl.cam_px_per_deg()
+    );
+
+    // Part B: Same-spot adjacent-fish retry (>= 90 px) after cancel on fish #1 switches directly
+    // to fish #2 at the same shoreline spot without returning to patrol route first.
+    struct CancelFirstThenCatchStrategy {
+        calls: Arc<AtomicUsize>,
+    }
+    impl PondAimStrategy for CancelFirstThenCatchStrategy {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                guard.note_cancelled_reason(FlickCancelReason::OutOfRangeRed.as_str());
+                Ok(FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    on_red: true,
+                    steps: 1,
+                })
+            } else {
+                guard.note_cast();
+                Ok(FlickCastOutcome::CastReleased {
+                    drop_xy: RefPoint::new(target.cx as u32, target.cy as u32),
+                    steps: 1,
+                    calibration_saved: false,
+                })
+            }
+        }
+    }
+
+    struct TwoFishBackend {
+        reticle: MockReticleClassifier,
+    }
+    impl PondAiBackend for TwoFishBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(&mut wl, 628, 140, 652, 600);
+            fill_mask_rect(&mut water, 240, 180, 560, 560);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            // Two ready fish >= 90 px apart at the same spot.
+            Ok(vec![
+                make_fish(480.0, 260.0, false),
+                make_fish(480.0, 420.0, false),
+            ])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            &mut self.reticle
+        }
+    }
+
+    let (ctx, _input, _clock, _stop, world, _tmp) = build_test_harness(|w| {
+        w.stage = SimStage::PatrolClear;
+    });
+    let mut backend = TwoFishBackend {
+        reticle: MockReticleClassifier {
+            world: Arc::clone(&world),
+        },
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut strategy = CancelFirstThenCatchStrategy {
+        calls: Arc::clone(&calls),
+    };
+    let cfg = PondFishingConfig {
+        max_catches: 1,
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Loop,
+        ..PondFishingConfig::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.light_pitch.steps = 0;
+    rcfg.max_approach_pulses = 0;
+    rcfg.post_stop_confirm_ms = 0;
+    rcfg.wait_bite.timeout_ms = 80;
+    rcfg.wait_bite.poll_interval_ms = 20;
+    rcfg.max_chained_school_catches = 8;
+    rcfg.max_patrol_ticks = Some(1);
+    rcfg.save_safety_diagnostics = false;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("adjacent-fish retry must complete cleanly");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "after cancel on fish #1, adjacent fish #2 (>= 90 px) must be retried immediately at same spot"
+    );
+    assert_eq!(summary.core.stats.cancelled, 1);
+    assert_eq!(summary.core.stats.casts, 1);
 }

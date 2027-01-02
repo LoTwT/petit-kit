@@ -1283,9 +1283,15 @@ impl Default for PatrolControllerConfig {
     }
 }
 
+/// Default camera yaw sensitivity prior (relative mouse mickeys per degree).
+const DEFAULT_CAM_PX_PER_DEG: f64 = 4.0;
+const MIN_CAM_PX_PER_DEG: f64 = 1.8;
+const MAX_CAM_PX_PER_DEG: f64 = 12.0;
+const CAM_PX_PER_DEG_EMA_ALPHA: f64 = 0.25;
+
 /// Stateful walk-only inland pond patrol controller handling white-line tracking, automatic
 /// `water_edge` fallback, `Loop` vs `Turnaround` direction reversal, lost-line recovery,
-/// visual stall detection, and bounded anti-loop circuit breakers.
+/// visual stall detection, online camera yaw calibration, and bounded anti-loop circuit breakers.
 #[derive(Debug, Clone)]
 pub struct PondPatrolController {
     cfg: PatrolControllerConfig,
@@ -1305,6 +1311,8 @@ pub struct PondPatrolController {
     loop_stall_recoveries: usize,
     no_walk_recovery_ticks: usize,
     turnaround_count: u32,
+    /// Online EMA camera yaw sensitivity (`mickeys / deg`), updated on locked turnarounds.
+    cam_px_per_deg: f64,
 }
 
 impl PondPatrolController {
@@ -1329,6 +1337,21 @@ impl PondPatrolController {
             loop_stall_recoveries: 0,
             no_walk_recovery_ticks: 0,
             turnaround_count: 0,
+            cam_px_per_deg: DEFAULT_CAM_PX_PER_DEG,
+        }
+    }
+
+    pub const fn cam_px_per_deg(&self) -> f64 {
+        self.cam_px_per_deg
+    }
+
+    /// Update online `cam_px_per_deg` EMA from a visually locked 180° turnaround's total yaw `total_dx`.
+    pub fn observe_turnaround_yaw(&mut self, total_dx: i32) {
+        let obs = (f64::from(total_dx.abs())) / 180.0;
+        if obs.is_finite() && (MIN_CAM_PX_PER_DEG..=MAX_CAM_PX_PER_DEG).contains(&obs) {
+            self.cam_px_per_deg = ((1.0 - CAM_PX_PER_DEG_EMA_ALPHA) * self.cam_px_per_deg
+                + CAM_PX_PER_DEG_EMA_ALPHA * obs)
+                .clamp(MIN_CAM_PX_PER_DEG, MAX_CAM_PX_PER_DEG);
         }
     }
 

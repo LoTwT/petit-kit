@@ -25,7 +25,9 @@ use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::cast::{
     effective_reticle_label, execute_scaled_cancel_pull, is_reticle_solid_lock,
     predict_reticle_hint, probe_cast_reticle_with_scale, red_push_stalled, FlickCancelReason,
-    FlickCastConfig, FlickCastOutcome, ReticleClassifier, RED_RETICLE_MIN_CONFIDENCE,
+    FlickCastConfig, FlickCastOutcome, ReticleClassifier, CLAMPED_ABORT_STREAK,
+    CLAMPED_CHECK_MIN_MICKEYS, CLAMPED_MAX_TRAVEL_PX, MICRO_PROBE_OFFSETS_PX,
+    RED_RETICLE_MIN_CONFIDENCE,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -104,6 +106,12 @@ pub const ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX: f64 = 65.0;
 pub const ESCAPE_STALE_RADIUS_PX: f64 = 75.0;
 pub const ESCAPE_APPROACHING_MAX_RADIUS_PX: f64 = 165.0;
 pub const ESCAPE_APPROACHING_MIN_STEP_PX: f64 = 12.0;
+/// Weak fish-shadow confidence threshold for single-pass WaitBite escape veto (`0.16`).
+pub const WEAK_SHADOW_CONF_THRESHOLD: f32 = 0.16;
+/// Extended grace window when a weak (`0.16..0.35`) fish shadow remains near the bobber (`11.5 s`).
+pub const WEAK_SHADOW_EMPTY_GRACE_MS: u64 = 11_500;
+/// Extended post-ripple grace window when a weak fish shadow remains near the bobber (`12.5 s`).
+pub const WEAK_SHADOW_POST_RIPPLE_GRACE_MS: u64 = 12_500;
 const ESCAPE_BOBBER_REANCHOR_MAX_JUMP_PX: f64 = 45.0;
 /// Minimum camera translation (720p px) during WaitBite that triggers fresh water segmentation (RRR1).
 const WAIT_BITE_RESEGMENT_SHIFT_PX: f64 = 6.0;
@@ -473,6 +481,30 @@ fn detect_aim_fishes(
     .map_err(|e| RuntimeError::Internal(format!("aim fish_det failed: {e}")))
 }
 
+fn detect_escape_fishes_weak(
+    backend: &mut dyn PondAiBackend,
+    bgr_720: &BgrImage,
+    seg: &InlandSegResult,
+) -> Result<Vec<FishDetection>, RuntimeError> {
+    let hud = build_pond_fish_hud_mask(bgr_720);
+    let water_opt = if seg.water_px > 0 {
+        Some(seg.water_mask.as_slice())
+    } else {
+        None
+    };
+    let opts = FishDetOptions {
+        conf_fish: WEAK_SHADOW_CONF_THRESHOLD,
+        conf_gold: WEAK_SHADOW_CONF_THRESHOLD,
+        hud_mask: Some(&hud),
+        water_mask: water_opt,
+        max_water_dist_px: water_opt.map(|_| 28.0),
+        ..FishDetOptions::default()
+    };
+    backend
+        .detect_fish(bgr_720, &opts)
+        .map_err(|e| RuntimeError::Internal(format!("escape fish_det failed: {e}")))
+}
+
 fn emit_split_move_rel(
     ctx: &TaskContext,
     frame: &crate::platform::Frame,
@@ -685,6 +717,9 @@ impl PredictiveFlickAimStrategy {
                 let mut red_streak = 0usize;
                 let mut missing_streak = 0usize;
                 let mut on_target_miss_streak = 0usize;
+                let mut micro_probe_idx = 0usize;
+                let mut clamped_streak = 0usize;
+                let mut prev_dist_before_move: Option<f64> = None;
                 let mut stale_frame_streak = 0usize;
                 let mut unsafe_target_streak = 0usize;
                 let mut already_on_red = false;
@@ -1317,17 +1352,21 @@ impl PredictiveFlickAimStrategy {
 
                             // Consume each emitted steering move AT MOST ONCE (skip calibration
                             // updates when frame_age exceeded 250 ms during a CPU inference spike).
+                            let err_x = predicted_xy.0 - f64::from(center.x);
+                            let err_y = predicted_xy.1 - f64::from(center.y);
+                            let dist_pred = err_x.hypot(err_y);
                             if let (Some(prev), Some((sdx, sdy))) =
                                 (prev_center.take(), last_sent.take())
                             {
                                 let pkt_opt = last_sent_packet.take();
+                                let shift = bg_shift.unwrap_or((0.0, 0.0));
+                                let travel_x =
+                                    f64::from(center.x) - f64::from(prev.x) - shift.0;
+                                let travel_y =
+                                    f64::from(center.y) - f64::from(prev.y) - shift.1;
                                 if allow_calibration_update {
-                                    let shift = bg_shift.unwrap_or((0.0, 0.0));
-                                    let travel_x =
-                                        f64::from(center.x) - f64::from(prev.x) - shift.0;
-                                    let travel_y =
-                                        f64::from(center.y) - f64::from(prev.y) - shift.1;
-                                    let _ = tracker.observe_move(sdx, sdy, travel_x, travel_y);
+                                    let _ = tracker
+                                        .observe_move_at(sdx, sdy, travel_x, travel_y, prev);
 
                                     if let Some(pkt) = pkt_opt {
                                         let _ = working_response.observe_axis(0, pkt, sdx, travel_x);
@@ -1356,8 +1395,26 @@ impl PredictiveFlickAimStrategy {
                                 ) {
                                     first_latency = FirstMoveLatencyState::Invalidated;
                                 }
+
+                                let sent_mag = f64::from(sdx).hypot(f64::from(sdy));
+                                let travel_mag = travel_x.hypot(travel_y);
+                                let no_progress = prev_dist_before_move
+                                    .take()
+                                    .is_some_and(|pd| dist_pred >= pd - 2.0);
+                                if sent_mag >= CLAMPED_CHECK_MIN_MICKEYS
+                                    && travel_mag < CLAMPED_MAX_TRAVEL_PX
+                                    && no_progress
+                                {
+                                    clamped_streak += 1;
+                                    if clamped_streak >= CLAMPED_ABORT_STREAK {
+                                        break FlickCancelReason::OutOfRangeRed;
+                                    }
+                                } else {
+                                    clamped_streak = 0;
+                                }
                             } else {
                                 last_sent_packet = None;
+                                prev_dist_before_move = None;
                             }
 
                             // RR2: Only record lock-radius evidence when a real target fish was
@@ -1372,9 +1429,6 @@ impl PredictiveFlickAimStrategy {
                                 );
                             }
 
-                            let err_x = predicted_xy.0 - f64::from(center.x);
-                            let err_y = predicted_xy.1 - f64::from(center.y);
-                            let dist_pred = err_x.hypot(err_y);
                             let reach_ok = !cfg.require_reach_on_release
                                 || within_pond_cast_reach(
                                     f64::from(center.x),
@@ -1709,7 +1763,7 @@ impl PredictiveFlickAimStrategy {
 
                             let default_gx = tracker.working().x.working_mickeys_per_px();
                             let default_gy = tracker.working().y.working_mickeys_per_px();
-                            let (cmd_dx, cmd_dy) = working_response
+                            let (mut cmd_dx, mut cmd_dy) = working_response
                                 .plan_command(
                                     err_x,
                                     err_y,
@@ -1720,8 +1774,59 @@ impl PredictiveFlickAimStrategy {
                                     max_dy,
                                 )
                                 .unwrap_or_else(|| {
-                                    tracker.plan_move(err_x, err_y, max_dx, max_dy)
+                                    tracker.plan_move_damped(err_x, err_y, center, max_dx, max_dy)
                                 });
+
+                            // 6-direction 16 px MicroProbing after confirming at least one
+                            // stationary `Miss` frame on target (avoiding premature displacement
+                            // on 1-frame `Miss -> Solid` settle): test water-safe neighbor offsets
+                            // around `predicted_xy` before giving up with `OnTargetMiss`.
+                            let near_target_miss = !solid_ok
+                                && (micro_probe_idx > 0
+                                    || (on_target_miss_streak >= 1
+                                        && (dist_pred <= 26.0 || (cmd_dx == 0 && cmd_dy == 0))));
+                            if near_target_miss && (dist_pred <= 26.0 || (cmd_dx == 0 && cmd_dy == 0))
+                            {
+                                while micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len() {
+                                    let (ox, oy) = MICRO_PROBE_OFFSETS_PX[micro_probe_idx];
+                                    micro_probe_idx += 1;
+                                    let px = predicted_xy.0 + ox;
+                                    let py = predicted_xy.1 + oy;
+                                    let probe_reach = !cfg.require_reach_on_release
+                                        || within_pond_cast_reach(px, py);
+                                    let probe_water = !cfg.require_water_safe_lead
+                                        || (live_seg_owned.is_some()
+                                            && point_is_safe_water_with_margin(
+                                                active_seg_ref,
+                                                px - live_seg_shift.0,
+                                                py - live_seg_shift.1,
+                                                RELEASE_WATER_MARGIN_PX,
+                                            ))
+                                        || standalone_water_shift.is_some_and(|(wsx, wsy)| {
+                                            point_is_safe_water_with_margin(
+                                                seg,
+                                                px - wsx,
+                                                py - wsy,
+                                                RELEASE_WATER_MARGIN_PX,
+                                            )
+                                        });
+                                    if probe_reach && probe_water {
+                                        let (pdx, pdy) = tracker.plan_move(
+                                            px - f64::from(center.x),
+                                            py - f64::from(center.y),
+                                            max_dx,
+                                            max_dy,
+                                        );
+                                        if pdx != 0 || pdy != 0 {
+                                            cmd_dx = pdx;
+                                            cmd_dy = pdy;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if dist_pred > 32.0 {
+                                micro_probe_idx = 0;
+                            }
 
                             if cmd_dx == 0 && cmd_dy == 0 {
                                 if solid_ok
@@ -1756,7 +1861,9 @@ impl PredictiveFlickAimStrategy {
                                     continue;
                                 }
                                 on_target_miss_streak += 1;
-                                if on_target_miss_streak >= 2 {
+                                if on_target_miss_streak >= 2
+                                    && micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len()
+                                {
                                     break FlickCancelReason::OnTargetMiss;
                                 }
                                 if cast_cfg.step_settle_ms > 0 {
@@ -1767,7 +1874,9 @@ impl PredictiveFlickAimStrategy {
                                 continue;
                             }
 
-                            on_target_miss_streak = 0;
+                            if micro_probe_idx == 0 {
+                                on_target_miss_streak = 0;
+                            }
                             if matches!(first_latency, FirstMoveLatencyState::Idle) {
                                 first_latency = FirstMoveLatencyState::AwaitingFeedback {
                                     source_captured_at: frame.captured_at,
@@ -1780,6 +1889,7 @@ impl PredictiveFlickAimStrategy {
                             let settle = Duration::from_millis(cast_cfg.step_settle_ms);
                             min_fresh_after = after_move_at + settle;
                             prev_center = Some(center);
+                            prev_dist_before_move = Some(dist_pred);
                             last_sent = Some((cmd_dx, cmd_dy));
                             last_sent_packet = Some(PondResponseModel::packet_size(
                                 cmd_dx, cmd_dy, max_dx, max_dy,
@@ -2256,9 +2366,11 @@ pub struct InlandPredictiveEscapeMonitor<'a> {
     /// Sub-pixel continuous coordinates corresponding to `anchored_bobber` (R1-2).
     anchored_bobber_f: Option<(f64, f64)>,
     bobber_missing_streak: usize,
+    bobber_confirm_hits: usize,
     fish_away_streak: usize,
     prev_nearest_dist_px: Option<f64>,
     ripple_seen: bool,
+    ever_saw_ripple: bool,
     ring_visible: bool,
     landing_ring: bool,
     splash_seen: bool,
@@ -2305,9 +2417,11 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
             anchored_bobber: None,
             anchored_bobber_f: None,
             bobber_missing_streak: 0,
+            bobber_confirm_hits: 0,
             fish_away_streak: 0,
             prev_nearest_dist_px: None,
             ripple_seen: false,
+            ever_saw_ripple: false,
             ring_visible: false,
             landing_ring: false,
             splash_seen: false,
@@ -2491,6 +2605,17 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
                     drop = pos;
                     self.coords_unmapped = false;
                 }
+                if let Some(prev_anc) = self.anchored_bobber {
+                    let jump = (f64::from(pos.x) - f64::from(prev_anc.x))
+                        .hypot(f64::from(pos.y) - f64::from(prev_anc.y));
+                    if jump <= 24.0 {
+                        self.bobber_confirm_hits = self.bobber_confirm_hits.saturating_add(1);
+                    } else {
+                        self.bobber_confirm_hits = 1;
+                    }
+                } else {
+                    self.bobber_confirm_hits = 1;
+                }
                 self.anchored_bobber = Some(pos);
                 self.anchored_bobber_f = Some((f64::from(pos.x), f64::from(pos.y)));
                 self.bobber_missing_streak = 0;
@@ -2550,6 +2675,7 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
                 || elapsed < Duration::from_millis(ESCAPE_STALE_CHECK_AFTER_MS))
         {
             self.ripple_seen = true;
+            self.ever_saw_ripple = true;
             self.bobber_missing_streak = 0;
             self.fish_away_streak = 0;
             self.prev_nearest_dist_px = None;
@@ -2573,36 +2699,42 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
             }
         }
 
-        // 2. Periodically verify fish shadow proximity around the bobber / drop point.
+        // 2. Periodically verify fish shadow proximity around the bobber / drop point using a
+        //    single `conf = 0.16` pass that separates strong (`>= 0.35/0.36`) from weak
+        //    (`0.16..0.35`) shadows for the 11.5 s / 12.5 s weak-shadow escape veto.
         let due_for_fish_check = self.last_fish_check_at.is_none_or(|last| {
             now.saturating_duration_since(last) >= Duration::from_millis(ESCAPE_FISH_CHECK_INTERVAL_MS)
         });
         if due_for_fish_check {
             self.last_fish_check_at = Some(now);
-            if let Ok(fishes) = detect_aim_fishes(backend, view.frame_720(), &self.active_seg, None, None) {
-                let nearest_dist = fishes
-                    .iter()
-                    .filter(|f| {
-                        f.cx.is_finite()
-                            && f.cy.is_finite()
-                            && self.target_quality.matches_detection(f)
-                    })
-                    .map(|f| {
-                        (f.cx - f64::from(anchor.x)).hypot(f.cy - f64::from(anchor.y))
-                    })
-                    .fold(None::<f64>, |acc, d| {
-                        Some(match acc {
-                            Some(cur) => cur.min(d),
-                            None => d,
-                        })
-                    });
+            if let Ok(fishes) = detect_escape_fishes_weak(backend, view.frame_720(), &self.active_seg)
+            {
+                let mut nearest_strong: Option<f64> = None;
+                let mut nearest_weak: Option<f64> = None;
+                for f in fishes.iter().filter(|f| {
+                    f.cx.is_finite()
+                        && f.cy.is_finite()
+                        && self.target_quality.matches_detection(f)
+                }) {
+                    let d = (f.cx - f64::from(anchor.x)).hypot(f.cy - f64::from(anchor.y));
+                    let strong_thr = if f.is_gold {
+                        POND_GOLD_CONF_THRESHOLD
+                    } else {
+                        POND_FISH_CONF_THRESHOLD
+                    };
+                    if f.confidence >= strong_thr {
+                        nearest_strong = Some(nearest_strong.map_or(d, |cur| cur.min(d)));
+                    } else if f.confidence >= WEAK_SHADOW_CONF_THRESHOLD {
+                        nearest_weak = Some(nearest_weak.map_or(d, |cur| cur.min(d)));
+                    }
+                }
 
                 let radius = if elapsed >= Duration::from_millis(ESCAPE_STALE_CHECK_AFTER_MS) {
                     ESCAPE_STALE_RADIUS_PX
                 } else {
                     ESCAPE_CHECK_RADIUS_PX
                 };
-                let approaching = match (nearest_dist, self.prev_nearest_dist_px) {
+                let approaching = match (nearest_strong, self.prev_nearest_dist_px) {
                     (Some(cur), Some(prev))
                         if cur <= ESCAPE_APPROACHING_MAX_RADIUS_PX
                             && prev - cur >= ESCAPE_APPROACHING_MIN_STEP_PX =>
@@ -2611,9 +2743,17 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
                     }
                     _ => false,
                 };
-                self.prev_nearest_dist_px = nearest_dist;
+                self.prev_nearest_dist_px = nearest_strong;
 
-                if nearest_dist.is_none_or(|d| d > radius) && !approaching {
+                let weak_veto_grace = Duration::from_millis(if self.ever_saw_ripple {
+                    WEAK_SHADOW_POST_RIPPLE_GRACE_MS
+                } else {
+                    WEAK_SHADOW_EMPTY_GRACE_MS
+                });
+                let weak_shadow_veto = elapsed < weak_veto_grace
+                    && nearest_weak.is_some_and(|d| d <= radius);
+
+                if nearest_strong.is_none_or(|d| d > radius) && !approaching && !weak_shadow_veto {
                     self.fish_away_streak = self.fish_away_streak.saturating_add(1);
                     let away_limit = self.missing_confirm_frames.min(3).max(1);
                     if self.fish_away_streak >= away_limit {

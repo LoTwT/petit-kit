@@ -713,6 +713,35 @@ pub enum ReticleTemplateMatch {
     BrightWaterPeak(RawBobberPeak),
 }
 
+/// Pure-visual non-dialogue HUD occlusion classification (zero OCR, zero blind clicks).
+///
+/// Used on persistent HUD loss to emit a specific named `SafetyStop` code instead of a generic
+/// `hud_occluded`, helping users diagnose whether a phone call, full-screen map, or modal dialog
+/// interrupted fishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudOcclusionKind {
+    /// Incoming in-game call banner (high-contrast pill with green accept + red decline buttons).
+    IncomingCall,
+    /// Full-screen map overlay (dominant warm parchment/map surface with top-left map header).
+    MapOverlay,
+    /// Centered modal dialog over a darkened scrim backdrop.
+    ModalDialog,
+    /// Unclassified non-dialogue HUD occlusion.
+    Unknown,
+}
+
+impl HudOcclusionKind {
+    pub const fn safety_stop_code(self) -> &'static str {
+        match self {
+            Self::IncomingCall => "incoming_call_occluded",
+            Self::MapOverlay => "map_overlay_occluded",
+            Self::ModalDialog => "modal_dialog_occluded",
+            Self::Unknown => "hud_occluded",
+        }
+    }
+}
+
 /// Detected taut thin red fishing line segment in `1280×720` coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RedLineHit {
@@ -1552,8 +1581,32 @@ impl FishingVision {
 
     /// Multi-scale shape + color match for the golden hook bite icon (`BITE_SEARCH_ROI`).
     pub fn detect_bite(&self, view: &FrameView<'_>) -> Option<BiteHit> {
+        self.detect_bite_in_roi(view, BITE_SEARCH_ROI)
+    }
+
+    /// Fast local `240×220` bite-icon scan centered slightly above `hint` (e.g. bobber drop point),
+    /// clamped inside `BITE_SEARCH_ROI` (aligned with MaaPetit `fast_bite`).
+    pub fn detect_bite_with_hint(&self, view: &FrameView<'_>, hint: Option<RefPoint>) -> Option<BiteHit> {
+        if let Some(pt) = hint {
+            let x0 = pt.x.saturating_sub(120).max(BITE_SEARCH_ROI.x);
+            let y0 = pt.y.saturating_sub(160).max(BITE_SEARCH_ROI.y);
+            let max_x = BITE_SEARCH_ROI.x + BITE_SEARCH_ROI.w;
+            let max_y = BITE_SEARCH_ROI.y + BITE_SEARCH_ROI.h;
+            let x1 = pt.x.saturating_add(120).min(max_x);
+            let y1 = pt.y.saturating_add(60).min(max_y);
+            let w = x1.saturating_sub(x0);
+            let h = y1.saturating_sub(y0);
+            if w >= 64 && h >= 64 {
+                return self.detect_bite_in_roi(view, RefRect::new(x0, y0, w, h));
+            }
+        }
+        self.detect_bite_in_roi(view, BITE_SEARCH_ROI)
+    }
+
+    /// Multi-scale shape + color match for the golden hook bite icon inside an arbitrary ROI.
+    pub fn detect_bite_in_roi(&self, view: &FrameView<'_>, search_roi: RefRect) -> Option<BiteHit> {
         let f720 = view.frame_720();
-        let crop = crop_roi(f720, BITE_SEARCH_ROI).ok()?;
+        let crop = crop_roi(f720, search_roi).ok()?;
         let cw = crop.width();
         let ch = crop.height();
         if cw < 16 || ch < 16 {
@@ -1640,8 +1693,8 @@ impl FishingVision {
         if total_area <= (u64::from(cw) * u64::from(ch)) / 5 && merged.len() <= 10 {
             for b in merged {
                 let roi = RefRect::new(
-                    BITE_SEARCH_ROI.x + b[0],
-                    BITE_SEARCH_ROI.y + b[1],
+                    search_roi.x + b[0],
+                    search_roi.y + b[1],
                     b[2] - b[0],
                     b[3] - b[1],
                 );
@@ -1688,8 +1741,8 @@ impl FishingVision {
             let y1 = (py + self.max_bite_dim + pad).min(ch);
             if x1 > x0 && y1 > y0 {
                 let roi = RefRect::new(
-                    BITE_SEARCH_ROI.x + x0,
-                    BITE_SEARCH_ROI.y + y0,
+                    search_roi.x + x0,
+                    search_roi.y + y0,
                     x1 - x0,
                     y1 - y0,
                 );
@@ -1697,6 +1750,101 @@ impl FishingVision {
             }
         }
         best
+    }
+
+    /// Pure-visual classifier for persistent non-dialogue HUD occlusion (`IncomingCall`,
+    /// `MapOverlay`, `ModalDialog`, or `Unknown`). Strictly zero-OCR and read-only.
+    pub fn classify_hud_occlusion(&self, view: &FrameView<'_>) -> HudOcclusionKind {
+        let f720 = view.frame_720();
+        let data = f720.data();
+        let stride = (REF_WIDTH as usize) * 3;
+
+        // 1. Incoming call banner check in upper-right / upper-center band (x: 420..1240, y: 40..220):
+        //    look for simultaneous distinct green-accept AND red-decline saturated button clusters.
+        let mut green_px = 0usize;
+        let mut red_px = 0usize;
+        let mut bright_pill_px = 0usize;
+        let mut banner_total = 0usize;
+        for y in (40..220).step_by(2) {
+            let row = y * stride;
+            for x in (420..1240).step_by(2) {
+                let off = row + x * 3;
+                let (b, g, r) = (data[off], data[off + 1], data[off + 2]);
+                banner_total += 1;
+                if g >= 165 && i16::from(g) - i16::from(r) >= 45 && i16::from(g) - i16::from(b) >= 45
+                {
+                    green_px += 1;
+                } else if r >= 185
+                    && i16::from(r) - i16::from(g) >= 55
+                    && i16::from(r) - i16::from(b) >= 55
+                {
+                    red_px += 1;
+                } else if r >= 225 && g >= 220 && b >= 205 {
+                    bright_pill_px += 1;
+                }
+            }
+        }
+        if green_px >= 90 && red_px >= 90 && bright_pill_px >= banner_total / 25 {
+            return HudOcclusionKind::IncomingCall;
+        }
+
+        // 2. Centered modal dialog over darkened scrim backdrop:
+        //    4 outer corners uniformly dimmed (`mean_v < 70`), center card notably brighter (`mean_v > 145`, delta >= 80).
+        let region_mean_v = |x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            for y in (y0..y1).step_by(4) {
+                let row = y * stride;
+                for x in (x0..x1).step_by(4) {
+                    let off = row + x * 3;
+                    let v = data[off].max(data[off + 1]).max(data[off + 2]);
+                    sum += u64::from(v);
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                0.0
+            } else {
+                (sum as f64) / (cnt as f64)
+            }
+        };
+        let corner_v = (region_mean_v(20, 20, 180, 140)
+            + region_mean_v(1100, 20, 1260, 140)
+            + region_mean_v(20, 560, 180, 680)
+            + region_mean_v(1100, 560, 1260, 680))
+            * 0.25;
+        let center_v = region_mean_v(440, 210, 840, 510);
+        if corner_v <= 70.0 && center_v >= 145.0 && (center_v - corner_v) >= 80.0 {
+            return HudOcclusionKind::ModalDialog;
+        }
+
+        // 3. Full-screen map overlay: high fraction of warm parchment/cream map surface across
+        //    interior (`x: 160..1120, y: 120..620`) combined with darker decorative border/header.
+        let mut parchment_px = 0usize;
+        let mut map_total = 0usize;
+        for y in (120..620).step_by(6) {
+            let row = y * stride;
+            for x in (160..1120).step_by(6) {
+                let off = row + x * 3;
+                let (b, g, r) = (data[off], data[off + 1], data[off + 2]);
+                map_total += 1;
+                if r >= 185
+                    && g >= 165
+                    && b >= 115
+                    && r >= g
+                    && g >= b
+                    && (i16::from(r) - i16::from(b)) >= 20
+                    && (i16::from(r) - i16::from(b)) <= 95
+                {
+                    parchment_px += 1;
+                }
+            }
+        }
+        if map_total > 0 && (parchment_px * 100) / map_total >= 55 {
+            return HudOcclusionKind::MapOverlay;
+        }
+
+        HudOcclusionKind::Unknown
     }
 
     fn whiteness_highpass(bgr: &BgrImage) -> Result<GrayImage, VisionError> {

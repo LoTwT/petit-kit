@@ -1740,6 +1740,9 @@ fn end_to_end_coastal_fishing_loop_uses_flick_cast_red_line_and_zero_writes_in_r
     rt_cfg.reel.red_cooldown_ms = 45;
     rt_cfg.reel.dialogue.advance_settle_ms = 20;
     rt_cfg.reel.dialogue.clear_confirm_ms = 20;
+    // Disable same-spot school chaining here so catch #1 explicitly exercises return_to_coastal_route
+    // and catch #2 exercises a second shore approach (school chaining is covered by its own test).
+    rt_cfg.max_chained_school_catches = 0;
 
     let summary = run_coastal_fishing_with_backend(
         &cfg,
@@ -4783,4 +4786,210 @@ fn p0_r6_coastal_patrol_hud_occluded_and_rod_missing_guardrails_write_json_sidec
         );
         assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
     }
+}
+
+#[test]
+fn p1_coastal_same_spot_school_chaining_catches_two_fish_without_returning_to_route() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        PatrolAndApproach,
+        AimMiss,
+        AimSolid,
+        WaitBite,
+        ReelPull,
+        CatchDialogue,
+        IdleDone,
+    }
+
+    let tmp = make_temp_dir("p1_coastal_school_chain");
+    let clock = Arc::new(MockClock::new());
+    let input = make_mock_input();
+    let stop = Arc::new(StopSignal::new());
+
+    let stage = Arc::new(Mutex::new(Stage::PatrolAndApproach));
+    let world_shift = Arc::new(Mutex::new((0_i32, 0_i32)));
+    let reticle_pos = Arc::new(Mutex::new(RefPoint::new(500, 360)));
+    let processed_inputs = Arc::new(Mutex::new(0usize));
+    let target_xy = RefPoint::new(450, 340);
+
+    let st_f = Arc::clone(&stage);
+    let sh_f = Arc::clone(&world_shift);
+    let ret_f = Arc::clone(&reticle_pos);
+    let proc_f = Arc::clone(&processed_inputs);
+    let in_f = Arc::clone(&input);
+
+    let frames = ReactiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&stop),
+        Duration::from_millis(25),
+        move |_seq| {
+            let rec = in_f.recorded();
+            let mut proc_len = proc_f.lock().unwrap();
+            let prev_len = *proc_len;
+            *proc_len = rec.len();
+            drop(proc_len);
+
+            let mut cur = st_f.lock().unwrap();
+            for item in &rec[prev_len..] {
+                match item {
+                    RecordedInput::SetHeldDiff {
+                        keys_down,
+                        left_change,
+                        ..
+                    } => {
+                        if keys_down.contains(&LogicalKey::MoveLeft)
+                            && matches!(*cur, Stage::PatrolAndApproach | Stage::IdleDone)
+                        {
+                            *cur = Stage::PatrolAndApproach;
+                            sh_f.lock().unwrap().0 += 36;
+                        }
+                        if *left_change == Some(true)
+                            && matches!(*cur, Stage::PatrolAndApproach | Stage::IdleDone)
+                        {
+                            *ret_f.lock().unwrap() = RefPoint::new(500, 360);
+                            *cur = Stage::AimMiss;
+                        }
+                        if *left_change == Some(false) && *cur == Stage::AimSolid {
+                            *cur = Stage::WaitBite;
+                        }
+                        if *left_change == Some(true) && *cur == Stage::WaitBite {
+                            *cur = Stage::ReelPull;
+                        }
+                    }
+                    RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) => {
+                        if *cur == Stage::AimMiss && (*dx != 0 || *dy != 0) {
+                            *ret_f.lock().unwrap() = target_xy;
+                            *cur = Stage::AimSolid;
+                        }
+                    }
+                    RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact)) => {
+                        if *cur == Stage::CatchDialogue {
+                            *cur = Stage::IdleDone;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let render_stage = *cur;
+            if *cur == Stage::ReelPull {
+                *cur = Stage::CatchDialogue;
+            }
+            drop(cur);
+
+            let (sx, sy) = *sh_f.lock().unwrap();
+            let mut img = match render_stage {
+                Stage::PatrolAndApproach | Stage::IdleDone => textured_coastal_scene(sx, sy),
+                _ => BgrImage::filled(REF_WIDTH, REF_HEIGHT, [140, 100, 35]).unwrap(),
+            };
+            match render_stage {
+                Stage::PatrolAndApproach | Stage::IdleDone => {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                Stage::AimMiss | Stage::AimSolid => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    draw_reticle_template(&mut img, *ret_f.lock().unwrap());
+                }
+                Stage::WaitBite => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                    draw_bite(&mut img);
+                }
+                Stage::ReelPull => {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                }
+                Stage::CatchDialogue => {
+                    draw_catch_dialogue_teardrop(&mut img);
+                }
+            }
+            img
+        },
+    );
+
+    let (ctx, _diag) = make_ctx(
+        frames,
+        Arc::clone(&input),
+        Arc::clone(&stop),
+        Arc::clone(&clock),
+        tmp.0.clone(),
+    );
+
+    let st_b = Arc::clone(&stage);
+    let sh_b = Arc::clone(&world_shift);
+    let seg_far = {
+        let mut oc = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut oc, 0, 0, 480, REF_HEIGHT);
+        make_coastal_seg(oc, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+    let seg_near = {
+        let mut oc = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut oc, 0, 0, 575, REF_HEIGHT);
+        make_coastal_seg(oc, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+
+    let mut backend = MockCoastalBackend {
+        seg_fn: Box::new(move |_| {
+            if sh_b.lock().unwrap().0 > 0 {
+                seg_near.clone()
+            } else {
+                seg_far.clone()
+            }
+        }),
+        fish_fn: Box::new(|_, _| vec![make_fish(450.0, 340.0, 0.88, false)]),
+        reticle_fn: Box::new(move |_, _, _| match *st_b.lock().unwrap() {
+            Stage::AimSolid => ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.95,
+                probs: [0.01, 0.02, 0.95, 0.02],
+            },
+            Stage::AimMiss => ReticleClassification {
+                label: ReticleClass::Miss,
+                confidence: 0.90,
+                probs: [0.02, 0.90, 0.05, 0.03],
+            },
+            _ => ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.99,
+                probs: [0.99, 0.01, 0.0, 0.0],
+            },
+        }),
+    };
+
+    let cfg = CoastalFishingConfig {
+        max_catches: 2,
+        no_catch_timeout_min: 5,
+        ..CoastalFishingConfig::default()
+    };
+    let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+    rt_cfg.pitch.steps = 2;
+    rt_cfg.pitch.step_delay_ms = 0;
+    rt_cfg.pitch.settle_ms = 0;
+    rt_cfg.cast.initial_appear_wait_ms = 20;
+    rt_cfg.cast.step_settle_ms = 20;
+    rt_cfg.cast.initial_hint = Some(RefPoint::new(500, 360));
+    rt_cfg.wait_bite.poll_interval_ms = 10;
+    rt_cfg.reel.poll_interval_ms = 10;
+    rt_cfg.reel.dialogue.advance_settle_ms = 20;
+    rt_cfg.reel.dialogue.clear_confirm_ms = 20;
+    assert_eq!(rt_cfg.max_chained_school_catches, 8);
+
+    let summary = run_coastal_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        CalibrationStore::memory_only(),
+        &rt_cfg,
+    )
+    .expect("coastal same-spot school chaining must succeed");
+
+    assert_eq!(summary.core.stats.catches, 2);
+    assert_eq!(
+        summary.approach_attempts, 1,
+        "second fish in the same school must chain in-place without a second shore approach"
+    );
+    assert_eq!(
+        summary.return_steps, 0,
+        "same-spot school chaining must skip return_to_coastal_route between chained catches"
+    );
+    assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
 }

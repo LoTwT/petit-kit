@@ -59,12 +59,13 @@ use crate::tasks::fishing::guard::{
     FishingStopGuard, FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
 };
 use crate::tasks::fishing::reel::{
-    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite, BiteOutcome,
+    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite_with_hint, BiteOutcome,
     DialogueDismissOutcome, ReelConfig, ReelOutcome, WaitBiteConfig,
 };
 use crate::tasks::fishing::rod::{
-    ensure_fishing_rod_equipped_strict_with_guard, is_idle_hud, pitch_to_top_down,
-    reset_active_rod_with_guard, PitchConfig, RodEquipConfig, DEFAULT_FISHING_FRAME_TIMEOUT_MS,
+    ensure_fishing_rod_equipped_strict_with_guard, is_idle_hud, is_settled_idle_hud,
+    pitch_to_top_down, reset_active_rod_with_guard, PitchConfig, RodEquipConfig,
+    DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
 use crate::tasks::fishing::vision::{FishingVisionBundle, StaminaVision};
 use crate::vision::cv::{BgrImage, FrameView};
@@ -115,6 +116,25 @@ const DEFAULT_COASTAL_MAX_CONSECUTIVE_ROD_EQUIP_FAILURES: usize = 2;
 const DEFAULT_COASTAL_HUD_OCCLUSION_TIMEOUT_MS: u64 = 9_000;
 /// Default poll interval while observing a potentially transient non-dialogue HUD occlusion.
 const DEFAULT_COASTAL_HUD_OCCLUSION_POLL_MS: u64 = 150;
+
+/// Default maximum consecutive coastal catches chained at the same shoreline spot (`8`).
+pub const DEFAULT_COASTAL_MAX_CHAINED_SCHOOL_CATCHES: usize = 8;
+/// Weak fish-shadow confidence threshold for coastal WaitBite escape veto (`0.16`).
+const COASTAL_WEAK_SHADOW_CONF: f32 = 0.16;
+/// Extended coastal grace window when a weak (`0.16..min_conf`) fish shadow stays near `drop_xy`.
+const COASTAL_WEAK_SHADOW_GRACE_MS: u64 = 11_500;
+
+fn dynamic_coastal_approach_pulse_ms(base_ms: u64, shore_dist_px: Option<f64>) -> u64 {
+    if base_ms < 150 {
+        return base_ms;
+    }
+    let Some(dist) = shore_dist_px else {
+        return base_ms;
+    };
+    let span = (280.0 - COASTAL_SHORE_ALREADY_AT_EDGE_PX).max(1.0);
+    let t = ((dist - COASTAL_SHORE_ALREADY_AT_EDGE_PX) / span).clamp(0.0, 1.0);
+    (150.0 + t * (360.0 - 150.0)).round() as u64
+}
 
 pub trait CoastalAiBackend {
     fn segment_coastal(&mut self, bgr_720: &BgrImage) -> Result<CoastalSegResult, VisionError>;
@@ -239,6 +259,8 @@ pub struct CoastalRuntimeConfig {
     pub hud_occlusion_timeout_ms: u64,
     /// Poll interval (ms) while waiting to confirm persistent HUD occlusion.
     pub hud_occlusion_poll_ms: u64,
+    /// Maximum consecutive catches chained at the same shoreline spot without returning to route.
+    pub max_chained_school_catches: usize,
 }
 
 impl CoastalRuntimeConfig {
@@ -271,6 +293,7 @@ impl CoastalRuntimeConfig {
             max_consecutive_rod_equip_failures: DEFAULT_COASTAL_MAX_CONSECUTIVE_ROD_EQUIP_FAILURES,
             hud_occlusion_timeout_ms: DEFAULT_COASTAL_HUD_OCCLUSION_TIMEOUT_MS,
             hud_occlusion_poll_ms: DEFAULT_COASTAL_HUD_OCCLUSION_POLL_MS,
+            max_chained_school_catches: DEFAULT_COASTAL_MAX_CHAINED_SCHOOL_CATCHES,
         }
     }
 }
@@ -1598,28 +1621,32 @@ pub fn run_coastal_fishing_with_policy(
             let occlusion_limit =
                 Duration::from_millis(runtime_cfg.hud_occlusion_timeout_ms.max(1));
             if elapsed >= occlusion_limit {
+                let occ_kind = fishing_vision.classify_hud_occlusion(&view);
+                let occ_code = occ_kind.safety_stop_code();
                 save_coastal_diagnostic_with_meta(
                     ctx,
                     runtime_cfg.save_safety_diagnostics,
-                    "hud_occluded",
+                    occ_code,
                     &cur_frame,
                     &mut diag_seq,
                     serde_json::json!({
                         "mode": "coastal",
-                        "code": "hud_occluded",
+                        "code": occ_code,
                         "elapsed_ms": elapsed.as_millis() as u64,
                         "patrol_ticks": patrol_ticks,
                     }),
                 );
                 tracing::warn!(
+                    code = occ_code,
+                    occlusion_kind = ?occ_kind,
                     elapsed_ms = elapsed.as_millis() as u64,
                     frame_seq = cur_frame.seq,
                     "persistent non-dialogue HUD occlusion during coastal patrol; stopping safely"
                 );
                 return Err(RuntimeError::SafetyStop {
-                    code: "hud_occluded".into(),
+                    code: occ_code.into(),
                     message: format!(
-                        "idle HUD lost (non-dialogue) for {} ms during coastal patrol; stopping safely without blind Esc",
+                        "idle HUD lost ({occ_code}) for {} ms during coastal patrol; stopping safely without blind Esc",
                         elapsed.as_millis()
                     ),
                 });
@@ -1869,13 +1896,17 @@ pub fn run_coastal_fishing_with_policy(
                             .frame_720())
                         .clone();
 
+                        let pulse_ms = dynamic_coastal_approach_pulse_ms(
+                            runtime_cfg.approach_pulse_ms,
+                            dist_before,
+                        );
                         let settled_at = match execute_walk_pulse(
                             ctx,
                             &stop_guard,
                             &pre_emit_guard,
                             &cur_frame,
                             &step_keys,
-                            runtime_cfg.approach_pulse_ms,
+                            pulse_ms,
                             runtime_cfg.move_settle_ms,
                         )? {
                             WalkPulseOutcome::Completed(t) => t,
@@ -1912,7 +1943,7 @@ pub fn run_coastal_fishing_with_policy(
                                 trace.cum_displacement_px += expected_proj_px;
                                 trace.moved_pulses.push(CoastalApproachPulseRecord {
                                     keys: step_keys,
-                                    pulse_ms: runtime_cfg.approach_pulse_ms,
+                                    pulse_ms,
                                     confirmed_motion: true,
                                 });
                             }
@@ -1943,7 +1974,7 @@ pub fn run_coastal_fishing_with_policy(
                                     trace.unmeasured_pulses.saturating_add(1);
                                 trace.moved_pulses.push(CoastalApproachPulseRecord {
                                     keys: step_keys,
-                                    pulse_ms: runtime_cfg.approach_pulse_ms,
+                                    pulse_ms,
                                     confirmed_motion: false,
                                 });
                             }
@@ -2038,114 +2069,132 @@ pub fn run_coastal_fishing_with_policy(
                     "coastal approach_done"
                 );
             }
-            if let Some(target) = cast_target {
-                pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
-                if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
-                    return Ok(Some(Some(trigger)));
-                }
-                ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
-                let pre_cast_view = FrameView::new(&cur_frame)
-                    .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
+            if let Some(mut spot_target) = cast_target {
+                let mut chained_catches = 0usize;
+                loop {
+                    let target = spot_target;
+                    let mut caught_this_attempt = false;
+                    pre_emit_guard.check_latched_stamina(ctx, &stop_guard)?;
+                    if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
+                        return Ok(Some(Some(trigger)));
+                    }
+                    ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
+                    let pre_cast_view = FrameView::new(&cur_frame)
+                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                    stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &pre_cast_view)?;
 
-                // Phase: Aim & Cast using PR-6 `flick_cast_with_provider` with live coastal fish
-                // tracking, pure-Rust `bg_shift` camera-pan compensation, and shoreward cancel pull.
-                set_phase(ctx, CoastalPhase::Aim, &mut phases_visited, &mut stop_guard);
-                stop_guard.set_active_cast_is_gold(target.is_gold);
-                let mut cast_cfg = runtime_cfg.cast;
-                cast_cfg.target = RefPoint::new(
-                    target.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
-                    target.cy.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
-                );
-                if let Some(side) = patrol.ocean_side() {
-                    cast_cfg.cancel_pull_dx = side.inland_sign() * COASTAL_CANCEL_PULL_DX_MAG;
-                }
-                let pre_aim_lighting = classify_water_lighting(
-                    pre_cast_view.frame_720(),
-                    if active_seg.ocean_px > 0 {
-                        Some(active_seg.ocean_mask.as_slice())
-                    } else {
-                        None
-                    },
-                );
-                let mut aim_provider = CoastalAimVisionProvider {
-                    backend,
-                    min_fish_confidence: runtime_cfg.min_fish_confidence,
-                    target_quality: cfg.target_quality,
-                    target_is_gold: target.is_gold,
-                    first_snap: true,
-                    known_lighting: Some(pre_aim_lighting),
-                    last_tracked_xy: None,
-                };
-                let cast_outcome = flick_cast_with_provider(
-                    ctx,
-                    &fishing_vision,
-                    &stamina_arc,
-                    &mut stop_guard,
-                    &mut aim_provider,
-                    &mut tracker,
-                    &cast_cfg,
-                )?;
-                let aim_skip_xy = aim_provider.last_tracked_xy.unwrap_or((target.cx, target.cy));
-                drop(aim_provider);
-                if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
+                    // Phase: Aim & Cast using PR-6 `flick_cast_with_provider` with live coastal fish
+                    // tracking, pure-Rust `bg_shift` camera-pan compensation, and shoreward cancel pull.
+                    set_phase(ctx, CoastalPhase::Aim, &mut phases_visited, &mut stop_guard);
+                    stop_guard.set_active_cast_is_gold(target.is_gold);
+                    let mut cast_cfg = runtime_cfg.cast;
+                    cast_cfg.target = RefPoint::new(
+                        target.cx.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                        target.cy.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                    );
+                    if let Some(side) = patrol.ocean_side() {
+                        cast_cfg.cancel_pull_dx = side.inland_sign() * COASTAL_CANCEL_PULL_DX_MAG;
+                    }
+                    let pre_aim_lighting = classify_water_lighting(
+                        pre_cast_view.frame_720(),
+                        if active_seg.ocean_px > 0 {
+                            Some(active_seg.ocean_mask.as_slice())
+                        } else {
+                            None
+                        },
+                    );
+                    let mut aim_provider = CoastalAimVisionProvider {
+                        backend,
+                        min_fish_confidence: runtime_cfg.min_fish_confidence,
+                        target_quality: cfg.target_quality,
+                        target_is_gold: target.is_gold,
+                        first_snap: true,
+                        known_lighting: Some(pre_aim_lighting),
+                        last_tracked_xy: None,
+                    };
+                    let cast_outcome = flick_cast_with_provider(
+                        ctx,
+                        &fishing_vision,
+                        &stamina_arc,
+                        &mut stop_guard,
+                        &mut aim_provider,
+                        &mut tracker,
+                        &cast_cfg,
+                    )?;
+                    let aim_skip_xy = aim_provider.last_tracked_xy.unwrap_or((target.cx, target.cy));
+                    drop(aim_provider);
+                    if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
 
-                match cast_outcome {
-                    FlickCastOutcome::CastReleased { drop_xy, .. } => {
-                        consecutive_cancels = 0;
-                        set_phase(ctx, CoastalPhase::WaitBite, &mut phases_visited, &mut stop_guard);
-                        let escape_grace = Duration::from_millis(runtime_cfg.escape_grace_ms);
-                        let escape_interval =
-                            Duration::from_millis(runtime_cfg.escape_check_interval_ms);
-                        let escape_missing_limit = runtime_cfg.escape_missing_checks.max(1);
-                        let min_conf = runtime_cfg.min_fish_confidence;
-                        let target_quality = cfg.target_quality;
-                        let mut last_escape_check_at: Option<Instant> = None;
-                        let mut no_nearby_fish_streak = 0usize;
+                    match cast_outcome {
+                        FlickCastOutcome::CastReleased { drop_xy, .. } => {
+                            consecutive_cancels = 0;
+                            set_phase(ctx, CoastalPhase::WaitBite, &mut phases_visited, &mut stop_guard);
+                            let escape_grace = Duration::from_millis(runtime_cfg.escape_grace_ms);
+                            let escape_interval =
+                                Duration::from_millis(runtime_cfg.escape_check_interval_ms);
+                            let escape_missing_limit = runtime_cfg.escape_missing_checks.max(1);
+                            let min_conf = runtime_cfg.min_fish_confidence;
+                            let target_quality = cfg.target_quality;
+                            let mut last_escape_check_at: Option<Instant> = None;
+                            let mut no_nearby_fish_streak = 0usize;
 
-                        let bite_outcome = wait_for_bite(
-                            ctx,
-                            &fishing_vision,
-                            &dialogue_arc,
-                            &stamina_arc,
-                            &mut stop_guard,
-                            &runtime_cfg.wait_bite,
-                            Some(|v: &FrameView<'_>, check_now: Instant, started: Instant| {
-                                if check_now.saturating_duration_since(started) < escape_grace {
-                                    return false;
-                                }
-                                if let Some(prev_chk) = last_escape_check_at {
-                                    if check_now.saturating_duration_since(prev_chk)
-                                        < escape_interval
-                                    {
+                            let bite_outcome = wait_for_bite_with_hint(
+                                ctx,
+                                &fishing_vision,
+                                &dialogue_arc,
+                                &stamina_arc,
+                                &mut stop_guard,
+                                &runtime_cfg.wait_bite,
+                                Some(drop_xy),
+                                Some(|v: &FrameView<'_>, check_now: Instant, started: Instant| {
+                                    let elapsed = check_now.saturating_duration_since(started);
+                                    if elapsed < escape_grace {
                                         return false;
                                     }
-                                }
-                                last_escape_check_at = Some(check_now);
-                                let Ok(seg_b) = backend.segment_coastal(v.frame_720()) else {
-                                    return false;
-                                };
-                                let Ok(fishes_b) =
-                                    detect_coastal_fishes(backend, v.frame_720(), &seg_b, min_conf)
-                                else {
-                                    return false;
-                                };
-                                let has_nearby = fishes_b.iter().any(|f| {
-                                    target_quality.matches_detection(f)
-                                        && (f.cx - f64::from(drop_xy.x))
-                                            .hypot(f.cy - f64::from(drop_xy.y))
-                                            <= COASTAL_ESCAPE_FISH_RADIUS_PX
-                                });
-                                if has_nearby {
-                                    no_nearby_fish_streak = 0;
-                                    false
-                                } else {
-                                    no_nearby_fish_streak += 1;
-                                    no_nearby_fish_streak >= escape_missing_limit
-                                }
-                            }),
-                        )?;
-                        if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
+                                    if let Some(prev_chk) = last_escape_check_at {
+                                        if check_now.saturating_duration_since(prev_chk)
+                                            < escape_interval
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    last_escape_check_at = Some(check_now);
+                                    let Ok(seg_b) = backend.segment_coastal(v.frame_720()) else {
+                                        return false;
+                                    };
+                                    let weak_thr = min_conf.min(COASTAL_WEAK_SHADOW_CONF);
+                                    let Ok(fishes_b) =
+                                        detect_coastal_fishes(backend, v.frame_720(), &seg_b, weak_thr)
+                                    else {
+                                        return false;
+                                    };
+                                    let has_strong = fishes_b.iter().any(|f| {
+                                        f.confidence >= min_conf
+                                            && target_quality.matches_detection(f)
+                                            && (f.cx - f64::from(drop_xy.x))
+                                                .hypot(f.cy - f64::from(drop_xy.y))
+                                                <= COASTAL_ESCAPE_FISH_RADIUS_PX
+                                    });
+                                    let weak_veto = !has_strong
+                                        && elapsed
+                                            < Duration::from_millis(COASTAL_WEAK_SHADOW_GRACE_MS)
+                                        && fishes_b.iter().any(|f| {
+                                            f.confidence >= COASTAL_WEAK_SHADOW_CONF
+                                                && target_quality.matches_detection(f)
+                                                && (f.cx - f64::from(drop_xy.x))
+                                                    .hypot(f.cy - f64::from(drop_xy.y))
+                                                    <= COASTAL_ESCAPE_FISH_RADIUS_PX
+                                        });
+                                    if has_strong || weak_veto {
+                                        no_nearby_fish_streak = 0;
+                                        false
+                                    } else {
+                                        no_nearby_fish_streak += 1;
+                                        no_nearby_fish_streak >= escape_missing_limit
+                                    }
+                                }),
+                            )?;
+                            if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
 
                         match bite_outcome {
                             BiteOutcome::Bitten { .. } => {
@@ -2162,6 +2211,7 @@ pub fn run_coastal_fishing_with_policy(
                                 if let Some(latest) = ctx.latest_frame() { cur_frame = latest; }
                                 match reel_outcome {
                                     ReelOutcome::Caught { .. } => {
+                                        caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2267,6 +2317,7 @@ pub fn run_coastal_fishing_with_policy(
                                             catches = stop_guard.stats().catches,
                                             "reel_result: caught"
                                         );
+                                        caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
@@ -2408,7 +2459,79 @@ pub fn run_coastal_fishing_with_policy(
                         ensure_fresh_frame(ctx, &mut cur_frame, frame_timeout)?;
                     }
                 }
-                stop_guard.clear_active_cast_target();
+                    stop_guard.clear_active_cast_target();
+
+                    if caught_this_attempt
+                        && runtime_cfg.max_chained_school_catches > 0
+                        && {
+                            chained_catches = chained_catches.saturating_add(1);
+                            chained_catches < runtime_cfg.max_chained_school_catches
+                        }
+                        && !ctx.is_stopped()
+                        && stop_guard.check_limits(ctx.now()).is_none()
+                    {
+                        cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                        let chain_view = FrameView::new(&cur_frame)
+                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+                        if is_settled_idle_hud(&fishing_vision, &chain_view)
+                            && dialogue_arc.detect_dialogue(&chain_view).is_none()
+                        {
+                            stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &chain_view)?;
+                            let chain_seg = backend
+                                .segment_coastal(chain_view.frame_720())
+                                .map_err(|e| {
+                                    RuntimeError::Internal(format!("coastal_seg failed: {e}"))
+                                })?;
+                            let chain_plan = patrol
+                                .plan_frame(&chain_seg, obstacle_policy_guard.as_mut_policy());
+                            let chain_pier = chain_plan
+                                .as_ref()
+                                .is_some_and(|p| p.obstacle_augment.is_pier_bypass_active());
+                            if chain_plan.is_some() && !chain_pier {
+                                let chain_hud = build_fish_hud_mask(chain_view.frame_720());
+                                let chain_raw = detect_coastal_fishes(
+                                    backend,
+                                    chain_view.frame_720(),
+                                    &chain_seg,
+                                    runtime_cfg.min_fish_confidence,
+                                )?;
+                                let chain_now = ctx.now();
+                                skip_zones.prune_expired(chain_now);
+                                let chain_cands = filter_castable_coastal_fishes(
+                                    &chain_raw,
+                                    cfg.target_quality,
+                                    runtime_cfg.min_fish_confidence,
+                                    &skip_zones,
+                                    chain_now,
+                                    &chain_seg,
+                                    Some(&chain_hud),
+                                );
+                                let next_ready = chain_cands.into_iter().find(|cand| {
+                                    let keys =
+                                        choose_coastal_approach_keys(cand, patrol.ocean_side());
+                                    let sd = measure_coastal_shore_distance_px(&chain_seg, &keys);
+                                    let at_shore = trace.hit_airwall
+                                        || sd.is_some_and(|d| {
+                                            d <= COASTAL_SHORE_ALREADY_AT_EDGE_PX
+                                        });
+                                    is_ready_to_cast_coastal(cand, &chain_seg, at_shore)
+                                });
+                                if let Some(next_tgt) = next_ready {
+                                    active_seg = chain_seg;
+                                    spot_target = next_tgt;
+                                    tracing::info!(
+                                        chained_catches,
+                                        fish_x = spot_target.cx.round() as i32,
+                                        fish_y = spot_target.cy.round() as i32,
+                                        "coastal same_spot_chain_next_fish"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
             } else if let Some(ref unready_tgt) = active_target {
                 stop_guard.note_approach_blocked();
                 let now_blk = ctx.now();

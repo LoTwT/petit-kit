@@ -200,6 +200,9 @@ impl<'a> InlandBobberEscapeMonitor<'a> {
     }
 }
 
+/// Periodic full-`BITE_SEARCH_ROI` fallback interval when `fast_bite` local hint scanning is active.
+const FAST_BITE_FULL_FALLBACK_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Poll fresh frames waiting for [`FishingVision::detect_bite`] (zero WASAPI audio) while
 /// monitoring stop signals, session limits, zero-OCR stamina safety, unexpected dialogues,
 /// cancelled casts, and optional bobber/fish escape callbacks.
@@ -214,6 +217,25 @@ pub fn wait_for_bite<F>(
     stamina: &StaminaVision,
     guard: &mut FishingStopGuard,
     cfg: &WaitBiteConfig,
+    escape_check: Option<F>,
+) -> Result<BiteOutcome, RuntimeError>
+where
+    F: FnMut(&FrameView<'_>, Instant, Instant) -> bool,
+{
+    wait_for_bite_with_hint(ctx, vision, dialogue, stamina, guard, cfg, None, escape_check)
+}
+
+/// Variant of [`wait_for_bite`] accepting an optional `bite_hint` (e.g. bobber drop coordinates)
+/// for fast local `240×220` bite-icon scanning with a `200 ms` periodic full-ROI fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_bite_with_hint<F>(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    dialogue: &DialogueDetector,
+    stamina: &StaminaVision,
+    guard: &mut FishingStopGuard,
+    cfg: &WaitBiteConfig,
+    bite_hint: Option<RefPoint>,
     mut escape_check: Option<F>,
 ) -> Result<BiteOutcome, RuntimeError>
 where
@@ -236,6 +258,26 @@ where
     let deadline = started_at + Duration::from_millis(cfg.timeout_ms.max(1));
     let mut last_seq = start_frame.seq;
     let mut tab_return_streak = 0usize;
+    let mut last_full_bite_scan: Option<Instant> = None;
+
+    let detect_bite_adaptive =
+        |view: &FrameView<'_>, now: Instant, last_full: &mut Option<Instant>| -> Option<BiteHit> {
+            if let Some(hint) = bite_hint {
+                if let Some(hit) = vision.detect_bite_with_hint(view, Some(hint)) {
+                    return Some(hit);
+                }
+                let full_due = last_full.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= FAST_BITE_FULL_FALLBACK_INTERVAL
+                });
+                if full_due {
+                    *last_full = Some(now);
+                    return vision.detect_bite(view);
+                }
+                None
+            } else {
+                vision.detect_bite(view)
+            }
+        };
 
     while ctx.now() < deadline {
         if ctx.is_stopped() {
@@ -284,7 +326,7 @@ where
                 return Ok(BiteOutcome::EarlyDialogue { hit, frame });
             }
             guard.check_stamina(ctx, stamina, &frame, &view)?;
-            if let Some(hit) = vision.detect_bite(&view) {
+            if let Some(hit) = detect_bite_adaptive(&view, now, &mut last_full_bite_scan) {
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
@@ -297,7 +339,7 @@ where
         } else {
             guard.check_stamina(ctx, stamina, &frame, &view)?;
 
-            if let Some(hit) = vision.detect_bite(&view) {
+            if let Some(hit) = detect_bite_adaptive(&view, now, &mut last_full_bite_scan) {
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }

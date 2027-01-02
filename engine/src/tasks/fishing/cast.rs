@@ -49,6 +49,22 @@ pub(crate) const RETICLE_NO_TEMPLATE_SOLID_CONF: f32 = 0.85;
 pub(crate) const RED_STALL_MIN_MOVE_PX: f64 = 4.0;
 /// Minimum distance reduction toward target (720p px) after a red-push step to avoid stall streak.
 pub(crate) const RED_STALL_MIN_PROGRESS_PX: f64 = 2.0;
+/// 6-direction 16 px micro-probing offsets around target center when reticle reaches target
+/// (`dist <= 26 px` or zero step) but remains `Miss` on curved/angled fish shadows.
+pub(crate) const MICRO_PROBE_OFFSETS_PX: [(f64, f64); 6] = [
+    (16.0, 0.0),
+    (-16.0, 0.0),
+    (0.0, 16.0),
+    (0.0, -16.0),
+    (12.0, 12.0),
+    (-12.0, -12.0),
+];
+/// Minimum relative mouse step magnitude (`mickeys`) to test for `is_clamped` range-wall stall.
+pub(crate) const CLAMPED_CHECK_MIN_MICKEYS: f64 = 55.0;
+/// Maximum observed reticle travel (`720p px`) under a large move that counts as clamped.
+pub(crate) const CLAMPED_MAX_TRAVEL_PX: f64 = 4.0;
+/// Consecutive clamped steering steps required to abort early as `OutOfRangeRed`.
+pub(crate) const CLAMPED_ABORT_STREAK: usize = 3;
 
 pub(crate) struct ReticleProbeResult {
     pub cls: ReticleClassification,
@@ -396,8 +412,18 @@ pub(crate) fn execute_scaled_cancel_pull<C: ReticleClassifier + ?Sized>(
                 explicit_pull_dy.clamp(1, MAX_MOVE_REL_DY),
             )
         } else {
-            let wp = waypoints[(step_idx / 2).min(waypoints.len() - 1)];
-            let mut ex = wp.0 - est_xy.0;
+            let wp_idx = (step_idx / 2).min(waypoints.len() - 1);
+            let wp = waypoints[wp_idx];
+            let mut ex = if wp_idx == 0
+                && (560.0..=720.0).contains(&water_side_x)
+                && (500.0..=780.0).contains(&est_xy.0)
+            {
+                // Already centered horizontally in front of player: pull straight down
+                // toward player's feet without horizontal jitter.
+                0.0
+            } else {
+                wp.0 - est_xy.0
+            };
             let mut ey = wp.1 - est_xy.1;
             if ex.hypot(ey) < 40.0 {
                 // Already near waypoint without seeing Red: push deeper into the bank corner.
@@ -831,6 +857,9 @@ pub fn flick_cast_with_provider(
             let mut red_streak = 0usize;
             let mut missing_streak = 0usize;
             let mut on_target_miss_streak = 0usize;
+            let mut micro_probe_idx = 0usize;
+            let mut clamped_streak = 0usize;
+            let mut prev_dist_before_move: Option<f64> = None;
             let mut already_on_red = false;
 
             let max_polls = cfg.max_steps.saturating_mul(4).saturating_add(16);
@@ -1059,6 +1088,10 @@ pub fn flick_cast_with_provider(
                         };
 
                         missing_streak = 0;
+                        let err_x = target_xy.0 - f64::from(center.x);
+                        let err_y = target_xy.1 - f64::from(center.y);
+                        let dist = err_x.hypot(err_y);
+
                         // Consume each emitted move AT MOST ONCE so stationary re-polls
                         // (e.g. `Miss -> Solid`) never double-count the same mouse delta,
                         // deducting background camera pan `bg_shift` from observed travel.
@@ -1068,12 +1101,28 @@ pub fn flick_cast_with_provider(
                             let shift = bg_shift.unwrap_or((0.0, 0.0));
                             let travel_x = f64::from(center.x) - f64::from(prev.x) - shift.0;
                             let travel_y = f64::from(center.y) - f64::from(prev.y) - shift.1;
-                            let _ = tracker.observe_move(sdx, sdy, travel_x, travel_y);
+                            let _ = tracker.observe_move_at(sdx, sdy, travel_x, travel_y, prev);
+
+                            let sent_mag = f64::from(sdx).hypot(f64::from(sdy));
+                            let travel_mag = travel_x.hypot(travel_y);
+                            let no_progress = prev_dist_before_move
+                                .take()
+                                .is_some_and(|pd| dist >= pd - 2.0);
+                            if sent_mag >= CLAMPED_CHECK_MIN_MICKEYS
+                                && travel_mag < CLAMPED_MAX_TRAVEL_PX
+                                && no_progress
+                            {
+                                clamped_streak += 1;
+                                if clamped_streak >= CLAMPED_ABORT_STREAK {
+                                    break FlickCancelReason::OutOfRangeRed;
+                                }
+                            } else {
+                                clamped_streak = 0;
+                            }
+                        } else {
+                            prev_dist_before_move = None;
                         }
 
-                        let err_x = target_xy.0 - f64::from(center.x);
-                        let err_y = target_xy.1 - f64::from(center.y);
-                        let dist = err_x.hypot(err_y);
                         let solid_ok = is_reticle_solid_lock(&probe, cfg.min_solid_confidence);
 
                         if solid_ok && dist <= cfg.tolerance_px {
@@ -1087,7 +1136,32 @@ pub fn flick_cast_with_provider(
                             break FlickCancelReason::StepLimitReached;
                         }
 
-                        let (dx, dy) = tracker.plan_move(err_x, err_y, max_dx, max_dy);
+                        let (mut dx, mut dy) =
+                            tracker.plan_move_damped(err_x, err_y, center, max_dx, max_dy);
+                        let near_target_miss = !solid_ok
+                            && (micro_probe_idx > 0
+                                || (on_target_miss_streak >= 1
+                                    && (dist <= 26.0 || (dx == 0 && dy == 0))));
+                        if near_target_miss
+                            && (dist <= 26.0 || (dx == 0 && dy == 0))
+                            && micro_probe_idx < MICRO_PROBE_OFFSETS_PX.len()
+                        {
+                            // After confirming at least one stationary `Miss` frame on target
+                            // (avoiding premature displacement on 1-frame `Miss -> Solid` settle),
+                            // sweep 6 directions at 16 px to catch angled fish Solid hitboxes.
+                            let (ox, oy) = MICRO_PROBE_OFFSETS_PX[micro_probe_idx];
+                            micro_probe_idx += 1;
+                            let probe_ex = (target_xy.0 + ox) - f64::from(center.x);
+                            let probe_ey = (target_xy.1 + oy) - f64::from(center.y);
+                            let (pdx, pdy) = tracker.plan_move(probe_ex, probe_ey, max_dx, max_dy);
+                            if pdx != 0 || pdy != 0 {
+                                dx = pdx;
+                                dy = pdy;
+                            }
+                        } else if dist > 32.0 {
+                            micro_probe_idx = 0;
+                        }
+
                         if dx == 0 && dy == 0 {
                             if solid_ok {
                                 return Ok(InternalAimExit::CastReleased {
@@ -1096,7 +1170,9 @@ pub fn flick_cast_with_provider(
                                 });
                             }
                             on_target_miss_streak += 1;
-                            if on_target_miss_streak >= 2 {
+                            if on_target_miss_streak >= 2
+                                && micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len()
+                            {
                                 break FlickCancelReason::OnTargetMiss;
                             }
                             if cfg.step_settle_ms > 0 {
@@ -1107,12 +1183,15 @@ pub fn flick_cast_with_provider(
                             continue;
                         }
 
-                        on_target_miss_streak = 0;
+                        if micro_probe_idx == 0 {
+                            on_target_miss_streak = 0;
+                        }
                         ctx.move_rel(dx, dy, &frame)?;
                         let move_at = ctx.now();
                         let settle = Duration::from_millis(cfg.step_settle_ms);
                         min_fresh_after = move_at + settle;
                         prev_center = Some(center);
+                        prev_dist_before_move = Some(dist);
                         last_sent = Some((dx, dy));
                         hint = Some(predict_reticle_hint(
                             center,
