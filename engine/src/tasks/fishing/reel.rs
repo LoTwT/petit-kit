@@ -277,6 +277,10 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    "bite_result: early_dialogue"
+                );
                 return Ok(BiteOutcome::EarlyDialogue { hit, frame });
             }
             guard.check_stamina(ctx, stamina, &frame, &view)?;
@@ -308,6 +312,10 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    "bite_result: early_dialogue"
+                );
                 return Ok(BiteOutcome::EarlyDialogue { hit, frame });
             }
         }

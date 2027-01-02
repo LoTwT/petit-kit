@@ -429,10 +429,11 @@ pub(crate) fn execute_scaled_cancel_pull<C: ReticleClassifier + ?Sized>(
         *last_frame = chk.clone();
         let chk_view = FrameView::new(&chk)
             .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        let search_hint = pull_hint.map(|h| predict_reticle_hint(h, dx, dy, safe_gx, safe_gy));
         let pull_probe = probe_cast_reticle_with_options(
             vision,
             &chk_view,
-            pull_hint,
+            search_hint,
             fallback_target,
             classifier,
             fast_scale,

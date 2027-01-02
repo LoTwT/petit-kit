@@ -603,12 +603,18 @@ fn save_pond_safety_diagnostic(
     frame: &Arc<Frame>,
     diag_seq: &mut u64,
 ) {
-    if !enabled {
-        return;
-    }
-    *diag_seq = diag_seq.saturating_add(1);
-    let filename = format!("fishing_{code}_{}_{}.png", frame.seq, *diag_seq);
-    let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+    save_pond_diagnostic_with_meta(
+        ctx,
+        enabled,
+        code,
+        frame,
+        diag_seq,
+        serde_json::json!({
+            "mode": "pond",
+            "code": code,
+            "frame_seq": frame.seq,
+        }),
+    );
 }
 
 fn save_pond_diagnostic_with_meta(
@@ -870,7 +876,7 @@ fn execute_turnaround(
     settle_ms: u64,
     frame_timeout: Duration,
     cur_frame: &mut Arc<Frame>,
-) -> Result<Option<FishingStopTrigger>, RuntimeError> {
+) -> Result<(Option<FishingStopTrigger>, bool), RuntimeError> {
     release_all_held_best_effort(ctx, cur_frame);
     ensure_fresh_frame(ctx, cur_frame, frame_timeout)?;
 
@@ -887,7 +893,7 @@ fn execute_turnaround(
         pre_emit_guard.check_latched_stamina(ctx, guard)?;
         if let Some(trigger) = guard.check_limits(ctx.now()) {
             patrol.commit_turnaround(false);
-            return Ok(Some(trigger));
+            return Ok((Some(trigger), false));
         }
 
         // Clip final step strictly to remaining yaw budget so total_dx NEVER exceeds max_dx.
@@ -923,7 +929,7 @@ fn execute_turnaround(
         let candidate_plan = patrol.plan_frame_for_turnaround_check(&seg);
         if patrol.is_turnaround_locked(&candidate_plan) {
             patrol.commit_turnaround(true);
-            return Ok(None);
+            return Ok((None, true));
         }
     }
 
@@ -933,7 +939,7 @@ fn execute_turnaround(
         "turnaround exhausted yaw budget without visually locking reverse route"
     );
     patrol.commit_turnaround(false);
-    Ok(None)
+    Ok((None, false))
 }
 
 /// Emit chunked horizontal relative camera rotation (`ZERO MoveAbs`).
@@ -1784,6 +1790,7 @@ pub fn run_pond_fishing_with_backend(
             // patrol walk step, wait `post_stop_confirm_ms` (100 ms) so walk inertia settles and
             // feed a stationary `settled = true` second frame into `PondPatrolTracker`.
             if had_recent_walk && runtime_cfg.post_stop_confirm_ms > 0 {
+                let pre_confirm_720: BgrImage = (**cur_720).clone();
                 let stop_at = ctx.now();
                 let confirm_wait = Duration::from_millis(runtime_cfg.post_stop_confirm_ms);
                 ctx.sleep_interruptible(confirm_wait)?;
@@ -1791,6 +1798,11 @@ pub fn run_pond_fishing_with_backend(
                 let confirm_view = FrameView::new(&cur_frame)
                     .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
                 stop_guard.check_stamina(ctx, &stamina_arc, &cur_frame, &confirm_view)?;
+                if let Some((dx, dy)) =
+                    measure_ground_shift_px(&pre_confirm_720, confirm_view.frame_720())
+                {
+                    skip_zones.shift(dx, dy);
+                }
                 let confirm_seg = backend
                     .segment_inland(confirm_view.frame_720())
                     .map_err(|e| RuntimeError::Internal(format!("inland_seg failed: {e}")))?;
@@ -1823,6 +1835,9 @@ pub fn run_pond_fishing_with_backend(
                     .and_then(|t0| match_nearby_fish(&confirm_castable, t0, FISH_CONFIRM_MATCH_PX))
                     .or_else(|| confirm_castable.into_iter().next());
                 if active_target.is_none() {
+                    // R5: Advance `cur_frame` to a fresh frame before returning so the next
+                    // patrol tick never re-runs inference or emits `Walk` on an aged frame.
+                    cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
                     return Ok(None);
                 }
             }
@@ -2247,9 +2262,12 @@ pub fn run_pond_fishing_with_backend(
                                             "pond reel returned to idle without catch toast/dialogue (line snapped); catch count and no-catch timer not updated"
                                         );
                                         need_light_pitch_recovery = true;
+                                        let (sx, sy) = aim_strategy
+                                            .last_aim_target_xy()
+                                            .unwrap_or((target.cx, target.cy));
                                         skip_zones.record_target_failure(
-                                            target.cx,
-                                            target.cy,
+                                            sx,
+                                            sy,
                                             ctx.now(),
                                             SkipZoneReason::EscapedOrTimedOut,
                                         );
@@ -2320,9 +2338,12 @@ pub fn run_pond_fishing_with_backend(
                                     }
                                     ReelOutcome::TimedOut { .. } => {
                                         need_light_pitch_recovery = true;
+                                        let (sx, sy) = aim_strategy
+                                            .last_aim_target_xy()
+                                            .unwrap_or((target.cx, target.cy));
                                         skip_zones.record_target_failure(
-                                            target.cx,
-                                            target.cy,
+                                            sx,
+                                            sy,
                                             ctx.now(),
                                             SkipZoneReason::EscapedOrTimedOut,
                                         );
@@ -2382,6 +2403,13 @@ pub fn run_pond_fishing_with_backend(
                                             false,
                                             "钓获新鱼种",
                                             true,
+                                        );
+                                        tracing::info!(
+                                            is_new_dialogue = true,
+                                            early_dialogue = true,
+                                            dialogue_steps = steps,
+                                            catches = stop_guard.stats().catches,
+                                            "reel_result: caught"
                                         );
                                         auto_eat_tracker.note_fishing_progress();
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
@@ -2472,9 +2500,12 @@ pub fn run_pond_fishing_with_backend(
                             }
                             BiteOutcome::CastCancelled => {
                                 need_light_pitch_recovery = true;
+                                let (sx, sy) = aim_strategy
+                                    .last_aim_target_xy()
+                                    .unwrap_or((target.cx, target.cy));
                                 skip_zones.record_target_failure(
-                                    target.cx,
-                                    target.cy,
+                                    sx,
+                                    sy,
                                     ctx.now(),
                                     SkipZoneReason::AimCancelled,
                                 );
@@ -2509,7 +2540,10 @@ pub fn run_pond_fishing_with_backend(
                         let cooldown_ms = cancel_patrol_cooldown_ms(reason);
                         skip_fish_until = Some(now_cancel + Duration::from_millis(cooldown_ms));
 
-                        if consecutive_cancels >= 3 && cancel_diag_saved < 3 {
+                        if consecutive_cancels >= 3
+                            && consecutive_cancels % 3 == 0
+                            && cancel_diag_saved < 3
+                        {
                             cancel_diag_saved = cancel_diag_saved.saturating_add(1);
                             save_pond_diagnostic_with_meta(
                                 ctx,
@@ -2669,7 +2703,7 @@ pub fn run_pond_fishing_with_backend(
                 // R6: Clear transient patrol tracks across 180° turnaround sweeps while retaining
                 // the session response model.
                 aim_strategy.reset_patrol_tracking();
-                if let Some(trigger) = execute_turnaround(
+                let (turn_trigger, turn_locked) = execute_turnaround(
                     ctx,
                     &stamina_arc,
                     &stop_guard,
@@ -2683,8 +2717,12 @@ pub fn run_pond_fishing_with_backend(
                     settle_ms,
                     frame_timeout,
                     &mut cur_frame,
-                )? {
+                )?;
+                if let Some(trigger) = turn_trigger {
                     return Ok(Some(Some(trigger)));
+                }
+                if turn_locked {
+                    skip_fish_until = None;
                 }
                 if patrol.turnaround_failure_limit_reached() {
                     release_all_held_best_effort(ctx, &cur_frame);

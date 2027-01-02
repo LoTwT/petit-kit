@@ -659,6 +659,13 @@ impl PredictiveFlickAimStrategy {
                 let mut prev_fish_at: Option<Instant> = None;
                 let mut prev_fish_xy: Option<(f64, f64)> = None;
                 let mut cum_bg_since_fish: Option<(f64, f64)> = None;
+                // R1: Monotonic anchors since the last genuinely confirmed fish detection
+                // (initialized from pre-LMB `start_frame` and updated unconditionally on every
+                // poll). `HiddenLock` requires `cum_bg_since_confirmed_fish` to be `Some` (never
+                // broken) and within drift & age limits so broken registration chains or large
+                // initial pans can NEVER vacuum-pass `HiddenLock`.
+                let mut last_confirmed_fish_at: Instant = start_frame.captured_at;
+                let mut cum_bg_since_confirmed_fish: Option<(f64, f64)> = Some((0.0, 0.0));
                 let mut fish_missed_streak = 0usize;
 
                 let (mut predicted_xy, mut safe_lead_px) =
@@ -740,6 +747,10 @@ impl PredictiveFlickAimStrategy {
                             _ => None,
                         };
                     }
+                    cum_bg_since_confirmed_fish = match (cum_bg_since_confirmed_fish, bg_shift) {
+                        (Some((cx, cy)), Some((sx, sy))) => Some((cx + sx, cy + sy)),
+                        _ => None,
+                    };
 
                     let expected_anchor = match (prev_fish_xy, cum_bg_since_fish, bg_shift) {
                         (Some(pf), Some((cx, cy)), _) => (
@@ -953,30 +964,38 @@ impl PredictiveFlickAimStrategy {
                             prev_fish_xy = Some(active_fish_xy);
                             prev_fish_at = Some(frame.captured_at);
                             cum_bg_since_fish = Some((0.0, 0.0));
+                            last_confirmed_fish_at = frame.captured_at;
+                            cum_bg_since_confirmed_fish = Some((0.0, 0.0));
                         } else {
                             let miss_age_exceeded = prev_fish_at.is_some_and(|at| {
                                 frame.captured_at.saturating_duration_since(at)
                                     > MAX_MISSED_FISH_LEAD_AGE
                             });
+                            let confirmed_age_exceeded = frame
+                                .captured_at
+                                .saturating_duration_since(last_confirmed_fish_at)
+                                > MAX_MISSED_FISH_LEAD_AGE;
                             let drift_exceeded = cum_bg_since_fish.is_some_and(|(cx, cy)| {
                                 cx.hypot(cy) > MAX_MISSED_FISH_BG_DRIFT_PX
                             });
                             let step_shift_ok = bg_shift.is_some_and(|(sx, sy)| {
                                 sx.hypot(sy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
                             });
-                            let cum_shift_ok = cum_bg_since_fish.map_or(true, |(cx, cy)| {
+                            // R1: Never allow `None` (broken registration chain) to vacuum-pass.
+                            let cum_shift_ok = cum_bg_since_confirmed_fish.is_some_and(|(cx, cy)| {
                                 cx.hypot(cy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
                             });
                             // HiddenLock exemption: when the white bobber reticle is already
                             // `Solid` directly on top of the background-aligned fish anchor
-                            // (`<= 32 px`) with stable camera registration (`<= 25 px` drift),
+                            // (`<= 32 px`) with unbroken, stable camera registration (`<= 25 px`
+                            // cumulative drift since last confirmed fish and `<= 250 ms` age),
                             // the bright white ring itself occludes the dark fish shadow from
                             // `fish_det`; allow release instead of self-deadlocking `ReticleLost`.
                             let hidden_lock = probe.from_white_template
                                 && solid_ok
                                 && step_shift_ok
                                 && cum_shift_ok
-                                && !miss_age_exceeded
+                                && !confirmed_age_exceeded
                                 && probe.detected_center.is_some_and(|c| {
                                     (f64::from(c.x) - expected_anchor.0)
                                         .hypot(f64::from(c.y) - expected_anchor.1)
@@ -1420,96 +1439,224 @@ impl PredictiveFlickAimStrategy {
                                 && water_ok
                                 && dist_pred <= quick_tol
                             {
-                                let confirmed_drop: Option<RefPoint> = if release_frame_fresh {
-                                    Some(center)
-                                } else {
-                                    let confirm_remain =
-                                        deadline.saturating_duration_since(ctx.now());
-                                    if confirm_remain.is_zero() {
-                                        break FlickCancelReason::Timeout;
-                                    }
-                                    let cframe = ctx.capture_fresh_after(
-                                        decision_now,
-                                        confirm_remain.min(frame_timeout),
-                                    )?;
-                                    min_fresh_after = cframe.captured_at;
-                                    last_frame = cframe.clone();
-                                    let cview = FrameView::new(&cframe).map_err(|e| {
-                                        RuntimeError::Other(format!("frame view: {e}"))
-                                    })?;
-                                    guard.check_stamina(ctx, stamina, &cframe, &cview)?;
-                                    let cprobe = match (&mut backend_opt, &mut classifier_opt) {
-                                        (Some(b), _) => probe_cast_reticle_with_scale(
-                                            vision,
-                                            &cview,
-                                            Some(center),
-                                            center,
-                                            b.reticle_classifier(),
-                                            last_bobber_scale,
-                                        ),
-                                        (None, Some(c)) => probe_cast_reticle_with_scale(
-                                            vision,
-                                            &cview,
-                                            Some(center),
-                                            center,
-                                            *c,
-                                            last_bobber_scale,
-                                        ),
-                                        (None, None) => {
-                                            return Err(RuntimeError::Internal(
-                                                "predictive aim missing reticle classifier".into(),
-                                            ));
-                                        }
-                                    }?;
-                                    let c_now = ctx.now();
-                                    let c_age = c_now.saturating_duration_since(cframe.captured_at);
-                                    last_frame_age_ms = c_age.as_millis() as u64;
-                                    if let Some(cc) = cprobe.detected_center {
-                                        hint = Some(cc);
-                                    }
-                                    if c_now < deadline
-                                        && c_age <= MAX_RELEASE_DECISION_FRAME_AGE
-                                        && cprobe.from_white_template
-                                        && is_reticle_solid_lock(
-                                            &cprobe,
-                                            cast_cfg.min_solid_confidence,
-                                        )
-                                    {
-                                        cprobe.detected_center.filter(|cc| {
-                                            let cd = (predicted_xy.0 - f64::from(cc.x))
-                                                .hypot(predicted_xy.1 - f64::from(cc.y));
-                                            let c_reach = !cfg.require_reach_on_release
-                                                || within_pond_cast_reach(
-                                                    f64::from(cc.x),
-                                                    f64::from(cc.y),
-                                                );
-                                            let c_water = if !cfg.require_water_safe_lead {
-                                                true
-                                            } else if live_seg_owned.is_some() {
-                                                point_is_safe_water_with_margin(
-                                                    active_seg_ref,
-                                                    f64::from(cc.x) - live_seg_shift.0,
-                                                    f64::from(cc.y) - live_seg_shift.1,
-                                                    RELEASE_WATER_MARGIN_PX,
-                                                )
-                                            } else if let Some((wsx, wsy)) = standalone_water_shift {
-                                                point_is_safe_water_with_margin(
-                                                    seg,
-                                                    f64::from(cc.x) - wsx,
-                                                    f64::from(cc.y) - wsy,
-                                                    RELEASE_WATER_MARGIN_PX,
-                                                )
-                                            } else {
-                                                false
-                                            };
-                                            cd <= quick_tol && c_reach && c_water
-                                        })
+                                let confirmed_drop: Option<(RefPoint, (f64, f64))> =
+                                    if release_frame_fresh {
+                                        Some((center, predicted_xy))
                                     } else {
-                                        None
-                                    }
-                                };
+                                        let confirm_remain =
+                                            deadline.saturating_duration_since(ctx.now());
+                                        if confirm_remain.is_zero() {
+                                            break FlickCancelReason::Timeout;
+                                        }
+                                        // R2: Treat deadline-bounded FrozenFrame as Timeout cancel
+                                        // rather than bubbling a fatal TaskError.
+                                        let cframe = match ctx.capture_fresh_after(
+                                            decision_now,
+                                            confirm_remain.min(frame_timeout),
+                                        ) {
+                                            Ok(f) => f,
+                                            Err(RuntimeError::Stopped(r)) => {
+                                                return Err(RuntimeError::Stopped(r));
+                                            }
+                                            Err(RuntimeError::Platform(
+                                                PlatformError::FrozenFrame(_),
+                                            )) if ctx.now() >= deadline => {
+                                                break FlickCancelReason::Timeout;
+                                            }
+                                            Err(err) => return Err(err),
+                                        };
+                                        min_fresh_after = cframe.captured_at;
+                                        last_frame = cframe.clone();
+                                        let cview = FrameView::new(&cframe).map_err(|e| {
+                                            RuntimeError::Other(format!("frame view: {e}"))
+                                        })?;
+                                        guard.check_stamina(ctx, stamina, &cframe, &cview)?;
 
-                                if let Some(drop_xy) = confirmed_drop {
+                                        // R2: Register `frame -> cframe` camera shift and keep
+                                        // `prev_aim_scene`, `cum_bg_*`, and `aim_seg_cache` in
+                                        // strict sync for both CastReleased (`release_scene`) and
+                                        // retry-continue paths.
+                                        let c_scene = HalfGrayScene::from_bgr_720(cview.frame_720());
+                                        let c_excl = [
+                                            active_fish_xy,
+                                            (f64::from(center.x), f64::from(center.y)),
+                                        ];
+                                        let c_bg_shift = prev_aim_scene.as_ref().and_then(|ps| {
+                                            estimate_scene_translation_px(
+                                                ps, &c_scene, &c_excl, false,
+                                            )
+                                        });
+                                        prev_aim_scene = Some(c_scene);
+                                        if prev_fish_xy.is_some() {
+                                            cum_bg_since_fish = match (cum_bg_since_fish, c_bg_shift)
+                                            {
+                                                (Some((cx, cy)), Some((sx, sy))) => {
+                                                    Some((cx + sx, cy + sy))
+                                                }
+                                                _ => None,
+                                            };
+                                        }
+                                        cum_bg_since_confirmed_fish =
+                                            match (cum_bg_since_confirmed_fish, c_bg_shift) {
+                                                (Some((cx, cy)), Some((sx, sy))) => {
+                                                    Some((cx + sx, cy + sy))
+                                                }
+                                                _ => None,
+                                            };
+                                        if let Some(ref mut cache) = aim_seg_cache {
+                                            match c_bg_shift {
+                                                Some((sx, sy)) if cache.shift_valid => {
+                                                    cache.cum_shift.0 += sx;
+                                                    cache.cum_shift.1 += sy;
+                                                }
+                                                _ => {
+                                                    cache.shift_valid = false;
+                                                }
+                                            }
+                                        }
+                                        if let Some((csx, csy)) = c_bg_shift {
+                                            active_fish_xy = (
+                                                (active_fish_xy.0 + csx)
+                                                    .clamp(0.0, f64::from(REF_WIDTH - 1)),
+                                                (active_fish_xy.1 + csy)
+                                                    .clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                                            );
+                                        }
+
+                                        let c_hint = c_bg_shift.map_or(center, |(csx, csy)| {
+                                            RefPoint::new(
+                                                (f64::from(center.x) + csx)
+                                                    .round()
+                                                    .clamp(0.0, f64::from(REF_WIDTH - 1))
+                                                    as u32,
+                                                (f64::from(center.y) + csy)
+                                                    .round()
+                                                    .clamp(0.0, f64::from(REF_HEIGHT - 1))
+                                                    as u32,
+                                            )
+                                        });
+                                        let cprobe = match (&mut backend_opt, &mut classifier_opt) {
+                                            (Some(b), _) => probe_cast_reticle_with_scale(
+                                                vision,
+                                                &cview,
+                                                Some(c_hint),
+                                                c_hint,
+                                                b.reticle_classifier(),
+                                                last_bobber_scale,
+                                            ),
+                                            (None, Some(c)) => probe_cast_reticle_with_scale(
+                                                vision,
+                                                &cview,
+                                                Some(c_hint),
+                                                c_hint,
+                                                *c,
+                                                last_bobber_scale,
+                                            ),
+                                            (None, None) => {
+                                                return Err(RuntimeError::Internal(
+                                                    "predictive aim missing reticle classifier"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }?;
+                                        let c_now = ctx.now();
+                                        let c_age =
+                                            c_now.saturating_duration_since(cframe.captured_at);
+                                        last_frame_age_ms = c_age.as_millis() as u64;
+                                        if let Some(cc) = cprobe.detected_center {
+                                            hint = Some(cc);
+                                        }
+                                        if ctx.is_stopped() {
+                                            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                                        }
+                                        if c_now >= deadline {
+                                            break FlickCancelReason::Timeout;
+                                        }
+
+                                        let hidden_still_valid = fish_associated_this_frame
+                                            || backend_opt.is_none()
+                                            || (cframe
+                                                .captured_at
+                                                .saturating_duration_since(last_confirmed_fish_at)
+                                                <= MAX_MISSED_FISH_LEAD_AGE
+                                                && cum_bg_since_confirmed_fish.is_some_and(
+                                                    |(cx, cy)| {
+                                                        cx.hypot(cy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
+                                                    },
+                                                ));
+
+                                        if let Some((csx, csy)) = c_bg_shift {
+                                            let c_pred = (
+                                                (predicted_xy.0 + csx)
+                                                    .clamp(0.0, f64::from(REF_WIDTH - 1)),
+                                                (predicted_xy.1 + csy)
+                                                    .clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                                            );
+                                            if hidden_still_valid
+                                                && c_age <= MAX_RELEASE_DECISION_FRAME_AGE
+                                                && cprobe.from_white_template
+                                                && is_reticle_solid_lock(
+                                                    &cprobe,
+                                                    cast_cfg.min_solid_confidence,
+                                                )
+                                            {
+                                                cprobe.detected_center.and_then(|cc| {
+                                                    let cd = (c_pred.0 - f64::from(cc.x))
+                                                        .hypot(c_pred.1 - f64::from(cc.y));
+                                                    let c_reach = !cfg.require_reach_on_release
+                                                        || within_pond_cast_reach(
+                                                            f64::from(cc.x),
+                                                            f64::from(cc.y),
+                                                        );
+                                                    let c_water = if !cfg.require_water_safe_lead {
+                                                        true
+                                                    } else if let Some(ref cache) = aim_seg_cache {
+                                                        let cache_age = cframe
+                                                            .captured_at
+                                                            .saturating_duration_since(
+                                                                cache.captured_at,
+                                                            );
+                                                        let cache_drift = cache
+                                                            .cum_shift
+                                                            .0
+                                                            .hypot(cache.cum_shift.1);
+                                                        cache.shift_valid
+                                                            && cache_drift
+                                                                <= AIM_SEG_CACHE_MAX_SHIFT_PX
+                                                            && cache_age < AIM_SEG_CACHE_MAX_AGE
+                                                            && point_is_safe_water_with_margin(
+                                                                &cache.seg,
+                                                                f64::from(cc.x) - cache.cum_shift.0,
+                                                                f64::from(cc.y) - cache.cum_shift.1,
+                                                                RELEASE_WATER_MARGIN_PX,
+                                                            )
+                                                    } else if let Some((wsx, wsy)) =
+                                                        standalone_water_shift
+                                                    {
+                                                        point_is_safe_water_with_margin(
+                                                            seg,
+                                                            f64::from(cc.x) - (wsx + csx),
+                                                            f64::from(cc.y) - (wsy + csy),
+                                                            RELEASE_WATER_MARGIN_PX,
+                                                        )
+                                                    } else {
+                                                        false
+                                                    };
+                                                    if cd <= quick_tol && c_reach && c_water {
+                                                        Some((cc, c_pred))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    };
+
+                                if let Some((drop_xy, final_pred)) = confirmed_drop {
                                     record_first_latency(
                                         first_latency,
                                         steps,
@@ -1518,7 +1665,7 @@ impl PredictiveFlickAimStrategy {
                                     );
                                     return Ok(InternalPredictiveExit::CastReleased {
                                         drop_xy,
-                                        predicted_target_xy: predicted_xy,
+                                        predicted_target_xy: final_pred,
                                         last_fish_xy: active_fish_xy,
                                         fish_velocity: motion.velocity,
                                         raw_lead_px,

@@ -724,12 +724,24 @@ impl FishingStopGuard {
         self.stats.auto_eats = self.stats.auto_eats.saturating_add(1);
     }
 
-    /// Save a UID-masked diagnostic screenshot for a fishing safety event if enabled in policy.
+    /// Save a UID-masked diagnostic screenshot + atomic JSON sidecar for a fishing safety event if enabled in policy.
     pub fn save_safety_diagnostic_png(&self, ctx: &TaskContext, code: &str, frame: &Arc<Frame>) {
         if self.policy.save_safety_diagnostics {
             let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
             let filename = format!("fishing_{code}_{}_{}.png", frame.seq, seq);
-            let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+            let meta = serde_json::json!({
+                "code": code,
+                "frame_seq": frame.seq,
+                "stats": self.stats,
+            });
+            let json_str = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
+            let _ = ctx.save_diagnostic_with_metadata(
+                filename,
+                Arc::clone(frame),
+                Vec::new(),
+                None,
+                json_str,
+            );
         }
     }
 
@@ -1343,7 +1355,22 @@ fn trigger_standalone_stamina_safety_stop(
     let _ = ctx.set_held_inputs(&HeldInputs::empty(), frame);
     let seq = STANDALONE_STAMINA_DIAG_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
-    let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+    let meta = serde_json::json!({
+        "code": alert.code(),
+        "frame_seq": frame.seq,
+        "zero_hunger": snap.zero_hunger,
+        "no_stamina_icon": snap.no_stamina_icon,
+        "center_toast_pill": snap.center_toast_pill,
+        "food_slot_empty": snap.food_slot_empty,
+    });
+    let json_str = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
+    let _ = ctx.save_diagnostic_with_metadata(
+        filename,
+        Arc::clone(frame),
+        Vec::new(),
+        None,
+        json_str,
+    );
     tracing::warn!(
         code = alert.code(),
         frame_seq = frame.seq,

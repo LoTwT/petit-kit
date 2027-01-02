@@ -2454,6 +2454,90 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn diagnostic_writer_writes_and_prunes_json_sidecars_and_rejects_sidecar_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_json_sidecar_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let diag_dir = base.join("diags");
+        fs::create_dir_all(&diag_dir).unwrap();
+
+        let frame = Arc::new(make_frame(1, Instant::now(), 1280, 720, 128));
+        let writer = DiagnosticWriter::new(diag_dir.clone(), 8, 2);
+
+        for i in 1..=4 {
+            assert!(writer.enqueue(DiagnosticRequest {
+                filename: format!("meta_{i:02}.png"),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+                metadata_json: Some(format!("{{\"seq\":{i}}}")),
+            }));
+            // Space out writes slightly so mtime/lexicographic prune order is deterministic.
+            thread::sleep(Duration::from_millis(15));
+        }
+        writer.flush_and_shutdown();
+        assert_eq!(writer.written_count(), 4);
+
+        let mut pngs: Vec<String> = Vec::new();
+        let mut jsons: Vec<String> = Vec::new();
+        for entry in fs::read_dir(&diag_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".png") {
+                pngs.push(name);
+            } else if name.ends_with(".json") {
+                jsons.push(name);
+            }
+        }
+        pngs.sort();
+        jsons.sort();
+        assert_eq!(pngs.len(), 2, "must retain at most 2 PNGs, got {pngs:?}");
+        assert_eq!(
+            jsons.len(),
+            2,
+            "sibling JSON sidecars must be pruned alongside oldest PNGs, got {jsons:?}"
+        );
+        for png in &pngs {
+            let expected_json = png.replace(".png", ".json");
+            assert!(
+                jsons.contains(&expected_json),
+                "surviving PNG {png} must keep matching JSON sidecar {expected_json}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_secret = base.join("outside_sidecar_victim.json");
+            fs::write(&outside_secret, b"untouched-sidecar").unwrap();
+            let planted_json = diag_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}sym_sidecar.json"));
+            symlink(&outside_secret, &planted_json).unwrap();
+
+            let writer2 = DiagnosticWriter::new(diag_dir.clone(), 4, 2);
+            assert!(writer2.enqueue(DiagnosticRequest {
+                filename: "sym_sidecar.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+                metadata_json: Some("{\"overwrite\":true}".into()),
+            }));
+            writer2.flush_and_shutdown();
+            assert_eq!(
+                fs::read(&outside_secret).unwrap(),
+                b"untouched-sidecar",
+                "create_new(true) must never follow or overwrite a pre-planted .json symlink"
+            );
+            assert!(
+                fs::symlink_metadata(&planted_json).is_ok(),
+                "symlink .json must remain un-followed and never unlinked through target"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn diagnostic_prune_skips_when_dir_is_symlink_and_never_deletes_symlink_files() {
