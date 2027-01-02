@@ -82,6 +82,35 @@ pub(crate) struct ReticleProbeResult {
     pub best_tpl_xy: Option<RefPoint>,
     /// Number of geometric hollow-red ring candidates tested during this probe (diagnostics only).
     pub red_cands_count: usize,
+    /// R1: True when a geometry-confirmed white bobber (`ReticleTemplateMatch::Confirmed`) was
+    /// accepted via OOD fallback after `reticle_cls` collapsed to `None` (never set on
+    /// `BrightWaterPeak`, and always requires 2-frame `Solid` confirmation before cast release).
+    pub ood_white_override: bool,
+    /// R3: True when a 6-condition pure-geometry red ring (`RedReticleCandidate::strong_geometry`)
+    /// was accepted as `Red` after `reticle_cls` collapsed to `None` (`P(Miss)+P(Solid) < 0.45`).
+    pub ood_red_override: bool,
+}
+
+/// Returns `true` when `probe` represents a confirmed `Red` reticle (either AI-confirmed at
+/// `>= min_conf` or R3 6-condition pure-geometry OOD override).
+pub(crate) fn is_trustworthy_red_probe(probe: &ReticleProbeResult, min_conf: f32) -> bool {
+    probe.ood_red_override
+        || (probe.cls.label == ReticleClass::Red && probe.cls.confidence >= min_conf)
+}
+
+/// Returns `true` when a `Solid` lock relies on adaptive bright-water thresholds or OOD white
+/// fallback without independent AI `Solid >= min_solid_confidence` confirmation, requiring
+/// `>= 2` consecutive confirmed frames before releasing the cast (`R2`).
+pub(crate) fn requires_two_frame_solid_confirm(
+    probe: &ReticleProbeResult,
+    min_solid_confidence: f32,
+) -> bool {
+    let ai_confirmed_solid =
+        probe.cls.label == ReticleClass::Solid && probe.cls.confidence >= min_solid_confidence;
+    if ai_confirmed_solid {
+        return false;
+    }
+    probe.ood_white_override || probe.tpl_hit.is_some_and(|h| h.relaxed_bright_water)
 }
 
 /// Predict the next local search `hint` center after emitting `(cmd_dx, cmd_dy)` mickeys under
@@ -116,6 +145,9 @@ pub(crate) fn is_reticle_solid_lock(
     probe: &ReticleProbeResult,
     min_solid_confidence: f32,
 ) -> bool {
+    if probe.ood_red_override {
+        return false;
+    }
     let cls = probe.cls;
     match probe.tpl_hit {
         Some(hit) => {
@@ -127,8 +159,9 @@ pub(crate) fn is_reticle_solid_lock(
             }
             let vetoed_miss =
                 cls.label == ReticleClass::Miss && cls.confidence >= RETICLE_VETO_MISS_CONF;
-            let vetoed_none =
-                cls.label == ReticleClass::None && cls.confidence >= RETICLE_VETO_NONE_CONF;
+            let vetoed_none = !probe.ood_white_override
+                && cls.label == ReticleClass::None
+                && cls.confidence >= RETICLE_VETO_NONE_CONF;
             let vetoed_red =
                 cls.label == ReticleClass::Red && cls.confidence >= RETICLE_VETO_RED_CONF;
             !vetoed_miss && !vetoed_none && !vetoed_red
@@ -141,15 +174,22 @@ pub(crate) fn is_reticle_solid_lock(
 }
 
 /// Resolve the effective [`ReticleClass`] for state-machine dispatch by combining `reticle_cls`
-/// with white bobber template ring continuity (`ReticleTemplateHit::is_solid`).
+/// with white bobber template ring continuity (`ReticleTemplateHit::is_solid`) and R1/R3 OOD
+/// geometric fallbacks.
 pub(crate) fn effective_reticle_label(
     probe: &ReticleProbeResult,
     min_solid_confidence: f32,
 ) -> ReticleClass {
+    if probe.ood_red_override {
+        return ReticleClass::Red;
+    }
     let cls = probe.cls;
     match probe.tpl_hit {
         Some(hit) => {
-            if cls.label == ReticleClass::None && cls.confidence >= RETICLE_VETO_NONE_CONF {
+            if !probe.ood_white_override
+                && cls.label == ReticleClass::None
+                && cls.confidence >= RETICLE_VETO_NONE_CONF
+            {
                 return ReticleClass::None;
             }
             if cls.label == ReticleClass::Solid && cls.confidence >= min_solid_confidence {
@@ -219,9 +259,11 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
     let mut tested_white: Vec<RefPoint> = Vec::new();
     let mut best_tpl_score = 0.0_f64;
     let mut best_tpl_xy: Option<RefPoint> = None;
+    let mut ood_white_fallback: Option<(f64, ReticleProbeResult)> = None;
 
     let evaluate_white_candidates = |cands: Vec<ReticleTemplateMatch>,
                                      tested: &mut Vec<RefPoint>,
+                                     ood_fallback: &mut Option<(f64, ReticleProbeResult)>,
                                      classifier: &mut C,
                                      best_tpl_score: f64,
                                      best_tpl_xy: Option<RefPoint>|
@@ -243,9 +285,36 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
                     let cls = classifier
                         .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
                         .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-                    // If `reticle_cls` strongly vetoes a distractor peak as `None`, keep checking
-                    // any remaining white-bobber candidate peaks before falling back to red/None.
+                    // If `reticle_cls` strongly vetoes a peak as `None`, keep checking any
+                    // remaining white-bobber candidate peaks so an AI-confirmed real reticle always
+                    // wins over a vetoed distractor. Only remember geometry-confirmed peaks with
+                    // strong score/coverage for R1 OOD fallback if NO AI-confirmed white or Red
+                    // reticle exists on the frame.
                     if cls.label == ReticleClass::None && cls.confidence >= RETICLE_VETO_NONE_CONF {
+                        // Only engage R1 OOD white fallback under verified bright-water domain
+                        // shift (`hit.relaxed_bright_water`, `bg_med > 192.8`) so in-distribution
+                        // dark/mid-water `None >= 0.80` vetoes remain strictly authoritative.
+                        if hit.relaxed_bright_water
+                            && hit.score >= 0.72
+                            && hit.coverage >= 0.35
+                            && ood_fallback.as_ref().is_none_or(|(sc, _)| hit.score > *sc)
+                        {
+                            *ood_fallback = Some((
+                                hit.score,
+                                ReticleProbeResult {
+                                    cls,
+                                    detected_center: Some(hit.center),
+                                    from_white_template: true,
+                                    tpl_hit: Some(hit),
+                                    detected_scale: Some(hit.scale),
+                                    best_tpl_score: best_tpl_score.max(hit.score),
+                                    best_tpl_xy: best_tpl_xy.or(Some(hit.center)),
+                                    red_cands_count: 0,
+                                    ood_white_override: true,
+                                    ood_red_override: false,
+                                },
+                            ));
+                        }
                         continue;
                     }
                     return Ok(Some(ReticleProbeResult {
@@ -257,9 +326,13 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
                         best_tpl_score: best_tpl_score.max(hit.score),
                         best_tpl_xy: best_tpl_xy.or(Some(hit.center)),
                         red_cands_count: 0,
+                        ood_white_override: false,
+                        ood_red_override: false,
                     }));
                 }
                 ReticleTemplateMatch::BrightWaterPeak(peak) => {
+                    // R1 hard invariant: NEVER bypass `reticle_cls` on `BrightWaterPeak` (which
+                    // did not pass elliptical ring continuity).
                     let cls = classifier
                         .classify(view.frame_720(), peak.center.x as i32, peak.center.y as i32)
                         .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
@@ -275,6 +348,8 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
                             best_tpl_score: best_tpl_score.max(peak.score),
                             best_tpl_xy: best_tpl_xy.or(Some(peak.center)),
                             red_cands_count: 0,
+                            ood_white_override: false,
+                            ood_red_override: false,
                         }));
                     }
                 }
@@ -293,6 +368,7 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
     if let Some(found) = evaluate_white_candidates(
         initial_scan.matches,
         &mut tested_white,
+        &mut ood_white_fallback,
         classifier,
         best_tpl_score,
         best_tpl_xy,
@@ -314,6 +390,7 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         if let Some(found) = evaluate_white_candidates(
             full_scan.matches,
             &mut tested_white,
+            &mut ood_white_fallback,
             classifier,
             best_tpl_score,
             best_tpl_xy,
@@ -322,24 +399,57 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         }
     }
 
-    let initial_cands = vision.detect_red_cast_reticle_candidates(view, hint);
+    let initial_cands = vision.detect_red_cast_reticle_candidates_detailed(view, hint);
     let mut tested_cands: Vec<RefPoint> = Vec::new();
-    for cand in initial_cands.iter().copied().take(4) {
-        tested_cands.push(cand);
+    let mut ood_red_fallback: Option<ReticleProbeResult> = None;
+
+    let eval_red_cand = |cand: crate::tasks::fishing::vision::RedReticleCandidate,
+                             tested_cands: &mut Vec<RefPoint>,
+                             ood_red_fallback: &mut Option<ReticleProbeResult>,
+                             classifier: &mut C|
+     -> Result<Option<ReticleProbeResult>, RuntimeError> {
+        tested_cands.push(cand.center);
         let cls = classifier
-            .classify(view.frame_720(), cand.x as i32, cand.y as i32)
+            .classify(view.frame_720(), cand.center.x as i32, cand.center.y as i32)
             .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
         if cls.label == ReticleClass::Red && cls.confidence >= red_min_confidence {
-            return Ok(ReticleProbeResult {
+            return Ok(Some(ReticleProbeResult {
                 cls,
-                detected_center: Some(cand),
+                detected_center: Some(cand.center),
                 from_white_template: false,
                 tpl_hit: None,
                 detected_scale: None,
                 best_tpl_score,
                 best_tpl_xy,
                 red_cands_count: tested_cands.len(),
+                ood_white_override: false,
+                ood_red_override: false,
+            }));
+        }
+        // R3 Condition 1: Accept 6-condition pure-geometry red ring when `reticle_cls` did NOT
+        // classify a white bobber (`P(Miss) + P(Solid) < 0.45`, e.g. OOD collapse to `None`).
+        let white_prob =
+            cls.probs[ReticleClass::Miss as usize] + cls.probs[ReticleClass::Solid as usize];
+        if cand.strong_geometry && white_prob < 0.45 && ood_red_fallback.is_none() {
+            *ood_red_fallback = Some(ReticleProbeResult {
+                cls,
+                detected_center: Some(cand.center),
+                from_white_template: false,
+                tpl_hit: None,
+                detected_scale: None,
+                best_tpl_score,
+                best_tpl_xy,
+                red_cands_count: tested_cands.len(),
+                ood_white_override: false,
+                ood_red_override: true,
             });
+        }
+        Ok(None)
+    };
+
+    for cand in initial_cands.iter().copied().take(4) {
+        if let Some(found) = eval_red_cand(cand, &mut tested_cands, &mut ood_red_fallback, classifier)? {
+            return Ok(found);
         }
     }
 
@@ -348,36 +458,41 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
     // returned early without scanning the full frame. Perform a full-frame fallback scan so a
     // real red reticle outside the local hint window is never masked by local clutter.
     if hint.is_some() && !initial_cands.is_empty() {
-        let full_cands = vision.detect_red_cast_reticle_candidates(view, None);
+        let full_cands = vision.detect_red_cast_reticle_candidates_detailed(view, None);
         let mut full_tested = 0usize;
         for cand in full_cands {
             if tested_cands
                 .iter()
-                .any(|prev| prev.x.abs_diff(cand.x) <= 4 && prev.y.abs_diff(cand.y) <= 4)
+                .any(|prev| prev.x.abs_diff(cand.center.x) <= 4 && prev.y.abs_diff(cand.center.y) <= 4)
             {
                 continue;
             }
-            tested_cands.push(cand);
-            let cls = classifier
-                .classify(view.frame_720(), cand.x as i32, cand.y as i32)
-                .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-            if cls.label == ReticleClass::Red && cls.confidence >= red_min_confidence {
-                return Ok(ReticleProbeResult {
-                    cls,
-                    detected_center: Some(cand),
-                    from_white_template: false,
-                    tpl_hit: None,
-                    detected_scale: None,
-                    best_tpl_score,
-                    best_tpl_xy,
-                    red_cands_count: tested_cands.len(),
-                });
+            if let Some(found) =
+                eval_red_cand(cand, &mut tested_cands, &mut ood_red_fallback, classifier)?
+            {
+                return Ok(found);
             }
             full_tested += 1;
             if full_tested >= 4 {
                 break;
             }
         }
+    }
+
+    // Priority order when `reticle_cls` collapsed to OOD `None` on all candidates:
+    // 1) Pure-geometry `Red` (6 interlocked conditions) takes precedence so we NEVER risk
+    //    mistaking a bright reflection for white when a real hollow red ring is present on land.
+    // 2) Geometry-confirmed white bobber (`ReticleTemplateMatch::Confirmed`, never
+    //    `BrightWaterPeak`) with 2-frame `Solid` confirmation guard (`R1`/`R2`).
+    if let Some(mut red_res) = ood_red_fallback {
+        red_res.red_cands_count = tested_cands.len();
+        return Ok(red_res);
+    }
+    if let Some((_, mut white_res)) = ood_white_fallback {
+        white_res.best_tpl_score = white_res.best_tpl_score.max(best_tpl_score);
+        white_res.best_tpl_xy = white_res.best_tpl_xy.or(best_tpl_xy);
+        white_res.red_cands_count = tested_cands.len();
+        return Ok(white_res);
     }
 
     let probe_pt = hint.unwrap_or(fallback_target);
@@ -393,6 +508,8 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         best_tpl_score,
         best_tpl_xy,
         red_cands_count: tested_cands.len(),
+        ood_white_override: false,
+        ood_red_override: false,
     })
 }
 
@@ -522,7 +639,7 @@ pub(crate) fn execute_scaled_cancel_pull<C: ReticleClassifier + ?Sized>(
         let eff = effective_reticle_label(&pull_probe, min_solid_confidence);
         let confirmed_red = pull_probe.detected_center.is_some()
             && eff == ReticleClass::Red
-            && pull_probe.cls.confidence >= CANCEL_PULL_RED_MIN_CONFIDENCE;
+            && is_trustworthy_red_probe(&pull_probe, CANCEL_PULL_RED_MIN_CONFIDENCE);
         if confirmed_red {
             return Ok(true);
         }
@@ -904,6 +1021,7 @@ pub fn flick_cast_with_provider(
             let mut micro_probe_idx = 0usize;
             let mut clamped_streak = 0usize;
             let mut prev_dist_before_move: Option<f64> = None;
+            let mut relaxed_solid_streak = 0usize;
             let mut already_on_red = false;
 
             let max_polls = cfg.max_steps.saturating_mul(4).saturating_add(16);
@@ -1010,7 +1128,7 @@ pub fn flick_cast_with_provider(
                     return Err(RuntimeError::Stopped(ctx.stop_reason()));
                 }
                 let trustworthy_red_for_release = effective_label == ReticleClass::Red
-                    && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
+                    && is_trustworthy_red_probe(&probe, RED_RETICLE_MIN_CONFIDENCE)
                     && (probe.detected_center.is_some() || !moved_since_red_center);
                 if ctx.now() >= deadline {
                     if trustworthy_red_for_release {
@@ -1024,6 +1142,7 @@ pub fn flick_cast_with_provider(
                         prev_center = None;
                         last_sent = None;
                         on_target_miss_streak = 0;
+                        relaxed_solid_streak = 0;
 
                         if let Some(center) = probe.detected_center {
                             missing_streak = 0;
@@ -1119,6 +1238,7 @@ pub fn flick_cast_with_provider(
                         let Some(center) = probe.detected_center.filter(|_| probe.from_white_template) else {
                             prev_center = None;
                             last_sent = None;
+                            relaxed_solid_streak = 0;
                             missing_streak += 1;
                             if missing_streak >= missing_limit {
                                 break FlickCancelReason::ReticleLost;
@@ -1168,12 +1288,34 @@ pub fn flick_cast_with_provider(
                         }
 
                         let solid_ok = is_reticle_solid_lock(&probe, cfg.min_solid_confidence);
+                        let needs_two_frame =
+                            requires_two_frame_solid_confirm(&probe, cfg.min_solid_confidence);
+                        if solid_ok {
+                            relaxed_solid_streak = if needs_two_frame {
+                                relaxed_solid_streak.saturating_add(1)
+                            } else {
+                                2
+                            };
+                        } else {
+                            relaxed_solid_streak = 0;
+                        }
 
                         if solid_ok && dist <= cfg.tolerance_px {
-                            return Ok(InternalAimExit::CastReleased {
-                                drop_xy: center,
-                                steps,
-                            });
+                            if relaxed_solid_streak >= 2 {
+                                return Ok(InternalAimExit::CastReleased {
+                                    drop_xy: center,
+                                    steps,
+                                });
+                            }
+                            // R2: Bright-water / OOD geometric `Solid` requires 2 consecutive
+                            // confirmed frames before release.
+                            hint = Some(center);
+                            if cfg.step_settle_ms > 0 {
+                                let settle = Duration::from_millis(cfg.step_settle_ms);
+                                min_fresh_after = ctx.now() + settle;
+                                ctx.sleep_interruptible(settle)?;
+                            }
+                            continue;
                         }
 
                         if steps >= cfg.max_steps {
@@ -1272,6 +1414,7 @@ pub fn flick_cast_with_provider(
                         last_sent = None;
                         red_streak = 0;
                         on_target_miss_streak = 0;
+                        relaxed_solid_streak = 0;
                         missing_streak += 1;
                         if missing_streak >= missing_limit {
                             break FlickCancelReason::ReticleLost;

@@ -24,10 +24,10 @@ use crate::tasks::fishing::ai::{
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::cast::{
     effective_reticle_label, execute_scaled_cancel_pull, is_reticle_solid_lock,
-    predict_reticle_hint, probe_cast_reticle_with_scale, red_push_stalled, FlickCancelReason,
-    FlickCastConfig, FlickCastOutcome, ReticleClassifier, CLAMPED_ABORT_STREAK,
-    CLAMPED_CHECK_MIN_MICKEYS, CLAMPED_MAX_TRAVEL_PX, MICRO_PROBE_OFFSETS_PX,
-    RED_RETICLE_MIN_CONFIDENCE,
+    is_trustworthy_red_probe, predict_reticle_hint, probe_cast_reticle_with_scale,
+    red_push_stalled, requires_two_frame_solid_confirm, FlickCancelReason, FlickCastConfig,
+    FlickCastOutcome, ReticleClassifier, CLAMPED_ABORT_STREAK, CLAMPED_CHECK_MIN_MICKEYS,
+    CLAMPED_MAX_TRAVEL_PX, MICRO_PROBE_OFFSETS_PX, RED_RETICLE_MIN_CONFIDENCE,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -728,6 +728,7 @@ impl PredictiveFlickAimStrategy {
                 let mut prev_dist_before_move: Option<f64> = None;
                 let mut stale_frame_streak = 0usize;
                 let mut unsafe_target_streak = 0usize;
+                let mut relaxed_solid_streak = 0usize;
                 let mut already_on_red = false;
                 let mut used_hidden_lock = false;
                 let mut last_seg_ms = 0u64;
@@ -1181,7 +1182,7 @@ impl PredictiveFlickAimStrategy {
                     }
                     let decision_now = ctx.now();
                     let trustworthy_red_for_release = effective_label == ReticleClass::Red
-                        && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
+                        && is_trustworthy_red_probe(&probe, RED_RETICLE_MIN_CONFIDENCE)
                         && (probe.detected_center.is_some() || !moved_since_red_center);
                     if decision_now >= deadline {
                         if trustworthy_red_for_release {
@@ -1204,6 +1205,7 @@ impl PredictiveFlickAimStrategy {
                         moved_since_red_center = false;
                         last_sent = None;
                         last_sent_packet = None;
+                        relaxed_solid_streak = 0;
                         if matches!(first_latency, FirstMoveLatencyState::AwaitingFeedback { .. }) {
                             first_latency = FirstMoveLatencyState::Invalidated;
                         }
@@ -1221,6 +1223,7 @@ impl PredictiveFlickAimStrategy {
                     match effective_label {
                         ReticleClass::Red => {
                             prev_center = None;
+                            relaxed_solid_streak = 0;
                             if let Some((sdx, sdy)) = last_sent.take() {
                                 if move_trace.len() < 4 {
                                     move_trace.push(format!("({sdx},{sdy})->red"));
@@ -1364,6 +1367,7 @@ impl PredictiveFlickAimStrategy {
                                 probe.detected_center.filter(|_| probe.from_white_template)
                             else {
                                 prev_center = None;
+                                relaxed_solid_streak = 0;
                                 if let Some((sdx, sdy)) = last_sent.take() {
                                     if move_trace.len() < 4 {
                                         move_trace.push(format!("({sdx},{sdy})->no_tpl"));
@@ -1528,11 +1532,27 @@ impl PredictiveFlickAimStrategy {
                                     }
                                 };
 
+                            let needs_two_frame_solid = requires_two_frame_solid_confirm(
+                                &probe,
+                                cast_cfg.min_solid_confidence,
+                            );
+                            if solid_ok {
+                                relaxed_solid_streak = if needs_two_frame_solid {
+                                    relaxed_solid_streak.saturating_add(1)
+                                } else {
+                                    2
+                                };
+                            } else {
+                                relaxed_solid_streak = 0;
+                            }
+
                             // 40 px Quick-Release: immediately drop LMB once reticle is `Solid`
                             // inside the 40 px tolerance radius around a trustworthy,
                             // decision-frame-verified safe water target (on a fresh <= 250 ms frame).
-                            // If frame_age was 250..=600 ms, perform one fast local-hint re-capture
-                            // to verify fresh `Solid` before releasing.
+                            // R2: When adaptive bright-water / OOD white geometry is used without
+                            // AI `Solid >= 0.72`, require 2 consecutive confirmed frames before
+                            // releasing (on a fresh frame 1, re-poll after settle; on a 250..600 ms
+                            // slow frame, the fresh `cframe` re-capture serves as frame 2).
                             if solid_ok
                                 && target_trustworthy
                                 && predicted_target_safe
@@ -1540,6 +1560,16 @@ impl PredictiveFlickAimStrategy {
                                 && water_ok
                                 && dist_pred <= quick_tol
                             {
+                                if release_frame_fresh && relaxed_solid_streak < 2 {
+                                    prev_center = None;
+                                    hint = Some(center);
+                                    if cast_cfg.step_settle_ms > 0 {
+                                        let settle = Duration::from_millis(cast_cfg.step_settle_ms);
+                                        min_fresh_after = ctx.now() + settle;
+                                        ctx.sleep_interruptible(settle)?;
+                                    }
+                                    continue;
+                                }
                                 let confirmed_drop: Option<(RefPoint, (f64, f64))> =
                                     if release_frame_fresh {
                                         Some((center, predicted_xy))
@@ -1978,6 +2008,7 @@ impl PredictiveFlickAimStrategy {
                             prev_center = None;
                             prev_red_center = None;
                             moved_since_red_center = false;
+                            relaxed_solid_streak = 0;
                             if let Some((sdx, sdy)) = last_sent.take() {
                                 if move_trace.len() < 4 {
                                     move_trace.push(format!("({sdx},{sdy})->lost"));

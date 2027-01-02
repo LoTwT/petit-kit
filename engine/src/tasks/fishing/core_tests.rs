@@ -5587,6 +5587,7 @@ fn pr14_reticle_solid_lock_combines_threshold_072_and_ring_continuity() {
         coverage: if kind == ReticleTemplateKind::Hit { 0.80 } else { 0.35 },
         transitions: if kind == ReticleTemplateKind::Hit { 2 } else { 18 },
         inner_bright: 200,
+        relaxed_bright_water: false,
     };
     let make_probe = |tpl_hit: Option<ReticleTemplateHit>, label: ReticleClass, confidence: f32| {
         ReticleProbeResult {
@@ -5602,6 +5603,8 @@ fn pr14_reticle_solid_lock_combines_threshold_072_and_ring_continuity() {
             best_tpl_score: tpl_hit.map_or(0.0, |h| h.score),
             best_tpl_xy: tpl_hit.map(|h| h.center),
             red_cands_count: 0,
+            ood_white_override: false,
+            ood_red_override: false,
         }
     };
 
@@ -9844,4 +9847,388 @@ fn batch1_reticle_template_scan_avoids_duplicate_full_frame_and_stays_fast() {
             "full-frame reticle template scan best of 2 took {best_ms} ms in release (expected <= 100 ms)"
         );
     }
+}
+
+#[test]
+fn batch2_r3_red_reticle_pure_geometry_handles_pink_peach_ood_and_rejects_clutter() {
+    use crate::tasks::fishing::cast::{
+        effective_reticle_label, is_reticle_solid_lock, is_trustworthy_red_probe,
+        probe_cast_reticle,
+    };
+
+    let vision = FishingVision::new().unwrap();
+
+    // 1. Reproduce real Windows `478_1.png`: pink-peach sunset water RGB(227,185,161)
+    //    (BGR 161,185,227 -> H=11, S=74, V=227) and salmon-orange hollow dashed red reticle
+    //    68x48 at (630, 218) with BGR(98,128,230) (H=7, S=146, V=230) + center 4-corner mark.
+    let draw_salmon_red_reticle = |img: &mut BgrImage, cx: i32, cy: i32, skip_q3: bool, draw_center: bool| {
+        let salmon = [98u8, 128u8, 230u8];
+        // Outer dashed ellipse: rx = 31, ry = 21 (outer bbox ~68x48).
+        for step in 0..72 {
+            if skip_q3 && (54..72).contains(&step) {
+                continue;
+            }
+            if (step % 6) >= 4 {
+                continue; // 12 dashes around the perimeter
+            }
+            let th = (step as f64) * std::f64::consts::TAU / 72.0;
+            let px = (f64::from(cx) + 31.0 * th.cos()).round() as i32;
+            let py = (f64::from(cy) + 21.0 * th.sin()).round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let x = px + dx;
+                    let y = py + dy;
+                    if x >= 0 && x < REF_WIDTH as i32 && y >= 0 && y < REF_HEIGHT as i32 {
+                        img.set_pixel(x as u32, y as u32, salmon);
+                    }
+                }
+            }
+        }
+        if draw_center {
+            // Solid center 4-corner diamond (~110 px inside r_norm <= 0.34, clean hollow moat).
+            for dy in -6_i32..=6 {
+                for dx in -7_i32..=7 {
+                    if (dx.abs() * 6 + dy.abs() * 7) <= 42 {
+                        let x = cx + dx;
+                        let y = cy + dy;
+                        if x >= 0 && x < REF_WIDTH as i32 && y >= 0 && y < REF_HEIGHT as i32 {
+                            img.set_pixel(x as u32, y as u32, salmon);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [161, 185, 227]).unwrap();
+    draw_salmon_red_reticle(&mut img, 630, 218, false, true);
+    let frame = frame_from_bgr(1, Instant::now(), &img);
+    let view = FrameView::new(&frame).unwrap();
+
+    let detailed = vision.detect_red_cast_reticle_candidates_detailed(&view, None);
+    assert!(
+        !detailed.is_empty(),
+        "salmon-orange red reticle on pink-peach sunset water must be detected"
+    );
+    let top = detailed[0];
+    assert!(
+        top.center.x.abs_diff(630) <= 6 && top.center.y.abs_diff(218) <= 6,
+        "expected red reticle near (630, 218), got {:?}",
+        top.center
+    );
+    assert!(
+        top.strong_geometry,
+        "real hollow red reticle with 4 quadrants, hollow moat, and center mark must set strong_geometry=true"
+    );
+
+    // Exact `478_1.png` OOD classifier output: `[none=0.923, miss=0.008, solid=0.006, red=0.063]`.
+    let mut ood_cls = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.923,
+            probs: [0.923, 0.008, 0.006, 0.063],
+        })
+    };
+    let probe = probe_cast_reticle(&vision, &view, None, RefPoint::new(640, 360), &mut ood_cls)
+        .unwrap();
+    assert!(probe.ood_red_override);
+    assert_eq!(effective_reticle_label(&probe, 0.72), ReticleClass::Red);
+    assert!(is_trustworthy_red_probe(&probe, 0.70));
+    assert!(!is_reticle_solid_lock(&probe, 0.72));
+    assert!(probe.detected_center.is_some());
+
+    // Condition 1 guard: if `reticle_cls` believes it is a white bobber (`P(Miss)+P(Solid) >= 0.45`),
+    // pure-geometry Red override must NOT fire.
+    let mut white_cls = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::Miss,
+            confidence: 0.40,
+            probs: [0.10, 0.40, 0.30, 0.20],
+        })
+    };
+    let probe_white_veto =
+        probe_cast_reticle(&vision, &view, None, RefPoint::new(640, 360), &mut white_cls).unwrap();
+    assert!(!probe_white_veto.ood_red_override);
+    assert_ne!(effective_reticle_label(&probe_white_veto, 0.72), ReticleClass::Red);
+
+    // 2. Partial arc missing a quadrant -> MUST NOT set `strong_geometry = true` and MUST NOT
+    //    bypass OOD `reticle_cls = None`.
+    let mut img_arc = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [161, 185, 227]).unwrap();
+    draw_salmon_red_reticle(&mut img_arc, 630, 218, true, true);
+    let f_arc = frame_from_bgr(2, Instant::now(), &img_arc);
+    let v_arc = FrameView::new(&f_arc).unwrap();
+    let arc_cands = vision.detect_red_cast_reticle_candidates_detailed(&v_arc, None);
+    assert!(
+        arc_cands.iter().all(|c| !c.strong_geometry),
+        "3-quadrant partial red arc must never pass 4-quadrant strong_geometry: {arc_cands:?}"
+    );
+    let probe_arc =
+        probe_cast_reticle(&vision, &v_arc, None, RefPoint::new(640, 360), &mut ood_cls).unwrap();
+    assert!(!probe_arc.ood_red_override);
+    assert_eq!(effective_reticle_label(&probe_arc, 0.72), ReticleClass::None);
+
+    // 3. Solid red buoy (`68x48` filled) -> completely rejected (no strong_geometry, no OOD Red).
+    let mut img_buoy = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [161, 185, 227]).unwrap();
+    for y in (218 - 24)..=(218 + 24) {
+        for x in (630 - 34)..=(630 + 34) {
+            let nx = (x as f64 - 630.0) / 34.0;
+            let ny = (y as f64 - 218.0) / 24.0;
+            if nx * nx + ny * ny <= 1.0 {
+                img_buoy.set_pixel(x as u32, y as u32, [98, 128, 230]);
+            }
+        }
+    }
+    let f_buoy = frame_from_bgr(3, Instant::now(), &img_buoy);
+    let v_buoy = FrameView::new(&f_buoy).unwrap();
+    assert!(vision
+        .detect_red_cast_reticle_candidates_detailed(&v_buoy, None)
+        .is_empty());
+}
+
+#[test]
+fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
+    use crate::tasks::fishing::cast::{
+        effective_reticle_label, flick_cast, is_reticle_solid_lock, probe_cast_reticle,
+        requires_two_frame_solid_confirm, FlickCancelReason, FlickCastOutcome,
+    };
+    use crate::tasks::fishing::vision::{ReticleTemplateKind, ReticleTemplateMatch};
+
+    let vision = FishingVision::new().unwrap();
+    let bobber_hit = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/cast_bobber_hit.png"
+    ))
+    .unwrap();
+    let bobber_miss = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/cast_bobber_miss.png"
+    ))
+    .unwrap();
+
+    // Helper: stamp white bobber + optional elliptical ring onto bright pink-peach water
+    // RGB(227, 185, 161) -> BGR(161, 185, 227) (`ring_map bg_med ~= 201`, so `c_thr ~= 24.25 < 28`).
+    let make_bright_water_scene = |cx: u32, cy: u32, mode: u8| -> BgrImage {
+        // mode: 0 = solid white ring, 1 = dashed ring with soft bright halo bleed, 2 = bobber only (no ring)
+        let bg = [161u8, 185u8, 227u8];
+        let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, bg).unwrap();
+        let tpl = if mode == 0 { &bobber_hit } else { &bobber_miss };
+        let bw = tpl.width();
+        let bh = tpl.height();
+        let x0 = cx.saturating_sub(bw / 2);
+        let y0 = cy.saturating_sub(bh / 2);
+        for dy in 0..bh {
+            for dx in 0..bw {
+                let g = tpl.pixel(dx, dy).unwrap_or(0);
+                if g >= 90 {
+                    // Pure white bobber stroke over pink-peach water (`V=255, S=0`, hp contrast ~54).
+                    let blend = (f64::from(g) / 255.0).clamp(0.0, 1.0);
+                    let b = (f64::from(bg[0]) + blend * (255.0 - f64::from(bg[0]))).round() as u8;
+                    let gr = (f64::from(bg[1]) + blend * (255.0 - f64::from(bg[1]))).round() as u8;
+                    let r = (f64::from(bg[2]) + blend * (255.0 - f64::from(bg[2]))).round() as u8;
+                    img.set_pixel(x0 + dx, y0 + dy, [b, gr, r]);
+                }
+            }
+        }
+        if mode != 2 {
+            let rcy = cy + 8;
+            let rx = 58.0_f64;
+            let ry = rx * 0.64;
+            for deg in 0..360 {
+                let th = (deg as f64).to_radians();
+                let in_dash = (deg % 36) < 18;
+                let px_color = match mode {
+                    0 => [248u8, 248u8, 250u8], // uniform solid white ring (`ring_map ~= 248`, c ~= 47)
+                    _ => {
+                        if in_dash {
+                            [252u8, 252u8, 255u8] // bright dash (`ring_map ~= 252`, c ~= 51)
+                        } else {
+                            // Soft inter-dash halo (`ring_map ~= 227`, c ~= 26 >= c_thr=24.25!)
+                            // that would fool cov/tr without the 72-angle modulation guard.
+                            [200u8, 212u8, 234u8]
+                        }
+                    }
+                };
+                for dr in -1..=1 {
+                    let x = (f64::from(cx) + (rx + f64::from(dr)) * th.cos()).round() as i32;
+                    let y = (f64::from(rcy) + (ry + f64::from(dr) * 0.64) * th.sin()).round() as i32;
+                    if x >= 0 && x < REF_WIDTH as i32 && y >= 0 && y < REF_HEIGHT as i32 {
+                        img.set_pixel(x as u32, y as u32, px_color);
+                    }
+                }
+            }
+        }
+        img
+    };
+
+    let mut ood_none_cls = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.95,
+            probs: [0.95, 0.02, 0.02, 0.01],
+        })
+    };
+
+    // Case A: Real solid white ring on bright pink-peach water -> `Confirmed(Hit)` with
+    // `relaxed_bright_water = true`, OOD fallback accepted, and requires 2-frame confirm!
+    let img_solid = make_bright_water_scene(640, 320, 0);
+    let f_solid = frame_from_bgr(1, Instant::now(), &img_solid);
+    let v_solid = FrameView::new(&f_solid).unwrap();
+    let m_solid = vision
+        .detect_cast_reticle_template_detailed(&v_solid, None, None)
+        .expect("bright-water solid white bobber must match");
+    match m_solid {
+        ReticleTemplateMatch::Confirmed(hit) => {
+            assert_eq!(hit.kind, ReticleTemplateKind::Hit);
+            assert!(hit.relaxed_bright_water, "pink-peach water must set relaxed_bright_water=true");
+        }
+        other => panic!("expected Confirmed(Hit) on bright-water solid ring, got {other:?}"),
+    }
+    let probe_solid = probe_cast_reticle(
+        &vision,
+        &v_solid,
+        None,
+        RefPoint::new(640, 328),
+        &mut ood_none_cls,
+    )
+    .unwrap();
+    assert!(probe_solid.ood_white_override);
+    assert_eq!(effective_reticle_label(&probe_solid, 0.72), ReticleClass::Solid);
+    assert!(is_reticle_solid_lock(&probe_solid, 0.72));
+    assert!(requires_two_frame_solid_confirm(&probe_solid, 0.72));
+
+    // Case B: Dashed ring with soft inter-dash halo on bright water -> 72-angle modulation check
+    // downgrades to `Miss` (`is_solid == false`) so it NEVER false-releases!
+    let img_halo_dash = make_bright_water_scene(640, 320, 1);
+    let f_halo = frame_from_bgr(2, Instant::now(), &img_halo_dash);
+    let v_halo = FrameView::new(&f_halo).unwrap();
+    let m_halo = vision
+        .detect_cast_reticle_template_detailed(&v_halo, None, None)
+        .expect("bright-water dashed bobber with halo must still be detected");
+    match m_halo {
+        ReticleTemplateMatch::Confirmed(hit) => {
+            assert_eq!(
+                hit.kind,
+                ReticleTemplateKind::Miss,
+                "dashed ring with bright-water halo must be downgraded to Miss by 72-angle modulation guard (hit={hit:?})"
+            );
+            assert!(hit.relaxed_bright_water);
+        }
+        other => panic!("expected Confirmed(Miss) for halo-dashed ring, got {other:?}"),
+    }
+
+    // Case C (R1 hard invariant): Bobber peak WITHOUT elliptical ring (`BrightWaterPeak`) MUST
+    // NEVER bypass `reticle_cls == None`!
+    let img_no_ring = make_bright_water_scene(640, 320, 2);
+    let f_no_ring = frame_from_bgr(3, Instant::now(), &img_no_ring);
+    let v_no_ring = FrameView::new(&f_no_ring).unwrap();
+    assert!(matches!(
+        vision.detect_cast_reticle_template_detailed(&v_no_ring, None, None),
+        Some(ReticleTemplateMatch::BrightWaterPeak(_))
+    ));
+    let probe_no_ring = probe_cast_reticle(
+        &vision,
+        &v_no_ring,
+        None,
+        RefPoint::new(640, 328),
+        &mut ood_none_cls,
+    )
+    .unwrap();
+    assert!(!probe_no_ring.ood_white_override);
+    assert!(probe_no_ring.detected_center.is_none());
+    assert_eq!(effective_reticle_label(&probe_no_ring, 0.72), ReticleClass::None);
+
+    // Case D (R2 2-frame non-AI `Solid` confirmation in `flick_cast`):
+    // 1st sequence: 1 frame of bright-water Solid followed by Miss frames -> MUST NOT release on frame 1!
+    // 2nd sequence: 2 consecutive frames of bright-water Solid -> MUST release on frame 2!
+    let run_seq = |solid_frames: usize| -> FlickCastOutcome {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let solid_bgr = img_solid.clone();
+        let miss_bgr = img_halo_dash.clone();
+        let mut idle_bgr = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [161, 185, 227]).unwrap();
+        draw_tool_tab(&mut idle_bgr);
+        let aim_polls = Arc::new(Mutex::new(0usize));
+        let ap_clone = Arc::clone(&aim_polls);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let img = if !held.left_mouse {
+                    &idle_bgr
+                } else {
+                    let mut ap = ap_clone.lock().unwrap();
+                    *ap += 1;
+                    if *ap <= solid_frames {
+                        &solid_bgr
+                    } else {
+                        &miss_bgr
+                    }
+                };
+                frame_from_bgr(seq, now, img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let stamina = StaminaVision::new().unwrap();
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cfg = FlickCastConfig {
+            target: RefPoint::new(640, 328),
+            tolerance_px: 36.0,
+            max_steps: 2,
+            timeout_ms: 2000,
+            initial_appear_wait_ms: 10,
+            step_settle_ms: 10,
+            cancel_pull_steps: 0,
+            cancel_settle_ms: 10,
+            water_cancel_settle_ms: 10,
+            retract_timeout_ms: 50,
+            ..Default::default()
+        };
+        let mut ood_cls = |_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.95,
+                probs: [0.95, 0.02, 0.02, 0.01],
+            })
+        };
+        flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut ood_cls,
+            &mut tracker,
+            &cfg,
+        )
+        .unwrap()
+    };
+
+    let one_frame_out = run_seq(1);
+    assert!(
+        matches!(
+            one_frame_out,
+            FlickCastOutcome::Cancelled {
+                reason: FlickCancelReason::StepLimitReached | FlickCancelReason::OnTargetMiss,
+                ..
+            }
+        ),
+        "single frame of bright-water OOD Solid must NOT release cast, got {one_frame_out:?}"
+    );
+    let two_frame_out = run_seq(2);
+    assert!(
+        matches!(two_frame_out, FlickCastOutcome::CastReleased { .. }),
+        "2 consecutive frames of bright-water OOD Solid must release cast, got {two_frame_out:?}"
+    );
 }
