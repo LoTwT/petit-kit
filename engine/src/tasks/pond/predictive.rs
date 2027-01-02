@@ -1221,7 +1221,11 @@ impl PredictiveFlickAimStrategy {
                     match effective_label {
                         ReticleClass::Red => {
                             prev_center = None;
-                            last_sent = None;
+                            if let Some((sdx, sdy)) = last_sent.take() {
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("({sdx},{sdy})->red"));
+                                }
+                            }
                             last_sent_packet = None;
                             if matches!(
                                 first_latency,
@@ -1297,6 +1301,9 @@ impl PredictiveFlickAimStrategy {
                                 let _ = emit_split_move_rel(
                                     ctx, &frame, cmd_dx, cmd_dy, max_dx, max_dy,
                                 )?;
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("red({cmd_dx},{cmd_dy})"));
+                                }
                                 let after_move_at = ctx.now();
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);
                                 min_fresh_after = after_move_at + settle;
@@ -1357,7 +1364,11 @@ impl PredictiveFlickAimStrategy {
                                 probe.detected_center.filter(|_| probe.from_white_template)
                             else {
                                 prev_center = None;
-                                last_sent = None;
+                                if let Some((sdx, sdy)) = last_sent.take() {
+                                    if move_trace.len() < 4 {
+                                        move_trace.push(format!("({sdx},{sdy})->no_tpl"));
+                                    }
+                                }
                                 last_sent_packet = None;
                                 if matches!(
                                     first_latency,
@@ -1967,7 +1978,11 @@ impl PredictiveFlickAimStrategy {
                             prev_center = None;
                             prev_red_center = None;
                             moved_since_red_center = false;
-                            last_sent = None;
+                            if let Some((sdx, sdy)) = last_sent.take() {
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("({sdx},{sdy})->lost"));
+                                }
+                            }
                             last_sent_packet = None;
                             if matches!(
                                 first_latency,
@@ -1993,6 +2008,9 @@ impl PredictiveFlickAimStrategy {
                                 let gy = tracker.working().y.working_mickeys_per_px();
                                 let nudge_dy = -((reveal_px * gy).round() as i32).clamp(20, max_dy);
                                 ctx.move_rel(0, nudge_dy, &frame)?;
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("rev(0,{nudge_dy})"));
+                                }
                                 hint = None;
                                 let after_nudge = ctx.now();
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);

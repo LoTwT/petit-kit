@@ -5848,9 +5848,9 @@ fn pr2_r3_locked_water_edge_recovery_turn_and_pivot_loop_converge_to_safety_stop
             mode: ActivePatrolMode::WaterEdge,
             found: true,
             at_dead_end: false,
-            bearing_deg: -10.0,
-            preview_bearing_deg: -10.0,
-            signed_lateral_px: -24.0,
+            bearing_deg: -24.0,
+            preview_bearing_deg: -24.0,
+            signed_lateral_px: -48.0,
             dist_to_line_px: 12.0,
             reach_px: 180.0,
             target_xy: (630.0, 300.0),
@@ -5881,6 +5881,27 @@ fn pr2_r3_locked_water_edge_recovery_turn_and_pivot_loop_converge_to_safety_stop
             }
         }
         assert_eq!(ctrl.no_walk_recovery_ticks(), 0);
+
+        // Exiting `water_ahead` keeps 1-tick hysteresis suppressing snap-back toward water
+        // (water_side=-1 -> no MoveLeft and no negative yaw), then releases on tick 2.
+        let just_cleared = PatrolPlan {
+            water_ahead: false,
+            ..water_ahead_attached
+        };
+        match ctrl.decide_command(&just_cleared) {
+            PatrolCommand::Walk { keys, yaw_dx, .. } => {
+                assert!(!keys.contains(&LogicalKey::MoveLeft));
+                assert!(yaw_dx >= 0, "hysteresis tick must suppress toward-water yaw, got {yaw_dx}");
+            }
+            other => panic!("expected Walk on hysteresis tick, got {other:?}"),
+        }
+        match ctrl.decide_command(&just_cleared) {
+            PatrolCommand::Walk { keys, yaw_dx, .. } => {
+                assert!(keys.contains(&LogicalKey::MoveLeft));
+                assert!(yaw_dx < 0, "after hysteresis expires, normal bearing trim resumes, got {yaw_dx}");
+            }
+            other => panic!("expected normal Walk after hysteresis, got {other:?}"),
+        }
 
         let sharp_attached = PatrolPlan {
             bearing_deg: 70.0,

@@ -1251,178 +1251,7 @@ pub fn match_template_gray_ncc(
     roi: RefRect,
     template: &GrayImage,
 ) -> Result<TemplateMatch, VisionError> {
-    let Some((rx, ry, rw, rh)) = clamp_roi(haystack.width, haystack.height, roi) else {
-        return Err(VisionError::InvalidRoi(format!(
-            "rect ({}, {}, {}x{}) yields empty ROI inside {}x{}",
-            roi.x, roi.y, roi.w, roi.h, haystack.width, haystack.height
-        )));
-    };
-
-    let tw = template.width;
-    let th = template.height;
-    if tw > rw || th > rh {
-        return Err(VisionError::TemplateTooLarge {
-            template_w: tw,
-            template_h: th,
-            roi_w: rw,
-            roi_h: rh,
-        });
-    }
-
-    let tw_u = tw as usize;
-    let th_u = th as usize;
-    let rw_u = rw as usize;
-    let rh_u = rh as usize;
-    let n_u64 = (tw_u * th_u) as u64;
-
-    let mut t_sum = 0u64;
-    let mut t_sq = 0u64;
-    for &v in &template.data {
-        let u = u64::from(v);
-        t_sum += u;
-        t_sq += u * u;
-    }
-    let t_nvar = exact_scaled_var_u128(n_u64, t_sum, t_sq);
-    if t_nvar == 0 {
-        return Ok(TemplateMatch {
-            x: rx,
-            y: ry,
-            width: tw,
-            height: th,
-            score: 0.0,
-        });
-    }
-    let t_nvar_f = t_nvar as f64;
-
-    // Pack ROI into a contiguous L1-cache-friendly buffer and build a single interleaved `(ΣI, ΣI²)`
-    // summed-area table so both corner lookups hit the same cache line.
-    let sat_w = rw_u + 1;
-    let sat_len = sat_w * (rh_u + 1);
-    let mut roi_buf = Vec::with_capacity(rw_u * rh_u);
-    let mut sat = vec![(0u64, 0u64); sat_len];
-    let h_stride = haystack.width as usize;
-    let rx_u = rx as usize;
-    let ry_u = ry as usize;
-
-    for y in 0..rh_u {
-        let h_row = &haystack.data[(ry_u + y) * h_stride + rx_u..][..rw_u];
-        roi_buf.extend_from_slice(h_row);
-        let prev_row = y * sat_w;
-        let cur_row = (y + 1) * sat_w;
-        let mut row_s = 0u64;
-        let mut row_sq = 0u64;
-        for (x, &px) in h_row.iter().enumerate() {
-            let v = u64::from(px);
-            row_s += v;
-            row_sq += v * v;
-            let (ps, psq) = sat[prev_row + x + 1];
-            sat[cur_row + x + 1] = (ps + row_s, psq + row_sq);
-        }
-    }
-
-    let max_ox = rw_u - tw_u;
-    let max_oy = rh_u - th_u;
-    let mut best_ox = 0usize;
-    let mut best_oy = 0usize;
-    let mut best_score = f64::NEG_INFINITY;
-    let fast_u32_patch = n_u64 <= 65_535;
-    let fast_u64 = n_u64 <= MAX_FAST_U64_PIXELS_1CH;
-
-    for oy in 0..=max_oy {
-        let y0 = oy * sat_w;
-        let y1 = (oy + th_u) * sat_w;
-        for ox in 0..=max_ox {
-            let x0 = ox;
-            let x1 = ox + tw_u;
-            let (s11, q11) = sat[y1 + x1];
-            let (s00, q00) = sat[y0 + x0];
-            let (s01, q01) = sat[y0 + x1];
-            let (s10, q10) = sat[y1 + x0];
-            let p_sum = s11 + s00 - s01 - s10;
-            let p_sq = q11 + q00 - q01 - q10;
-
-            let score = if fast_u64 {
-                let p_nvar = exact_scaled_var_u64(n_u64, p_sum, p_sq);
-                if p_nvar == 0 {
-                    0.0
-                } else {
-                    let sum_ti = if fast_u32_patch {
-                        let mut acc = [0u32; 8];
-                        let mut rem = 0u32;
-                        for ty in 0..th_u {
-                            let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
-                            let t_slice = &template.data[ty * tw_u..][..tw_u];
-                            dot_u8_accum_u32(t_slice, h_slice, &mut acc, &mut rem);
-                        }
-                        u64::from(
-                            acc[0]
-                                + acc[1]
-                                + acc[2]
-                                + acc[3]
-                                + acc[4]
-                                + acc[5]
-                                + acc[6]
-                                + acc[7]
-                                + rem,
-                        )
-                    } else {
-                        let mut total = 0u64;
-                        for ty in 0..th_u {
-                            let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
-                            let t_slice = &template.data[ty * tw_u..][..tw_u];
-                            total += dot_u8_slice_u64(t_slice, h_slice);
-                        }
-                        total
-                    };
-                    let num_scaled = (n_u64 * sum_ti) as i64 - (t_sum * p_sum) as i64;
-                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
-                    if denom <= 0.0 || !denom.is_finite() {
-                        0.0
-                    } else {
-                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
-                    }
-                }
-            } else {
-                let p_nvar = exact_scaled_var_u128(n_u64, p_sum, p_sq);
-                if p_nvar == 0 {
-                    0.0
-                } else {
-                    let mut sum_ti = 0u64;
-                    for ty in 0..th_u {
-                        let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
-                        let t_slice = &template.data[ty * tw_u..][..tw_u];
-                        sum_ti += dot_u8_slice_u64(t_slice, h_slice);
-                    }
-                    let num_scaled = i128::from(n_u64) * i128::from(sum_ti)
-                        - i128::from(t_sum) * i128::from(p_sum);
-                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
-                    if denom <= 0.0 || !denom.is_finite() {
-                        0.0
-                    } else {
-                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
-                    }
-                }
-            };
-
-            if score > best_score {
-                best_score = score;
-                best_ox = ox;
-                best_oy = oy;
-            }
-        }
-    }
-
-    Ok(TemplateMatch {
-        x: rx + best_ox as u32,
-        y: ry + best_oy as u32,
-        width: tw,
-        height: th,
-        score: if best_score.is_finite() {
-            best_score
-        } else {
-            0.0
-        },
-    })
+    GrayTemplateSat::new(haystack, roi)?.match_best(template, false)
 }
 
 /// Precomputed contiguous ROI buffer and interleaved `(ΣI, ΣI²)` summed-area table for
@@ -1565,7 +1394,15 @@ impl GrayTemplateSat {
 
                 let score = if fast_u64 {
                     let p_nvar = exact_scaled_var_u64(n_u64, p_sum, p_sq);
-                    if p_nvar == 0 || (prune_flat_hp && p_nvar < min_p_nvar_u64) {
+                    if p_nvar == 0 {
+                        if !prune_flat_hp && 0.0 > best_score {
+                            best_score = 0.0;
+                            best_ox = ox;
+                            best_oy = oy;
+                        }
+                        continue;
+                    }
+                    if prune_flat_hp && p_nvar < min_p_nvar_u64 {
                         continue;
                     }
                     let sum_ti = if fast_u32_patch {
@@ -1615,7 +1452,15 @@ impl GrayTemplateSat {
                     }
                 } else {
                     let p_nvar = exact_scaled_var_u128(n_u64, p_sum, p_sq);
-                    if p_nvar == 0 || (prune_flat_hp && p_nvar < min_p_nvar_u128) {
+                    if p_nvar == 0 {
+                        if !prune_flat_hp && 0.0 > best_score {
+                            best_score = 0.0;
+                            best_ox = ox;
+                            best_oy = oy;
+                        }
+                        continue;
+                    }
+                    if prune_flat_hp && p_nvar < min_p_nvar_u128 {
                         continue;
                     }
                     let mut sum_ti = 0u64;
@@ -3270,5 +3115,15 @@ mod tests {
         );
         assert_eq!(fast_topk.len(), 1);
         assert_eq!((fast_topk[0].x, fast_topk[0].y), (60, 40));
+
+        // Zero-variance patch semantics under `prune_flat_hp = false`:
+        // template `[0, 255]` on haystack `[255, 0, 0]` has only two windows:
+        // `ox = 0` (`[255, 0]`, ZNCC = -1.0) and `ox = 1` (`[0, 0]`, zero-variance = 0.0).
+        // `match_best(..., false)` must select `ox = 1` with score `0.0` (matching OpenCV).
+        let inv_tpl = GrayImage::new(2, 1, vec![0, 255]).unwrap();
+        let neg_hay = GrayImage::new(3, 1, vec![255, 0, 0]).unwrap();
+        let neg_best = match_template_gray_ncc(&neg_hay, RefRect::new(0, 0, 3, 1), &inv_tpl).unwrap();
+        assert_eq!(neg_best.score, 0.0);
+        assert_eq!(neg_best.x, 1);
     }
 }

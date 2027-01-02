@@ -1846,6 +1846,9 @@ pub struct PondPatrolController {
     /// for exponential oscillation damping (`0.5^flip_streak`, aligned with MaaPetit `patrol.py`).
     last_pivot_sign: i32,
     pivot_flip_streak: u32,
+    /// Short 2-tick hysteresis after leaving `water_ahead` so narrow S-curves with land-side
+    /// obstacles do not oscillate back toward water on the very next walk tick.
+    water_ahead_hold_ticks: u8,
     turnaround_count: u32,
     /// Online EMA camera yaw sensitivity (`mickeys / deg`), updated on locked turnarounds.
     cam_px_per_deg: f64,
@@ -1875,6 +1878,7 @@ impl PondPatrolController {
             no_walk_recovery_ticks: 0,
             last_pivot_sign: 0,
             pivot_flip_streak: 0,
+            water_ahead_hold_ticks: 0,
             turnaround_count: 0,
             cam_px_per_deg: DEFAULT_CAM_PX_PER_DEG,
         }
@@ -1953,6 +1957,7 @@ impl PondPatrolController {
         self.no_walk_recovery_ticks = 0;
         self.last_pivot_sign = 0;
         self.pivot_flip_streak = 0;
+        self.water_ahead_hold_ticks = 0;
     }
 
     /// Feed measured visual ground displacement after a walk step to update stall state.
@@ -2149,13 +2154,21 @@ impl PondPatrolController {
         self.no_walk_recovery_ticks = 0;
         self.last_pivot_sign = 0;
         self.pivot_flip_streak = 0;
+        if plan.water_ahead {
+            self.water_ahead_hold_ticks = 2;
+        } else {
+            self.water_ahead_hold_ticks = self.water_ahead_hold_ticks.saturating_sub(1);
+        }
+        let guard_water_ahead = plan.water_ahead || self.water_ahead_hold_ticks > 0;
         let mut keys = bearing_to_patrol_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
         let effective_water_side = if plan.water_side != 0 {
             plan.water_side
-        } else {
+        } else if self.locked_water_side != 0 {
             self.locked_water_side
+        } else {
+            -self.preferred_side_sign
         };
-        if plan.water_ahead && effective_water_side != 0 {
+        if guard_water_ahead && effective_water_side != 0 {
             let toward_water = if effective_water_side < 0 {
                 LogicalKey::MoveLeft
             } else {
@@ -2169,12 +2182,17 @@ impl PondPatrolController {
         } else {
             0
         };
-        if plan.water_ahead && effective_water_side != 0 {
-            // Gently trim away from water while walking along a curved bank without stopping.
+        if guard_water_ahead && effective_water_side != 0 {
+            // Gently trim away from water while walking along a curved bank without stopping
+            // (with 2-tick hysteresis on exit to prevent S-curve head-wagging).
             let away_sign = -effective_water_side;
-            if yaw_dx == 0 || yaw_dx.signum() == effective_water_side {
-                let trim = ((14.0 * yaw_scale).round() as i32).clamp(8, WALK_YAW_MAX_DX);
-                yaw_dx = away_sign * trim;
+            if plan.water_ahead {
+                if yaw_dx == 0 || yaw_dx.signum() == effective_water_side {
+                    let trim = ((14.0 * yaw_scale).round() as i32).clamp(8, WALK_YAW_MAX_DX);
+                    yaw_dx = away_sign * trim;
+                }
+            } else if yaw_dx.signum() == effective_water_side {
+                yaw_dx = 0;
             }
         }
         PatrolCommand::Walk {
@@ -2231,6 +2249,7 @@ impl PondPatrolController {
         self.no_walk_recovery_ticks = 0;
         self.last_pivot_sign = 0;
         self.pivot_flip_streak = 0;
+        self.water_ahead_hold_ticks = 0;
         if confirmed {
             self.direction_sign = -self.direction_sign;
             if self.locked_water_side != 0 {
