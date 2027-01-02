@@ -7236,3 +7236,258 @@ fn batch2_r2_r3_hidden_lock_two_frame_grace_and_slow_cframe_confirm() {
             "rejected cframe must clear relaxed_solid_confirm so non-consecutive #1 + #3 cannot release, got {slow_reject_out:?}"
         );
 }
+
+#[test]
+fn live_fix_post_red_push_tight_exclude_and_ordinary_solid_respects_gold_only() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 160, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water);
+
+    let mut pre_img = aperiodic_pond_scene(0, 0);
+    draw_idle_hud(&mut pre_img);
+
+    let mut red_img = aperiodic_pond_scene(0, 0);
+    draw_active_rod_hud(&mut red_img);
+    // Draw a clear hollow red reticle at (656, 242).
+    for deg in 0..360 {
+        let th = (deg as f64).to_radians();
+        for dr in -2..=2 {
+            let x = (656.0 + (32.0 + f64::from(dr)) * th.cos()).round() as i32;
+            let y = (242.0 + (22.0 + f64::from(dr)) * th.sin()).round() as i32;
+            if x >= 0 && x < REF_WIDTH as i32 && y >= 0 && y < REF_HEIGHT as i32 {
+                red_img.set_pixel(x as u32, y as u32, [60, 80, 235]);
+            }
+        }
+    }
+    for dy in -5_i32..=5 {
+        for dx in -5_i32..=5 {
+            if dx.abs() + dy.abs() <= 6 {
+                red_img.set_pixel((656 + dx) as u32, (242 + dy) as u32, [60, 80, 235]);
+            }
+        }
+    }
+
+    let mut solid_img = aperiodic_pond_scene(0, 0);
+    draw_active_rod_hud(&mut solid_img);
+    draw_cast_reticle(&mut solid_img, RefPoint::new(752, 295));
+
+    struct PostRedFrames {
+        clock: Arc<MockClock>,
+        input: Arc<MockInputController>,
+        pre_img: BgrImage,
+        red_img: BgrImage,
+        solid_img: BgrImage,
+        aim_idx: Mutex<usize>,
+        seq: Mutex<u64>,
+        last: Mutex<Option<Arc<Frame>>>,
+    }
+    impl FrameSource for PostRedFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.last.lock().unwrap().clone()
+        }
+        fn wait_frame_after_seq(&self, _p: u64, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(10));
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            let f = bgr_to_frame(&self.pre_img, *s, self.clock.now());
+            *self.last.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+        fn capture_fresh_after(&self, min_at: Instant, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= min_at {
+                self.clock.advance(
+                    min_at.saturating_duration_since(self.clock.now()) + Duration::from_millis(15),
+                );
+            }
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            let img = if !self.input.held_inputs().left_mouse {
+                &self.pre_img
+            } else {
+                let mut idx = self.aim_idx.lock().unwrap();
+                *idx += 1;
+                if *idx == 1 {
+                    &self.red_img
+                } else {
+                    &self.solid_img
+                }
+            };
+            let f = bgr_to_frame(img, *s, self.clock.now());
+            *self.last.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+        fn close(&self) {}
+    }
+
+    struct PostRedBackend {
+        seg: InlandSegResult,
+        seen_exclude_radii: Arc<Mutex<Option<(f64, f64)>>>,
+        return_fish_at_786: bool,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for PostRedBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(self.seg.clone())
+        }
+        fn detect_fish(
+            &mut self,
+            _: &BgrImage,
+            opts: &FishDetOptions<'_>,
+        ) -> Result<Vec<FishDetection>, VisionError> {
+            if opts.exclude_xy.is_some() {
+                *self.seen_exclude_radii.lock().unwrap() = Some((opts.exclude_rx, opts.exclude_ry));
+            }
+            if self.return_fish_at_786 {
+                // Real fish sits at (786, 297), 34 px from reticle (752, 295) and 92 px from
+                // stale pre-aim target (867, 335). Tight 28x24 exclusion keeps it alive!
+                if let Some((ex, ey)) = opts.exclude_xy {
+                    let dx = (786.0 - ex) / opts.exclude_rx;
+                    let dy = (297.0 - ey) / opts.exclude_ry;
+                    if dx * dx + dy * dy <= 1.0 {
+                        return Ok(Vec::new());
+                    }
+                }
+                Ok(vec![make_fish(786.0, 297.0, false)])
+            } else {
+                // Simulate fish completely occluded underneath the solid bobber icon.
+                Ok(Vec::new())
+            }
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let run_case = |quality: TargetFishQuality, return_fish_at_786: bool, single_solid_then_miss: bool| {
+        let clock = Arc::new(MockClock::new());
+        let input = Arc::new(MockInputController::with_window(WindowState {
+            hwnd: 1,
+            client_origin: [0, 0],
+            client_size: [REF_WIDTH, REF_HEIGHT],
+            is_foreground: true,
+            is_minimized: false,
+            geometry_epoch: 1,
+        }));
+        input.arm(1).unwrap();
+        let frames: Arc<dyn FrameSource> = Arc::new(PostRedFrames {
+            clock: Arc::clone(&clock),
+            input: Arc::clone(&input),
+            pre_img: pre_img.clone(),
+            red_img: red_img.clone(),
+            solid_img: solid_img.clone(),
+            aim_idx: Mutex::new(0),
+            seq: Mutex::new(0),
+            last: Mutex::new(None),
+        });
+        let (ctx, _tmp) =
+            make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "live_post_red");
+        let seen_radii = Arc::new(Mutex::new(None));
+        let mut white_cls_calls = 0usize;
+        let mut backend = PostRedBackend {
+            seg: seg.clone(),
+            seen_exclude_radii: Arc::clone(&seen_radii),
+            return_fish_at_786,
+            reticle: Box::new(move |_: &BgrImage, cx: i32, _cy: i32| {
+                if cx < 700 {
+                    Ok(ReticleClassification {
+                        label: ReticleClass::Red,
+                        confidence: 0.96,
+                        probs: [0.01, 0.01, 0.02, 0.96],
+                    })
+                } else {
+                    white_cls_calls += 1;
+                    if single_solid_then_miss && white_cls_calls >= 2 {
+                        Ok(ReticleClassification {
+                            label: ReticleClass::Miss,
+                            confidence: 0.96,
+                            probs: [0.01, 0.96, 0.02, 0.01],
+                        })
+                    } else {
+                        Ok(ReticleClassification {
+                            label: ReticleClass::Solid,
+                            confidence: 0.96,
+                            probs: [0.01, 0.01, 0.96, 0.02],
+                        })
+                    }
+                }
+            }),
+        };
+        let mut strategy = PredictiveFlickAimStrategy::new(PredictiveFlickConfig {
+            require_water_safe_lead: true,
+            require_reach_on_release: true,
+            ..Default::default()
+        });
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cast_cfg = FlickCastConfig {
+            target: RefPoint::new(867, 335),
+            tolerance_px: 40.0,
+            max_steps: 4,
+            timeout_ms: 2_000,
+            initial_appear_wait_ms: 20,
+            step_settle_ms: 20,
+            cancel_pull_steps: 0,
+            cancel_settle_ms: 10,
+            water_cancel_settle_ms: 10,
+            retract_timeout_ms: 50,
+            ..Default::default()
+        };
+        let is_gold = quality == TargetFishQuality::GoldOnly;
+        let out = strategy
+            .aim_and_cast_with_backend(
+                &ctx,
+                &bundle.fishing,
+                &bundle.stamina,
+                &mut guard,
+                &mut backend,
+                &mut tracker,
+                &make_fish(867.0, 335.0, is_gold),
+                &seg,
+                &cast_cfg,
+                quality,
+                &pre_img,
+            )
+            .unwrap();
+        let radii = *seen_radii.lock().unwrap();
+        (out, radii)
+    };
+
+    // Case 1: Real fish at (786, 297) (34 px from reticle (752, 295), 92 px from pre-aim (867, 335)).
+    // Tight 28x24 exclusion + `!did_live_handoff` 230 px snap radius re-acquires and casts cleanly!
+    let (out_reacq, radii) = run_case(TargetFishQuality::All, true, false);
+    assert_eq!(radii, Some((28.0, 24.0)));
+    assert!(
+        matches!(out_reacq, FlickCastOutcome::CastReleased { .. }),
+        "tight 28x24 exclude + wide !did_live_handoff snap must re-acquire fish at 34 px and cast, got {out_reacq:?}"
+    );
+
+    // Case 2: Post-red-push occluded fish under Solid ring for `TargetFishQuality::All` ->
+    // `ordinary_post_move_solid` confirms across 2 frames and releases cleanly!
+    let (out_ordinary, _) = run_case(TargetFishQuality::All, false, false);
+    assert!(
+        matches!(out_ordinary, FlickCastOutcome::CastReleased { .. }),
+        "TargetFishQuality::All post-move verified Solid must release via ordinary_post_move_solid, got {out_ordinary:?}"
+    );
+
+    // Case 3: Single-frame AI `Solid(0.96)` followed by `Miss` under `ordinary_post_move_solid`
+    // MUST NOT release (proves `effective_needs_two_frame = true` even for high-conf AI Solid!).
+    let (out_single_flash, _) = run_case(TargetFishQuality::All, false, true);
+    assert!(
+        matches!(out_single_flash, FlickCastOutcome::Cancelled { .. }),
+        "single-frame Solid -> Miss must NOT release via ordinary_post_move_solid, got {out_single_flash:?}"
+    );
+
+    // Case 4 & 5: Same occluded Solid ring under `GoldOnly` and `NormalOnly` ->
+    // MUST NOT release on unverified fish!
+    let (out_gold, _) = run_case(TargetFishQuality::GoldOnly, false, false);
+    assert!(
+        matches!(out_gold, FlickCastOutcome::Cancelled { .. }),
+        "TargetFishQuality::GoldOnly must NEVER release via ordinary_post_move_solid, got {out_gold:?}"
+    );
+    let (out_normal, _) = run_case(TargetFishQuality::NormalOnly, false, false);
+    assert!(
+        matches!(out_normal, FlickCastOutcome::Cancelled { .. }),
+        "TargetFishQuality::NormalOnly must NEVER release via ordinary_post_move_solid, got {out_normal:?}"
+    );
+}

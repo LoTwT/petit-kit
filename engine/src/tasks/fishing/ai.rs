@@ -1091,6 +1091,12 @@ pub struct FishDetOptions<'a> {
     pub max_y: i32,
     pub hud_mask: Option<&'a [u8]>,
     pub exclude_xy: Option<(f64, f64)>,
+    /// Horizontal semi-axis of `exclude_xy` ellipse (defaults to player sprite `78.0 px`;
+    /// Aim reticle masking overrides this to the tighter bobber icon radius `28.0 px` so real
+    /// fish shadows `>= 32 px` inside the aiming ring are never erased).
+    pub exclude_rx: f64,
+    /// Vertical semi-axis of `exclude_xy` ellipse (defaults to player sprite `54.0 px`).
+    pub exclude_ry: f64,
     pub water_mask: Option<&'a [u8]>,
     pub max_water_dist_px: Option<f32>,
     pub pier_mask: Option<&'a [u8]>,
@@ -1107,6 +1113,8 @@ impl Default for FishDetOptions<'_> {
             max_y: 595,
             hud_mask: None,
             exclude_xy: None,
+            exclude_rx: FISH_EXCLUDE_ELLIPSE_RX,
+            exclude_ry: FISH_EXCLUDE_ELLIPSE_RY,
             water_mask: None,
             max_water_dist_px: None,
             pier_mask: None,
@@ -1326,8 +1334,10 @@ pub fn decode_fish_det_output(
         }
 
         if let Some((ex, ey)) = opts.exclude_xy {
-            let dx = (fcx - ex) / FISH_EXCLUDE_ELLIPSE_RX;
-            let dy = (fcy - ey) / FISH_EXCLUDE_ELLIPSE_RY;
+            let rx = opts.exclude_rx.max(1.0);
+            let ry = opts.exclude_ry.max(1.0);
+            let dx = (fcx - ex) / rx;
+            let dy = (fcy - ey) / ry;
             if dx * dx + dy * dy <= 1.0 {
                 continue;
             }

@@ -611,35 +611,14 @@ impl AdaptiveFlickTracker {
         self.working = self.committed.clone();
     }
 
-    /// F2: Scale uncalibrated `Cold` default prior (`DEFAULT_PX_PER_MICKEY`) by the game client's
-    /// resolution ratio `(client_width / 1280.0).clamp(1.0, 2.5)` so high-resolution windows
-    /// (e.g. `2560×1440` -> `2.0×`, `6.4 mickeys/720p_px` aligned with MaaPetit `5.71/7.27`)
-    /// converge immediately without sluggish half-size cold-start moves.
+    /// Preserve the resolution-independent 3D Raw Input cold-start prior (`DEFAULT_PX_PER_MICKEY`,
+    /// `3.2 mickeys/720p_px`, yielding `2.5 mickeys/720p_px` under `COLD_START_DAMPING = 0.78`).
     ///
-    /// Strictly a no-op for any axis that is already `Probing` or `Confirmed`, has `sample_count > 0`,
-    /// or already has an in-flight candidate observation. At `1280×720` (`scale = 1.0`), leaves
-    /// `DEFAULT_PX_PER_MICKEY` untouched.
-    pub fn set_cold_start_client_width(&mut self, client_width: u32) {
-        if client_width == 0 {
-            return;
-        }
-        let res_scale = (f64::from(client_width) / f64::from(REF_WIDTH)).clamp(1.0, 2.5);
-        let scaled_prior =
-            round4((DEFAULT_PX_PER_MICKEY / res_scale).clamp(MIN_PX_PER_MICKEY, MAX_PX_PER_MICKEY));
-        let apply = |axis: &mut AxisCalibration| {
-            if axis.confidence == CalibrationConfidence::Cold
-                && axis.sample_count == 0
-                && axis.candidate.is_none()
-            {
-                axis.px_per_mickey = scaled_prior;
-                axis.ema_px_per_mickey = scaled_prior;
-            }
-        };
-        apply(&mut self.committed.x);
-        apply(&mut self.committed.y);
-        apply(&mut self.working.x);
-        apply(&mut self.working.y);
-    }
+    /// Live Windows `2560×1440` telemetry proved Unity 3D relative mouse mickeys are resolution-
+    /// independent (`~2.3 mickeys/720p_px` measured on `2560×1440`), so scaling the prior by
+    /// `client_width / 1280` (`2.0×`) caused 2.8× first-step overshoot. Kept as an explicit no-op
+    /// hook while online 2-sample calibration adapts automatically to any mouse DPI.
+    pub fn set_cold_start_client_width(&mut self, _client_width: u32) {}
 
     /// Discard working updates from an aborted/cancelled aiming attempt.
     pub fn discard_attempt(&mut self) {

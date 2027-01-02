@@ -10341,6 +10341,27 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
     assert!(!probe_both.ood_white_override);
     assert_eq!(effective_reticle_label(&probe_both, 0.72), ReticleClass::Red);
 
+    // R3 (off-target hint): When `hint` misses locally (`(1050, 550)`) and falls back to full-frame
+    // white scan hitting `(640, 320)`, the red scan MUST NOT stay trapped inside the stale hint
+    // ROI — it must still detect the real Red reticle at `(260, 220)` over OOD bright-water white!
+    let probe_both_off_hint = probe_cast_reticle(
+        &vision,
+        &v_both,
+        Some(RefPoint::new(1050, 550)),
+        RefPoint::new(1050, 550),
+        &mut ood_none_cls,
+    )
+    .unwrap();
+    assert!(
+        probe_both_off_hint.ood_red_override,
+        "off-target hint falling back to full-frame white MUST still detect full-frame Red reticle"
+    );
+    assert!(!probe_both_off_hint.ood_white_override);
+    assert_eq!(
+        effective_reticle_label(&probe_both_off_hint, 0.72),
+        ReticleClass::Red
+    );
+
     // Case G (Required #2): Two bright-water OOD `Solid` frames jumping `32 px > 18 px` inside the
     // tolerance circle MUST NOT chain into a 2-frame release!
     {
@@ -10427,28 +10448,21 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
 }
 
 #[test]
-fn batch3_f2_cold_start_client_width_scales_uncalibrated_prior_only() {
+fn batch3_f2_cold_start_client_width_keeps_resolution_independent_prior() {
     use crate::tasks::fishing::calibration::{CalibrationConfidence, DEFAULT_PX_PER_MICKEY};
 
-    // 1. Cold tracker at 1280x720 keeps DEFAULT_PX_PER_MICKEY (3.2 mickeys/px).
-    let mut t720 = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
-    t720.set_cold_start_client_width(1280);
-    assert!((t720.working().x.px_per_mickey - DEFAULT_PX_PER_MICKEY).abs() < 1e-4);
-    assert!((t720.working().y.px_per_mickey - DEFAULT_PX_PER_MICKEY).abs() < 1e-4);
+    // Live Windows 2560x1440 telemetry measured ~2.3 mickeys/720p_px (resolution-independent
+    // Unity 3D Raw Input), so `set_cold_start_client_width` keeps `DEFAULT_PX_PER_MICKEY`
+    // (3.2 mickeys/720p_px -> 2.5 damped) instead of 2x overshooting.
+    for width in [1280u32, 2560, 3840] {
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        tracker.set_cold_start_client_width(width);
+        assert!((tracker.working().x.px_per_mickey - DEFAULT_PX_PER_MICKEY).abs() < 1e-6);
+        assert!((tracker.working().y.px_per_mickey - DEFAULT_PX_PER_MICKEY).abs() < 1e-6);
+        assert_eq!(tracker.working().x.confidence, CalibrationConfidence::Cold);
+    }
 
-    // 2. Cold tracker at 2560x1440 (2.0x) halves px_per_mickey -> ~6.4 mickeys/720p_px.
-    let mut t1440 = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
-    t1440.set_cold_start_client_width(2560);
-    assert!((t1440.working().x.working_mickeys_per_px() - 6.4).abs() < 0.05);
-    assert!((t1440.working().y.working_mickeys_per_px() - 6.4).abs() < 0.05);
-    assert_eq!(t1440.working().x.confidence, CalibrationConfidence::Cold);
-
-    // 3. Cold tracker at 3840x2160 caps scale at 2.5x -> ~8.0 mickeys/720p_px.
-    let mut t4k = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
-    t4k.set_cold_start_client_width(3840);
-    assert!((t4k.working().x.working_mickeys_per_px() - 8.0).abs() < 0.05);
-
-    // 4. Confirmed / Probing axis is NEVER overwritten by `set_cold_start_client_width`.
+    // Confirmed axis is never modified.
     let mut cal = FlickCalibration::default();
     cal.x.px_per_mickey = 0.25;
     cal.x.ema_px_per_mickey = 0.25;
@@ -10457,5 +10471,122 @@ fn batch3_f2_cold_start_client_width_scales_uncalibrated_prior_only() {
     let mut t_mixed = AdaptiveFlickTracker::with_calibration(cal, CalibrationStore::memory_only());
     t_mixed.set_cold_start_client_width(2560);
     assert!((t_mixed.working().x.px_per_mickey - 0.25).abs() < 1e-6);
-    assert!((t_mixed.working().y.working_mickeys_per_px() - 6.4).abs() < 0.05);
+}
+
+#[test]
+fn live_fix_bright_water_dashed_miss_ring_is_detected_without_false_solid() {
+    use crate::tasks::fishing::cast::{
+        effective_reticle_label, is_reticle_solid_lock, probe_cast_reticle,
+    };
+    use crate::tasks::fishing::vision::{ReticleTemplateKind, ReticleTemplateMatch};
+
+    let vision = FishingVision::new().unwrap();
+    let bobber_miss = load_template_gray_bytes(include_bytes!(
+        "../../../../assets/templates/fishing/cast_bobber_miss.png"
+    ))
+    .unwrap();
+
+    // Exact pink-peach sunset water measured in `476_1.png`: RGB(231, 181, 154) -> BGR(154, 181, 231)
+    // (`bg_med ~= 201.5`, `c_thr ~= 24.1`, `mean_c_floor ~= 16.9`).
+    // Draw a realistic dashed `Miss` ring where ONLY 35% of angles are crisp white dashes
+    // (`BGR(236, 247, 250)`, contrast `~44`) and 65% are pure empty pink-peach water (`contrast = 0`),
+    // so overall 72-angle `mean_c ~= 15.0 < 16.9`!
+    let bg = [154u8, 181u8, 231u8];
+    let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, bg).unwrap();
+    let cx = 830u32;
+    let cy = 357u32;
+    let bw = bobber_miss.width();
+    let bh = bobber_miss.height();
+    let x0 = cx.saturating_sub(bw / 2);
+    let y0 = cy.saturating_sub(bh / 2);
+    for dy in 0..bh {
+        for dx in 0..bw {
+            let g = bobber_miss.pixel(dx, dy).unwrap_or(0);
+            if g >= 90 {
+                let blend = (f64::from(g) / 255.0).clamp(0.0, 1.0);
+                let b = (f64::from(bg[0]) + blend * (255.0 - f64::from(bg[0]))).round() as u8;
+                let gr = (f64::from(bg[1]) + blend * (255.0 - f64::from(bg[1]))).round() as u8;
+                let r = (f64::from(bg[2]) + blend * (255.0 - f64::from(bg[2]))).round() as u8;
+                img.set_pixel(x0 + dx, y0 + dy, [b, gr, r]);
+            }
+        }
+    }
+    let rcy = cy + 8;
+    let rx = 59.0_f64;
+    let ry = 42.0_f64;
+    for deg in 0..360 {
+        // 12 short dashes (12 deg white, 18 deg empty water -> ~35-40% coverage).
+        if (deg % 30) >= 11 {
+            continue;
+        }
+        let th = (deg as f64).to_radians();
+        for dr in -1..=1 {
+            let x = (f64::from(cx) + (rx + f64::from(dr)) * th.cos()).round() as i32;
+            let y = (f64::from(rcy) + (ry + f64::from(dr) * 0.71) * th.sin()).round() as i32;
+            if x >= 0 && x < REF_WIDTH as i32 && y >= 0 && y < REF_HEIGHT as i32 {
+                img.set_pixel(x as u32, y as u32, [236, 247, 250]);
+            }
+        }
+    }
+
+    let frame = frame_from_bgr(1, Instant::now(), &img);
+    let view = FrameView::new(&frame).unwrap();
+    let matched = vision
+        .detect_cast_reticle_template_detailed(&view, None, None)
+        .expect("bright-water dashed Miss reticle must be detected");
+    match matched {
+        ReticleTemplateMatch::Confirmed(hit) => {
+            assert_eq!(
+                hit.kind,
+                ReticleTemplateKind::Miss,
+                "bright-water dashed ring must be classified strictly as Miss (never Solid), got {hit:?}"
+            );
+            assert!(hit.relaxed_bright_water);
+            assert!(hit.center.x.abs_diff(830) <= 6 && hit.center.y.abs_diff(365) <= 6);
+        }
+        other => panic!("expected Confirmed(Miss) on bright-water dashed ring, got {other:?}"),
+    }
+
+    // Under OOD `reticle_cls = none (0.98)`, `probe_cast_reticle` must recover it as `Miss` so
+    // the aiming servo tracks & steers it onto the target fish (instead of `reticle_none`!).
+    let mut ood_none = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.98,
+            probs: [0.98, 0.01, 0.005, 0.005],
+        })
+    };
+    let probe =
+        probe_cast_reticle(&vision, &view, None, RefPoint::new(830, 365), &mut ood_none).unwrap();
+    assert!(probe.ood_white_override);
+    assert!(probe.from_white_template);
+    assert_eq!(effective_reticle_label(&probe, 0.72), ReticleClass::Miss);
+    assert!(!is_reticle_solid_lock(&probe, 0.72));
+
+    // Local hint fast path under OOD bright-water tracking: when `hint` matches the confirmed
+    // bright-water dashed bobber, `probe_cast_reticle` skips full-frame white/red cascade and
+    // returns `Miss` quickly without re-scanning unrelated far-away corners.
+    let mut cls_calls = 0usize;
+    let mut ood_none_counted = |_: &BgrImage, _: i32, _: i32| {
+        cls_calls += 1;
+        Ok(ReticleClassification {
+            label: ReticleClass::None,
+            confidence: 0.98,
+            probs: [0.98, 0.01, 0.005, 0.005],
+        })
+    };
+    let probe_hint = probe_cast_reticle(
+        &vision,
+        &view,
+        Some(RefPoint::new(830, 365)),
+        RefPoint::new(830, 365),
+        &mut ood_none_counted,
+    )
+    .unwrap();
+    assert!(probe_hint.ood_white_override);
+    assert_eq!(effective_reticle_label(&probe_hint, 0.72), ReticleClass::Miss);
+    assert!(
+        cls_calls <= 3,
+        "hinted bright-water OOD tracking should not cascade into full-frame scans, cls_calls={cls_calls}"
+    );
 }

@@ -427,6 +427,29 @@ fn fish_det_decoder_transpose_nms_filters_and_sunset_normalization() {
     assert!((dets_a[1].cx - 300.0).abs() <= 1.0);
     assert!(dets_a[0].dist_to_player < dets_a[1].dist_to_player);
 
+    // Custom tight bobber-icon exclusion (`28×24 px`, reproducing `476_1.png`):
+    // reticle at (752, 295) must exclude a false bobber hit at (760, 296) (`8 px <= 28 px`)
+    // while preserving the real fish shadow at (786, 297) (`34 px > 28 px`, which the old
+    // player-sprite `78×54 px` ellipse wrongly erased!).
+    let tight_rows: [[f32; 6]; 2] = [
+        [380.0, 160.0, 14.0, 14.0, 0.70, 0.05], // 720p (760, 296) -> inside 28x24
+        [393.0, 160.5, 24.0, 18.0, 0.85, 0.05], // 720p (786, 297) -> 34 px away, MUST KEEP
+    ];
+    let tight_flat: Vec<f32> = tight_rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let tight_out = TensorOutput::from_raw("fish_det", vec![1, 2, 6], tight_flat, Duration::ZERO).unwrap();
+    let tight_opts = FishDetOptions {
+        exclude_xy: Some((752.0, 295.0)),
+        exclude_rx: 28.0,
+        exclude_ry: 24.0,
+        water_mask: Some(&water_mask),
+        max_water_dist_px: Some(28.0),
+        ..Default::default()
+    };
+    let tight_dets = decode_fish_det_output(&tight_out, lb, &tight_opts).unwrap();
+    assert_eq!(tight_dets.len(), 1, "tight 28x24 bobber exclusion must keep fish at 34 px: {tight_dets:?}");
+    assert!((tight_dets[0].cx - 786.0).abs() <= 1.0);
+    assert!((tight_dets[0].cy - 297.0).abs() <= 1.0);
+
     // Sunset & dim-night water lighting classification + normalization + 38 px dedup merge.
     let sunset_bgr = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [45, 95, 140]).unwrap();
     let light_sunset = classify_water_lighting(&sunset_bgr, Some(&water_mask));
