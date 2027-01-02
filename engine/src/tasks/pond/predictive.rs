@@ -28,6 +28,7 @@ use crate::tasks::fishing::cast::{
     red_push_stalled, requires_two_frame_solid_confirm, FlickCancelReason, FlickCastConfig,
     FlickCastOutcome, ReticleClassifier, CLAMPED_ABORT_STREAK, CLAMPED_CHECK_MIN_MICKEYS,
     CLAMPED_MAX_TRAVEL_PX, MICRO_PROBE_OFFSETS_PX, RED_RETICLE_MIN_CONFIDENCE,
+    RELAXED_SOLID_MAX_SHIFT_PX,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -728,7 +729,8 @@ impl PredictiveFlickAimStrategy {
                 let mut prev_dist_before_move: Option<f64> = None;
                 let mut stale_frame_streak = 0usize;
                 let mut unsafe_target_streak = 0usize;
-                let mut relaxed_solid_streak = 0usize;
+                let mut relaxed_solid_confirm: Option<(usize, (f64, f64))> = None;
+                let mut hidden_lock_confirm_anchor: Option<Instant> = None;
                 let mut already_on_red = false;
                 let mut used_hidden_lock = false;
                 let mut last_seg_ms = 0u64;
@@ -1030,6 +1032,7 @@ impl PredictiveFlickAimStrategy {
                             cum_bg_since_fish = Some((0.0, 0.0));
                             last_confirmed_fish_at = frame.captured_at;
                             cum_bg_since_confirmed_fish = Some((0.0, 0.0));
+                            hidden_lock_confirm_anchor = None;
                         } else {
                             let miss_age_exceeded = prev_fish_at.is_some_and(|at| {
                                 frame.captured_at.saturating_duration_since(at)
@@ -1039,6 +1042,15 @@ impl PredictiveFlickAimStrategy {
                                 .captured_at
                                 .saturating_duration_since(last_confirmed_fish_at)
                                 > MAX_MISSED_FISH_LEAD_AGE;
+                            // R2/HiddenLock coordination: when frame 1 legitimately established
+                            // `HiddenLock` within `<= 250 ms` and paused without emitting any
+                            // `move_rel` solely to capture frame 2 of a 2-frame bright-water
+                            // confirmation, allow a single bounded 350 ms confirmation grace
+                            // window while still enforcing strict `<= 25 px` cumulative drift.
+                            let confirm_grace_ok = hidden_lock_confirm_anchor.is_some_and(|at| {
+                                frame.captured_at.saturating_duration_since(at)
+                                    <= Duration::from_millis(350)
+                            });
                             let drift_exceeded = cum_bg_since_fish.is_some_and(|(cx, cy)| {
                                 cx.hypot(cy) > MAX_MISSED_FISH_BG_DRIFT_PX
                             });
@@ -1052,14 +1064,15 @@ impl PredictiveFlickAimStrategy {
                             // HiddenLock exemption: when the white bobber reticle is already
                             // `Solid` directly on top of the background-aligned fish anchor
                             // (`<= 32 px`) with unbroken, stable camera registration (`<= 25 px`
-                            // cumulative drift since last confirmed fish and `<= 250 ms` age),
-                            // the bright white ring itself occludes the dark fish shadow from
-                            // `fish_det`; allow release instead of self-deadlocking `ReticleLost`.
+                            // cumulative drift since last confirmed fish and `<= 250 ms` age, or
+                            // active R2 frame-2 confirmation grace), the bright white ring itself
+                            // occludes the dark fish shadow from `fish_det`; allow release instead
+                            // of self-deadlocking `ReticleLost`.
                             let hidden_lock = probe.from_white_template
                                 && solid_ok
                                 && step_shift_ok
                                 && cum_shift_ok
-                                && !confirmed_age_exceeded
+                                && (!confirmed_age_exceeded || confirm_grace_ok)
                                 && probe.detected_center.is_some_and(|c| {
                                     (f64::from(c.x) - expected_anchor.0)
                                         .hypot(f64::from(c.y) - expected_anchor.1)
@@ -1167,13 +1180,17 @@ impl PredictiveFlickAimStrategy {
                         }
                     }
 
-                    // R2: Keep `prev_red_center` aligned to the current frame's screen coordinates
-                    // across camera background translations (including occluded intermediate frames).
-                    if let (Some(prev_red), Some((sx, sy))) =
-                        (&mut prev_red_center, bg_shift)
-                    {
-                        prev_red.0 += sx;
-                        prev_red.1 += sy;
+                    // R2: Keep `prev_red_center` and `relaxed_solid_confirm` aligned to the
+                    // current frame's screen coordinates across camera background translations.
+                    if let Some((sx, sy)) = bg_shift {
+                        if let Some(prev_red) = &mut prev_red_center {
+                            prev_red.0 += sx;
+                            prev_red.1 += sy;
+                        }
+                        if let Some((_, ref mut prev_solid_xy)) = relaxed_solid_confirm {
+                            prev_solid_xy.0 += sx;
+                            prev_solid_xy.1 += sy;
+                        }
                     }
 
                     // Re-check stop, deadline, and decision frame freshness AFTER inference.
@@ -1205,7 +1222,8 @@ impl PredictiveFlickAimStrategy {
                         moved_since_red_center = false;
                         last_sent = None;
                         last_sent_packet = None;
-                        relaxed_solid_streak = 0;
+                        relaxed_solid_confirm = None;
+                        hidden_lock_confirm_anchor = None;
                         if matches!(first_latency, FirstMoveLatencyState::AwaitingFeedback { .. }) {
                             first_latency = FirstMoveLatencyState::Invalidated;
                         }
@@ -1223,7 +1241,8 @@ impl PredictiveFlickAimStrategy {
                     match effective_label {
                         ReticleClass::Red => {
                             prev_center = None;
-                            relaxed_solid_streak = 0;
+                            relaxed_solid_confirm = None;
+                            hidden_lock_confirm_anchor = None;
                             if let Some((sdx, sdy)) = last_sent.take() {
                                 if move_trace.len() < 4 {
                                     move_trace.push(format!("({sdx},{sdy})->red"));
@@ -1367,7 +1386,8 @@ impl PredictiveFlickAimStrategy {
                                 probe.detected_center.filter(|_| probe.from_white_template)
                             else {
                                 prev_center = None;
-                                relaxed_solid_streak = 0;
+                                relaxed_solid_confirm = None;
+                                hidden_lock_confirm_anchor = None;
                                 if let Some((sdx, sdy)) = last_sent.take() {
                                     if move_trace.len() < 4 {
                                         move_trace.push(format!("({sdx},{sdy})->no_tpl"));
@@ -1536,23 +1556,33 @@ impl PredictiveFlickAimStrategy {
                                 &probe,
                                 cast_cfg.min_solid_confidence,
                             );
-                            if solid_ok {
-                                relaxed_solid_streak = if needs_two_frame_solid {
-                                    relaxed_solid_streak.saturating_add(1)
-                                } else {
-                                    2
+                            let advance_relaxed_solid =
+                                |slot: &mut Option<(usize, (f64, f64))>, c: RefPoint| -> bool {
+                                    if !needs_two_frame_solid {
+                                        *slot = None;
+                                        return true;
+                                    }
+                                    let next_streak = match *slot {
+                                        Some((prev_s, (px, py)))
+                                            if (f64::from(c.x) - px).hypot(f64::from(c.y) - py)
+                                                <= RELAXED_SOLID_MAX_SHIFT_PX =>
+                                        {
+                                            prev_s.saturating_add(1)
+                                        }
+                                        _ => 1,
+                                    };
+                                    *slot = Some((next_streak, (f64::from(c.x), f64::from(c.y))));
+                                    next_streak >= 2
                                 };
-                            } else {
-                                relaxed_solid_streak = 0;
-                            }
 
                             // 40 px Quick-Release: immediately drop LMB once reticle is `Solid`
                             // inside the 40 px tolerance radius around a trustworthy,
                             // decision-frame-verified safe water target (on a fresh <= 250 ms frame).
                             // R2: When adaptive bright-water / OOD white geometry is used without
-                            // AI `Solid >= 0.72`, require 2 consecutive confirmed frames before
-                            // releasing (on a fresh frame 1, re-poll after settle; on a 250..600 ms
-                            // slow frame, the fresh `cframe` re-capture serves as frame 2).
+                            // AI `Solid >= 0.72`, require 2 consecutive spatially consistent frames
+                            // (`<= 18 px` bg-aligned) before releasing (on a fresh frame 1, re-poll
+                            // after settle; on a 250..600 ms slow frame, the fresh `cframe`
+                            // re-capture serves as frame 2).
                             if solid_ok
                                 && target_trustworthy
                                 && predicted_target_safe
@@ -1560,9 +1590,14 @@ impl PredictiveFlickAimStrategy {
                                 && water_ok
                                 && dist_pred <= quick_tol
                             {
-                                if release_frame_fresh && relaxed_solid_streak < 2 {
+                                if release_frame_fresh
+                                    && !advance_relaxed_solid(&mut relaxed_solid_confirm, center)
+                                {
                                     prev_center = None;
                                     hint = Some(center);
+                                    if !fish_associated_this_frame && backend_opt.is_some() {
+                                        hidden_lock_confirm_anchor = Some(frame.captured_at);
+                                    }
                                     if cast_cfg.step_settle_ms > 0 {
                                         let settle = Duration::from_millis(cast_cfg.step_settle_ms);
                                         min_fresh_after = ctx.now() + settle;
@@ -1704,12 +1739,18 @@ impl PredictiveFlickAimStrategy {
                                             break FlickCancelReason::Timeout;
                                         }
 
+                                        // R2/HiddenLock: `frame` already proved `HiddenLock` within
+                                        // `<= 250 ms` of `last_confirmed_fish_at` before entering
+                                        // this slow-frame (`250..=600 ms`) fresh re-capture, so
+                                        // anchor `cframe`'s freshness check to `frame.captured_at`
+                                        // (`<= 700 ms`) while strictly requiring unbroken `<= 25 px`
+                                        // cumulative drift and `<= 18 px` reticle spatial continuity.
                                         let hidden_still_valid = fish_associated_this_frame
                                             || backend_opt.is_none()
                                             || (cframe
                                                 .captured_at
-                                                .saturating_duration_since(last_confirmed_fish_at)
-                                                <= MAX_MISSED_FISH_LEAD_AGE
+                                                .saturating_duration_since(frame.captured_at)
+                                                <= Duration::from_millis(700)
                                                 && cum_bg_since_confirmed_fish.is_some_and(
                                                     |(cx, cy)| {
                                                         cx.hypot(cy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
@@ -1723,6 +1764,10 @@ impl PredictiveFlickAimStrategy {
                                                 (predicted_xy.1 + csy)
                                                     .clamp(0.0, f64::from(REF_HEIGHT - 1)),
                                             );
+                                            let expected_cc = (
+                                                f64::from(center.x) + csx,
+                                                f64::from(center.y) + csy,
+                                            );
                                             if hidden_still_valid
                                                 && c_age <= MAX_RELEASE_DECISION_FRAME_AGE
                                                 && cprobe.from_white_template
@@ -1732,6 +1777,13 @@ impl PredictiveFlickAimStrategy {
                                                 )
                                             {
                                                 cprobe.detected_center.and_then(|cc| {
+                                                    let c_spatial_ok = (f64::from(cc.x)
+                                                        - expected_cc.0)
+                                                        .hypot(f64::from(cc.y) - expected_cc.1)
+                                                        <= RELAXED_SOLID_MAX_SHIFT_PX;
+                                                    if !c_spatial_ok {
+                                                        return None;
+                                                    }
                                                     let cd = (c_pred.0 - f64::from(cc.x))
                                                         .hypot(c_pred.1 - f64::from(cc.y));
                                                     let c_reach = !cfg.require_reach_on_release
@@ -1808,7 +1860,16 @@ impl PredictiveFlickAimStrategy {
                                         quick_released: true,
                                     });
                                 }
+                                // Slow-frame re-capture rejected `Solid` -> clear 2-frame state
+                                // so a later non-consecutive single frame cannot chain to 2.
+                                relaxed_solid_confirm = None;
+                                hidden_lock_confirm_anchor = None;
                                 continue;
+                            }
+
+                            if !solid_ok || !target_trustworthy || !predicted_target_safe {
+                                relaxed_solid_confirm = None;
+                                hidden_lock_confirm_anchor = None;
                             }
 
                             // RR2: When fish is missed on this frame, wait for re-association
@@ -1941,6 +2002,20 @@ impl PredictiveFlickAimStrategy {
                                     && reach_ok
                                     && water_ok
                                 {
+                                    if !advance_relaxed_solid(&mut relaxed_solid_confirm, center) {
+                                        prev_center = None;
+                                        hint = Some(center);
+                                        if !fish_associated_this_frame && backend_opt.is_some() {
+                                            hidden_lock_confirm_anchor = Some(frame.captured_at);
+                                        }
+                                        if cast_cfg.step_settle_ms > 0 {
+                                            let settle =
+                                                Duration::from_millis(cast_cfg.step_settle_ms);
+                                            min_fresh_after = ctx.now() + settle;
+                                            ctx.sleep_interruptible(settle)?;
+                                        }
+                                        continue;
+                                    }
                                     record_first_latency(
                                         first_latency,
                                         steps,
@@ -1962,6 +2037,8 @@ impl PredictiveFlickAimStrategy {
                                     });
                                 }
                                 if solid_ok && !release_frame_fresh {
+                                    relaxed_solid_confirm = None;
+                                    hidden_lock_confirm_anchor = None;
                                     min_fresh_after = decision_now;
                                     continue;
                                 }
@@ -1980,6 +2057,8 @@ impl PredictiveFlickAimStrategy {
                                     source_captured_at: frame.captured_at,
                                 };
                             }
+                            relaxed_solid_confirm = None;
+                            hidden_lock_confirm_anchor = None;
                             let _ = emit_split_move_rel(
                                 ctx, &frame, cmd_dx, cmd_dy, max_dx, max_dy,
                             )?;
@@ -2008,7 +2087,8 @@ impl PredictiveFlickAimStrategy {
                             prev_center = None;
                             prev_red_center = None;
                             moved_since_red_center = false;
-                            relaxed_solid_streak = 0;
+                            relaxed_solid_confirm = None;
+                            hidden_lock_confirm_anchor = None;
                             if let Some((sdx, sdy)) = last_sent.take() {
                                 if move_trace.len() < 4 {
                                     move_trace.push(format!("({sdx},{sdy})->lost"));

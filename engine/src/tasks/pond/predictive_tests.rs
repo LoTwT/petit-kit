@@ -6948,3 +6948,291 @@ fn p1_r1_bobber_two_frame_confirmation_and_predictive_water_safe_micro_probing()
         );
     }
 }
+
+#[test]
+fn batch2_r2_r3_hidden_lock_two_frame_grace_and_slow_cframe_confirm() {
+    use crate::vision::cv::load_template_gray_bytes;
+
+        let bundle = FishingVisionBundle::new().unwrap();
+        let bobber_hit = load_template_gray_bytes(include_bytes!(
+            "../../../../assets/templates/fishing/cast_bobber_hit.png"
+        ))
+        .unwrap();
+        let bobber_miss = load_template_gray_bytes(include_bytes!(
+            "../../../../assets/templates/fishing/cast_bobber_miss.png"
+        ))
+        .unwrap();
+
+        // Textured bright pink-peach pond scene (bg_med ~= 201 so `relaxed_bright_water == true`,
+        // with smooth multi-scale landmarks outside the center reticle area so
+        // `estimate_scene_translation_px` succeeds deterministically with shift=(0,0)!).
+        let make_bright_textured_scene = |with_reticle: Option<(u32, u32, bool)>| -> BgrImage {
+            let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [161, 185, 227]).unwrap();
+            for y in 0..REF_HEIGHT {
+                for x in 0..REF_WIDTH {
+                    let fx = f64::from(x);
+                    let fy = f64::from(y);
+                    // Smooth low-frequency ripples in the outer scene (keep center `(600,340)` clean
+                    // pink-peach water so the white bobber high-pass stays crisp).
+                    let dist_c = (fx - 600.0).hypot(fy - 348.0);
+                    if dist_c > 120.0 {
+                        let w = ((fx / 29.0).sin() * (fy / 23.0).cos()
+                            + 0.7 * (fx / 67.0 + fy / 53.0).sin())
+                            * 18.0;
+                        let di = w.round() as i32;
+                        let b = (161 + di).clamp(110, 210) as u8;
+                        let g = (185 + di).clamp(130, 225) as u8;
+                        let r = (227 + di / 2).clamp(180, 245) as u8;
+                        img.set_pixel(x, y, [b, g, r]);
+                    }
+                }
+            }
+            // Add asymmetric shore/rock landmarks in corners for high-response phase correlation.
+            for (lx, ly, rad) in [(160i32, 160i32, 34i32), (1080, 200, 28), (220, 560, 32), (980, 520, 36)] {
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        if dx * dx + dy * dy <= rad * rad {
+                            img.set_pixel((lx + dx) as u32, (ly + dy) as u32, [95, 115, 150]);
+                        }
+                    }
+                }
+            }
+            if let Some((cx, cy, is_solid)) = with_reticle {
+                let tpl = if is_solid { &bobber_hit } else { &bobber_miss };
+                let bw = tpl.width();
+                let bh = tpl.height();
+                let x0 = cx.saturating_sub(bw / 2);
+                let y0 = cy.saturating_sub(bh / 2);
+                for dy in 0..bh {
+                    for dx in 0..bw {
+                        let g = tpl.pixel(dx, dy).unwrap_or(0);
+                        if g >= 90 {
+                            let blend = (f64::from(g) / 255.0).clamp(0.0, 1.0);
+                            let cur = img.pixel(x0 + dx, y0 + dy).unwrap_or([161, 185, 227]);
+                            let b = (f64::from(cur[0]) + blend * (255.0 - f64::from(cur[0]))).round() as u8;
+                            let gr = (f64::from(cur[1]) + blend * (255.0 - f64::from(cur[1]))).round() as u8;
+                            let r = (f64::from(cur[2]) + blend * (255.0 - f64::from(cur[2]))).round() as u8;
+                            img.set_pixel(x0 + dx, y0 + dy, [b, gr, r]);
+                        }
+                    }
+                }
+                let rcy = cy + 8;
+                let rx = 58.0_f64;
+                let ry = rx * 0.64;
+                for deg in 0..360 {
+                    let th = (deg as f64).to_radians();
+                    let in_dash = (deg % 36) < 18;
+                    let px_color = if is_solid {
+                        [248u8, 248u8, 250u8]
+                    } else if in_dash {
+                        [252u8, 252u8, 255u8]
+                    } else {
+                        [200u8, 212u8, 234u8]
+                    };
+                    for dr in -1..=1 {
+                        let x = (f64::from(cx) + (rx + f64::from(dr)) * th.cos()).round() as i32;
+                        let y = (f64::from(rcy) + (ry + f64::from(dr) * 0.64) * th.sin()).round() as i32;
+                        if x >= 0 && x < REF_WIDTH as i32 && y >= 0 && y < REF_HEIGHT as i32 {
+                            img.set_pixel(x as u32, y as u32, px_color);
+                        }
+                    }
+                }
+            }
+            img
+        };
+
+        let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut water, 220, 180, 1060, 620);
+        let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water);
+        let mut pre_img = make_bright_textured_scene(None);
+        draw_idle_hud(&mut pre_img);
+        let solid_img = make_bright_textured_scene(Some((600, 340, true)));
+        let miss_img = make_bright_textured_scene(Some((600, 340, false)));
+
+        struct HiddenLockFrames {
+            clock: Arc<MockClock>,
+            input: Arc<MockInputController>,
+            pre_img: BgrImage,
+            solid_img: BgrImage,
+            miss_img: BgrImage,
+            solid_schedule: Vec<bool>,
+            step_ms: u64,
+            aim_idx: Mutex<usize>,
+            seq: Mutex<u64>,
+            last: Mutex<Option<Arc<Frame>>>,
+        }
+        impl FrameSource for HiddenLockFrames {
+            fn latest_frame(&self) -> Option<Arc<Frame>> {
+                self.last.lock().unwrap().clone()
+            }
+            fn wait_frame_after_seq(
+                &self,
+                _prev_seq: u64,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                self.capture_fresh_after(self.clock.now(), _timeout)
+            }
+            fn capture_fresh_after(
+                &self,
+                after: Instant,
+                _timeout: Duration,
+            ) -> Result<Arc<Frame>, PlatformError> {
+                if self.clock.now() <= after {
+                    self.clock.advance(Duration::from_millis(self.step_ms));
+                }
+                let mut s = self.seq.lock().unwrap();
+                *s += 1;
+                let lmb = self.input.held_inputs().left_mouse;
+                let img = if !lmb {
+                    &self.pre_img
+                } else {
+                    let mut idx = self.aim_idx.lock().unwrap();
+                    let is_s = self.solid_schedule.get(*idx).copied().unwrap_or(false);
+                    *idx += 1;
+                    if is_s {
+                        &self.solid_img
+                    } else {
+                        &self.miss_img
+                    }
+                };
+                let f = bgr_to_frame(img, *s, self.clock.now());
+                *self.last.lock().unwrap() = Some(Arc::clone(&f));
+                Ok(f)
+            }
+            fn close(&self) {}
+        }
+
+        struct HiddenLockBackend {
+            seg: InlandSegResult,
+            clock: Arc<MockClock>,
+            slow_first_poll_ms: u64,
+            cls_calls: usize,
+            reticle: Box<dyn ReticleClassifier>,
+        }
+        impl PondAiBackend for HiddenLockBackend {
+            fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+                Ok(self.seg.clone())
+            }
+            fn detect_fish(
+                &mut self,
+                _: &BgrImage,
+                opts: &FishDetOptions<'_>,
+            ) -> Result<Vec<FishDetection>, VisionError> {
+                // Simulate real `ai.rs` `exclude_xy`: whenever white reticle is over the fish
+                // `(600, 348)`, fish detection is occluded and returns empty -> forces `HiddenLock`!
+                if opts.exclude_xy.is_some() {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![make_fish(600.0, 348.0, false)])
+            }
+            fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+                self.cls_calls += 1;
+                if self.cls_calls == 1 && self.slow_first_poll_ms > 0 {
+                    self.clock.advance(Duration::from_millis(self.slow_first_poll_ms));
+                }
+                self.reticle.as_mut()
+            }
+        }
+
+        let run_hidden_lock_case =
+            |schedule: Vec<bool>, slow_first_poll_ms: u64, step_ms: u64, settle_ms: u64| {
+                let clock = Arc::new(MockClock::new());
+                let input = Arc::new(MockInputController::with_window(WindowState {
+                    hwnd: 1,
+                    client_origin: [0, 0],
+                    client_size: [REF_WIDTH, REF_HEIGHT],
+                    is_foreground: true,
+                    is_minimized: false,
+                    geometry_epoch: 1,
+                }));
+                input.arm(1).unwrap();
+                let frames: Arc<dyn FrameSource> = Arc::new(HiddenLockFrames {
+                    clock: Arc::clone(&clock),
+                    input: Arc::clone(&input),
+                    pre_img: pre_img.clone(),
+                    solid_img: solid_img.clone(),
+                    miss_img: miss_img.clone(),
+                    solid_schedule: schedule,
+                    step_ms,
+                    aim_idx: Mutex::new(0),
+                    seq: Mutex::new(0),
+                    last: Mutex::new(None),
+                });
+                let (ctx, _tmp) =
+                    make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "b2_hl");
+                let mut backend = HiddenLockBackend {
+                    seg: seg.clone(),
+                    clock: Arc::clone(&clock),
+                    slow_first_poll_ms,
+                    cls_calls: 0,
+                    reticle: Box::new(|_: &BgrImage, _: i32, _: i32| {
+                        Ok(ReticleClassification {
+                            label: ReticleClass::None,
+                            confidence: 0.95,
+                            probs: [0.95, 0.02, 0.02, 0.01],
+                        })
+                    }),
+                };
+                let mut strategy = PredictiveFlickAimStrategy::new(PredictiveFlickConfig {
+                    require_water_safe_lead: true,
+                    require_reach_on_release: true,
+                    ..Default::default()
+                });
+                let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+                let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+                let cast_cfg = FlickCastConfig {
+                    target: RefPoint::new(600, 348),
+                    tolerance_px: 36.0,
+                    max_steps: 2,
+                    timeout_ms: 2_500,
+                    initial_appear_wait_ms: 140, // frame 1 sits at T=140ms <= 250ms
+                    step_settle_ms: settle_ms,
+                    cancel_pull_steps: 0,
+                    cancel_settle_ms: 10,
+                    water_cancel_settle_ms: 10,
+                    retract_timeout_ms: 50,
+                    ..Default::default()
+                };
+                strategy
+                    .aim_and_cast_with_backend(
+                        &ctx,
+                        &bundle.fishing,
+                        &bundle.stamina,
+                        &mut guard,
+                        &mut backend,
+                        &mut tracker,
+                        &make_fish(600.0, 348.0, false),
+                        &seg,
+                        &cast_cfg,
+                        TargetFishQuality::All,
+                        &pre_img,
+                    )
+                    .unwrap()
+            };
+
+        // 1. Fresh 2-frame HiddenLock crossing 250 ms on frame 2:
+        //    Frame 1 at T=140 ms (<= 250 ms) enters R2 wait, settles 130 ms -> Frame 2 at T=290 ms
+        //    (> 250 ms since last_confirmed_fish_at, <= 350 ms since confirm anchor) -> MUST release!
+        let fresh_out = run_hidden_lock_case(vec![true, true], 0, 20, 130);
+        assert!(
+            matches!(fresh_out, FlickCastOutcome::CastReleased { .. }),
+            "fresh 2-frame HiddenLock crossing 250 ms on frame 2 must release, got {fresh_out:?}"
+        );
+
+        // 2. Slow-frame (310 ms) `cframe` under HiddenLock:
+        //    Frame 1 captured at T=140 ms (<= 250 ms), inference adds 310 ms -> triggers `cframe`
+        //    at T=470 ms (`c_age <= 250 ms`) -> MUST confirm and release!
+        let slow_out = run_hidden_lock_case(vec![true, true], 310, 20, 70);
+        assert!(
+            matches!(slow_out, FlickCastOutcome::CastReleased { .. }),
+            "slow-frame cframe under HiddenLock must confirm and release, got {slow_out:?}"
+        );
+
+        // 3. Slow-frame `cframe` rejection clears `relaxed_solid_confirm`:
+        //    Frame 1 slow Solid -> cframe Miss -> Frame 3 single Solid -> Frame 4+ Miss -> MUST NOT release!
+        let slow_reject_out = run_hidden_lock_case(vec![true, false, true, false, false], 310, 20, 70);
+        assert!(
+            matches!(slow_reject_out, FlickCastOutcome::Cancelled { .. }),
+            "rejected cframe must clear relaxed_solid_confirm so non-consecutive #1 + #3 cannot release, got {slow_reject_out:?}"
+        );
+}

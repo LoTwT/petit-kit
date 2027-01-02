@@ -702,6 +702,14 @@ pub struct RedReticleCandidate {
     pub strong_geometry: bool,
 }
 
+/// Detailed red cast-reticle scan result carrying `searched_full_frame` so callers never
+/// execute a redundant second full-frame HSV/top-hat scan after a local hint misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedReticleScan {
+    pub candidates: Vec<RedReticleCandidate>,
+    pub searched_full_frame: bool,
+}
+
 impl ReticleTemplateHit {
     /// Returns `true` when elliptical ring continuity classified the white reticle as a solid
     /// lock (`ReticleTemplateKind::Hit`).
@@ -2024,9 +2032,10 @@ impl FishingVision {
 
         let rx_lo = ((48.0 * scale).round() as i32).max(36);
         let rx_hi = ((72.0 * scale).round() as i32).min(92);
-        // (mean_c, cov72, tr, p50, c_thr, mean_c_floor, contrasts)
+        // (mean_c, cov72, tr, p50, c_thr, mean_c_floor, crest_c)
         let mut best_ring: Option<(f64, f64, usize, f64, f64, f64, [f64; ANGLES])> = None;
         let mut contrasts = [0.0_f64; ANGLES];
+        let mut crest_c = [0.0_f64; ANGLES];
         let mut on_flags = [false; ANGLES];
         let mut bg_samples = Vec::with_capacity(ANGLES);
 
@@ -2085,6 +2094,10 @@ impl FishingVision {
                         .clamp(0.0, (rh - 1) as f64) as usize;
                     let c = f64::from(best_val - ring_map[iy * rw + ix]);
                     contrasts[i] = c;
+                    // Measure ring crest prominence relative to unified `bg_med` (not local
+                    // `0.72 R`) so a dark fish shadow inside the ring cannot inflate `p80` and
+                    // falsely downgrade a real continuous `Solid` ring to `Miss`.
+                    crest_c[i] = (f64::from(best_val) - bg_med).max(0.0);
                     sum_c += c;
                     let on = c >= c_thr && f64::from(best_val) >= val_floor;
                     on_flags[i] = on;
@@ -2103,13 +2116,13 @@ impl FishingVision {
                     }
                     let mut c_copy = contrasts;
                     let p50 = median_f64(&mut c_copy);
-                    best_ring = Some((mean_c, cov72, tr, p50, c_thr, mean_c_floor, contrasts));
+                    best_ring = Some((mean_c, cov72, tr, p50, c_thr, mean_c_floor, crest_c));
                 }
             }
             rx_i += 2;
         }
 
-        let (mean_c, cov, tr, p50, c_thr, mean_c_floor, best_contrasts) = best_ring?;
+        let (mean_c, cov, tr, p50, c_thr, mean_c_floor, best_crest_c) = best_ring?;
         if cov < 0.30 || mean_c < mean_c_floor {
             return None;
         }
@@ -2134,9 +2147,9 @@ impl FishingVision {
             || (tr <= 10 && inner_bright >= 170 && p50 >= 65.0);
         // R2: When adaptive bright-water contrast is engaged (`c_thr < 28.0`), dashed `Miss` rings
         // can bleed a soft bright halo across inter-dash gaps. Reject any tentative `Hit` whose
-        // 72-angle peak-valley contrast modulation exceeds 42% of P80.
+        // 72-angle ring-crest modulation (`best_val - bg_med`) exceeds 42% of P80.
         if relaxed_bright_water && is_hit {
-            let mut c_sorted = best_contrasts;
+            let mut c_sorted = best_crest_c;
             c_sorted.sort_by(|a, b| a.total_cmp(b));
             let p25 = c_sorted[ANGLES / 4];
             let p80 = c_sorted[(ANGLES * 4) / 5];
@@ -2781,22 +2794,23 @@ impl FishingVision {
             }
         }
 
-        let (primary_hits, had_oversized) =
+        let (mut primary_hits, had_oversized) =
             Self::scan_red_reticle_mask(&red_mask, rw, rh, roi.x, roi.y);
-        if !primary_hits.is_empty() {
-            return primary_hits.into_iter().map(|(_, cand)| cand).collect();
-        }
-
+        let has_strong_primary = primary_hits.iter().any(|(_, c)| c.strong_geometry);
         let roi_mean_r = if non_hud_cnt > 0 {
             (r_sum as f64) / (non_hud_cnt as f64)
         } else {
             0.0
         };
 
-        // Sunset/warm-sand fallback (R3): isolate thin locally prominent red strokes via O(W*H)
-        // separable 15×15 rectangular morphological top-hat when oversized warm blobs appear OR
-        // primary scan missed on a high-red warm scene (`roi_mean_r >= 185.0`).
-        if allow_warm_fallback && (had_oversized || roi_mean_r >= 185.0) {
+        // Run the 15×15 warm-sand top-hat fallback if:
+        // 1) primary scan found nothing and `had_oversized || roi_mean_r >= 185.0`, OR
+        // 2) `had_oversized` occurred (real red ring merged into warm sand) and primary hits only
+        //    contained weak non-`strong_geometry` shore noise (merging recovered candidates).
+        let should_run_tophat = allow_warm_fallback
+            && ((primary_hits.is_empty() && (had_oversized || roi_mean_r >= 185.0))
+                || (had_oversized && !has_strong_primary));
+        if should_run_tophat {
             let mut red_prom = vec![0u8; total];
             for dy in 0..rh_u {
                 let fy = oy + dy;
@@ -2830,20 +2844,36 @@ impl FishingVision {
                 }
                 let (fallback_hits, _) =
                     Self::scan_red_reticle_mask(&red_local, rw, rh, roi.x, roi.y);
-                return fallback_hits.into_iter().map(|(_, cand)| cand).collect();
+                for (q, cand) in fallback_hits {
+                    if let Some(existing) = primary_hits.iter_mut().find(|(_, p)| {
+                        p.center.x.abs_diff(cand.center.x) <= 10
+                            && p.center.y.abs_diff(cand.center.y) <= 10
+                    }) {
+                        if q > existing.0 || (cand.strong_geometry && !existing.1.strong_geometry) {
+                            *existing = (q, cand);
+                        }
+                    } else {
+                        primary_hits.push((q, cand));
+                    }
+                }
+                primary_hits.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.center.y.cmp(&b.1.center.y))
+                        .then_with(|| a.1.center.x.cmp(&b.1.center.x))
+                });
             }
         }
 
-        Vec::new()
+        primary_hits.into_iter().map(|(_, cand)| cand).collect()
     }
 
-    /// Pure-Rust hollow red cast-reticle candidate detector (zero OpenCV), returning detailed
-    /// [`RedReticleCandidate`] entries sorted descending by geometric quality.
-    pub fn detect_red_cast_reticle_candidates_detailed(
+    /// Pure-Rust hollow red cast-reticle scan returning both candidates and whether a full-frame
+    /// scan was already executed (preventing redundant second full-frame HSV/top-hat scans).
+    pub fn detect_red_cast_reticle_scan(
         &self,
         view: &FrameView<'_>,
         hint: Option<RefPoint>,
-    ) -> Vec<RedReticleCandidate> {
+    ) -> RedReticleScan {
         let f720 = view.frame_720();
         let hud = build_cast_hud_mask(REF_WIDTH, REF_HEIGHT);
 
@@ -2863,18 +2893,35 @@ impl FishingVision {
                         true,
                     );
                     if !local.is_empty() {
-                        return local;
+                        return RedReticleScan {
+                            candidates: local,
+                            searched_full_frame: false,
+                        };
                     }
                 }
             }
         }
 
-        Self::detect_red_candidates_in_roi(
+        let candidates = Self::detect_red_candidates_in_roi(
             f720,
             &hud,
             RefRect::new(0, 0, REF_WIDTH, REF_HEIGHT),
             true,
-        )
+        );
+        RedReticleScan {
+            candidates,
+            searched_full_frame: true,
+        }
+    }
+
+    /// Pure-Rust hollow red cast-reticle candidate detector (zero OpenCV), returning detailed
+    /// [`RedReticleCandidate`] entries sorted descending by geometric quality.
+    pub fn detect_red_cast_reticle_candidates_detailed(
+        &self,
+        view: &FrameView<'_>,
+        hint: Option<RefPoint>,
+    ) -> Vec<RedReticleCandidate> {
+        self.detect_red_cast_reticle_scan(view, hint).candidates
     }
 
     /// Pure-Rust hollow red cast-reticle candidate detector (zero OpenCV), returning candidate

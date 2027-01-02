@@ -10003,12 +10003,34 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
     ))
     .unwrap();
 
-    // Helper: stamp white bobber + optional elliptical ring onto bright pink-peach water
-    // RGB(227, 185, 161) -> BGR(161, 185, 227) (`ring_map bg_med ~= 201`, so `c_thr ~= 24.25 < 28`).
-    let make_bright_water_scene = |cx: u32, cy: u32, mode: u8| -> BgrImage {
+    // Helper: stamp optional dark fish shadow under water, then white bobber + optional elliptical
+    // ring onto bright pink-peach water RGB(227, 185, 161) -> BGR(161, 185, 227)
+    // (`ring_map bg_med ~= 201`, so `c_thr ~= 24.25 < 28`).
+    let make_bright_water_scene = |cx: u32, cy: u32, mode: u8, with_dark_fish: bool| -> BgrImage {
         // mode: 0 = solid white ring, 1 = dashed ring with soft bright halo bleed, 2 = bobber only (no ring)
         let bg = [161u8, 185u8, 227u8];
         let mut img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, bg).unwrap();
+        if with_dark_fish {
+            // Realistic dark fish shadow submerged inside `0.72 R` (slightly offset toward the
+            // lower-right half of the ring, crossing >= 18/72 inner `0.72 R` angles just like a
+            // real target fish in quick_tol/tolerance_px).
+            let fcx = cx as i32 + 12;
+            let fcy = (cy + 14) as i32;
+            for y in (fcy - 14)..=(fcy + 14) {
+                for x in (fcx - 36)..=(fcx + 36) {
+                    let nx = (x - fcx) as f64 / 36.0;
+                    let ny = (y - fcy) as f64 / 14.0;
+                    if nx * nx + ny * ny <= 1.0
+                        && x >= 0
+                        && x < REF_WIDTH as i32
+                        && y >= 0
+                        && y < REF_HEIGHT as i32
+                    {
+                        img.set_pixel(x as u32, y as u32, [105, 128, 138]);
+                    }
+                }
+            }
+        }
         let tpl = if mode == 0 { &bobber_hit } else { &bobber_miss };
         let bw = tpl.width();
         let bh = tpl.height();
@@ -10018,11 +10040,12 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
             for dx in 0..bw {
                 let g = tpl.pixel(dx, dy).unwrap_or(0);
                 if g >= 90 {
-                    // Pure white bobber stroke over pink-peach water (`V=255, S=0`, hp contrast ~54).
+                    // Pure white bobber stroke rendered ON TOP of water / fish shadow.
                     let blend = (f64::from(g) / 255.0).clamp(0.0, 1.0);
-                    let b = (f64::from(bg[0]) + blend * (255.0 - f64::from(bg[0]))).round() as u8;
-                    let gr = (f64::from(bg[1]) + blend * (255.0 - f64::from(bg[1]))).round() as u8;
-                    let r = (f64::from(bg[2]) + blend * (255.0 - f64::from(bg[2]))).round() as u8;
+                    let cur = img.pixel(x0 + dx, y0 + dy).unwrap_or(bg);
+                    let b = (f64::from(cur[0]) + blend * (255.0 - f64::from(cur[0]))).round() as u8;
+                    let gr = (f64::from(cur[1]) + blend * (255.0 - f64::from(cur[1]))).round() as u8;
+                    let r = (f64::from(cur[2]) + blend * (255.0 - f64::from(cur[2]))).round() as u8;
                     img.set_pixel(x0 + dx, y0 + dy, [b, gr, r]);
                 }
             }
@@ -10068,7 +10091,7 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
 
     // Case A: Real solid white ring on bright pink-peach water -> `Confirmed(Hit)` with
     // `relaxed_bright_water = true`, OOD fallback accepted, and requires 2-frame confirm!
-    let img_solid = make_bright_water_scene(640, 320, 0);
+    let img_solid = make_bright_water_scene(640, 320, 0, false);
     let f_solid = frame_from_bgr(1, Instant::now(), &img_solid);
     let v_solid = FrameView::new(&f_solid).unwrap();
     let m_solid = vision
@@ -10096,7 +10119,7 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
 
     // Case B: Dashed ring with soft inter-dash halo on bright water -> 72-angle modulation check
     // downgrades to `Miss` (`is_solid == false`) so it NEVER false-releases!
-    let img_halo_dash = make_bright_water_scene(640, 320, 1);
+    let img_halo_dash = make_bright_water_scene(640, 320, 1, false);
     let f_halo = frame_from_bgr(2, Instant::now(), &img_halo_dash);
     let v_halo = FrameView::new(&f_halo).unwrap();
     let m_halo = vision
@@ -10116,7 +10139,7 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
 
     // Case C (R1 hard invariant): Bobber peak WITHOUT elliptical ring (`BrightWaterPeak`) MUST
     // NEVER bypass `reticle_cls == None`!
-    let img_no_ring = make_bright_water_scene(640, 320, 2);
+    let img_no_ring = make_bright_water_scene(640, 320, 2, false);
     let f_no_ring = frame_from_bgr(3, Instant::now(), &img_no_ring);
     let v_no_ring = FrameView::new(&f_no_ring).unwrap();
     assert!(matches!(
@@ -10231,4 +10254,174 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
         matches!(two_frame_out, FlickCastOutcome::CastReleased { .. }),
         "2 consecutive frames of bright-water OOD Solid must release cast, got {two_frame_out:?}"
     );
+
+    // Case E (Required #1): Bright-water `Solid` ring OVER a dark fish shadow inside `0.72 R`
+    // MUST stay `Hit` (crest_c uses unified `bg_med`, not local `0.72 R`), whereas a halo-dashed
+    // ring over the same dark fish shadow STILL downgrades to `Miss`!
+    let img_solid_fish = make_bright_water_scene(640, 320, 0, true);
+    let f_sf = frame_from_bgr(4, Instant::now(), &img_solid_fish);
+    let v_sf = FrameView::new(&f_sf).unwrap();
+    match vision.detect_cast_reticle_template_detailed(&v_sf, None, None) {
+        Some(ReticleTemplateMatch::Confirmed(hit)) => {
+            assert_eq!(
+                hit.kind,
+                ReticleTemplateKind::Hit,
+                "bright-water solid ring over dark fish shadow must NOT be downgraded to Miss (hit={hit:?})"
+            );
+            assert!(hit.relaxed_bright_water);
+        }
+        other => panic!("expected Confirmed(Hit) over dark fish shadow, got {other:?}"),
+    }
+    let img_halo_fish = make_bright_water_scene(640, 320, 1, true);
+    let f_hf = frame_from_bgr(5, Instant::now(), &img_halo_fish);
+    let v_hf = FrameView::new(&f_hf).unwrap();
+    match vision.detect_cast_reticle_template_detailed(&v_hf, None, None) {
+        Some(ReticleTemplateMatch::Confirmed(hit)) => {
+            assert_eq!(
+                hit.kind,
+                ReticleTemplateKind::Miss,
+                "halo-dashed ring over dark fish shadow must STILL downgrade to Miss (hit={hit:?})"
+            );
+        }
+        other => panic!("expected Confirmed(Miss) for halo-dashed ring over fish, got {other:?}"),
+    }
+
+    // Case F (Follow-up #3): Dark/normal water `Confirmed(Hit)` is STILL strictly vetoed by
+    // `reticle_cls == None (0.85)`, and on a bright frame with BOTH white + strong-geometry red
+    // under OOD `None`, `ood_red_override` takes precedence over `ood_white_override`.
+    let mut dark_img = base_water_scene();
+    draw_cast_reticle(&mut dark_img, RefPoint::new(640, 320), false);
+    let f_dark = frame_from_bgr(6, Instant::now(), &dark_img);
+    let v_dark = FrameView::new(&f_dark).unwrap();
+    let probe_dark = probe_cast_reticle(
+        &vision,
+        &v_dark,
+        None,
+        RefPoint::new(640, 320),
+        &mut ood_none_cls,
+    )
+    .unwrap();
+    assert!(!probe_dark.ood_white_override);
+    assert_eq!(effective_reticle_label(&probe_dark, 0.72), ReticleClass::None);
+
+    let mut both_img = img_solid.clone();
+    // Stamp salmon-orange hollow red reticle at (260, 220) away from the white bobber at (640, 320).
+    let salmon = [98u8, 128u8, 230u8];
+    for step in 0..72 {
+        if (step % 6) >= 4 {
+            continue;
+        }
+        let th = (step as f64) * std::f64::consts::TAU / 72.0;
+        let px = (260.0 + 31.0 * th.cos()).round() as i32;
+        let py = (220.0 + 21.0 * th.sin()).round() as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                both_img.set_pixel((px + dx) as u32, (py + dy) as u32, salmon);
+            }
+        }
+    }
+    for dy in -6_i32..=6 {
+        for dx in -7_i32..=7 {
+            if (dx.abs() * 6 + dy.abs() * 7) <= 42 {
+                both_img.set_pixel((260 + dx) as u32, (220 + dy) as u32, salmon);
+            }
+        }
+    }
+    let f_both = frame_from_bgr(7, Instant::now(), &both_img);
+    let v_both = FrameView::new(&f_both).unwrap();
+    let probe_both = probe_cast_reticle(
+        &vision,
+        &v_both,
+        None,
+        RefPoint::new(640, 328),
+        &mut ood_none_cls,
+    )
+    .unwrap();
+    assert!(probe_both.ood_red_override);
+    assert!(!probe_both.ood_white_override);
+    assert_eq!(effective_reticle_label(&probe_both, 0.72), ReticleClass::Red);
+
+    // Case G (Required #2): Two bright-water OOD `Solid` frames jumping `32 px > 18 px` inside the
+    // tolerance circle MUST NOT chain into a 2-frame release!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let solid_left = make_bright_water_scene(624, 320, 0, false);
+        let solid_right = make_bright_water_scene(656, 320, 0, false);
+        let miss_bgr = img_halo_dash.clone();
+        let mut idle_bgr = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [161, 185, 227]).unwrap();
+        draw_tool_tab(&mut idle_bgr);
+        let aim_polls = Arc::new(Mutex::new(0usize));
+        let ap_clone = Arc::clone(&aim_polls);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let img = if !held.left_mouse {
+                    &idle_bgr
+                } else {
+                    let mut ap = ap_clone.lock().unwrap();
+                    *ap += 1;
+                    match *ap {
+                        1 => &solid_left,
+                        2 => &solid_right, // 32 px jump > 18 px spatial gate!
+                        _ => &miss_bgr,
+                    }
+                };
+                frame_from_bgr(seq, now, img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let stamina = StaminaVision::new().unwrap();
+        let mut guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        );
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let cfg = FlickCastConfig {
+            target: RefPoint::new(640, 328),
+            tolerance_px: 40.0,
+            max_steps: 2,
+            timeout_ms: 2000,
+            initial_appear_wait_ms: 10,
+            step_settle_ms: 10,
+            cancel_pull_steps: 0,
+            cancel_settle_ms: 10,
+            water_cancel_settle_ms: 10,
+            retract_timeout_ms: 50,
+            ..Default::default()
+        };
+        let mut ood_cls = |_: &BgrImage, _: i32, _: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.95,
+                probs: [0.95, 0.02, 0.02, 0.01],
+            })
+        };
+        let jump_out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut ood_cls,
+            &mut tracker,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            matches!(jump_out, FlickCastOutcome::Cancelled { .. }),
+            "bright-water Solid jumping 32 px (> 18 px) between frame 1 and 2 must NOT release, got {jump_out:?}"
+        );
+    }
 }

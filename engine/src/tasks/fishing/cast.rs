@@ -65,6 +65,10 @@ pub(crate) const CLAMPED_CHECK_MIN_MICKEYS: f64 = 55.0;
 pub(crate) const CLAMPED_MAX_TRAVEL_PX: f64 = 4.0;
 /// Consecutive clamped steering steps required to abort early as `OutOfRangeRed`.
 pub(crate) const CLAMPED_ABORT_STREAK: usize = 3;
+/// Maximum background-aligned reticle displacement (`720p px`) between frame 1 and frame 2 of
+/// an R2 2-frame bright-water / OOD `Solid` confirmation so transient glints across opposite
+/// sides of the tolerance circle cannot chain into a release.
+pub(crate) const RELAXED_SOLID_MAX_SHIFT_PX: f64 = 18.0;
 
 pub(crate) struct ReticleProbeResult {
     pub cls: ReticleClassification,
@@ -399,14 +403,14 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         }
     }
 
-    let initial_cands = vision.detect_red_cast_reticle_candidates_detailed(view, hint);
+    let initial_red_scan = vision.detect_red_cast_reticle_scan(view, hint);
     let mut tested_cands: Vec<RefPoint> = Vec::new();
     let mut ood_red_fallback: Option<ReticleProbeResult> = None;
 
     let eval_red_cand = |cand: crate::tasks::fishing::vision::RedReticleCandidate,
-                             tested_cands: &mut Vec<RefPoint>,
-                             ood_red_fallback: &mut Option<ReticleProbeResult>,
-                             classifier: &mut C|
+                         tested_cands: &mut Vec<RefPoint>,
+                         ood_red_fallback: &mut Option<ReticleProbeResult>,
+                         classifier: &mut C|
      -> Result<Option<ReticleProbeResult>, RuntimeError> {
         tested_cands.push(cand.center);
         let cls = classifier
@@ -447,18 +451,20 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         Ok(None)
     };
 
-    for cand in initial_cands.iter().copied().take(4) {
+    for cand in initial_red_scan.candidates.iter().copied().take(4) {
         if let Some(found) = eval_red_cand(cand, &mut tested_cands, &mut ood_red_fallback, classifier)? {
             return Ok(found);
         }
     }
 
-    // R3: If `hint` returned non-empty local geometric candidates that were all rejected by
-    // `reticle_cls` (e.g. red shore clutter near the old hint), `detect_red_cast_reticle_candidates`
-    // returned early without scanning the full frame. Perform a full-frame fallback scan so a
-    // real red reticle outside the local hint window is never masked by local clutter.
-    if hint.is_some() && !initial_cands.is_empty() {
-        let full_cands = vision.detect_red_cast_reticle_candidates_detailed(view, None);
+    // R3: If `hint` returned non-empty local geometric candidates (without already scanning the
+    // full frame) that were not AI-confirmed, perform one full-frame fallback scan so a real red
+    // reticle outside the local hint window is never masked by local shore clutter.
+    if hint.is_some()
+        && !initial_red_scan.searched_full_frame
+        && !initial_red_scan.candidates.is_empty()
+    {
+        let full_cands = vision.detect_red_cast_reticle_scan(view, None).candidates;
         let mut full_tested = 0usize;
         for cand in full_cands {
             if tested_cands
@@ -1021,7 +1027,7 @@ pub fn flick_cast_with_provider(
             let mut micro_probe_idx = 0usize;
             let mut clamped_streak = 0usize;
             let mut prev_dist_before_move: Option<f64> = None;
-            let mut relaxed_solid_streak = 0usize;
+            let mut relaxed_solid_confirm: Option<(usize, (f64, f64))> = None;
             let mut already_on_red = false;
 
             let max_polls = cfg.max_steps.saturating_mul(4).saturating_add(16);
@@ -1080,6 +1086,10 @@ pub fn flick_cast_with_provider(
                     if let Some(prev_red) = &mut prev_red_center {
                         prev_red.0 += sx;
                         prev_red.1 += sy;
+                    }
+                    if let Some((_, ref mut prev_solid_xy)) = relaxed_solid_confirm {
+                        prev_solid_xy.0 += sx;
+                        prev_solid_xy.1 += sy;
                     }
                 }
 
@@ -1142,7 +1152,7 @@ pub fn flick_cast_with_provider(
                         prev_center = None;
                         last_sent = None;
                         on_target_miss_streak = 0;
-                        relaxed_solid_streak = 0;
+                        relaxed_solid_confirm = None;
 
                         if let Some(center) = probe.detected_center {
                             missing_streak = 0;
@@ -1238,7 +1248,7 @@ pub fn flick_cast_with_provider(
                         let Some(center) = probe.detected_center.filter(|_| probe.from_white_template) else {
                             prev_center = None;
                             last_sent = None;
-                            relaxed_solid_streak = 0;
+                            relaxed_solid_confirm = None;
                             missing_streak += 1;
                             if missing_streak >= missing_limit {
                                 break FlickCancelReason::ReticleLost;
@@ -1290,25 +1300,35 @@ pub fn flick_cast_with_provider(
                         let solid_ok = is_reticle_solid_lock(&probe, cfg.min_solid_confidence);
                         let needs_two_frame =
                             requires_two_frame_solid_confirm(&probe, cfg.min_solid_confidence);
-                        if solid_ok {
-                            relaxed_solid_streak = if needs_two_frame {
-                                relaxed_solid_streak.saturating_add(1)
-                            } else {
-                                2
+
+                        let advance_relaxed_solid =
+                            |slot: &mut Option<(usize, (f64, f64))>, c: RefPoint| -> bool {
+                                if !needs_two_frame {
+                                    *slot = None;
+                                    return true;
+                                }
+                                let next_streak = match *slot {
+                                    Some((prev_s, (px, py)))
+                                        if (f64::from(c.x) - px).hypot(f64::from(c.y) - py)
+                                            <= RELAXED_SOLID_MAX_SHIFT_PX =>
+                                    {
+                                        prev_s.saturating_add(1)
+                                    }
+                                    _ => 1,
+                                };
+                                *slot = Some((next_streak, (f64::from(c.x), f64::from(c.y))));
+                                next_streak >= 2
                             };
-                        } else {
-                            relaxed_solid_streak = 0;
-                        }
 
                         if solid_ok && dist <= cfg.tolerance_px {
-                            if relaxed_solid_streak >= 2 {
+                            if advance_relaxed_solid(&mut relaxed_solid_confirm, center) {
                                 return Ok(InternalAimExit::CastReleased {
                                     drop_xy: center,
                                     steps,
                                 });
                             }
                             // R2: Bright-water / OOD geometric `Solid` requires 2 consecutive
-                            // confirmed frames before release.
+                            // spatially consistent frames (`<= 18 px` bg-aligned) before release.
                             hint = Some(center);
                             if cfg.step_settle_ms > 0 {
                                 let settle = Duration::from_millis(cfg.step_settle_ms);
@@ -1316,6 +1336,9 @@ pub fn flick_cast_with_provider(
                                 ctx.sleep_interruptible(settle)?;
                             }
                             continue;
+                        }
+                        if !solid_ok {
+                            relaxed_solid_confirm = None;
                         }
 
                         if steps >= cfg.max_steps {
@@ -1373,10 +1396,19 @@ pub fn flick_cast_with_provider(
 
                         if dx == 0 && dy == 0 {
                             if solid_ok {
-                                return Ok(InternalAimExit::CastReleased {
-                                    drop_xy: center,
-                                    steps,
-                                });
+                                if advance_relaxed_solid(&mut relaxed_solid_confirm, center) {
+                                    return Ok(InternalAimExit::CastReleased {
+                                        drop_xy: center,
+                                        steps,
+                                    });
+                                }
+                                hint = Some(center);
+                                if cfg.step_settle_ms > 0 {
+                                    let settle = Duration::from_millis(cfg.step_settle_ms);
+                                    min_fresh_after = ctx.now() + settle;
+                                    ctx.sleep_interruptible(settle)?;
+                                }
+                                continue;
                             }
                             if micro_probe_idx >= MICRO_PROBE_OFFSETS_PX.len() {
                                 break FlickCancelReason::OnTargetMiss;
@@ -1388,6 +1420,7 @@ pub fn flick_cast_with_provider(
                             }
                             continue;
                         }
+                        relaxed_solid_confirm = None;
                         ctx.move_rel(dx, dy, &frame)?;
                         let move_at = ctx.now();
                         let settle = Duration::from_millis(cfg.step_settle_ms);
@@ -1414,7 +1447,7 @@ pub fn flick_cast_with_provider(
                         last_sent = None;
                         red_streak = 0;
                         on_target_miss_streak = 0;
-                        relaxed_solid_streak = 0;
+                        relaxed_solid_confirm = None;
                         missing_streak += 1;
                         if missing_streak >= missing_limit {
                             break FlickCancelReason::ReticleLost;
