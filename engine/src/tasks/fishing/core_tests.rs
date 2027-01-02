@@ -10341,6 +10341,27 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
     assert!(!probe_both.ood_white_override);
     assert_eq!(effective_reticle_label(&probe_both, 0.72), ReticleClass::Red);
 
+    // R3 (off-target hint): When `hint` misses locally (`(1050, 550)`) and falls back to full-frame
+    // white scan hitting `(640, 320)`, the red scan MUST NOT stay trapped inside the stale hint
+    // ROI — it must still detect the real Red reticle at `(260, 220)` over OOD bright-water white!
+    let probe_both_off_hint = probe_cast_reticle(
+        &vision,
+        &v_both,
+        Some(RefPoint::new(1050, 550)),
+        RefPoint::new(1050, 550),
+        &mut ood_none_cls,
+    )
+    .unwrap();
+    assert!(
+        probe_both_off_hint.ood_red_override,
+        "off-target hint falling back to full-frame white MUST still detect full-frame Red reticle"
+    );
+    assert!(!probe_both_off_hint.ood_white_override);
+    assert_eq!(
+        effective_reticle_label(&probe_both_off_hint, 0.72),
+        ReticleClass::Red
+    );
+
     // Case G (Required #2): Two bright-water OOD `Solid` frames jumping `32 px > 18 px` inside the
     // tolerance circle MUST NOT chain into a 2-frame release!
     {

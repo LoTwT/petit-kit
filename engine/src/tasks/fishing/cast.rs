@@ -407,16 +407,20 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         }
     }
 
-    // Fast path under OOD bright-water tracking: when `hint` already matched a confirmed
-    // bright-water white bobber (`>= 0.72`), check only local red candidates around `hint`
-    // instead of cascading into a redundant full-frame 1280×720 red top-hat scan (~80 ms).
-    let (initial_red_cands, red_searched_full_frame) = match (hint, ood_white_fallback.is_some()) {
-        (Some(hpt), true) => (vision.detect_red_cast_reticle_local_hint(view, hpt), true),
-        _ => {
-            let scan = vision.detect_red_cast_reticle_scan(view, hint);
-            (scan.candidates, scan.searched_full_frame)
-        }
-    };
+    // Fast path under OOD bright-water tracking: ONLY when `hint` locally matched a confirmed
+    // bright-water white bobber (`!initial_scan.searched_full_frame`) check local red candidates
+    // around `hint` instead of cascading into a redundant full-frame 1280×720 red top-hat scan
+    // (~80 ms). Report `red_searched_full_frame = false` truthfully so open water (empty local
+    // red candidates) still incurs zero full-frame scan while local shore red clutter retains the
+    // R3 full-frame fallback below.
+    let (initial_red_cands, red_searched_full_frame) =
+        match (hint, !initial_scan.searched_full_frame && ood_white_fallback.is_some()) {
+            (Some(hpt), true) => (vision.detect_red_cast_reticle_local_hint(view, hpt), false),
+            _ => {
+                let scan = vision.detect_red_cast_reticle_scan(view, hint);
+                (scan.candidates, scan.searched_full_frame)
+            }
+        };
     let mut tested_cands: Vec<RefPoint> = Vec::new();
     let mut ood_red_fallback: Option<ReticleProbeResult> = None;
 

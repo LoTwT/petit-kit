@@ -2042,8 +2042,8 @@ impl FishingVision {
 
         let rx_lo = ((48.0 * scale).round() as i32).max(36);
         let rx_hi = ((72.0 * scale).round() as i32).min(92);
-        // (admitted, dashed_only, mean_c, cov72, tr, p50, c_thr, crest_c)
-        let mut best_ring: Option<(bool, bool, f64, f64, usize, f64, f64, [f64; ANGLES])> = None;
+        // (admit_tier: 2=standard, 1=dashed_bw, 0=none, mean_c, cov72, tr, p50, c_thr, crest_c)
+        let mut best_ring: Option<(u8, f64, f64, usize, f64, f64, [f64; ANGLES])> = None;
         let mut contrasts = [0.0_f64; ANGLES];
         let mut crest_c = [0.0_f64; ANGLES];
         let mut on_flags = [false; ANGLES];
@@ -2142,12 +2142,18 @@ impl FishingVision {
                     && mean_c >= (0.35 * c_thr).max(7.5)
                     && on_mean_c >= c_thr * 1.12
                     && quads_hit >= 3;
-                let admitted = standard_ok || dashed_bw_ok;
+                let admit_tier: u8 = if standard_ok {
+                    2
+                } else if dashed_bw_ok {
+                    1
+                } else {
+                    0
+                };
 
                 let is_better = match best_ring {
                     None => true,
-                    Some((prev_adm, _, prev_mean, _, _, _, _, _)) => {
-                        (admitted && !prev_adm) || (admitted == prev_adm && mean_c > prev_mean)
+                    Some((prev_tier, prev_mean, _, _, _, _, _)) => {
+                        admit_tier > prev_tier || (admit_tier == prev_tier && mean_c > prev_mean)
                     }
                 };
                 if is_better {
@@ -2159,25 +2165,17 @@ impl FishingVision {
                     }
                     let mut c_copy = contrasts;
                     let p50 = median_f64(&mut c_copy);
-                    best_ring = Some((
-                        admitted,
-                        dashed_bw_ok,
-                        mean_c,
-                        cov72,
-                        tr,
-                        p50,
-                        c_thr,
-                        crest_c,
-                    ));
+                    best_ring = Some((admit_tier, mean_c, cov72, tr, p50, c_thr, crest_c));
                 }
             }
             rx_i += 2;
         }
 
-        let (admitted, dashed_only, _mean_c, cov, tr, p50, c_thr, best_crest_c) = best_ring?;
-        if !admitted {
+        let (admit_tier, _mean_c, cov, tr, p50, c_thr, best_crest_c) = best_ring?;
+        if admit_tier == 0 {
             return None;
         }
+        let dashed_only = admit_tier == 1;
         let ly_i = ly as usize;
         let lx_i = lx as usize;
         let py0 = ly_i.saturating_sub(12);

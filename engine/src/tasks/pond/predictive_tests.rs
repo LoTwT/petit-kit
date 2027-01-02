@@ -7359,7 +7359,7 @@ fn live_fix_post_red_push_tight_exclude_and_ordinary_solid_respects_gold_only() 
         }
     }
 
-    let run_case = |quality: TargetFishQuality, return_fish_at_786: bool| {
+    let run_case = |quality: TargetFishQuality, return_fish_at_786: bool, single_solid_then_miss: bool| {
         let clock = Arc::new(MockClock::new());
         let input = Arc::new(MockInputController::with_window(WindowState {
             hwnd: 1,
@@ -7383,6 +7383,7 @@ fn live_fix_post_red_push_tight_exclude_and_ordinary_solid_respects_gold_only() 
         let (ctx, _tmp) =
             make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "live_post_red");
         let seen_radii = Arc::new(Mutex::new(None));
+        let mut white_cls_calls = 0usize;
         let mut backend = PostRedBackend {
             seg: seg.clone(),
             seen_exclude_radii: Arc::clone(&seen_radii),
@@ -7395,11 +7396,20 @@ fn live_fix_post_red_push_tight_exclude_and_ordinary_solid_respects_gold_only() 
                         probs: [0.01, 0.01, 0.02, 0.96],
                     })
                 } else {
-                    Ok(ReticleClassification {
-                        label: ReticleClass::Solid,
-                        confidence: 0.96,
-                        probs: [0.01, 0.01, 0.96, 0.02],
-                    })
+                    white_cls_calls += 1;
+                    if single_solid_then_miss && white_cls_calls >= 2 {
+                        Ok(ReticleClassification {
+                            label: ReticleClass::Miss,
+                            confidence: 0.96,
+                            probs: [0.01, 0.96, 0.02, 0.01],
+                        })
+                    } else {
+                        Ok(ReticleClassification {
+                            label: ReticleClass::Solid,
+                            confidence: 0.96,
+                            probs: [0.01, 0.01, 0.96, 0.02],
+                        })
+                    }
                 }
             }),
         };
@@ -7445,7 +7455,7 @@ fn live_fix_post_red_push_tight_exclude_and_ordinary_solid_respects_gold_only() 
 
     // Case 1: Real fish at (786, 297) (34 px from reticle (752, 295), 92 px from pre-aim (867, 335)).
     // Tight 28x24 exclusion + `!did_live_handoff` 230 px snap radius re-acquires and casts cleanly!
-    let (out_reacq, radii) = run_case(TargetFishQuality::All, true);
+    let (out_reacq, radii) = run_case(TargetFishQuality::All, true, false);
     assert_eq!(radii, Some((28.0, 24.0)));
     assert!(
         matches!(out_reacq, FlickCastOutcome::CastReleased { .. }),
@@ -7454,17 +7464,30 @@ fn live_fix_post_red_push_tight_exclude_and_ordinary_solid_respects_gold_only() 
 
     // Case 2: Post-red-push occluded fish under Solid ring for `TargetFishQuality::All` ->
     // `ordinary_post_move_solid` confirms across 2 frames and releases cleanly!
-    let (out_ordinary, _) = run_case(TargetFishQuality::All, false);
+    let (out_ordinary, _) = run_case(TargetFishQuality::All, false, false);
     assert!(
         matches!(out_ordinary, FlickCastOutcome::CastReleased { .. }),
         "TargetFishQuality::All post-move verified Solid must release via ordinary_post_move_solid, got {out_ordinary:?}"
     );
 
-    // Case 3: Same occluded Solid ring under `TargetFishQuality::GoldOnly` ->
+    // Case 3: Single-frame AI `Solid(0.96)` followed by `Miss` under `ordinary_post_move_solid`
+    // MUST NOT release (proves `effective_needs_two_frame = true` even for high-conf AI Solid!).
+    let (out_single_flash, _) = run_case(TargetFishQuality::All, false, true);
+    assert!(
+        matches!(out_single_flash, FlickCastOutcome::Cancelled { .. }),
+        "single-frame Solid -> Miss must NOT release via ordinary_post_move_solid, got {out_single_flash:?}"
+    );
+
+    // Case 4 & 5: Same occluded Solid ring under `GoldOnly` and `NormalOnly` ->
     // MUST NOT release on unverified fish!
-    let (out_gold, _) = run_case(TargetFishQuality::GoldOnly, false);
+    let (out_gold, _) = run_case(TargetFishQuality::GoldOnly, false, false);
     assert!(
         matches!(out_gold, FlickCastOutcome::Cancelled { .. }),
         "TargetFishQuality::GoldOnly must NEVER release via ordinary_post_move_solid, got {out_gold:?}"
+    );
+    let (out_normal, _) = run_case(TargetFishQuality::NormalOnly, false, false);
+    assert!(
+        matches!(out_normal, FlickCastOutcome::Cancelled { .. }),
+        "TargetFishQuality::NormalOnly must NEVER release via ordinary_post_move_solid, got {out_normal:?}"
     );
 }
