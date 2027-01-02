@@ -8546,3 +8546,463 @@ fn p0_bright_water_reticle_peak_recovers_via_reticle_cls_and_scaled_cancel_pull_
     acc.add_assign_delta(&snap1.delta_since(&FishingSessionStats::default()));
     assert_eq!(acc, snap1);
 }
+
+#[test]
+fn p1_v2_calibration_upgrades_v1_persists_grid_gain_and_plans_segmented_damped_moves() {
+    use crate::tasks::fishing::calibration::{
+        CalibrationConfidence, FlickCalibration, FLICK_CALIBRATION_VERSION,
+    };
+
+    let tmp = make_temp_dir("p1_cal_v2");
+    let path = tmp.0.join("fishing_calibration.json");
+
+    // 1. Legacy v1 JSON (no grid_gain / landing_bias) loads and upgrades transparently to v2.
+    let v1_json = serde_json::json!({
+        "version": 1,
+        "x": {
+            "px_per_mickey": 0.4,
+            "ema_px_per_mickey": 0.4,
+            "sample_count": 3,
+            "confidence": "confirmed",
+            "recent_samples": [0.4, 0.4]
+        },
+        "y": {
+            "px_per_mickey": 0.4,
+            "ema_px_per_mickey": 0.4,
+            "sample_count": 3,
+            "confidence": "confirmed",
+            "recent_samples": [0.4, 0.4]
+        }
+    });
+    fs::write(&path, serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
+
+    let store = CalibrationStore::read_write(&path);
+    let loaded = store.load();
+    assert_eq!(loaded.version, FLICK_CALIBRATION_VERSION);
+    assert_eq!(loaded.x.confidence, CalibrationConfidence::Confirmed);
+    assert_eq!(loaded.grid_multiplier_at(RefPoint::new(200, 120)), 1.0);
+
+    // 2. Position-aware observe updates the matching 3×3 grid cell and persists v2 atomically.
+    let mut tracker = AdaptiveFlickTracker::new(store.clone());
+    tracker.begin_attempt();
+    // Sent 100 mickeys at 0.4 px/mickey -> expected 40 px; actual 32 px -> req_mul = 1.25.
+    // Smooths from neutral 1.0 baseline via alpha = 0.20 -> 1.05.
+    let _ = tracker.observe_move_at(100, 0, 32.0, 0.0, RefPoint::new(200, 120));
+    let cell_mul = tracker.working().grid_multiplier_at(RefPoint::new(200, 120));
+    assert!(
+        (cell_mul - 1.05).abs() < 0.01,
+        "3x3 grid cell (0,0) should smooth from 1.0 baseline toward 1.25 (expected ~1.05), got {cell_mul}"
+    );
+    assert_eq!(
+        tracker.working().grid_multiplier_at(RefPoint::new(1100, 600)),
+        1.0,
+        "uncalibrated cell (2,2) must remain 1.0"
+    );
+    assert!(tracker.commit().unwrap());
+
+    let reloaded = store.load();
+    assert_eq!(reloaded.version, 2);
+    assert!((reloaded.grid_multiplier_at(RefPoint::new(200, 120)) - 1.05).abs() < 0.01);
+
+    // 3. Segmented braking & cold-start damping on long moves (> 105 px) vs 1.0 on <= 105 px.
+    let cold_tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    let (raw_long, _) = cold_tracker.plan_move(240.0, 0.0, 2000, 2000);
+    let (damped_long, _) =
+        cold_tracker.plan_move_damped(240.0, 0.0, RefPoint::new(640, 360), 2000, 2000);
+    assert!(
+        damped_long < raw_long && (f64::from(damped_long) / f64::from(raw_long) - 0.78).abs() < 0.03,
+        "cold-start long flick must apply 0.78x damping (raw={raw_long}, damped={damped_long})"
+    );
+    let (raw_short, _) = cold_tracker.plan_move(80.0, 0.0, 2000, 2000);
+    let (damped_short, _) =
+        cold_tracker.plan_move_damped(80.0, 0.0, RefPoint::new(640, 360), 2000, 2000);
+    assert_eq!(raw_short, damped_short, "precision <= 105 px move keeps 1.0 direct convergence");
+
+    // 4. R3: Cold-start global DPI divergence (`0.22 px/mickey` vs default `0.3125`) must NOT
+    //    pollute `grid_gain` during `Cold`/`Probing`; only once `Confirmed` does `observe_move_at`
+    //    smooth local `grid_gain` from the neutral `1.0` baseline.
+    let mut cold_div = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    cold_div.begin_attempt();
+    let corner = RefPoint::new(150, 120);
+    // Step 1 (`Cold -> Probing`) at 0.22 px/mickey:
+    cold_div.observe_move_at(200, 0, 44.0, 0.0, corner);
+    assert_eq!(
+        cold_div.working().grid_multiplier_at(corner),
+        1.0,
+        "Cold move must not pollute 3x3 grid_gain with global DPI divergence"
+    );
+    // Step 2 (`Probing -> Confirmed`) at 0.22 px/mickey:
+    cold_div.observe_move_at(200, 0, 44.0, 0.0, corner);
+    assert_eq!(
+        cold_div.working().x.confidence,
+        CalibrationConfidence::Confirmed
+    );
+    assert_eq!(
+        cold_div.working().grid_multiplier_at(corner),
+        1.0,
+        "Probing->Confirmed move must still keep grid_gain neutral"
+    );
+    // Step 3 (already `Confirmed`) with local perspective foreshortening (actual 35 px vs 44 px expected -> ratio ~1.257):
+    cold_div.observe_move_at(200, 0, 35.0, 0.0, corner);
+    let smoothed = cold_div.working().grid_multiplier_at(corner);
+    assert!(
+        smoothed > 1.02 && smoothed < 1.15,
+        "Confirmed local foreshortening must smooth gently from 1.0 baseline (got {smoothed})"
+    );
+
+    // 5. F1: `landing_bias` EMA update and out-of-bounds validation.
+    let mut cal_bias = FlickCalibration::default();
+    cal_bias.observe_landing_bias(10.0, -8.0);
+    assert!(cal_bias.landing_bias[0] > 0.0 && cal_bias.landing_bias[1] < 0.0);
+    assert!(cal_bias.is_valid());
+    cal_bias.landing_bias[0] = 30.0;
+    assert!(!cal_bias.is_valid());
+
+    // 6. Out-of-bounds grid_gain fails validation.
+    let mut bad = FlickCalibration::default();
+    bad.grid_gain[1][1] = 3.5;
+    assert!(!bad.is_valid());
+}
+
+#[test]
+fn p1_fast_bite_hint_and_hud_occlusion_pure_visual_classifier() {
+    use crate::tasks::fishing::reel::{wait_for_bite_with_hint, BiteOutcome, WaitBiteConfig};
+    use crate::tasks::fishing::vision::HudOcclusionKind;
+
+    let vision = FishingVision::new().unwrap();
+    let dialogue = DialogueDetector::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Part A: `detect_bite_with_hint` finds bite icon inside local 240x220 window AND
+    // `wait_for_bite_with_hint` falls back to full BITE_SEARCH_ROI after 200 ms when bite is
+    // outside the local hint window.
+    let mut img_local = base_water_scene();
+    draw_bite_icon(&mut img_local, 610, 250);
+    let f_local = frame_from_bgr(1, Instant::now(), &img_local);
+    let v_local = FrameView::new(&f_local).unwrap();
+    assert!(
+        vision
+            .detect_bite_with_hint(&v_local, Some(RefPoint::new(630, 330)))
+            .is_some(),
+        "fast_bite local hint must detect bite icon above bobber"
+    );
+    assert!(
+        vision
+            .detect_bite_with_hint(&v_local, Some(RefPoint::new(260, 560)))
+            .is_none(),
+        "local hint far away from bite icon should miss locally until 200 ms full fallback"
+    );
+
+    let clock = Arc::new(MockClock::new());
+    let input = TimedMockInput::new(Arc::clone(&clock));
+    let frames = ResponsiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Box::new(move |seq, now, _| {
+            let mut img = base_water_scene();
+            draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            draw_bite_icon(&mut img, 610, 250);
+            frame_from_bgr(seq, now, &img)
+        }),
+    );
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+    let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+    let out = wait_for_bite_with_hint(
+        &ctx,
+        &vision,
+        &dialogue,
+        &stamina,
+        &mut guard,
+        &WaitBiteConfig {
+            timeout_ms: 1_000,
+            poll_interval_ms: 40,
+            ..Default::default()
+        },
+        Some(RefPoint::new(260, 560)), // deliberately far from (610, 250)
+        None::<fn(&FrameView<'_>, Instant, Instant) -> bool>,
+    )
+    .unwrap();
+    assert!(
+        matches!(out, BiteOutcome::Bitten { .. }),
+        "wait_for_bite_with_hint must catch distant bite via 200 ms full fallback, got {out:?}"
+    );
+
+    // Part B: Pure-visual `classify_hud_occlusion` distinguishes ModalDialog, IncomingCall,
+    // MapOverlay, and Unknown without OCR.
+    let mut modal_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [28, 30, 32]).unwrap();
+    fill_rect(&mut modal_img, RefRect::new(400, 180, 480, 360), [215, 220, 228]);
+    let f_modal = frame_from_bgr(2, Instant::now(), &modal_img);
+    assert_eq!(
+        vision.classify_hud_occlusion(&FrameView::new(&f_modal).unwrap()),
+        HudOcclusionKind::ModalDialog
+    );
+
+    let mut call_img = base_water_scene();
+    fill_rect(&mut call_img, RefRect::new(460, 60, 380, 110), [235, 238, 240]);
+    fill_rect(&mut call_img, RefRect::new(720, 90, 44, 44), [40, 210, 50]); // green accept
+    fill_rect(&mut call_img, RefRect::new(780, 90, 44, 44), [40, 45, 225]); // red decline
+    let f_call = frame_from_bgr(3, Instant::now(), &call_img);
+    assert_eq!(
+        vision.classify_hud_occlusion(&FrameView::new(&f_call).unwrap()),
+        HudOcclusionKind::IncomingCall
+    );
+
+    let map_img = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [145, 195, 225]).unwrap();
+    let f_map = frame_from_bgr(4, Instant::now(), &map_img);
+    assert_eq!(
+        vision.classify_hud_occlusion(&FrameView::new(&f_map).unwrap()),
+        HudOcclusionKind::MapOverlay
+    );
+
+    let f_water = frame_from_bgr(5, Instant::now(), &base_water_scene());
+    assert_eq!(
+        vision.classify_hud_occlusion(&FrameView::new(&f_water).unwrap()),
+        HudOcclusionKind::Unknown
+    );
+}
+
+#[test]
+fn p1_is_clamped_early_exit_and_six_direction_micro_probing() {
+    use crate::tasks::fishing::cast::FlickCancelReason;
+
+    let vision = FishingVision::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // Part A: `is_clamped` early exit — reticle stays frozen at (440, 320) despite large moves
+    // toward (640, 320); must abort as `OutOfRangeRed` after 3 clamped moves instead of burning
+    // all `max_steps = 12`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    draw_cast_reticle(&mut img, RefPoint::new(440, 320), true);
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, _: i32, _: i32| Ok(make_cls(ReticleClass::Miss));
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                max_steps: 12,
+                timeout_ms: 4_000,
+                initial_appear_wait_ms: 20,
+                step_settle_ms: 20,
+                cancel_pull_steps: 0,
+                water_cancel_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OutOfRangeRed,
+                    steps,
+                    ..
+                } if steps == 3
+            ),
+            "is_clamped must abort early after 3 stalled large moves instead of 12 steps, got {out:?}"
+        );
+    }
+
+    // Part B: 6-direction 16 px MicroProbing — reticle sits right on target (640, 320) as `Miss`,
+    // while true `Solid` hitbox is shifted +16 px right at (656, 320). MicroProbing must nudge
+    // to (656, 320) and release `CastReleased` instead of cancelling `OnTargetMiss`!
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let reticle_xy = Arc::new(Mutex::new((640.0_f64, 320.0_f64)));
+        let r_obs = Arc::clone(&reticle_xy);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                let mut pos = r_obs.lock().unwrap();
+                pos.0 += f64::from(*dx) / 3.2;
+                pos.1 += f64::from(*dy) / 3.2;
+            }
+        }));
+        let r_fr = Arc::clone(&reticle_xy);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let (rx, ry) = *r_fr.lock().unwrap();
+                    let solid = (rx - 656.0).hypot(ry - 320.0) <= 6.0;
+                    draw_cast_reticle(
+                        &mut img,
+                        RefPoint::new(rx.round() as u32, ry.round() as u32),
+                        !solid,
+                    );
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let r_cls = Arc::clone(&reticle_xy);
+        let mut cls = move |_: &BgrImage, _: i32, _: i32| {
+            let (rx, ry) = *r_cls.lock().unwrap();
+            if (rx - 656.0).hypot(ry - 320.0) <= 6.0 {
+                Ok(make_cls(ReticleClass::Solid))
+            } else {
+                Ok(make_cls(ReticleClass::Miss))
+            }
+        };
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                tolerance_px: 28.0,
+                max_steps: 8,
+                initial_appear_wait_ms: 20,
+                step_settle_ms: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(out, FlickCastOutcome::CastReleased { steps, .. } if steps >= 1),
+            "6-direction MicroProbing must locate offset Solid hitbox instead of OnTargetMiss, got {out:?}"
+        );
+    }
+
+    // Part C (R4): Non-zero residual error (`dist = 5 px`, reticle hovering at 635, 320 when
+    // targeting 640, 320 -> `dx != 0`) must still enter 6-direction MicroProbing after 2 near-target
+    // Miss frames AND converge cleanly to `OnTargetMiss` (not `StepLimitReached`) if all 6 fail.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let reticle_xy = Arc::new(Mutex::new((635.0_f64, 320.0_f64)));
+        let r_obs = Arc::clone(&reticle_xy);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+                let mut pos = r_obs.lock().unwrap();
+                // Simulate slight quantization keeping the initial center step at (636, 320)
+                // (4 px residual != 0), while allowing 16 px micro-probe hops to move freely.
+                if dx.abs() <= 20 && dy.abs() <= 20 {
+                    pos.0 = 636.0;
+                    pos.1 = 320.0;
+                } else {
+                    pos.0 += f64::from(*dx) / 3.2;
+                    pos.1 += f64::from(*dy) / 3.2;
+                }
+            }
+        }));
+        let r_fr = Arc::clone(&reticle_xy);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, held| {
+                let mut img = base_water_scene();
+                if held.left_mouse {
+                    let (rx, ry) = *r_fr.lock().unwrap();
+                    draw_cast_reticle(
+                        &mut img,
+                        RefPoint::new(rx.round() as u32, ry.round() as u32),
+                        true,
+                    );
+                } else {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+        let mut cls = |_: &BgrImage, _: i32, _: i32| Ok(make_cls(ReticleClass::Miss));
+        let out = flick_cast(
+            &ctx,
+            &vision,
+            &stamina,
+            &mut guard,
+            &mut cls,
+            &mut tracker,
+            &FlickCastConfig {
+                target: RefPoint::new(640, 320),
+                tolerance_px: 28.0,
+                max_steps: 20,
+                timeout_ms: 4_000,
+                initial_appear_wait_ms: 20,
+                step_settle_ms: 20,
+                cancel_pull_steps: 0,
+                water_cancel_settle_ms: 40,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                out,
+                FlickCastOutcome::Cancelled {
+                    reason: FlickCancelReason::OnTargetMiss,
+                    steps,
+                    ..
+                } if steps >= 6 && steps < 20
+            ),
+            "residual near-target Miss must sweep all 6 micro-probes and cancel OnTargetMiss (not StepLimitReached), got {out:?}"
+        );
+    }
+}

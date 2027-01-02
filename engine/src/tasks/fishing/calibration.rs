@@ -8,6 +8,7 @@
 //! - Persists atomically via a same-directory temp file + close + atomic rename (Windows/Unix
 //!   compatible), and strictly forbids any disk writes in `ReadOnly` / `MemoryOnly` modes.
 
+use crate::game::{RefPoint, REF_HEIGHT, REF_WIDTH};
 use crate::runtime::RuntimeError;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -15,8 +16,24 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Current JSON schema version for persisted [`FlickCalibration`].
-pub const FLICK_CALIBRATION_VERSION: u32 = 1;
+/// Current JSON schema version for persisted [`FlickCalibration`] (v2 adds 3×3 perspective
+/// `grid_gain` and `landing_bias`; [`CalibrationStore::load`] transparently upgrades v1 files).
+pub const FLICK_CALIBRATION_VERSION: u32 = 2;
+
+/// Legacy schema version accepted transparently by [`CalibrationStore::load`].
+pub const FLICK_CALIBRATION_LEGACY_VERSION: u32 = 1;
+
+/// Physical bounds for local 3×3 perspective grid gain multipliers (`0.0` = uncalibrated).
+pub const GRID_GAIN_MIN: f64 = 0.65;
+pub const GRID_GAIN_MAX: f64 = 1.55;
+/// Maximum persisted landing bias magnitude per axis (720p px).
+pub const MAX_LANDING_BIAS_PX: f64 = 24.0;
+/// Cold-start safety damping factor applied when either axis has no confirmed calibration yet.
+const COLD_START_DAMPING: f64 = 0.78;
+/// EMA alpha for local 3×3 perspective gain grid cells.
+const GRID_GAIN_EMA_ALPHA: f64 = 0.20;
+/// EMA alpha for persistent landing bias updates.
+const LANDING_BIAS_EMA_ALPHA: f64 = 0.22;
 
 /// Default filename stored beside `petit-kit.json`.
 pub const DEFAULT_CALIBRATION_FILENAME: &str = "fishing_calibration.json";
@@ -212,12 +229,20 @@ impl AxisCalibration {
     }
 }
 
-/// Versioned horizontal & vertical flick calibration persisted as JSON.
+/// Versioned horizontal & vertical flick calibration persisted as JSON (`v2` adds 3×3 screen
+/// perspective gain grid and EMA landing bias; `v1` files are loaded & upgraded transparently).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlickCalibration {
     pub version: u32,
     pub x: AxisCalibration,
     pub y: AxisCalibration,
+    /// 3×3 screen-region perspective gain multiplier (`0.0` = uncalibrated, else `0.65..=1.55`).
+    /// Indexed as `grid_gain[row][col]` where `row ∈ 0..3` (top/mid/bottom), `col ∈ 0..3` (left/mid/right).
+    #[serde(default)]
+    pub grid_gain: [[f64; 3]; 3],
+    /// EMA landing bias `(dx, dy)` in canonical 720p px (`-24.0..=24.0`).
+    #[serde(default)]
+    pub landing_bias: [f64; 2],
 }
 
 impl Default for FlickCalibration {
@@ -226,14 +251,84 @@ impl Default for FlickCalibration {
             version: FLICK_CALIBRATION_VERSION,
             x: AxisCalibration::default(),
             y: AxisCalibration::default(),
+            grid_gain: [[0.0; 3]; 3],
+            landing_bias: [0.0, 0.0],
         }
     }
 }
 
 impl FlickCalibration {
-    /// Validate schema version and both axes.
+    /// Map a canonical `1280×720` point to its `(row, col)` cell in the 3×3 perspective grid.
+    pub fn grid_cell(pt: RefPoint) -> (usize, usize) {
+        let col = ((pt.x.min(REF_WIDTH - 1) * 3) / REF_WIDTH) as usize;
+        let row = ((pt.y.min(REF_HEIGHT - 1) * 3) / REF_HEIGHT) as usize;
+        (row.min(2), col.min(2))
+    }
+
+    /// Return the active 3×3 perspective gain multiplier at `pt` (`1.0` when uncalibrated).
+    pub fn grid_multiplier_at(&self, pt: RefPoint) -> f64 {
+        let (r, c) = Self::grid_cell(pt);
+        let v = self.grid_gain[r][c];
+        if v.is_finite() && (GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&v) {
+            v
+        } else {
+            1.0
+        }
+    }
+
+    /// Update the 3×3 perspective grid multiplier at `pt` from an observed ratio `obs_ratio`.
+    /// Uninitialized cells (`0.0`) smooth from the neutral `1.0` baseline rather than snapping
+    /// 100% to a single noisy sample.
+    pub fn observe_grid_ratio(&mut self, pt: RefPoint, obs_ratio: f64) {
+        if !obs_ratio.is_finite() || !(GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&obs_ratio) {
+            return;
+        }
+        let (r, c) = Self::grid_cell(pt);
+        let cur = self.grid_gain[r][c];
+        let baseline = if cur > 0.0 && (GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&cur) {
+            cur
+        } else {
+            1.0
+        };
+        let next = (1.0 - GRID_GAIN_EMA_ALPHA) * baseline + GRID_GAIN_EMA_ALPHA * obs_ratio;
+        self.grid_gain[r][c] = round4(next.clamp(GRID_GAIN_MIN, GRID_GAIN_MAX));
+    }
+
+    /// Update EMA landing bias `(dx, dy)` in canonical 720p pixels.
+    pub fn observe_landing_bias(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let bx = (1.0 - LANDING_BIAS_EMA_ALPHA) * self.landing_bias[0]
+            + LANDING_BIAS_EMA_ALPHA * dx.clamp(-MAX_LANDING_BIAS_PX, MAX_LANDING_BIAS_PX);
+        let by = (1.0 - LANDING_BIAS_EMA_ALPHA) * self.landing_bias[1]
+            + LANDING_BIAS_EMA_ALPHA * dy.clamp(-MAX_LANDING_BIAS_PX, MAX_LANDING_BIAS_PX);
+        self.landing_bias = [
+            round4(bx.clamp(-MAX_LANDING_BIAS_PX, MAX_LANDING_BIAS_PX)),
+            round4(by.clamp(-MAX_LANDING_BIAS_PX, MAX_LANDING_BIAS_PX)),
+        ];
+    }
+
+    /// Validate schema version (`v1` or `v2`), both axes, 3×3 grid, and landing bias bounds.
     pub fn is_valid(&self) -> bool {
-        self.version == FLICK_CALIBRATION_VERSION && self.x.is_valid() && self.y.is_valid()
+        let ver_ok = self.version == FLICK_CALIBRATION_VERSION
+            || self.version == FLICK_CALIBRATION_LEGACY_VERSION;
+        if !ver_ok || !self.x.is_valid() || !self.y.is_valid() {
+            return false;
+        }
+        for row in &self.grid_gain {
+            for &v in row {
+                if !v.is_finite() || (v != 0.0 && !(GRID_GAIN_MIN..=GRID_GAIN_MAX).contains(&v)) {
+                    return false;
+                }
+            }
+        }
+        for &b in &self.landing_bias {
+            if !b.is_finite() || b.abs() > MAX_LANDING_BIAS_PX {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -333,7 +428,11 @@ impl CalibrationStore {
             }
         };
         match serde_json::from_str::<FlickCalibration>(&raw) {
-            Ok(cal) if cal.is_valid() => cal,
+            Ok(mut cal) if cal.is_valid() => {
+                // Transparently upgrade valid legacy v1 calibration files in memory to v2.
+                cal.version = FLICK_CALIBRATION_VERSION;
+                cal
+            }
             Ok(cal) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -531,6 +630,65 @@ impl AdaptiveFlickTracker {
         (ox, oy)
     }
 
+    /// Position-aware variant of [`Self::observe_move`] that also updates the 3×3 perspective
+    /// gain grid cell around `at_xy` once every participating global axis is already `Confirmed`
+    /// (preventing cold-start global DPI divergence from polluting local perspective cells).
+    pub fn observe_move_at(
+        &mut self,
+        sent_dx: i32,
+        sent_dy: i32,
+        travel_dx: f64,
+        travel_dy: f64,
+        at_xy: RefPoint,
+    ) -> (bool, bool) {
+        let uses_x = sent_dx.abs() >= 10;
+        let uses_y = sent_dy.abs() >= 10;
+        let participating_confirmed = (uses_x || uses_y)
+            && (!uses_x || self.working.x.confidence == CalibrationConfidence::Confirmed)
+            && (!uses_y || self.working.y.confidence == CalibrationConfidence::Confirmed);
+        if participating_confirmed {
+            let expected_x = f64::from(sent_dx) * self.working.x.working_px_per_mickey();
+            let expected_y = f64::from(sent_dy) * self.working.y.working_px_per_mickey();
+            let expected_dist = expected_x.hypot(expected_y);
+            let actual_dist = travel_dx.hypot(travel_dy);
+            if expected_dist >= 16.0 && actual_dist >= 8.0 {
+                let dot = expected_x * travel_dx + expected_y * travel_dy;
+                if dot > 0.0 {
+                    // Ratio > 1.0 means actual travel fell short of expected (lower local
+                    // px/mickey), so required mickeys/px multiplier is `expected_dist / actual_dist`.
+                    let req_mul = expected_dist / actual_dist;
+                    self.working.observe_grid_ratio(at_xy, req_mul);
+                }
+            }
+        }
+        self.observe_move(sent_dx, sent_dy, travel_dx, travel_dy)
+    }
+
+    /// Compute the combined segmented-braking + cold-start + 3×3 perspective-gain scale factor
+    /// for a move of `(err_x, err_y)` starting near `reticle_xy`.
+    pub fn damping_scale_for(&self, err_x: f64, err_y: f64, reticle_xy: RefPoint) -> f64 {
+        if !(err_x.is_finite() && err_y.is_finite()) {
+            return 1.0;
+        }
+        let dist = err_x.hypot(err_y);
+        if dist < 1e-6 {
+            return 1.0;
+        }
+        let is_cold = self.working.x.confidence == CalibrationConfidence::Cold
+            || self.working.y.confidence == CalibrationConfidence::Cold;
+        let brake = if dist <= 105.0 {
+            1.0
+        } else if is_cold {
+            COLD_START_DAMPING
+        } else if dist <= 220.0 {
+            0.86
+        } else {
+            0.90
+        };
+        let grid_mul = self.working.grid_multiplier_at(reticle_xy);
+        brake * grid_mul
+    }
+
     /// Convert a 720p pixel error `(err_x, err_y)` into clamped relative mouse mickeys `(dx, dy)`.
     pub fn plan_move(&self, err_x: f64, err_y: f64, max_dx: i32, max_dy: i32) -> (i32, i32) {
         let max_dx = max_dx.abs();
@@ -550,10 +708,36 @@ impl AdaptiveFlickTracker {
         (dx, dy)
     }
 
+    /// Segmented-braking + cold-start + 3×3 perspective-gain move planner (MaaPetit 甩狙 2.0):
+    /// - `dist <= 105 px`: `1.0` direct 1-step convergence (prevents sluggish Zeno creep and
+    ///   keeps predictive lead ahead of swimming fish)
+    /// - `105 < dist <= 220 px`: `0.86` medium approach braking (or `0.78` when `Cold`)
+    /// - `dist > 220 px`: `0.90` long flick braking (or `0.78` when `Cold`)
+    /// - Local 3×3 perspective `grid_gain` multiplier around `reticle_xy`.
+    pub fn plan_move_damped(
+        &self,
+        err_x: f64,
+        err_y: f64,
+        reticle_xy: RefPoint,
+        max_dx: i32,
+        max_dy: i32,
+    ) -> (i32, i32) {
+        if !(err_x.is_finite() && err_y.is_finite()) {
+            return (0, 0);
+        }
+        let dist = err_x.hypot(err_y);
+        if dist < 1e-6 {
+            return (0, 0);
+        }
+        let scale = self.damping_scale_for(err_x, err_y, reticle_xy);
+        self.plan_move(err_x * scale, err_y * scale, max_dx, max_dy)
+    }
+
     /// Commit working calibration updates and persist according to [`CalibrationStoreMode`].
     ///
     /// Returns `Ok(true)` if persisted to disk, `Ok(false)` if skipped (`ReadOnly` / `MemoryOnly`).
     pub fn commit(&mut self) -> Result<bool, RuntimeError> {
+        self.working.version = FLICK_CALIBRATION_VERSION;
         if self.working.is_valid() {
             self.committed = self.working.clone();
         }
