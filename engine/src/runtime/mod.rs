@@ -2229,6 +2229,7 @@ mod tests {
                 frame: Arc::clone(&frame),
                 boxes: vec![],
                 draw: None,
+                metadata_json: None,
             }),
             "parent-dir traversal filename must be rejected"
         );
@@ -2238,6 +2239,7 @@ mod tests {
                 frame: Arc::clone(&frame),
                 boxes: vec![],
                 draw: None,
+                metadata_json: None,
             }),
             "absolute path filename must be rejected"
         );
@@ -2261,6 +2263,7 @@ mod tests {
                     // Attempt to paint bright white everywhere including the bottom-right UID area.
                     buf.fill(255);
                 })),
+                metadata_json: None,
             });
             assert!(queued);
         }
@@ -2315,6 +2318,7 @@ mod tests {
                 gs.wait();
                 gr.wait();
             })),
+            metadata_json: None,
         }));
         gate_started.wait();
         // Queue capacity=1: 1 item fits in buffer, next must immediately return false (drop, never block).
@@ -2323,12 +2327,14 @@ mod tests {
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         });
         let dropped = !small_writer.enqueue(DiagnosticRequest {
             filename: "buf2.png".into(),
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         });
         assert!(dropped, "full diagnostic queue must drop without blocking");
         assert!(small_writer.dropped_count() >= 1);
@@ -2365,6 +2371,7 @@ mod tests {
             frame,
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         }));
         writer.flush_and_shutdown();
 
@@ -2403,6 +2410,7 @@ mod tests {
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         }));
         let deadline = Instant::now() + Duration::from_secs(2);
         while writer.written_count() < 1 && Instant::now() < deadline {
@@ -2422,6 +2430,7 @@ mod tests {
                 frame: Arc::clone(&frame),
                 boxes: vec![],
                 draw: None,
+                metadata_json: None,
             }));
             // Wait for the worker to process the rejected write before exiting subscriber scope.
             let wait_dl = Instant::now() + Duration::from_secs(2);
@@ -2567,6 +2576,20 @@ mod tests {
             });
         assert_eq!(defaults.templates_dir, PathBuf::from("/base/assets/templates"));
         assert_eq!(defaults.models_dir, PathBuf::from("/base/assets/models"));
+        #[cfg(all(
+            target_os = "windows",
+            target_arch = "x86_64",
+            not(feature = "ort-download")
+        ))]
+        assert_eq!(
+            defaults.ort_dylib,
+            Some(PathBuf::from("/base").join("assets/runtime/win-x64/onnxruntime.dll"))
+        );
+        #[cfg(not(all(
+            target_os = "windows",
+            target_arch = "x86_64",
+            not(feature = "ort-download")
+        )))]
         assert_eq!(defaults.ort_dylib, None);
     }
 

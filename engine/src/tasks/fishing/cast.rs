@@ -17,17 +17,27 @@ use crate::tasks::fishing::rod::{
     current_or_fresh_frame, is_settled_idle_hud, retract_cast_and_wait_with_guard,
     sleep_and_capture_settled_after, DEFAULT_FISHING_FRAME_TIMEOUT_MS,
 };
-use crate::tasks::fishing::vision::{FishingVision, ReticleTemplateHit, StaminaVision};
+use crate::tasks::fishing::vision::{
+    FishingVision, ReticleTemplateHit, ReticleTemplateMatch, StaminaVision,
+};
 use crate::tasks::pond::tracker::{estimate_scene_translation_px, HalfGrayScene};
 use crate::vision::cv::{BgrImage, FrameView};
 use crate::vision::onnx_pool::LoadedModel;
 use crate::vision::VisionError;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Minimum classifier confidence to accept a red-ring candidate from
 /// `detect_red_cast_reticle_candidates`.
 pub(crate) const RED_RETICLE_MIN_CONFIDENCE: f32 = 0.70;
+/// Minimum classifier confidence to confirm `Red` dry land during an active cancel pull
+/// (aligned with MaaPetit `aim_and_cast.py:217-235`).
+pub(crate) const CANCEL_PULL_RED_MIN_CONFIDENCE: f32 = 0.55;
+/// Minimum `reticle_cls` confidence to recover a `Solid`/`Miss` lock from a bright-water bobber
+/// template peak whose elliptical ring contrast dropped below geometric threshold
+/// (`_refine_white_reticle`, aligned with MaaPetit `coastal_vision.py`).
+pub(crate) const BRIGHT_WATER_REFINE_MIN_CONF: f32 = 0.85;
 /// `reticle_cls` veto thresholds when white bobber template ring continuity is present
 /// (aligned with MaaPetit `coastal_vision.py:4005-4053`).
 pub(crate) const RETICLE_VETO_MISS_CONF: f32 = 0.50;
@@ -44,10 +54,37 @@ pub(crate) struct ReticleProbeResult {
     pub cls: ReticleClassification,
     /// Detected reticle center (either from white bobber template or confirmed hollow red ring).
     pub detected_center: Option<RefPoint>,
-    /// True when `detected_center` came from `detect_cast_reticle_template_with_hint`.
+    /// True when `detected_center` came from the white bobber template (confirmed or bright-water refined).
     pub from_white_template: bool,
     /// White bobber template hit carrying elliptical ring continuity (`is_solid()`), if any.
     pub tpl_hit: Option<ReticleTemplateHit>,
+    /// Matched bobber template scale (`0.60..=1.35`), cached to accelerate subsequent Aim polls.
+    pub detected_scale: Option<f64>,
+}
+
+/// Predict the next local search `hint` center after emitting `(cmd_dx, cmd_dy)` mickeys under
+/// working sensitivity `(gx, gy)` mickeys/px, keeping large flicks inside the `360×280` local ROI.
+pub(crate) fn predict_reticle_hint(
+    center: RefPoint,
+    cmd_dx: i32,
+    cmd_dy: i32,
+    gx: f64,
+    gy: f64,
+) -> RefPoint {
+    let pred_x = if gx.is_finite() && gx > 1e-3 {
+        f64::from(center.x) + f64::from(cmd_dx) / gx
+    } else {
+        f64::from(center.x)
+    };
+    let pred_y = if gy.is_finite() && gy > 1e-3 {
+        f64::from(center.y) + f64::from(cmd_dy) / gy
+    } else {
+        f64::from(center.y)
+    };
+    RefPoint::new(
+        pred_x.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+        pred_y.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+    )
 }
 
 /// Evaluate whether `probe` represents a valid `Solid` lock by combining `reticle_cls` confidence
@@ -116,6 +153,7 @@ pub(crate) fn effective_reticle_label(
 /// scan hollow red land-reticle candidates (falling back to a full-frame scan if local `hint`
 /// geometric candidates are all rejected by `reticle_cls`) and verify with `reticle_cls`
 /// (`Red`, conf >= 0.70); finally fall back to classifying `hint.unwrap_or(fallback_target)`.
+#[cfg(test)]
 pub(crate) fn probe_cast_reticle<C: ReticleClassifier + ?Sized>(
     vision: &FishingVision,
     view: &FrameView<'_>,
@@ -123,16 +161,115 @@ pub(crate) fn probe_cast_reticle<C: ReticleClassifier + ?Sized>(
     fallback_target: RefPoint,
     classifier: &mut C,
 ) -> Result<ReticleProbeResult, RuntimeError> {
-    if let Some(hit) = vision.detect_cast_reticle_template_with_hint(view, hint) {
-        let cls = classifier
-            .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
-            .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-        return Ok(ReticleProbeResult {
-            cls,
-            detected_center: Some(hit.center),
-            from_white_template: true,
-            tpl_hit: Some(hit),
-        });
+    probe_cast_reticle_with_scale(vision, view, hint, fallback_target, classifier, None)
+}
+
+/// Variant of [`probe_cast_reticle`] with optional `fast_scale` caching and bright-water
+/// `_refine_white_reticle` fallback (`score >= 0.72` + `reticle_cls` `Solid`/`Miss` >= 0.85).
+pub(crate) fn probe_cast_reticle_with_scale<C: ReticleClassifier + ?Sized>(
+    vision: &FishingVision,
+    view: &FrameView<'_>,
+    hint: Option<RefPoint>,
+    fallback_target: RefPoint,
+    classifier: &mut C,
+    fast_scale: Option<f64>,
+) -> Result<ReticleProbeResult, RuntimeError> {
+    probe_cast_reticle_with_options(
+        vision,
+        view,
+        hint,
+        fallback_target,
+        classifier,
+        fast_scale,
+        RED_RETICLE_MIN_CONFIDENCE,
+    )
+}
+
+fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
+    vision: &FishingVision,
+    view: &FrameView<'_>,
+    hint: Option<RefPoint>,
+    fallback_target: RefPoint,
+    classifier: &mut C,
+    fast_scale: Option<f64>,
+    red_min_confidence: f32,
+) -> Result<ReticleProbeResult, RuntimeError> {
+    let mut rejected_local_peak: Option<RefPoint> = None;
+    if let Some(matched) = vision.detect_cast_reticle_template_detailed(view, hint, fast_scale) {
+        match matched {
+            ReticleTemplateMatch::Confirmed(hit) => {
+                let cls = classifier
+                    .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
+                    .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                return Ok(ReticleProbeResult {
+                    cls,
+                    detected_center: Some(hit.center),
+                    from_white_template: true,
+                    tpl_hit: Some(hit),
+                    detected_scale: Some(hit.scale),
+                });
+            }
+            ReticleTemplateMatch::BrightWaterPeak(peak) => {
+                let cls = classifier
+                    .classify(view.frame_720(), peak.center.x as i32, peak.center.y as i32)
+                    .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                if matches!(cls.label, ReticleClass::Solid | ReticleClass::Miss)
+                    && cls.confidence >= BRIGHT_WATER_REFINE_MIN_CONF
+                {
+                    return Ok(ReticleProbeResult {
+                        cls,
+                        detected_center: Some(peak.center),
+                        from_white_template: true,
+                        tpl_hit: None,
+                        detected_scale: Some(peak.scale),
+                    });
+                }
+                if hint.is_some() {
+                    rejected_local_peak = Some(peak.center);
+                }
+            }
+        }
+    }
+
+    // If a local hint matched only a rejected bright-water peak (e.g. glare near stale hint),
+    // still perform one full-frame template scan so a moved reticle outside the hint ROI is found.
+    if let Some(rej) = rejected_local_peak {
+        if let Some(matched) = vision.detect_cast_reticle_template_detailed(view, None, fast_scale)
+        {
+            match matched {
+                ReticleTemplateMatch::Confirmed(hit) => {
+                    let cls = classifier
+                        .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
+                        .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                    return Ok(ReticleProbeResult {
+                        cls,
+                        detected_center: Some(hit.center),
+                        from_white_template: true,
+                        tpl_hit: Some(hit),
+                        detected_scale: Some(hit.scale),
+                    });
+                }
+                ReticleTemplateMatch::BrightWaterPeak(peak)
+                    if peak.center.x.abs_diff(rej.x) > 6 || peak.center.y.abs_diff(rej.y) > 6 =>
+                {
+                    let cls = classifier
+                        .classify(view.frame_720(), peak.center.x as i32, peak.center.y as i32)
+                        .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
+                    if matches!(cls.label, ReticleClass::Solid | ReticleClass::Miss)
+                        && cls.confidence >= BRIGHT_WATER_REFINE_MIN_CONF
+                    {
+                        return Ok(ReticleProbeResult {
+                            cls,
+                            detected_center: Some(peak.center),
+                            from_white_template: true,
+                            tpl_hit: None,
+                            detected_scale: Some(peak.scale),
+                        });
+                    }
+                }
+                ReticleTemplateMatch::BrightWaterPeak(_) => {}
+            }
+        }
     }
 
     let initial_cands = vision.detect_red_cast_reticle_candidates(view, hint);
@@ -142,12 +279,13 @@ pub(crate) fn probe_cast_reticle<C: ReticleClassifier + ?Sized>(
         let cls = classifier
             .classify(view.frame_720(), cand.x as i32, cand.y as i32)
             .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-        if cls.label == ReticleClass::Red && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE {
+        if cls.label == ReticleClass::Red && cls.confidence >= red_min_confidence {
             return Ok(ReticleProbeResult {
                 cls,
                 detected_center: Some(cand),
                 from_white_template: false,
                 tpl_hit: None,
+                detected_scale: None,
             });
         }
     }
@@ -169,12 +307,13 @@ pub(crate) fn probe_cast_reticle<C: ReticleClassifier + ?Sized>(
             let cls = classifier
                 .classify(view.frame_720(), cand.x as i32, cand.y as i32)
                 .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-            if cls.label == ReticleClass::Red && cls.confidence >= RED_RETICLE_MIN_CONFIDENCE {
+            if cls.label == ReticleClass::Red && cls.confidence >= red_min_confidence {
                 return Ok(ReticleProbeResult {
                     cls,
                     detected_center: Some(cand),
                     from_white_template: false,
                     tpl_hit: None,
+                    detected_scale: None,
                 });
             }
             full_tested += 1;
@@ -193,7 +332,131 @@ pub(crate) fn probe_cast_reticle<C: ReticleClassifier + ?Sized>(
         detected_center: None,
         from_white_template: false,
         tpl_hit: None,
+        detected_scale: None,
     })
+}
+
+/// Shared sensitivity-scaled dry-land cancel pull executed while LMB is still held.
+///
+/// - When `explicit_pull_dx != 0` (e.g. coastal's known `ocean_side.inland_sign() * 240`),
+///   emits exact `(explicit_pull_dx, explicit_pull_dy)` steps.
+/// - When `explicit_pull_dx == 0` (e.g. pond's arbitrary bank side), pulls toward 3-stage
+///   bank-aware dry-land waypoints (opposite `water_side_x` relative to screen center `640`),
+///   scaled by working `(gx, gy)` and clamped to `±360` mickeys per step.
+/// - Stops early as soon as `probe_cast_reticle_with_scale` confirms `Red` (`conf >= 0.55`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_scaled_cancel_pull<C: ReticleClassifier + ?Sized>(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    classifier: &mut C,
+    last_frame: &mut Arc<crate::platform::Frame>,
+    mut pull_hint: Option<RefPoint>,
+    fallback_target: RefPoint,
+    water_side_x: f64,
+    explicit_pull_dx: i32,
+    explicit_pull_dy: i32,
+    gx: f64,
+    gy: f64,
+    max_steps: usize,
+    step_settle_ms: u64,
+    min_solid_confidence: f32,
+    frame_timeout: Duration,
+    fast_scale: Option<f64>,
+) -> Result<bool, RuntimeError> {
+    if max_steps == 0 {
+        return Ok(false);
+    }
+
+    let safe_gx = if gx.is_finite() { gx.clamp(0.8, 6.0) } else { 2.2 };
+    let safe_gy = if gy.is_finite() { gy.clamp(0.8, 6.0) } else { 2.2 };
+    let waypoints: [(f64, f64); 3] = if water_side_x < 560.0 {
+        // Water on left -> dry bank on right, then player feet, then opposite side.
+        [(980.0, 570.0), (640.0, 490.0), (300.0, 570.0)]
+    } else if water_side_x > 720.0 {
+        // Water on right -> dry bank on left, then player feet, then opposite side.
+        [(300.0, 570.0), (640.0, 490.0), (980.0, 570.0)]
+    } else {
+        // Water in front/center -> pull straight toward player feet, then right/left bank.
+        [(640.0, 620.0), (980.0, 570.0), (300.0, 570.0)]
+    };
+    let step_cap_x = 360_i32.min(MAX_MOVE_REL_DX);
+    let step_cap_y = 360_i32.min(MAX_MOVE_REL_DY);
+    let mut est_xy = pull_hint
+        .map(|p| (f64::from(p.x), f64::from(p.y)))
+        .unwrap_or((water_side_x.clamp(220.0, 1060.0), 340.0));
+
+    for step_idx in 0..max_steps {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+
+        let (dx, dy) = if explicit_pull_dx != 0 {
+            (
+                explicit_pull_dx.clamp(-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX),
+                explicit_pull_dy.clamp(1, MAX_MOVE_REL_DY),
+            )
+        } else {
+            let wp = waypoints[(step_idx / 2).min(waypoints.len() - 1)];
+            let mut ex = wp.0 - est_xy.0;
+            let mut ey = wp.1 - est_xy.1;
+            if ex.hypot(ey) < 40.0 {
+                // Already near waypoint without seeing Red: push deeper into the bank corner.
+                ex = if wp.0 > 640.0 {
+                    180.0
+                } else if wp.0 < 640.0 {
+                    -180.0
+                } else {
+                    0.0
+                };
+                ey = 140.0;
+            }
+            let raw_dx = (ex * safe_gx).round() as i32;
+            let raw_dy = (ey * safe_gy).round() as i32;
+            (
+                raw_dx.clamp(-step_cap_x, step_cap_x),
+                raw_dy.clamp(-step_cap_y, step_cap_y),
+            )
+        };
+
+        ctx.move_rel(dx, dy, last_frame)?;
+        let pull_at = ctx.now();
+        let chk = sleep_and_capture_settled_after(
+            ctx,
+            pull_at,
+            Duration::from_millis(step_settle_ms),
+            frame_timeout,
+        )?;
+        *last_frame = chk.clone();
+        let chk_view = FrameView::new(&chk)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+        let pull_probe = probe_cast_reticle_with_options(
+            vision,
+            &chk_view,
+            pull_hint,
+            fallback_target,
+            classifier,
+            fast_scale,
+            CANCEL_PULL_RED_MIN_CONFIDENCE,
+        )?;
+        if let Some(c) = pull_probe.detected_center {
+            pull_hint = Some(c);
+            est_xy = (f64::from(c.x), f64::from(c.y));
+        } else {
+            est_xy = (
+                (est_xy.0 + f64::from(dx) / safe_gx).clamp(0.0, f64::from(REF_WIDTH - 1)),
+                (est_xy.1 + f64::from(dy) / safe_gy).clamp(0.0, f64::from(REF_HEIGHT - 1)),
+            );
+            pull_hint = None;
+        }
+        let eff = effective_reticle_label(&pull_probe, min_solid_confidence);
+        let confirmed_red = pull_probe.detected_center.is_some()
+            && eff == ReticleClass::Red
+            && pull_probe.cls.confidence >= CANCEL_PULL_RED_MIN_CONFIDENCE;
+        if confirmed_red {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Evaluate whether a red-reticle push step made meaningful progress toward `target_xy`.
@@ -420,6 +683,18 @@ pub enum FlickCancelReason {
     OnTargetMiss,
 }
 
+impl FlickCancelReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfRangeRed => "out_of_range_red",
+            Self::Timeout => "timeout",
+            Self::StepLimitReached => "step_limit_reached",
+            Self::ReticleLost => "reticle_lost",
+            Self::OnTargetMiss => "on_target_miss",
+        }
+    }
+}
+
 /// Outcome of a single [`flick_cast`] attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -546,6 +821,7 @@ pub fn flick_cast_with_provider(
             let mut prev_aim_scene = start_scene;
             let mut target_xy = (f64::from(cfg.target.x), f64::from(cfg.target.y));
             let mut hint: Option<RefPoint> = cfg.initial_hint;
+            let mut last_bobber_scale: Option<f64> = None;
             let mut prev_center: Option<RefPoint> = None;
             let mut prev_red_center: Option<(f64, f64)> = None;
             let mut moved_since_red_center = false;
@@ -619,7 +895,17 @@ pub fn flick_cast_with_provider(
                     target_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
                     target_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
                 );
-                let probe = probe_cast_reticle(vision, &view, hint, fallback_target, provider)?;
+                let probe = probe_cast_reticle_with_scale(
+                    vision,
+                    &view,
+                    hint,
+                    fallback_target,
+                    provider,
+                    last_bobber_scale,
+                )?;
+                if let Some(sc) = probe.detected_scale {
+                    last_bobber_scale = Some(sc);
+                }
                 let cls = probe.cls;
                 let effective_label = effective_reticle_label(&probe, cfg.min_solid_confidence);
 
@@ -712,7 +998,13 @@ pub fn flick_cast_with_provider(
                             min_fresh_after = move_at + settle;
                             prev_red_center = Some((f64::from(center.x), f64::from(center.y)));
                             moved_since_red_center = true;
-                            hint = Some(center);
+                            hint = Some(predict_reticle_hint(
+                                center,
+                                dx,
+                                dy,
+                                tracker.working().x.working_mickeys_per_px(),
+                                tracker.working().y.working_mickeys_per_px(),
+                            ));
                             steps += 1;
                             if !settle.is_zero() {
                                 ctx.sleep_interruptible(settle)?;
@@ -821,7 +1113,13 @@ pub fn flick_cast_with_provider(
                         min_fresh_after = move_at + settle;
                         prev_center = Some(center);
                         last_sent = Some((dx, dy));
-                        hint = Some(center);
+                        hint = Some(predict_reticle_hint(
+                            center,
+                            dx,
+                            dy,
+                            tracker.working().x.working_mickeys_per_px(),
+                            tracker.working().y.working_mickeys_per_px(),
+                        ));
                         steps += 1;
                         if !settle.is_zero() {
                             ctx.sleep_interruptible(settle)?;
@@ -838,6 +1136,21 @@ pub fn flick_cast_with_provider(
                         if missing_streak >= missing_limit {
                             break FlickCancelReason::ReticleLost;
                         }
+                        if steps == 0 && (missing_streak == 2 || missing_streak == 3) {
+                            // Near-shore grass/eaves can occlude the initial reticle; nudge
+                            // upward slightly into open water before giving up.
+                            let gy = tracker.working().y.working_mickeys_per_px();
+                            let nudge_dy = -((40.0 * gy).round() as i32).clamp(20, max_dy);
+                            ctx.move_rel(0, nudge_dy, &frame)?;
+                            hint = None;
+                            let move_at = ctx.now();
+                            let settle = Duration::from_millis(cfg.step_settle_ms);
+                            min_fresh_after = move_at + settle;
+                            if !settle.is_zero() {
+                                ctx.sleep_interruptible(settle)?;
+                            }
+                            continue;
+                        }
                         if cfg.step_settle_ms > 0 {
                             let settle = Duration::from_millis(cfg.step_settle_ms);
                             min_fresh_after = ctx.now() + settle;
@@ -850,44 +1163,31 @@ pub fn flick_cast_with_provider(
             let mut on_red = already_on_red;
 
             // If cancelling while still over water (not yet `Red`), pull reticle back toward
-            // player/dry land (including optional shoreward `cancel_pull_dx`) via `move_rel` and
-            // require a settled causal frame captured strictly AFTER `pull_at + step_settle_ms`
+            // dry shore via `execute_scaled_cancel_pull` and require a settled causal frame
             // before accepting `Red`.
             if !on_red && cfg.cancel_pull_steps > 0 {
-                let pull_dx = cfg.cancel_pull_dx.clamp(-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX);
-                let pull_dy = cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
-                let mut pull_hint = hint;
                 let pull_fallback = RefPoint::new(
                     target_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
                     target_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
                 );
-                for _ in 0..cfg.cancel_pull_steps {
-                    if ctx.is_stopped() {
-                        return Err(RuntimeError::Stopped(ctx.stop_reason()));
-                    }
-                    ctx.move_rel(pull_dx, pull_dy, &last_frame)?;
-                    let pull_at = ctx.now();
-                    let chk = sleep_and_capture_settled_after(
-                        ctx,
-                        pull_at,
-                        Duration::from_millis(cfg.step_settle_ms),
-                        frame_timeout,
-                    )?;
-                    last_frame = chk.clone();
-                    let chk_view = FrameView::new(&chk)
-                        .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                    let pull_probe =
-                        probe_cast_reticle(vision, &chk_view, pull_hint, pull_fallback, provider)?;
-                    pull_hint = pull_probe.detected_center;
-                    if pull_probe.detected_center.is_some()
-                        && effective_reticle_label(&pull_probe, cfg.min_solid_confidence)
-                            == ReticleClass::Red
-                        && pull_probe.cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
-                    {
-                        on_red = true;
-                        break;
-                    }
-                }
+                on_red = execute_scaled_cancel_pull(
+                    ctx,
+                    vision,
+                    provider,
+                    &mut last_frame,
+                    hint,
+                    pull_fallback,
+                    target_xy.0,
+                    cfg.cancel_pull_dx,
+                    cfg.cancel_pull_dy,
+                    tracker.working().x.working_mickeys_per_px(),
+                    tracker.working().y.working_mickeys_per_px(),
+                    cfg.cancel_pull_steps,
+                    cfg.step_settle_ms,
+                    cfg.min_solid_confidence,
+                    frame_timeout,
+                    last_bobber_scale,
+                )?;
             }
 
             Ok(InternalAimExit::Cancelled {
@@ -905,6 +1205,13 @@ pub fn flick_cast_with_provider(
             }
             let calibration_saved = tracker.commit()?;
             guard.note_cast();
+            tracing::info!(
+                drop_x = drop_xy.x,
+                drop_y = drop_xy.y,
+                steps,
+                calibration_saved,
+                "aim_cast_released (direct_flick)"
+            );
             Ok(FlickCastOutcome::CastReleased {
                 drop_xy,
                 steps,
@@ -917,7 +1224,13 @@ pub fn flick_cast_with_provider(
             steps,
         }) => {
             tracker.discard_attempt();
-            guard.note_cancelled();
+            guard.note_cancelled_reason(reason.as_str());
+            tracing::info!(
+                reason = reason.as_str(),
+                on_red,
+                steps,
+                "aim_cancelled (direct_flick)"
+            );
 
             let released_at = ctx.now();
             let mut idle_confirmed = false;

@@ -7159,3 +7159,135 @@ fn pr2_followups_hud_occluded_respects_diag_flag_and_light_pitch_zero_steps_self
         assert_walk_only_and_zero_move_abs(&recs);
     }
 }
+
+#[test]
+fn p0_pond_cancel_enforces_forward_patrol_cooldown_and_writes_cancel_streak_diagnostic_sidecar() {
+    struct StreakCancelStrategy {
+        aim_calls: Arc<AtomicUsize>,
+    }
+    impl PondAimStrategy for StreakCancelStrategy {
+        fn aim_and_cast(
+            &mut self,
+            _ctx: &TaskContext,
+            _vision: &FishingVision,
+            _stamina: &StaminaVision,
+            guard: &mut FishingStopGuard,
+            _classifier: &mut dyn ReticleClassifier,
+            _tracker: &mut AdaptiveFlickTracker,
+            _target: &FishDetection,
+            _seg: &InlandSegResult,
+            _cast_cfg: &FlickCastConfig,
+        ) -> Result<FlickCastOutcome, RuntimeError> {
+            self.aim_calls.fetch_add(1, Ordering::SeqCst);
+            guard.note_cancelled_reason(FlickCancelReason::ReticleLost.as_str());
+            Ok(FlickCastOutcome::Cancelled {
+                reason: FlickCancelReason::ReticleLost,
+                on_red: false,
+                steps: 0,
+            })
+        }
+    }
+
+    struct MultiFishBackend {
+        world: Arc<Mutex<SimWorld>>,
+        reticle: MockReticleClassifier,
+    }
+    impl PondAiBackend for MultiFishBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            let mut wl = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+            fill_mask_rect(&mut wl, 628, 140, 652, 600);
+            fill_mask_rect(&mut water, 240, 180, 560, 560);
+            Ok(make_seg(wl, water))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            // Always present 3 spread-out castable fish so without forward-patrol cooldown the
+            // runner would immediately aim all 3 in a row with 0 patrol ticks.
+            Ok(vec![
+                make_fish(480.0, 260.0, false),
+                make_fish(480.0, 390.0, false),
+                make_fish(480.0, 510.0, false),
+            ])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            let _ = &self.world;
+            &mut self.reticle
+        }
+    }
+
+    let (ctx, _input, _clock, _stop, world, tmp) = build_test_harness(|w| {
+        w.stage = SimStage::PatrolClear;
+    });
+    let mut backend = MultiFishBackend {
+        world: Arc::clone(&world),
+        reticle: MockReticleClassifier {
+            world: Arc::clone(&world),
+        },
+    };
+    let aim_calls = Arc::new(AtomicUsize::new(0));
+    let mut strategy = StreakCancelStrategy {
+        aim_calls: Arc::clone(&aim_calls),
+    };
+
+    let cfg = PondFishingConfig {
+        max_catches: 5,
+        patrol_mode: PondPatrolMode::WhiteLine,
+        route_mode: PondRouteMode::Loop,
+        ..PondFishingConfig::default()
+    };
+    let mut rcfg = PondRuntimeConfig::from_pond_config(&cfg);
+    rcfg.pitch.steps = 1;
+    rcfg.pitch.step_delay_ms = 0;
+    rcfg.pitch.settle_ms = 0;
+    rcfg.light_pitch.steps = 0;
+    rcfg.max_approach_pulses = 0;
+    rcfg.post_stop_confirm_ms = 0;
+    rcfg.max_patrol_ticks = Some(28);
+    rcfg.save_safety_diagnostics = true;
+
+    let summary = run_pond_fishing_with_backend(
+        &cfg,
+        &ctx,
+        &mut backend,
+        &mut strategy,
+        CalibrationStore::memory_only(),
+        &rcfg,
+    )
+    .expect("cancel cooldown test must finish cleanly");
+    ctx.diagnostics_writer().flush_and_shutdown();
+
+    assert!(
+        summary.patrol_ticks >= 3,
+        "post-cancel forward patrol cooldown must force patrol steps between cancels, got {summary:?}"
+    );
+    assert!(
+        aim_calls.load(Ordering::SeqCst) >= 3,
+        "expected >= 3 cancelled aim attempts across cooldown windows, got {}",
+        aim_calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        summary.core.stats.cancel_reasons.get("reticle_lost").copied().unwrap_or(0),
+        aim_calls.load(Ordering::SeqCst) as u32
+    );
+
+    // Verify 3 consecutive cancels saved BOTH a UID-masked PNG AND sibling JSON sidecar.
+    let entries: Vec<String> = std::fs::read_dir(&tmp.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let png_name = entries
+        .iter()
+        .find(|n| n.starts_with("petit_diag_fishing_pond_cancel_streak_") && n.ends_with(".png"))
+        .expect("3 consecutive cancels must save a UID-masked diagnostic PNG");
+    let json_name = png_name.replace(".png", ".json");
+    assert!(
+        entries.iter().any(|n| n == &json_name),
+        "diagnostic PNG must have a matching sibling JSON sidecar ({json_name}), got {entries:?}"
+    );
+    let sidecar_text = std::fs::read_to_string(tmp.0.join(&json_name)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&sidecar_text).unwrap();
+    assert_eq!(parsed["mode"], "pond");
+    assert_eq!(parsed["reason"], "reticle_lost");
+    assert!(parsed["consecutive_cancels"].as_u64().unwrap_or(0) >= 3);
+}

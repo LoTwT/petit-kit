@@ -21,7 +21,7 @@ use crate::runtime::config::{validate_output_dir_syntax, DEFAULT_DIAGNOSTIC_MAX_
 use crate::runtime::RuntimeError;
 use crate::vision::probe_metrics::verify_uid_mask_zeroed;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -118,6 +118,9 @@ pub struct DiagnosticRequest {
     pub frame: Arc<Frame>,
     pub boxes: Vec<DiagBox>,
     pub draw: Option<DiagDrawFn>,
+    /// Optional structured JSON sidecar saved atomically beside the PNG (`<stem>.json`) via
+    /// `create_new(true)` and pruned together with its owning PNG.
+    pub metadata_json: Option<String>,
 }
 
 struct QueuedDiagnostic {
@@ -125,6 +128,7 @@ struct QueuedDiagnostic {
     frame: Arc<Frame>,
     boxes: Vec<DiagBox>,
     draw: Option<DiagDrawFn>,
+    metadata_json: Option<String>,
 }
 
 /// Bounded asynchronous diagnostic PNG writer with mandatory post-overlay UID masking,
@@ -209,6 +213,7 @@ impl DiagnosticWriter {
             frame: req.frame,
             boxes: req.boxes,
             draw: req.draw,
+            metadata_json: req.metadata_json,
         };
         let guard = self
             .tx
@@ -281,10 +286,10 @@ fn create_diagnostic_file_exclusive(
     output_dir: &Path,
     safe_name: &str,
     seq: u64,
-) -> Result<File, RuntimeError> {
+) -> Result<(File, PathBuf), RuntimeError> {
     let primary = output_dir.join(safe_name);
     match OpenOptions::new().write(true).create_new(true).open(&primary) {
-        Ok(file) => return Ok(file),
+        Ok(file) => return Ok((file, primary)),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             if let Ok(meta) = fs::symlink_metadata(&primary) {
                 if meta.file_type().is_symlink() {
@@ -324,7 +329,7 @@ fn create_diagnostic_file_exclusive(
             .create_new(true)
             .open(&candidate)
         {
-            Ok(file) => return Ok(file),
+            Ok(file) => return Ok((file, candidate)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 if let Ok(meta) = fs::symlink_metadata(&candidate) {
                     if meta.file_type().is_symlink() {
@@ -553,7 +558,7 @@ fn write_diagnostic_request(
 
     ensure_output_dir_safe_for_write(output_dir, "diagnostics_dir")?;
 
-    let file = create_diagnostic_file_exclusive(output_dir, &req.safe_name, seq)?;
+    let (file, png_path) = create_diagnostic_file_exclusive(output_dir, &req.safe_name, seq)?;
     let w = BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, width, height);
     encoder.set_color(png::ColorType::Rgb);
@@ -567,6 +572,36 @@ fn write_diagnostic_request(
     writer
         .finish()
         .map_err(|e| RuntimeError::DiagnosticIo(format!("png finish: {e}")))?;
+
+    if let Some(meta_json) = req.metadata_json {
+        if let Err(err) = ensure_output_dir_safe_for_write(output_dir, "diagnostics_dir") {
+            tracing::warn!("skipping diagnostic JSON sidecar after directory recheck failed: {err}");
+        } else {
+            let sidecar_path = png_path.with_extension("json");
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&sidecar_path)
+            {
+                Ok(mut sf) => {
+                    if let Err(err) = sf.write_all(meta_json.as_bytes()) {
+                        tracing::warn!(
+                            path = %sidecar_path.display(),
+                            error = %err,
+                            "diagnostic JSON sidecar write failed"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %sidecar_path.display(),
+                        error = %err,
+                        "diagnostic JSON sidecar exclusive create failed"
+                    );
+                }
+            }
+        }
+    }
 
     // 4. Re-verify `output_dir` safety again right before rolling cleanup so a directory swapped
     //    to a symlink after PNG creation cannot cause `prune_owned_diagnostic_pngs` to delete
@@ -627,6 +662,12 @@ pub fn prune_owned_diagnostic_pngs(dir: &Path, max_files: usize) {
         if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
             continue;
         }
-        let _ = fs::remove_file(path);
+        let sidecar = path.with_extension("json");
+        let _ = fs::remove_file(&path);
+        if let Ok(smeta) = fs::symlink_metadata(&sidecar) {
+            if !is_symlink_or_reparse(&smeta) && smeta.file_type().is_file() {
+                let _ = fs::remove_file(sidecar);
+            }
+        }
     }
 }

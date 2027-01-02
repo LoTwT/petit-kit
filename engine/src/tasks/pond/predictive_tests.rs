@@ -5850,3 +5850,381 @@ fn r2_red_push_stalled_accounts_for_bg_shift_counterexamples_a_and_b() {
         );
     }
 }
+
+// ===========================================================================
+// 10. P0 MaaPetit Parity Regression Tests
+// ===========================================================================
+
+#[test]
+fn p0_first_frame_lmb_camera_pan_compensated_and_locks_without_reticle_lost() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 220, 200, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+
+    // Pressing LMB causes a +145 px camera pan right: pre-aim fish at (460, 380) shifts to
+    // (605, 380) in Aim view. Previously `prev_aim_scene` started as `None`, causing bg_shift=None
+    // on poll 1 and deadlocking into `ReticleLost` with 0 steps.
+    struct PanOnHoldFrames {
+        clock: Arc<MockClock>,
+        seq: Mutex<u64>,
+        last: Mutex<Option<Arc<Frame>>>,
+    }
+    impl FrameSource for PanOnHoldFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.last.lock().unwrap().clone()
+        }
+        fn wait_frame_after_seq(&self, _p: u64, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(10));
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            let mut img = aperiodic_pond_scene(0, 0);
+            draw_idle_hud(&mut img);
+            let f = bgr_to_frame(&img, *s, self.clock.now());
+            *self.last.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+        fn capture_fresh_after(&self, min_at: Instant, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= min_at {
+                self.clock.advance(
+                    min_at.saturating_duration_since(self.clock.now()) + Duration::from_millis(15),
+                );
+            }
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            // Shift background by +145 px in screen space (`aperiodic_pond_scene(145, 0)` shifts
+            // world texture rightward by +145 px, matching fish shift 460 -> 605).
+            let mut img = aperiodic_pond_scene(145, 0);
+            draw_active_rod_hud(&mut img);
+            draw_cast_reticle(&mut img, RefPoint::new(605, 380));
+            let f = bgr_to_frame(&img, *s, self.clock.now());
+            *self.last.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+        fn close(&self) {}
+    }
+
+    struct PanBackend {
+        water: Vec<u8>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for PanBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            Ok(vec![make_fish(605.0, 380.0, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let frames: Arc<dyn FrameSource> = Arc::new(PanOnHoldFrames {
+        clock: Arc::clone(&clock),
+        seq: Mutex::new(0),
+        last: Mutex::new(None),
+    });
+    let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "p0_lmb_pan");
+    let mut backend = PanBackend {
+        water,
+        reticle: Box::new(|_: &BgrImage, _cx: i32, _cy: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.96,
+                probs: [0.01, 0.01, 0.96, 0.02],
+            })
+        }),
+    };
+    let mut strategy = PredictiveFlickAimStrategy::default();
+    let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+    let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    let cast_cfg = FlickCastConfig {
+        initial_appear_wait_ms: 40,
+        step_settle_ms: 40,
+        ..FlickCastConfig::default()
+    };
+
+    let res = strategy
+        .aim_and_cast_with_backend(
+            &ctx,
+            &bundle.fishing,
+            &bundle.stamina,
+            &mut guard,
+            &mut backend,
+            &mut tracker,
+            &make_fish(460.0, 380.0, false),
+            &seg,
+            &cast_cfg,
+            TargetFishQuality::All,
+            &aperiodic_pond_scene(0, 0),
+        )
+        .expect("LMB first-frame camera pan must be compensated cleanly");
+    assert!(
+        matches!(res, FlickCastOutcome::CastReleased { drop_xy, .. } if drop_xy.x.abs_diff(605) <= 20),
+        "P0: expected CastReleased near panned fish (605, 380), got {res:?}"
+    );
+}
+
+#[test]
+fn p0_hidden_lock_exempts_solid_reticle_occluding_fish_and_passes_exclude_xy() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 220, 200, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+
+    struct OccludedFrames {
+        clock: Arc<MockClock>,
+        seq: Mutex<u64>,
+        last: Mutex<Option<Arc<Frame>>>,
+    }
+    impl FrameSource for OccludedFrames {
+        fn latest_frame(&self) -> Option<Arc<Frame>> {
+            self.last.lock().unwrap().clone()
+        }
+        fn wait_frame_after_seq(&self, _p: u64, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+            self.clock.advance(Duration::from_millis(10));
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            let mut img = aperiodic_pond_scene(0, 0);
+            draw_idle_hud(&mut img);
+            let f = bgr_to_frame(&img, *s, self.clock.now());
+            *self.last.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+        fn capture_fresh_after(&self, min_at: Instant, _t: Duration) -> Result<Arc<Frame>, PlatformError> {
+            if self.clock.now() <= min_at {
+                self.clock.advance(
+                    min_at.saturating_duration_since(self.clock.now()) + Duration::from_millis(15),
+                );
+            }
+            let mut s = self.seq.lock().unwrap();
+            *s += 1;
+            let mut img = aperiodic_pond_scene(0, 0);
+            draw_active_rod_hud(&mut img);
+            // Bright white bobber sits directly on top of fish (540, 380).
+            draw_cast_reticle(&mut img, RefPoint::new(540, 380));
+            let f = bgr_to_frame(&img, *s, self.clock.now());
+            *self.last.lock().unwrap() = Some(Arc::clone(&f));
+            Ok(f)
+        }
+        fn close(&self) {}
+    }
+
+    let seen_exclude_xy = Arc::new(Mutex::new(None::<(f64, f64)>));
+    struct HiddenLockBackend {
+        water: Vec<u8>,
+        seen_exclude_xy: Arc<Mutex<Option<(f64, f64)>>>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for HiddenLockBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, opts: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            *self.seen_exclude_xy.lock().unwrap() = opts.exclude_xy;
+            // Bright reticle glow completely occludes the dark fish shadow!
+            Ok(vec![])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let frames: Arc<dyn FrameSource> = Arc::new(OccludedFrames {
+        clock: Arc::clone(&clock),
+        seq: Mutex::new(0),
+        last: Mutex::new(None),
+    });
+    let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "p0_hidden_lock");
+    let mut backend = HiddenLockBackend {
+        water,
+        seen_exclude_xy: Arc::clone(&seen_exclude_xy),
+        reticle: Box::new(|_: &BgrImage, _cx: i32, _cy: i32| {
+            Ok(ReticleClassification {
+                label: ReticleClass::Solid,
+                confidence: 0.96,
+                probs: [0.01, 0.01, 0.96, 0.02],
+            })
+        }),
+    };
+    let mut strategy = PredictiveFlickAimStrategy::default();
+    let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+    let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    let cast_cfg = FlickCastConfig {
+        initial_appear_wait_ms: 40,
+        step_settle_ms: 40,
+        ..FlickCastConfig::default()
+    };
+
+    let res = strategy
+        .aim_and_cast_with_backend(
+            &ctx,
+            &bundle.fishing,
+            &bundle.stamina,
+            &mut guard,
+            &mut backend,
+            &mut tracker,
+            &make_fish(540.0, 380.0, false),
+            &seg,
+            &cast_cfg,
+            TargetFishQuality::All,
+            &aperiodic_pond_scene(0, 0),
+        )
+        .expect("HiddenLock must release cleanly when white bobber covers fish");
+    assert!(
+        matches!(res, FlickCastOutcome::CastReleased { .. }),
+        "P0: Solid reticle directly covering fish must release via HiddenLock, got {res:?}"
+    );
+    let excl = seen_exclude_xy
+        .lock()
+        .unwrap()
+        .expect("P0: detect_aim_fishes must receive exclude_xy from pre-probed white reticle");
+    assert!(
+        (excl.0 - 540.0).hypot(excl.1 - 380.0) <= 20.0,
+        "exclude_xy must be centered near detected white reticle (540, 380), got {excl:?}"
+    );
+}
+
+#[test]
+fn p0_slow_320ms_aim_frame_steers_and_fast_reconfirms_release_and_caches_water_mask() {
+    let bundle = FishingVisionBundle::new().unwrap();
+    let mut water = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water, 200, 180, 1080, 620);
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water.clone());
+
+    let clock = Arc::new(MockClock::new());
+    let input = Arc::new(MockInputController::with_window(WindowState {
+        hwnd: 1,
+        client_origin: [0, 0],
+        client_size: [REF_WIDTH, REF_HEIGHT],
+        is_foreground: true,
+        is_minimized: false,
+        geometry_epoch: 1,
+    }));
+    input.arm(1).unwrap();
+
+    let world = Arc::new(Mutex::new(InteractiveAimWorld {
+        clock: Arc::clone(&clock),
+        seq: 0,
+        reticle_xy: (420.0, 380.0),
+        fish_xy: (540.0, 380.0),
+        fish_vx: 0.0,
+        fish_start_at: clock.now(),
+        keep_rod_active_after_cancel: false,
+        retract_always_fails: false,
+        lmb_pressed: false,
+        last_frame: None,
+    }));
+    let frames: Arc<dyn FrameSource> = Arc::new(InteractiveAimFrames {
+        world: Arc::clone(&world),
+        input: Arc::clone(&input),
+        last_processed_len: Mutex::new(0),
+    });
+    let (ctx, _tmp) = make_test_ctx(Arc::clone(&clock), frames, Arc::clone(&input), "p0_slow_frame");
+
+    let seg_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct SlowCpuBackend {
+        world: Arc<Mutex<InteractiveAimWorld>>,
+        clock: Arc<MockClock>,
+        water: Vec<u8>,
+        seg_calls: Arc<std::sync::atomic::AtomicUsize>,
+        reticle: Box<dyn ReticleClassifier>,
+    }
+    impl PondAiBackend for SlowCpuBackend {
+        fn segment_inland(&mut self, _: &BgrImage) -> Result<InlandSegResult, VisionError> {
+            self.seg_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], self.water.clone()))
+        }
+        fn detect_fish(&mut self, _: &BgrImage, _: &FishDetOptions<'_>) -> Result<Vec<FishDetection>, VisionError> {
+            // Simulate a 320 ms CPU inference spike (> 250 ms release gate, <= 600 ms steer gate).
+            self.clock.advance(Duration::from_millis(320));
+            let w = self.world.lock().unwrap();
+            Ok(vec![make_fish(w.fish_xy.0, w.fish_xy.1, false)])
+        }
+        fn reticle_classifier(&mut self) -> &mut dyn ReticleClassifier {
+            self.reticle.as_mut()
+        }
+    }
+
+    let w_cls = Arc::clone(&world);
+    let mut backend = SlowCpuBackend {
+        world: Arc::clone(&world),
+        clock: Arc::clone(&clock),
+        water,
+        seg_calls: Arc::clone(&seg_calls),
+        reticle: Box::new(move |_: &BgrImage, cx: i32, cy: i32| {
+            let w = w_cls.lock().unwrap();
+            let dist = (f64::from(cx) - w.fish_xy.0).hypot(f64::from(cy) - w.fish_xy.1);
+            if dist <= 40.0 {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Solid,
+                    confidence: 0.96,
+                    probs: [0.01, 0.01, 0.96, 0.02],
+                })
+            } else {
+                Ok(ReticleClassification {
+                    label: ReticleClass::Miss,
+                    confidence: 0.95,
+                    probs: [0.01, 0.95, 0.02, 0.02],
+                })
+            }
+        }),
+    };
+    let mut strategy = PredictiveFlickAimStrategy::default();
+    let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+    let mut tracker = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    let cast_cfg = FlickCastConfig {
+        timeout_ms: 4_000,
+        initial_appear_wait_ms: 40,
+        step_settle_ms: 40,
+        ..FlickCastConfig::default()
+    };
+
+    let res = strategy
+        .aim_and_cast_with_backend(
+            &ctx,
+            &bundle.fishing,
+            &bundle.stamina,
+            &mut guard,
+            &mut backend,
+            &mut tracker,
+            &make_fish(540.0, 380.0, false),
+            &seg,
+            &cast_cfg,
+            TargetFishQuality::All,
+            &textured_pond_scene(0, 0),
+        )
+        .expect("320 ms slow-inference steering + fresh local re-capture must succeed");
+    assert!(
+        matches!(res, FlickCastOutcome::CastReleased { steps, .. } if steps >= 1),
+        "P0: 320 ms frame should steer and re-confirm CastReleased instead of 0-step Timeout, got {res:?}"
+    );
+    assert_eq!(
+        seg_calls.load(Ordering::SeqCst),
+        1,
+        "P0: AimWaterMaskCache must refresh once on Aim poll 1 and reuse while locked (< 450 ms)"
+    );
+}

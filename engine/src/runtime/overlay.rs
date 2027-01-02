@@ -827,6 +827,7 @@ mod tests {
                 red_line_releases: 5,
                 dialogues_dismissed: 1,
                 auto_eats: 2,
+                ..FishingSessionStats::default()
             },
             active_secs: 1800,
             catches_per_hour: 32.0,
@@ -1082,6 +1083,7 @@ mod tests {
                     red_line_releases: 3,
                     dialogues_dismissed: 1,
                     auto_eats: 1,
+                    ..FishingSessionStats::default()
                 },
                 elapsed_secs: 300,
                 catches_per_hour: 48.0,
