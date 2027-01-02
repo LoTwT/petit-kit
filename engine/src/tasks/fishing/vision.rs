@@ -19,12 +19,13 @@ use crate::vision::cv::{
     bgr_pixel_to_gray, bgr_to_hsv, crop_roi, eval_bgr_masked_sqdiff_normed_at,
     load_template_bgr_bytes, load_template_gray_bytes, load_template_rgba_bytes,
     mask_uid_in_720_crop, match_template_bgr_masked_ncc, match_template_gray_ncc,
-    match_template_ncc, resize_bgr, resize_bgr_area, BgrImage, FrameView, GrayImage, HsvRange,
-    RgbaTemplate,
+    match_template_gray_ncc_top_k, match_template_ncc, resize_bgr, resize_bgr_area, BgrImage,
+    FrameView, GrayImage, HsvRange, RgbaTemplate,
 };
 use crate::vision::ops::{
     box_blur_u8, connected_components_8, detect_line_segments, dilate_u8, morph_close_u8,
-    morph_ellipse_kernel, morph_tophat_u8, phase_correlate_hann, LineDetectConfig, MorphKernel,
+    morph_ellipse_kernel, morph_tophat_rect_u8, morph_tophat_u8, phase_correlate_hann,
+    LineDetectConfig, MorphKernel,
 };
 use crate::vision::VisionError;
 use serde::{Deserialize, Serialize};
@@ -2109,8 +2110,8 @@ impl FishingVision {
 
     /// Detailed variant of [`Self::detect_cast_reticle_template_with_hint`] supporting:
     /// - `fast_scale`: prioritizes bobber templates within `|scale - fast_scale| <= 0.14` and
-    ///   early-exits once `score >= 0.72` (reducing CPU template latency ~3× during Aim tracking);
-    /// - [`ReticleTemplateMatch::BrightWaterPeak`]: returns raw bobber peaks (`score >= 0.72`)
+    ///   early-exits once `score >= 0.56` (reducing CPU template latency ~3× during Aim tracking);
+    /// - [`ReticleTemplateMatch::BrightWaterPeak`]: returns raw bobber peaks (`score >= 0.56`)
     ///   whose geometric ring continuity did not pass over bright shallow water so callers can
     ///   recover via `reticle_cls` (`_refine_white_reticle`, conf >= 0.85).
     pub fn detect_cast_reticle_template_detailed(
@@ -2119,8 +2120,32 @@ impl FishingVision {
         hint: Option<RefPoint>,
         fast_scale: Option<f64>,
     ) -> Option<ReticleTemplateMatch> {
+        self.detect_cast_reticle_template_candidates(view, hint, fast_scale)
+            .0
+            .into_iter()
+            .next()
+    }
+
+    /// Multi-candidate variant of [`Self::detect_cast_reticle_template_detailed`] returning up to
+    /// 4 spatially distinct `ReticleTemplateMatch` candidates (preferring `Confirmed` ring hits
+    /// over `BrightWaterPeak`s) plus the highest raw template `(score, center)` for diagnostics.
+    ///
+    /// Evaluating ring continuity across multiple coarse peaks prevents a single bright caustic
+    /// reflection or white character ornament from shadowing the real cast bobber.
+    pub fn detect_cast_reticle_template_candidates(
+        &self,
+        view: &FrameView<'_>,
+        hint: Option<RefPoint>,
+        fast_scale: Option<f64>,
+    ) -> (Vec<ReticleTemplateMatch>, Option<(f64, RefPoint)>) {
         let f720 = view.frame_720();
         let hud = build_cast_hud_mask(REF_WIDTH, REF_HEIGHT);
+        let mut best_raw: Option<(f64, RefPoint)> = None;
+        let update_raw = |best: &mut Option<(f64, RefPoint)>, score: f64, cx: u32, cy: u32| {
+            if score.is_finite() && best.is_none_or(|b| score > b.0) {
+                *best = Some((score, RefPoint::new(cx.min(REF_WIDTH - 1), cy.min(REF_HEIGHT - 1))));
+            }
+        };
 
         if let Some(hpt) = hint {
             if hpt.x < REF_WIDTH && hpt.y < REF_HEIGHT {
@@ -2152,10 +2177,11 @@ impl FishingVision {
                                     fast_scale,
                                 )
                             {
+                                update_raw(&mut best_raw, score, x0 + lx, y0 + ly);
                                 if let Some(matched) =
                                     Self::peak_to_template_match(f720, score, scale, x0 + lx, y0 + ly)
                                 {
-                                    return Some(matched);
+                                    return (vec![matched], best_raw);
                                 }
                             }
                         }
@@ -2164,7 +2190,9 @@ impl FishingVision {
             }
         }
 
-        let mut hp = Self::whiteness_highpass(f720).ok()?;
+        let Ok(mut hp) = Self::whiteness_highpass(f720) else {
+            return (Vec::new(), best_raw);
+        };
         for (dst, &h_px) in hp.data_mut().iter_mut().zip(hud.iter()) {
             if h_px > 0 {
                 *dst = 0;
@@ -2173,11 +2201,13 @@ impl FishingVision {
 
         let hw = REF_WIDTH / 2;
         let hh = REF_HEIGHT / 2;
-        let hp_half = resize_gray_area(&hp, hw, hh).ok()?;
+        let Ok(hp_half) = resize_gray_area(&hp, hw, hh) else {
+            return (Vec::new(), best_raw);
+        };
         let half_roi = RefRect::new(0, 0, hw, hh);
         let coarse_floor = BOBBER_RETICLE_MATCH_THRESHOLD - 0.16;
 
-        let scan_coarse_and_refine = |filter_fast: Option<bool>| -> Option<(f64, f64, u32, u32, ReticleTemplateKind)> {
+        let scan_coarse_peaks = |filter_fast: Option<bool>| -> Vec<(f64, u32, u32)> {
             let mut peaks: Vec<(f64, u32, u32)> = Vec::new();
             for (idx, tpl) in self.bobber_templates.iter().enumerate() {
                 if let (Some(fs), Some(want_fast)) = (fast_scale, filter_fast) {
@@ -2191,8 +2221,15 @@ impl FishingVision {
                 if hw < tpl.half.width() || hh < tpl.half.height() {
                     continue;
                 }
-                if let Ok(m) = match_template_gray_ncc(&hp_half, half_roi, &tpl.half) {
-                    if m.score >= coarse_floor {
+                if let Ok(top_k) = match_template_gray_ncc_top_k(
+                    &hp_half,
+                    half_roi,
+                    &tpl.half,
+                    coarse_floor,
+                    4,
+                    16,
+                ) {
+                    for m in top_k {
                         peaks.push((
                             m.score,
                             (m.x + tpl.half.width() / 2) * 2,
@@ -2202,58 +2239,130 @@ impl FishingVision {
                 }
             }
             peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut chosen: Vec<(u32, u32)> = Vec::new();
-            for (_, px, py) in peaks {
+            let mut chosen: Vec<(f64, u32, u32)> = Vec::new();
+            for (sc, px, py) in peaks {
                 if chosen
                     .iter()
-                    .all(|&(ox, oy)| px.abs_diff(ox) > 28 || py.abs_diff(oy) > 28)
+                    .all(|&(_, ox, oy)| px.abs_diff(ox) > 28 || py.abs_diff(oy) > 28)
                 {
-                    chosen.push((px, py));
-                    if chosen.len() >= 4 {
+                    chosen.push((sc, px, py));
+                    if chosen.len() >= 6 {
                         break;
                     }
                 }
             }
-            let mut best: Option<(f64, f64, u32, u32, ReticleTemplateKind)> = None;
-            for (px, py) in chosen {
+            chosen
+        };
+
+        let refine_peaks = |chosen: &[(f64, u32, u32)],
+                            fast_opt: Option<f64>,
+                            best_raw: &mut Option<(f64, RefPoint)>|
+         -> Vec<ReticleTemplateMatch> {
+            let mut results: Vec<ReticleTemplateMatch> = Vec::new();
+            for &(_, px, py) in chosen {
                 let x0 = px.saturating_sub(52);
                 let y0 = py.saturating_sub(52);
                 let x1 = px.saturating_add(52).min(REF_WIDTH);
                 let y1 = py.saturating_add(52).min(REF_HEIGHT);
-                if x1 > x0 && y1 > y0 {
-                    best = self.match_bobber_in_hp_with_fast_scale(
-                        &hp,
-                        RefRect::new(x0, y0, x1 - x0, y1 - y0),
-                        best,
-                        if filter_fast == Some(true) {
-                            fast_scale
-                        } else {
-                            None
-                        },
-                    );
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                if let Some((score, scale, cx, cy, _)) = self.match_bobber_in_hp_with_fast_scale(
+                    &hp,
+                    RefRect::new(x0, y0, x1 - x0, y1 - y0),
+                    None,
+                    fast_opt,
+                ) {
+                    update_raw(best_raw, score, cx, cy);
+                    if let Some(m) = Self::peak_to_template_match(f720, score, scale, cx, cy) {
+                        let m_center = match m {
+                            ReticleTemplateMatch::Confirmed(h) => h.center,
+                            ReticleTemplateMatch::BrightWaterPeak(p) => p.center,
+                        };
+                        if results.iter().all(|prev| {
+                            let pc = match prev {
+                                ReticleTemplateMatch::Confirmed(h) => h.center,
+                                ReticleTemplateMatch::BrightWaterPeak(p) => p.center,
+                            };
+                            pc.x.abs_diff(m_center.x) > 20 || pc.y.abs_diff(m_center.y) > 20
+                        }) {
+                            results.push(m);
+                        }
+                    }
                 }
             }
-            best
+            results.sort_by(|a, b| {
+                let key = |m: &ReticleTemplateMatch| match m {
+                    ReticleTemplateMatch::Confirmed(h) => (0u8, h.score),
+                    ReticleTemplateMatch::BrightWaterPeak(p) => (1u8, p.score),
+                };
+                let ka = key(a);
+                let kb = key(b);
+                ka.0.cmp(&kb.0).then_with(|| kb.1.total_cmp(&ka.1))
+            });
+            results.truncate(4);
+            results
         };
 
-        let best = if fast_scale.is_some() {
-            let fast_best = scan_coarse_and_refine(Some(true));
-            if fast_best.is_some_and(|b| b.0 >= BOBBER_RETICLE_MATCH_THRESHOLD) {
-                fast_best
-            } else {
-                let rest_best = scan_coarse_and_refine(Some(false));
-                match (fast_best, rest_best) {
-                    (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
-                    (Some(a), None) => Some(a),
-                    (None, b) => b,
+        let mut matches = if fast_scale.is_some() {
+            let fast_chosen = scan_coarse_peaks(Some(true));
+            let mut fast_res = refine_peaks(&fast_chosen, fast_scale, &mut best_raw);
+            let has_confirmed = fast_res
+                .iter()
+                .any(|m| matches!(m, ReticleTemplateMatch::Confirmed(_)));
+            if !has_confirmed {
+                let rest_chosen = scan_coarse_peaks(Some(false));
+                let rest_res = refine_peaks(&rest_chosen, None, &mut best_raw);
+                for m in rest_res {
+                    let mc = match m {
+                        ReticleTemplateMatch::Confirmed(h) => h.center,
+                        ReticleTemplateMatch::BrightWaterPeak(p) => p.center,
+                    };
+                    if fast_res.iter().all(|prev| {
+                        let pc = match prev {
+                            ReticleTemplateMatch::Confirmed(h) => h.center,
+                            ReticleTemplateMatch::BrightWaterPeak(p) => p.center,
+                        };
+                        pc.x.abs_diff(mc.x) > 20 || pc.y.abs_diff(mc.y) > 20
+                    }) {
+                        fast_res.push(m);
+                    }
                 }
+                fast_res.sort_by(|a, b| {
+                    let key = |m: &ReticleTemplateMatch| match m {
+                        ReticleTemplateMatch::Confirmed(h) => (0u8, h.score),
+                        ReticleTemplateMatch::BrightWaterPeak(p) => (1u8, p.score),
+                    };
+                    let ka = key(a);
+                    let kb = key(b);
+                    ka.0.cmp(&kb.0).then_with(|| kb.1.total_cmp(&ka.1))
+                });
+                fast_res.truncate(4);
             }
+            fast_res
         } else {
-            scan_coarse_and_refine(None)
+            let chosen = scan_coarse_peaks(None);
+            refine_peaks(&chosen, None, &mut best_raw)
         };
 
-        let (score, scale, cx, cy, _) = best?;
-        Self::peak_to_template_match(f720, score, scale, cx, cy)
+        // Ensure `best_raw` also captures sub-threshold global max for diagnostics when no peak
+        // passed `coarse_floor`.
+        if best_raw.is_none() {
+            if let Some(tpl) = self.bobber_templates.first() {
+                if hw >= tpl.half.width() && hh >= tpl.half.height() {
+                    if let Ok(m) = match_template_gray_ncc(&hp_half, half_roi, &tpl.half) {
+                        update_raw(
+                            &mut best_raw,
+                            m.score,
+                            (m.x + tpl.half.width() / 2) * 2,
+                            (m.y + tpl.half.height() / 2) * 2,
+                        );
+                    }
+                }
+            }
+        }
+        matches.truncate(4);
+        (matches, best_raw)
     }
 
     /// Scan a binary red mask in ROI `(ox, oy, rw, rh)` for hollow elliptical red cast reticle
@@ -2468,9 +2577,9 @@ impl FishingVision {
             return primary_hits.into_iter().map(|(_, pt)| pt).collect();
         }
 
-        // Sunset/warm-sand fallback: isolate thin locally prominent red strokes via 15×15
-        // elliptical morphological top-hat on `max(0, R - max(G, B))`. Callers must verify
-        // returned candidates with `reticle_cls`.
+        // Sunset/warm-sand fallback: isolate thin locally prominent red strokes via O(W*H)
+        // separable 15×15 rectangular morphological top-hat (~2 ms vs ~110 ms general ellipse on
+        // full 720p warm/pink-peach pond water). Callers verify candidates with `reticle_cls`.
         if allow_warm_fallback && had_oversized {
             let mut red_prom = vec![0u8; total];
             for dy in 0..rh_u {
@@ -2485,29 +2594,27 @@ impl FishingVision {
                     red_prom[dst_row + dx] = r.saturating_sub(g.max(b));
                 }
             }
-            if let Ok(k15) = morph_ellipse_kernel(15, 15) {
-                if let Ok(red_th) = morph_tophat_u8(&red_prom, rw, rh, &k15) {
-                    let mut red_local = vec![0u8; total];
-                    for dy in 0..rh_u {
-                        let hud_row = (oy + dy) * (REF_WIDTH as usize);
-                        let dst_row = dy * rw_u;
-                        for dx in 0..rw_u {
-                            let idx = dst_row + dx;
-                            let h = h_buf[idx];
-                            if hud[hud_row + ox + dx] == 0
-                                && red_th[idx] >= 22
-                                && (h <= 10 || h >= 170)
-                                && s_buf[idx] >= 100
-                                && v_buf[idx] >= 130
-                            {
-                                red_local[idx] = 255;
-                            }
+            if let Ok(red_th) = morph_tophat_rect_u8(&red_prom, rw, rh, 15, 15) {
+                let mut red_local = vec![0u8; total];
+                for dy in 0..rh_u {
+                    let hud_row = (oy + dy) * (REF_WIDTH as usize);
+                    let dst_row = dy * rw_u;
+                    for dx in 0..rw_u {
+                        let idx = dst_row + dx;
+                        let h = h_buf[idx];
+                        if hud[hud_row + ox + dx] == 0
+                            && red_th[idx] >= 22
+                            && (h <= 10 || h >= 170)
+                            && s_buf[idx] >= 100
+                            && v_buf[idx] >= 130
+                        {
+                            red_local[idx] = 255;
                         }
                     }
-                    let (fallback_hits, _) =
-                        Self::scan_red_reticle_mask(&red_local, rw, rh, roi.x, roi.y);
-                    return fallback_hits.into_iter().map(|(_, pt)| pt).collect();
                 }
+                let (fallback_hits, _) =
+                    Self::scan_red_reticle_mask(&red_local, rw, rh, roi.x, roi.y);
+                return fallback_hits.into_iter().map(|(_, pt)| pt).collect();
             }
         }
 

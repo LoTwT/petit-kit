@@ -5599,6 +5599,9 @@ fn pr14_reticle_solid_lock_combines_threshold_072_and_ring_continuity() {
             from_white_template: tpl_hit.is_some(),
             tpl_hit,
             detected_scale: tpl_hit.map(|h| h.scale),
+            best_tpl_score: tpl_hit.map_or(0.0, |h| h.score),
+            best_tpl_xy: tpl_hit.map(|h| h.center),
+            red_cands_count: 0,
         }
     };
 
@@ -9690,4 +9693,86 @@ fn p2_zero_ocr_proactive_low_stamina_digit_silhouette_matcher() {
         None,
         "multi-digit stamina '13' must be rejected by horizontal neighbor guard"
     );
+}
+
+#[test]
+fn reticle_multi_peak_probe_recovers_past_vetoed_distractor_and_fast_warm_tophat() {
+    use crate::tasks::fishing::cast::probe_cast_reticle;
+    use crate::vision::cv::{match_template_gray_ncc_top_k, GrayImage};
+
+    // 1. `match_template_gray_ncc_top_k` discovers multiple spatially distinct peaks even when
+    //    one distractor peak has a slightly higher ZNCC score than the true target.
+    let mut hay = vec![10u8; 160 * 120];
+    let mut tpl_data = vec![0u8; 12 * 12];
+    for y in 2..10 {
+        for x in 2..10 {
+            if x == 2 || x == 9 || y == 2 || y == 9 {
+                tpl_data[y * 12 + x] = 240;
+            }
+        }
+    }
+    let tpl = GrayImage::new(12, 12, tpl_data.clone()).unwrap();
+    // Exact copy at (20, 20) (score ~1.0) and slightly noisy copy at (100, 60) (score ~0.85).
+    for y in 0..12 {
+        for x in 0..12 {
+            hay[(20 + y) * 160 + (20 + x)] = tpl_data[y * 12 + x];
+            let noisy = tpl_data[y * 12 + x].saturating_sub(if (x + y) % 3 == 0 { 40 } else { 0 });
+            hay[(60 + y) * 160 + (100 + x)] = noisy;
+        }
+    }
+    let hay_img = GrayImage::new(160, 120, hay).unwrap();
+    let top_k = match_template_gray_ncc_top_k(
+        &hay_img,
+        RefRect::new(0, 0, 160, 120),
+        &tpl,
+        0.55,
+        4,
+        16,
+    )
+    .unwrap();
+    assert_eq!(top_k.len(), 2, "top-k matcher must find both spatially separated peaks");
+    assert_eq!((top_k[0].x, top_k[0].y), (20, 20));
+    assert_eq!((top_k[1].x, top_k[1].y), (100, 60));
+
+    // 2. `probe_cast_reticle` evaluates multiple white-bobber coarse peaks: when peak #1 at
+    //    `(320, 260)` is a bright distractor vetoed as `ReticleClass::None` (conf 0.96), peak #2
+    //    at `(720, 340)` (real solid reticle) is still discovered instead of returning `None`!
+    let vision = FishingVision::new().unwrap();
+    let mut img = base_water_scene();
+    draw_cast_reticle(&mut img, RefPoint::new(320, 260), false); // bright distractor
+    draw_cast_reticle(&mut img, RefPoint::new(720, 340), false); // real bobber reticle
+    let frame = frame_from_bgr(1, Instant::now(), &img);
+    let view = FrameView::new(&frame).unwrap();
+    let mut cls = |_: &BgrImage, cx: i32, cy: i32| {
+        if (cx - 320).abs() <= 40 && (cy - 260).abs() <= 40 {
+            Ok(ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.96,
+                probs: [0.96, 0.02, 0.01, 0.01],
+            })
+        } else if (cx - 720).abs() <= 40 && (cy - 340).abs() <= 40 {
+            Ok(make_cls(ReticleClass::Solid))
+        } else {
+            Ok(make_cls(ReticleClass::None))
+        }
+    };
+    let probe = probe_cast_reticle(
+        &vision,
+        &view,
+        None,
+        RefPoint::new(640, 360),
+        &mut cls,
+    )
+    .unwrap();
+    assert!(
+        probe.from_white_template,
+        "multi-peak probe must recover the real white reticle past a vetoed distractor"
+    );
+    let center = probe.detected_center.expect("must return real reticle center");
+    assert!(
+        center.x.abs_diff(720) <= 24 && center.y.abs_diff(340) <= 24,
+        "expected real reticle near (720, 340), got {center:?}"
+    );
+    assert!(probe.best_tpl_score >= 0.56);
+    assert!(probe.best_tpl_xy.is_some());
 }

@@ -444,7 +444,14 @@ impl PondRuntimeConfig {
             },
             light_pitch: PitchConfig::light(),
             periodic_pitch_every_casts: DEFAULT_PERIODIC_PITCH_EVERY_CASTS,
-            cast: FlickCastConfig::default(),
+            cast: FlickCastConfig {
+                // Aligned with MaaPetit `aim_and_cast.py`: pond LMB-hold ring often finishes
+                // fading in after 250 ms (`initial_hold_s = 0.36 s`) and uses 7 missing polls
+                // across the 3-step progressive upward reveal (`35 + 50 + 70 = 155 px`).
+                initial_appear_wait_ms: 360,
+                missing_cancel_streak: 7,
+                ..FlickCastConfig::default()
+            },
             wait_bite: WaitBiteConfig::default(),
             reel: ReelConfig::default(),
             auto_eat: AutoEatConfig::default(),

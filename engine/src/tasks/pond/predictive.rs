@@ -191,6 +191,7 @@ pub struct PredictiveFlickAimStrategy {
     last_release_seg: Option<InlandSegResult>,
     last_release_scene: Option<HalfGrayScene>,
     last_summary: Option<LastPredictiveAimSummary>,
+    saved_reticle_lost_diag: bool,
 }
 
 impl Default for PredictiveFlickAimStrategy {
@@ -211,6 +212,7 @@ impl PredictiveFlickAimStrategy {
             last_release_seg: None,
             last_release_scene: None,
             last_summary: None,
+            saved_reticle_lost_diag: false,
         }
     }
 
@@ -631,6 +633,10 @@ impl PredictiveFlickAimStrategy {
         let patrol_snapshot = &self.patrol_tracker;
         let cfg = self.cfg;
 
+        let working_save_reticle_diag =
+            !self.saved_reticle_lost_diag && guard.policy().save_safety_diagnostics;
+        let mut did_save_reticle_diag = false;
+
         let aim_res: Result<InternalPredictiveExit, RuntimeError> =
             ctx.with_mouse_left_held(&start_frame, || {
                 let hold_at = ctx.now();
@@ -728,6 +734,12 @@ impl PredictiveFlickAimStrategy {
                 let mut last_det_ms = 0u64;
                 let mut last_probe_ms = 0u64;
                 let mut last_frame_age_ms = 0u64;
+                let mut last_cls_label: &'static str = "none";
+                let mut last_cls_conf: f32 = 0.0;
+                let mut last_tpl_score: f64 = 0.0;
+                let mut last_tpl_xy: Option<RefPoint> = None;
+                let mut last_red_cands: usize = 0;
+                let mut reticle_lost_detail: &'static str = "none";
 
                 let max_polls = cast_cfg.max_steps.saturating_mul(4).saturating_add(16);
                 let mut polls = 0usize;
@@ -837,6 +849,11 @@ impl PredictiveFlickAimStrategy {
                         }
                     }?;
                     last_probe_ms = probe_t0.elapsed().as_millis() as u64;
+                    last_cls_label = probe.cls.label.as_str();
+                    last_cls_conf = probe.cls.confidence;
+                    last_tpl_score = probe.best_tpl_score;
+                    last_tpl_xy = probe.best_tpl_xy;
+                    last_red_cands = probe.red_cands_count;
                     if let Some(sc) = probe.detected_scale {
                         last_bobber_scale = Some(sc);
                     }
@@ -1291,6 +1308,7 @@ impl PredictiveFlickAimStrategy {
                                 // preserve `prev_red_center` across occlusion and treat as missing.
                                 missing_streak += 1;
                                 if missing_streak >= missing_limit {
+                                    reticle_lost_detail = "low_conf_red";
                                     break FlickCancelReason::ReticleLost;
                                 }
                                 if cast_cfg.step_settle_ms > 0 {
@@ -1338,6 +1356,7 @@ impl PredictiveFlickAimStrategy {
                                 }
                                 missing_streak += 1;
                                 if missing_streak >= missing_limit {
+                                    reticle_lost_detail = "no_white_template";
                                     break FlickCancelReason::ReticleLost;
                                 }
                                 if cast_cfg.step_settle_ms > 0 {
@@ -1738,6 +1757,7 @@ impl PredictiveFlickAimStrategy {
                             // rather than quick-releasing on stale coordinates; cancel if lost.
                             if !target_trustworthy {
                                 if fish_missed_streak >= missing_limit {
+                                    reticle_lost_detail = "fish_lost";
                                     break FlickCancelReason::ReticleLost;
                                 }
                                 if cast_cfg.step_settle_ms > 0 {
@@ -1942,11 +1962,19 @@ impl PredictiveFlickAimStrategy {
                             on_target_miss_streak = 0;
                             missing_streak += 1;
                             if missing_streak >= missing_limit {
+                                reticle_lost_detail = "reticle_none";
                                 break FlickCancelReason::ReticleLost;
                             }
-                            if steps == 0 && (missing_streak == 2 || missing_streak == 3) {
+                            if steps == 0 && (2..=4).contains(&missing_streak) {
+                                // MaaPetit `_ReticleReveal`: 3 progressive upward pushes
+                                // (35, 50, 70 px = 155 px total) to expose shore-occluded reticle.
+                                let reveal_px = match missing_streak {
+                                    2 => 35.0,
+                                    3 => 50.0,
+                                    _ => 70.0,
+                                };
                                 let gy = tracker.working().y.working_mickeys_per_px();
-                                let nudge_dy = -((40.0 * gy).round() as i32).clamp(20, max_dy);
+                                let nudge_dy = -((reveal_px * gy).round() as i32).clamp(20, max_dy);
                                 ctx.move_rel(0, nudge_dy, &frame)?;
                                 hint = None;
                                 let after_nudge = ctx.now();
@@ -1965,6 +1993,39 @@ impl PredictiveFlickAimStrategy {
                         }
                     }
                 };
+
+                // Save at most ONE UID-masked in-aim diagnostic snapshot per session while LMB is
+                // still held (before cancel-pull releases it) whenever `ReticleLost` occurs so
+                // live reticle visibility and template/classifier scores are directly inspectable.
+                if reason == FlickCancelReason::ReticleLost && working_save_reticle_diag {
+                    let meta = serde_json::json!({
+                        "mode": "pond",
+                        "reason": "reticle_lost",
+                        "detail": reticle_lost_detail,
+                        "steps": steps,
+                        "polls": polls,
+                        "missing_streak": missing_streak,
+                        "fish_missed_streak": fish_missed_streak,
+                        "last_cls_label": last_cls_label,
+                        "last_cls_conf": last_cls_conf,
+                        "last_tpl_score": last_tpl_score,
+                        "last_tpl_xy": last_tpl_xy.map(|p| [p.x, p.y]),
+                        "last_red_cands": last_red_cands,
+                        "target_xy": [active_fish_xy.0, active_fish_xy.1],
+                        "probe_ms": last_probe_ms,
+                        "frame_age_ms": last_frame_age_ms,
+                    });
+                    let filename = format!("fishing_aim_reticle_lost_{}_1.png", last_frame.seq);
+                    let json_str = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
+                    let _ = ctx.save_diagnostic_with_metadata(
+                        filename,
+                        last_frame.clone(),
+                        Vec::new(),
+                        None,
+                        json_str,
+                    );
+                    did_save_reticle_diag = true;
+                }
 
                 let mut on_red = already_on_red;
                 if !on_red && cast_cfg.cancel_pull_steps > 0 {
@@ -2021,8 +2082,17 @@ impl PredictiveFlickAimStrategy {
 
                 tracing::info!(
                     reason = reason.as_str(),
+                    detail = reticle_lost_detail,
                     on_red,
                     steps,
+                    missing_streak,
+                    fish_missed_streak,
+                    cls_label = last_cls_label,
+                    cls_conf = format!("{:.2}", last_cls_conf),
+                    tpl_score = format!("{:.3}", last_tpl_score),
+                    tpl_x = last_tpl_xy.map_or(-1, |p| p.x as i32),
+                    tpl_y = last_tpl_xy.map_or(-1, |p| p.y as i32),
+                    red_cands = last_red_cands,
                     hidden_lock = used_hidden_lock,
                     seg_ms = last_seg_ms,
                     det_ms = last_det_ms,
@@ -2042,6 +2112,9 @@ impl PredictiveFlickAimStrategy {
                 })
             });
 
+        if did_save_reticle_diag {
+            self.saved_reticle_lost_diag = true;
+        }
         match aim_res {
             Ok(InternalPredictiveExit::CastReleased {
                 drop_xy,

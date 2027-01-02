@@ -76,6 +76,12 @@ pub(crate) struct ReticleProbeResult {
     pub tpl_hit: Option<ReticleTemplateHit>,
     /// Matched bobber template scale (`0.60..=1.35`), cached to accelerate subsequent Aim polls.
     pub detected_scale: Option<f64>,
+    /// Highest raw white-bobber template score observed during this probe (diagnostics only).
+    pub best_tpl_score: f64,
+    /// Center of the highest raw white-bobber template peak observed (diagnostics only).
+    pub best_tpl_xy: Option<RefPoint>,
+    /// Number of geometric hollow-red ring candidates tested during this probe (diagnostics only).
+    pub red_cands_count: usize,
 }
 
 /// Predict the next local search `hint` center after emitting `(cmd_dx, cmd_dy)` mickeys under
@@ -210,81 +216,110 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
     fast_scale: Option<f64>,
     red_min_confidence: f32,
 ) -> Result<ReticleProbeResult, RuntimeError> {
-    let mut rejected_local_peak: Option<RefPoint> = None;
-    if let Some(matched) = vision.detect_cast_reticle_template_detailed(view, hint, fast_scale) {
-        match matched {
-            ReticleTemplateMatch::Confirmed(hit) => {
-                let cls = classifier
-                    .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
-                    .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-                return Ok(ReticleProbeResult {
-                    cls,
-                    detected_center: Some(hit.center),
-                    from_white_template: true,
-                    tpl_hit: Some(hit),
-                    detected_scale: Some(hit.scale),
-                });
-            }
-            ReticleTemplateMatch::BrightWaterPeak(peak) => {
-                let cls = classifier
-                    .classify(view.frame_720(), peak.center.x as i32, peak.center.y as i32)
-                    .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-                if matches!(cls.label, ReticleClass::Solid | ReticleClass::Miss)
-                    && cls.confidence >= BRIGHT_WATER_REFINE_MIN_CONF
-                {
-                    return Ok(ReticleProbeResult {
-                        cls,
-                        detected_center: Some(peak.center),
-                        from_white_template: true,
-                        tpl_hit: None,
-                        detected_scale: Some(peak.scale),
-                    });
-                }
-                if hint.is_some() {
-                    rejected_local_peak = Some(peak.center);
-                }
-            }
-        }
-    }
+    let mut tested_white: Vec<RefPoint> = Vec::new();
+    let mut best_tpl_score = 0.0_f64;
+    let mut best_tpl_xy: Option<RefPoint> = None;
 
-    // If a local hint matched only a rejected bright-water peak (e.g. glare near stale hint),
-    // still perform one full-frame template scan so a moved reticle outside the hint ROI is found.
-    if let Some(rej) = rejected_local_peak {
-        if let Some(matched) = vision.detect_cast_reticle_template_detailed(view, None, fast_scale)
-        {
+    let evaluate_white_candidates = |cands: Vec<ReticleTemplateMatch>,
+                                     tested: &mut Vec<RefPoint>,
+                                     classifier: &mut C,
+                                     best_tpl_score: f64,
+                                     best_tpl_xy: Option<RefPoint>|
+     -> Result<Option<ReticleProbeResult>, RuntimeError> {
+        for matched in cands {
+            let center = match matched {
+                ReticleTemplateMatch::Confirmed(hit) => hit.center,
+                ReticleTemplateMatch::BrightWaterPeak(peak) => peak.center,
+            };
+            if tested
+                .iter()
+                .any(|p| p.x.abs_diff(center.x) <= 6 && p.y.abs_diff(center.y) <= 6)
+            {
+                continue;
+            }
+            tested.push(center);
             match matched {
                 ReticleTemplateMatch::Confirmed(hit) => {
                     let cls = classifier
                         .classify(view.frame_720(), hit.center.x as i32, hit.center.y as i32)
                         .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
-                    return Ok(ReticleProbeResult {
+                    // If `reticle_cls` strongly vetoes a distractor peak as `None`, keep checking
+                    // any remaining white-bobber candidate peaks before falling back to red/None.
+                    if cls.label == ReticleClass::None && cls.confidence >= RETICLE_VETO_NONE_CONF {
+                        continue;
+                    }
+                    return Ok(Some(ReticleProbeResult {
                         cls,
                         detected_center: Some(hit.center),
                         from_white_template: true,
                         tpl_hit: Some(hit),
                         detected_scale: Some(hit.scale),
-                    });
+                        best_tpl_score: best_tpl_score.max(hit.score),
+                        best_tpl_xy: best_tpl_xy.or(Some(hit.center)),
+                        red_cands_count: 0,
+                    }));
                 }
-                ReticleTemplateMatch::BrightWaterPeak(peak)
-                    if peak.center.x.abs_diff(rej.x) > 6 || peak.center.y.abs_diff(rej.y) > 6 =>
-                {
+                ReticleTemplateMatch::BrightWaterPeak(peak) => {
                     let cls = classifier
                         .classify(view.frame_720(), peak.center.x as i32, peak.center.y as i32)
                         .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
                     if matches!(cls.label, ReticleClass::Solid | ReticleClass::Miss)
                         && cls.confidence >= BRIGHT_WATER_REFINE_MIN_CONF
                     {
-                        return Ok(ReticleProbeResult {
+                        return Ok(Some(ReticleProbeResult {
                             cls,
                             detected_center: Some(peak.center),
                             from_white_template: true,
                             tpl_hit: None,
                             detected_scale: Some(peak.scale),
-                        });
+                            best_tpl_score: best_tpl_score.max(peak.score),
+                            best_tpl_xy: best_tpl_xy.or(Some(peak.center)),
+                            red_cands_count: 0,
+                        }));
                     }
                 }
-                ReticleTemplateMatch::BrightWaterPeak(_) => {}
             }
+        }
+        Ok(None)
+    };
+
+    let (initial_white, raw_initial) =
+        vision.detect_cast_reticle_template_candidates(view, hint, fast_scale);
+    if let Some((sc, pt)) = raw_initial {
+        if sc > best_tpl_score {
+            best_tpl_score = sc;
+            best_tpl_xy = Some(pt);
+        }
+    }
+    if let Some(found) = evaluate_white_candidates(
+        initial_white,
+        &mut tested_white,
+        classifier,
+        best_tpl_score,
+        best_tpl_xy,
+    )? {
+        return Ok(found);
+    }
+
+    // If a local hint returned only rejected/vetoed peaks (e.g. glare near stale hint),
+    // still perform one full-frame multi-peak scan so a moved reticle outside the hint ROI is found.
+    if hint.is_some() && !tested_white.is_empty() {
+        let (full_white, raw_full) =
+            vision.detect_cast_reticle_template_candidates(view, None, fast_scale);
+        if let Some((sc, pt)) = raw_full {
+            if sc > best_tpl_score {
+                best_tpl_score = sc;
+                best_tpl_xy = Some(pt);
+            }
+        }
+        if let Some(found) = evaluate_white_candidates(
+            full_white,
+            &mut tested_white,
+            classifier,
+            best_tpl_score,
+            best_tpl_xy,
+        )? {
+            return Ok(found);
         }
     }
 
@@ -302,6 +337,9 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
                 from_white_template: false,
                 tpl_hit: None,
                 detected_scale: None,
+                best_tpl_score,
+                best_tpl_xy,
+                red_cands_count: tested_cands.len(),
             });
         }
     }
@@ -320,6 +358,7 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
             {
                 continue;
             }
+            tested_cands.push(cand);
             let cls = classifier
                 .classify(view.frame_720(), cand.x as i32, cand.y as i32)
                 .map_err(|e| RuntimeError::Other(format!("reticle_cls failed: {e}")))?;
@@ -330,6 +369,9 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
                     from_white_template: false,
                     tpl_hit: None,
                     detected_scale: None,
+                    best_tpl_score,
+                    best_tpl_xy,
+                    red_cands_count: tested_cands.len(),
                 });
             }
             full_tested += 1;
@@ -349,6 +391,9 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         from_white_template: false,
         tpl_hit: None,
         detected_scale: None,
+        best_tpl_score,
+        best_tpl_xy,
+        red_cands_count: tested_cands.len(),
     })
 }
 
@@ -1232,11 +1277,17 @@ pub fn flick_cast_with_provider(
                         if missing_streak >= missing_limit {
                             break FlickCancelReason::ReticleLost;
                         }
-                        if steps == 0 && (missing_streak == 2 || missing_streak == 3) {
-                            // Near-shore grass/eaves can occlude the initial reticle; nudge
-                            // upward slightly into open water before giving up.
+                        if steps == 0 && (2..=4).contains(&missing_streak) {
+                            // Near-shore grass/eaves can occlude the initial reticle; apply
+                            // MaaPetit's 3-step progressive reveal (35, 50, 70 px = 155 px total)
+                            // upward into open water before giving up.
+                            let reveal_px = match missing_streak {
+                                2 => 35.0,
+                                3 => 50.0,
+                                _ => 70.0,
+                            };
                             let gy = tracker.working().y.working_mickeys_per_px();
-                            let nudge_dy = -((40.0 * gy).round() as i32).clamp(20, max_dy);
+                            let nudge_dy = -((reveal_px * gy).round() as i32).clamp(20, max_dy);
                             ctx.move_rel(0, nudge_dy, &frame)?;
                             hint = None;
                             let move_at = ctx.now();
