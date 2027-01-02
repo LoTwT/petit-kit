@@ -1842,6 +1842,10 @@ pub struct PondPatrolController {
     failed_turnaround_streak: usize,
     loop_stall_recoveries: usize,
     no_walk_recovery_ticks: usize,
+    /// Previous in-place `Pivot` yaw sign (`-1`/`+1`/`0`) and consecutive sign-flip count used
+    /// for exponential oscillation damping (`0.5^flip_streak`, aligned with MaaPetit `patrol.py`).
+    last_pivot_sign: i32,
+    pivot_flip_streak: u32,
     turnaround_count: u32,
     /// Online EMA camera yaw sensitivity (`mickeys / deg`), updated on locked turnarounds.
     cam_px_per_deg: f64,
@@ -1869,6 +1873,8 @@ impl PondPatrolController {
             failed_turnaround_streak: 0,
             loop_stall_recoveries: 0,
             no_walk_recovery_ticks: 0,
+            last_pivot_sign: 0,
+            pivot_flip_streak: 0,
             turnaround_count: 0,
             cam_px_per_deg: DEFAULT_CAM_PX_PER_DEG,
         }
@@ -1945,6 +1951,8 @@ impl PondPatrolController {
         self.failed_turnaround_streak = 0;
         self.loop_stall_recoveries = 0;
         self.no_walk_recovery_ticks = 0;
+        self.last_pivot_sign = 0;
+        self.pivot_flip_streak = 0;
     }
 
     /// Feed measured visual ground displacement after a walk step to update stall state.
@@ -2105,10 +2113,14 @@ impl PondPatrolController {
             self.preferred_side_sign = if plan.preview_bearing_deg < 0.0 { -1 } else { 1 };
         }
 
-        // 4. Unattached synthetic recovery turn (`is_recovery_turn`), water blocking forward
-        //    corridor, or sharp bearing -> bounded in-place pivot (never spins infinitely!).
+        // 4. Unattached synthetic recovery turn (`is_recovery_turn`) or sharp bearing
+        //    (`|bearing_deg| >= 54°`) -> bounded in-place pivot (never spins infinitely!).
+        //    R4 (aligned with MaaPetit `patrol.py:790-796`): when a route IS attached and
+        //    `|bearing_deg| < 54°`, `plan.water_ahead` does NOT block walking or force an
+        //    in-place pivot (which caused a 12-tick left/right ping-pong `pond_loop_stalled`
+        //    on curved banks); instead it suppresses water-side lateral strafe during `Walk`.
         let yaw_scale = self.yaw_scale();
-        if !plan.has_attached_route() || plan.water_ahead || plan.bearing_deg.abs() >= PIVOT_BEARING_DEG {
+        if !plan.has_attached_route() || plan.bearing_deg.abs() >= PIVOT_BEARING_DEG {
             let yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
                 let raw = (plan.bearing_deg * PIVOT_GAIN_PX_PER_DEG * yaw_scale).round() as i32;
                 let mag = raw.abs().clamp(PIVOT_MIN_DX, PIVOT_MAX_DX);
@@ -2118,7 +2130,7 @@ impl PondPatrolController {
                     mag
                 }
             } else {
-                // Water ahead or unattached recovery with straight bearing: turn away from pond side.
+                // Unattached recovery with straight bearing: turn away from pond side.
                 let turn_sign = if plan.water_side != 0 {
                     -plan.water_side
                 } else if self.locked_water_side != 0 {
@@ -2133,15 +2145,38 @@ impl PondPatrolController {
         }
 
         // 5. Normal continuous walk-only Pure Pursuit (`WASD` + gentle relative yaw trim) on a
-        //    verified attached route -> clears non-walking recovery streak.
+        //    verified attached route -> clears non-walking recovery streak & pivot oscillation.
         self.no_walk_recovery_ticks = 0;
-        let keys = bearing_to_patrol_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
-        let yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
+        self.last_pivot_sign = 0;
+        self.pivot_flip_streak = 0;
+        let mut keys = bearing_to_patrol_walk_keys(plan.bearing_deg, plan.signed_lateral_px);
+        let effective_water_side = if plan.water_side != 0 {
+            plan.water_side
+        } else {
+            self.locked_water_side
+        };
+        if plan.water_ahead && effective_water_side != 0 {
+            let toward_water = if effective_water_side < 0 {
+                LogicalKey::MoveLeft
+            } else {
+                LogicalKey::MoveRight
+            };
+            keys.retain(|&k| k != toward_water);
+        }
+        let mut yaw_dx = if plan.bearing_deg.abs() >= STEER_DEADBAND_DEG {
             ((plan.bearing_deg * WALK_YAW_GAIN_PX_PER_DEG * yaw_scale).round() as i32)
                 .clamp(-WALK_YAW_MAX_DX, WALK_YAW_MAX_DX)
         } else {
             0
         };
+        if plan.water_ahead && effective_water_side != 0 {
+            // Gently trim away from water while walking along a curved bank without stopping.
+            let away_sign = -effective_water_side;
+            if yaw_dx == 0 || yaw_dx.signum() == effective_water_side {
+                let trim = ((14.0 * yaw_scale).round() as i32).clamp(8, WALK_YAW_MAX_DX);
+                yaw_dx = away_sign * trim;
+            }
+        }
         PatrolCommand::Walk {
             keys,
             yaw_dx,
@@ -2194,6 +2229,8 @@ impl PondPatrolController {
         self.stall_streak = 0;
         self.search_step_idx = 0;
         self.no_walk_recovery_ticks = 0;
+        self.last_pivot_sign = 0;
+        self.pivot_flip_streak = 0;
         if confirmed {
             self.direction_sign = -self.direction_sign;
             if self.locked_water_side != 0 {
@@ -2237,8 +2274,26 @@ impl PondPatrolController {
             return PatrolCommand::SafetyStop { code, message };
         }
         self.no_walk_recovery_ticks = self.no_walk_recovery_ticks.saturating_add(1);
+        let damped_yaw = if yaw_dx != 0 {
+            let sign = yaw_dx.signum();
+            if self.last_pivot_sign != 0 && sign == -self.last_pivot_sign {
+                self.pivot_flip_streak = self.pivot_flip_streak.saturating_add(1).min(4);
+            } else {
+                self.pivot_flip_streak = 0;
+            }
+            self.last_pivot_sign = sign;
+            if self.pivot_flip_streak > 0 {
+                let damp = 0.5_f64.powi(self.pivot_flip_streak as i32);
+                let mag = ((f64::from(yaw_dx.abs()) * damp).round() as i32).max(12);
+                sign * mag
+            } else {
+                yaw_dx
+            }
+        } else {
+            0
+        };
         PatrolCommand::Pivot {
-            yaw_dx,
+            yaw_dx: damped_yaw,
             settle_ms: self.cfg.pivot_settle_ms,
         }
     }
@@ -2247,6 +2302,8 @@ impl PondPatrolController {
         // Do NOT flip direction_sign or increment turnaround_count until the runner visually
         // confirms the reverse route via `commit_turnaround(true)`.
         self.no_walk_recovery_ticks = 0;
+        self.last_pivot_sign = 0;
+        self.pivot_flip_streak = 0;
         let turn_sign = if water_side != 0 {
             -water_side
         } else {
@@ -2300,6 +2357,8 @@ impl PondPatrolController {
         }
         self.consecutive_search_sweeps = self.consecutive_search_sweeps.saturating_add(1);
         self.no_walk_recovery_ticks = self.no_walk_recovery_ticks.saturating_add(1);
+        self.last_pivot_sign = 0;
+        self.pivot_flip_streak = 0;
         let step_mul = MISSING_SECTOR_SWEEP_STEPS[self.search_step_idx % MISSING_SECTOR_SWEEP_STEPS.len()];
         self.search_step_idx = self.search_step_idx.saturating_add(1);
         let base_sign = if self.preferred_side_sign != 0 {

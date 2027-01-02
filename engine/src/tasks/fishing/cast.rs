@@ -283,16 +283,15 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         Ok(None)
     };
 
-    let (initial_white, raw_initial) =
-        vision.detect_cast_reticle_template_candidates(view, hint, fast_scale);
-    if let Some((sc, pt)) = raw_initial {
+    let initial_scan = vision.detect_cast_reticle_template_candidates(view, hint, fast_scale);
+    if let Some((sc, pt)) = initial_scan.best_raw {
         if sc > best_tpl_score {
             best_tpl_score = sc;
             best_tpl_xy = Some(pt);
         }
     }
     if let Some(found) = evaluate_white_candidates(
-        initial_white,
+        initial_scan.matches,
         &mut tested_white,
         classifier,
         best_tpl_score,
@@ -301,19 +300,19 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         return Ok(found);
     }
 
-    // If a local hint returned only rejected/vetoed peaks (e.g. glare near stale hint),
-    // still perform one full-frame multi-peak scan so a moved reticle outside the hint ROI is found.
-    if hint.is_some() && !tested_white.is_empty() {
-        let (full_white, raw_full) =
-            vision.detect_cast_reticle_template_candidates(view, None, fast_scale);
-        if let Some((sc, pt)) = raw_full {
+    // If a local hint returned only rejected/vetoed peaks (and did NOT already fall through to a
+    // full-frame scan), perform one full-frame multi-peak scan so a moved reticle outside the hint
+    // ROI is found without ever computing full-frame `whiteness_highpass` twice.
+    if hint.is_some() && !initial_scan.searched_full_frame && !tested_white.is_empty() {
+        let full_scan = vision.detect_cast_reticle_template_candidates(view, None, fast_scale);
+        if let Some((sc, pt)) = full_scan.best_raw {
             if sc > best_tpl_score {
                 best_tpl_score = sc;
                 best_tpl_xy = Some(pt);
             }
         }
         if let Some(found) = evaluate_white_candidates(
-            full_white,
+            full_scan.matches,
             &mut tested_white,
             classifier,
             best_tpl_score,
