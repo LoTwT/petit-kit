@@ -18,16 +18,19 @@ use crate::platform::win_display::{
     query_window_geometry, query_window_monitor, ThreadDpiGuard,
 };
 use crate::platform::{
-    normalize_virtual_screen_coord, GeometryKey, HeldInputs, InputAction, InputController,
-    InputIntent, InputOwnership, LinearizedGate, PlatformError, ReleaseAttempt,
-    SharedGeometryState, WindowState,
+    compute_safe_cursor_rect, is_clip_already_confined, is_point_inside_rect,
+    normalize_virtual_screen_coord, safe_cursor_anchor, GeometryKey, HeldInputs, InputAction,
+    InputController, InputIntent, InputOwnership, LinearizedGate, PlatformError, ReleaseAttempt,
+    ScreenRect, SharedGeometryState, WindowState, SAFE_CURSOR_INSET_PX,
 };
-use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
-use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
@@ -35,11 +38,117 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    ClipCursor, GetClipCursor, GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 pub use crate::platform::MIN_KEY_PULSE_MS;
+
+/// Lock-free flag recording whether `WinInputController` currently holds a microsecond-scoped
+/// `ClipCursor` rect around a single `SendInput` batch. Checked & cleared lock-free inside
+/// `send_raw_whitelist_release()` and `emergency_release_inner()` so a clip can NEVER leak across
+/// emergency stop, `FocusLost`, or panic unwind (`R6` Invariant 4).
+static CURSOR_CLIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free emergency release of any active `WinInputController` cursor clip.
+#[inline]
+fn release_active_cursor_clip_lock_free() {
+    if CURSOR_CLIP_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = unsafe { ClipCursor(None) };
+    }
+}
+
+/// Query `inset(ClientRect ∩ MonitorFromWindow(MONITOR_DEFAULTTONEAREST).rcWork, 4 px)` in
+/// PMv2 physical screen coordinates (`R6` Invariant 2).
+fn query_safe_cursor_rect(hwnd_raw: isize) -> Option<ScreenRect> {
+    let _dpi = ThreadDpiGuard::enter_pmv2();
+    let hwnd = hwnd_from_raw(hwnd_raw);
+    let geom = query_window_geometry(hwnd).ok()?;
+    let client_rect = ScreenRect {
+        left: geom.client_origin[0],
+        top: geom.client_origin[1],
+        right: geom.client_origin[0].saturating_add(geom.client_size[0]),
+        bottom: geom.client_origin[1].saturating_add(geom.client_size[1]),
+    };
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return None;
+    }
+    let mut mi: MONITORINFO = unsafe { zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return None;
+    }
+    let work_rect = ScreenRect {
+        left: mi.rcWork.left,
+        top: mi.rcWork.top,
+        right: mi.rcWork.right,
+        bottom: mi.rcWork.bottom,
+    };
+    compute_safe_cursor_rect(client_rect, work_rect, SAFE_CURSOR_INSET_PX)
+}
+
+/// Microsecond-scoped RAII cursor confinement guard (`R6` Invariants 1–4):
+/// - Acquired ONLY around a single `send_inputs(&batch)` inside `io_lock + syscall_guard` for
+///   `MoveRel3d` and initial `LEFTDOWN`/`RIGHTDOWN` holds (NEVER across `sleep` or hold guards).
+/// - If `GetClipCursor` is already confined inside `safe_rect` (e.g. Unity `0×0`/`1×1` lock),
+///   performs ZERO `SetCursorPos` / `ClipCursor` mutations.
+/// - Otherwise, if the unconfined OS cursor sits outside `safe_rect`, moves it to the in-client
+///   anchor `(0.35*W, 0.55*H)` and clips to `safe_rect` for the duration of `send_inputs(&batch)`.
+/// - `Drop` unconditionally restores `ClipCursor(None)` and clears `CURSOR_CLIP_ACTIVE`.
+struct ScopedCursorClip {
+    _private: (),
+}
+
+impl ScopedCursorClip {
+    fn enter_for_window(hwnd_raw: isize) -> Option<Self> {
+        let _dpi = ThreadDpiGuard::enter_pmv2();
+        let safe = query_safe_cursor_rect(hwnd_raw)?;
+
+        let mut cur_clip = RECT::default();
+        if unsafe { GetClipCursor(&mut cur_clip) }.is_ok() {
+            let clip_rect = ScreenRect {
+                left: cur_clip.left,
+                top: cur_clip.top,
+                right: cur_clip.right,
+                bottom: cur_clip.bottom,
+            };
+            if is_clip_already_confined(clip_rect, safe) {
+                return None;
+            }
+        }
+
+        let mut cur_pt = POINT::default();
+        if unsafe { GetCursorPos(&mut cur_pt) }.is_ok()
+            && !is_point_inside_rect([cur_pt.x, cur_pt.y], safe)
+        {
+            let anchor = safe_cursor_anchor(safe);
+            let _ = unsafe { SetCursorPos(anchor[0], anchor[1]) };
+        }
+
+        let clip = RECT {
+            left: safe.left,
+            top: safe.top,
+            right: safe.right,
+            bottom: safe.bottom,
+        };
+        // Set flag BEFORE `ClipCursor(Some)` so a concurrent emergency release cannot miss it.
+        CURSOR_CLIP_ACTIVE.store(true, Ordering::SeqCst);
+        if unsafe { ClipCursor(Some(&clip)) }.is_ok() {
+            Some(Self { _private: () })
+        } else {
+            CURSOR_CLIP_ACTIVE.store(false, Ordering::SeqCst);
+            None
+        }
+    }
+}
+
+impl Drop for ScopedCursorClip {
+    fn drop(&mut self) {
+        let _ = unsafe { ClipCursor(None) };
+        CURSOR_CLIP_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 struct WinIoState {
     held: HeldInputs,
@@ -270,15 +379,18 @@ impl WinInputController {
                 }
             }
         }
+        let mut initial_mouse_down = false;
         if guard.held.left_mouse && !effective_desired.left_mouse {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTUP));
         } else if !release_only && !guard.held.left_mouse && effective_desired.left_mouse {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN));
+            initial_mouse_down = true;
         }
         if guard.held.right_mouse && !effective_desired.right_mouse {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTUP));
         } else if !release_only && !guard.held.right_mouse && effective_desired.right_mouse {
             batch.push(mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN));
+            initial_mouse_down = true;
         }
 
         if batch.is_empty() {
@@ -298,7 +410,13 @@ impl WinInputController {
             self.gate.mark_released_cleanly();
             return Err(PlatformError::Input("input ownership superseded".into()));
         };
+        let clip_guard = if initial_mouse_down {
+            ScopedCursorClip::enter_for_window(self.hwnd_raw)
+        } else {
+            None
+        };
         let send_res = send_inputs(&batch);
+        drop(clip_guard);
         drop(ownership_guard);
         drop(syscall_guard);
 
@@ -327,10 +445,12 @@ impl WinInputController {
     }
 }
 
-/// Lock-free raw OS release of every whitelisted logical key + left/right mouse buttons.
+/// Lock-free raw OS release of every whitelisted logical key + left/right mouse buttons,
+/// plus lock-free cleanup of any active `WinInputController` cursor clip (`R6` Invariant 4).
 /// Returns `Err` and logs via `tracing::error!` if `SendInput` fails or sends fewer than all events.
 /// Safe to invoke from panic hooks, `SetConsoleCtrlHandler`, or `emergency_release_all()`.
 pub fn send_raw_whitelist_release() -> Result<(), PlatformError> {
+    release_active_cursor_clip_lock_free();
     let mut batch: Vec<INPUT> = Vec::with_capacity(LogicalKey::ALL.len() + 2);
     for key in LogicalKey::ALL {
         batch.push(key_input(key.default_vk(), true));
@@ -461,7 +581,13 @@ impl InputController for WinInputController {
             self.gate.mark_released_cleanly();
             return Err(PlatformError::Input("input ownership superseded".into()));
         };
+        let clip_guard = if matches!(intent.action, InputAction::MoveRel3d { .. }) {
+            ScopedCursorClip::enter_for_window(self.hwnd_raw)
+        } else {
+            None
+        };
         let send_res = send_inputs(&batch);
+        drop(clip_guard);
         drop(ownership_guard);
         drop(syscall_guard);
 
@@ -552,9 +678,11 @@ impl WinInputController {
     fn emergency_release_inner(&self, deadline: Option<Instant>) -> bool {
         use crate::platform::DrainOutcome;
 
-        // Step 1: Atomically disarm gate so NO new sender can enter the syscall window.
+        // Step 1: Atomically disarm gate so NO new sender can enter the syscall window, and
+        // immediately clear any active `WinInputController` cursor clip lock-free.
         self.gate.disarm();
         self.gate.mark_needs_cleanup();
+        release_active_cursor_clip_lock_free();
 
         // Step 2: Ownership-checked immediate full whitelist release (immediate physical key-up).
         // If ownership has already moved to a newer run generation, NEVER emit global key-ups.

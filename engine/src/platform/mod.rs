@@ -65,6 +65,77 @@ pub fn normalize_virtual_screen_coord(px: i32, origin: i32, span: i32) -> i32 {
     (num / span).clamp(0, 65_535) as i32
 }
 
+/// Physical screen-space rectangle using Win32 half-open `[left, right) × [top, bottom)` semantics
+/// (shared by `GetClientRect`, `MONITORINFO::rcWork`, and `GetClipCursor`/`ClipCursor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Safe inset (`4 px`) applied inside `client_rect ∩ monitor_work_rect` for R6 cursor confinement.
+pub const SAFE_CURSOR_INSET_PX: i32 = 4;
+
+/// Compute the safe cursor confinement rectangle `inset(client_rect ∩ monitor_work_rect, inset_px)`.
+///
+/// Returns `None` if the intersection after applying `inset_px` has width or height `< 16 px`
+/// (e.g., off-screen, minimized, or degenerate window).
+pub fn compute_safe_cursor_rect(
+    client_rect: ScreenRect,
+    monitor_work_rect: ScreenRect,
+    inset_px: i32,
+) -> Option<ScreenRect> {
+    let inset = inset_px.max(0);
+    let left = client_rect.left.max(monitor_work_rect.left).saturating_add(inset);
+    let top = client_rect.top.max(monitor_work_rect.top).saturating_add(inset);
+    let right = client_rect.right.min(monitor_work_rect.right).saturating_sub(inset);
+    let bottom = client_rect.bottom.min(monitor_work_rect.bottom).saturating_sub(inset);
+    if right - left < 16 || bottom - top < 16 {
+        return None;
+    }
+    Some(ScreenRect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// Closed-interval check whether an existing OS clip rectangle (`GetClipCursor`) is already
+/// confined inside `safe_rect` (R6 Invariant 1).
+///
+/// Uses closed-interval `<=` comparisons so Unity's `0×0` or `1×1` `CursorLockMode.Locked`
+/// center clip rectangle is recognized as already confined, preventing `WinInputController`
+/// from ever touching `SetCursorPos` or `ClipCursor` when the game already locks the pointer.
+pub fn is_clip_already_confined(current_clip: ScreenRect, safe_rect: ScreenRect) -> bool {
+    if current_clip.left > current_clip.right || current_clip.top > current_clip.bottom {
+        return false;
+    }
+    current_clip.left >= safe_rect.left
+        && current_clip.top >= safe_rect.top
+        && current_clip.right <= safe_rect.right
+        && current_clip.bottom <= safe_rect.bottom
+}
+
+/// Returns `true` when physical screen point `pt` lies inside half-open `rect`.
+pub fn is_point_inside_rect(pt: [i32; 2], rect: ScreenRect) -> bool {
+    pt[0] >= rect.left && pt[0] < rect.right && pt[1] >= rect.top && pt[1] < rect.bottom
+}
+
+/// Safe in-client cursor anchor `(0.35 * W, 0.55 * H)` used only when the OS cursor is
+/// unconfined and currently outside `safe_rect` prior to a 3D `MoveRel3d` or initial mouse hold.
+pub fn safe_cursor_anchor(safe_rect: ScreenRect) -> [i32; 2] {
+    let w = i64::from(safe_rect.right - safe_rect.left).max(1);
+    let h = i64::from(safe_rect.bottom - safe_rect.top).max(1);
+    let x = (i64::from(safe_rect.left) + (w * 35) / 100)
+        .clamp(i64::from(safe_rect.left), i64::from(safe_rect.right - 1)) as i32;
+    let y = (i64::from(safe_rect.top) + (h * 55) / 100)
+        .clamp(i64::from(safe_rect.top), i64::from(safe_rect.bottom - 1)) as i32;
+    [x, y]
+}
+
 /// Convert a WGC `SystemRelativeTime` (100ns QPC ticks) into a monotonic `Instant` aligned to
 /// `dequeued_at` by subtracting the compositor-to-dequeue age `(now_qpc_100ns - system_relative_time_100ns)`.
 ///
@@ -3442,5 +3513,113 @@ mod tests {
             events_seen.load(Ordering::SeqCst) >= 2,
             "expected re-entrant subscriber to observe both FrozenFrame warnings without deadlocking"
         );
+    }
+
+    #[test]
+    fn batch3_r6_cursor_confinement_geometry_invariants() {
+        // 1. Windowed 2560x1440 client on 3840x2160 monitor with 40px taskbar -> safe_rect inset 4px.
+        let client = ScreenRect {
+            left: 100,
+            top: 80,
+            right: 2660,
+            bottom: 1520,
+        };
+        let work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2120,
+        };
+        let safe = compute_safe_cursor_rect(client, work, SAFE_CURSOR_INSET_PX).unwrap();
+        assert_eq!(
+            safe,
+            ScreenRect {
+                left: 104,
+                top: 84,
+                right: 2656,
+                bottom: 1516,
+            }
+        );
+
+        // 2. Unity CursorLockMode.Locked 0x0 and 1x1 clip rects inside safe_rect -> already_confined!
+        let unity_0x0 = ScreenRect {
+            left: 1380,
+            top: 800,
+            right: 1380,
+            bottom: 800,
+        };
+        let unity_1x1 = ScreenRect {
+            left: 1380,
+            top: 800,
+            right: 1381,
+            bottom: 801,
+        };
+        assert!(is_clip_already_confined(unity_0x0, safe));
+        assert!(is_clip_already_confined(unity_1x1, safe));
+        assert!(is_clip_already_confined(safe, safe));
+
+        // 3. Unconstrained desktop clip rect (0..3840 x 0..2160) -> NOT confined!
+        let full_desktop = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        assert!(!is_clip_already_confined(full_desktop, safe));
+
+        // 4. Inverted clip rect fails closed (`false`).
+        assert!(!is_clip_already_confined(
+            ScreenRect {
+                left: 500,
+                top: 500,
+                right: 400,
+                bottom: 600,
+            },
+            safe
+        ));
+
+        // 5. Partial off-screen window clamps against monitor rcWork (including negative multi-monitor coords).
+        let left_monitor_work = ScreenRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let overhanging_client = ScreenRect {
+            left: -2000,
+            top: 20,
+            right: -80,
+            bottom: 1100,
+        };
+        let clamped = compute_safe_cursor_rect(overhanging_client, left_monitor_work, 4).unwrap();
+        assert_eq!(
+            clamped,
+            ScreenRect {
+                left: -1916,
+                top: 24,
+                right: -84,
+                bottom: 1036,
+            }
+        );
+
+        // 6. Anchor lies inside safe_rect at (0.35*W, 0.55*H), and outside points are detected.
+        let anchor = safe_cursor_anchor(safe);
+        assert!(is_point_inside_rect(anchor, safe));
+        assert!(!is_point_inside_rect([10, 10], safe));
+        assert!(!is_point_inside_rect([safe.right, safe.top], safe));
+        assert_eq!(anchor, [104 + ((2552 * 35) / 100), 84 + ((1432 * 55) / 100)]);
+
+        // 7. Degenerate/disjoint intersection returns None.
+        assert!(compute_safe_cursor_rect(
+            ScreenRect {
+                left: 5000,
+                top: 0,
+                right: 6000,
+                bottom: 720,
+            },
+            work,
+            4
+        )
+        .is_none());
     }
 }

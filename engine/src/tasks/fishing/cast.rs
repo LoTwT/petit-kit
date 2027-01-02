@@ -999,6 +999,7 @@ pub fn flick_cast_with_provider(
     let red_limit = cfg.red_cancel_streak.max(1);
     let missing_limit = cfg.missing_cancel_streak.max(1);
 
+    tracker.set_cold_start_client_width(start_frame.width);
     tracker.begin_attempt();
 
     let aim_res: Result<InternalAimExit, RuntimeError> =
