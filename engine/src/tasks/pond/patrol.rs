@@ -10,8 +10,8 @@ use crate::tasks::fishing::ai::{build_player_sprite_mask, InlandSegResult, PLAYE
 use crate::tasks::pond::{PondPatrolMode, PondRouteMode};
 use crate::vision::cv::{resize_bgr_area, BgrImage};
 use crate::vision::ops::{
-    connected_components_8, distance_transform_l2_5x5, morph_close_u8, morph_ellipse_kernel,
-    morph_open_u8, phase_correlate_hann, resize_mask_nearest,
+    connected_components_8, convex_hull_2d, distance_transform_l2_5x5, fill_convex_poly_u8,
+    morph_close_u8, morph_ellipse_kernel, morph_open_u8, phase_correlate_hann, resize_mask_nearest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -72,7 +72,50 @@ const MISSING_SECTOR_SWEEP_STEPS: [i32; 8] = [1, 1, -3, -1, 4, 1, -5, -1];
 pub enum ActivePatrolMode {
     WhiteLine,
     WaterEdge,
+    InnerBank,
 }
+
+/// Detected narrow land divider between two vertically adjacent ponds in quarter-resolution
+/// (`320×180`, canonical water-on-left) coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BankDivider {
+    pub top: usize,
+    pub bottom: usize,
+    pub upper_lip: usize,
+    pub lower_lip: usize,
+}
+
+impl BankDivider {
+    /// Linearly interpolate the inner lip X column at quarter-resolution `row`.
+    pub fn edge_at_row(&self, row: usize) -> usize {
+        if self.bottom <= self.top {
+            return self.upper_lip;
+        }
+        let t = ((row as f64) - (self.top as f64)) / ((self.bottom - self.top) as f64);
+        let t = t.clamp(0.0, 1.0);
+        ((self.upper_lip as f64) + t * ((self.lower_lip as f64) - (self.upper_lip as f64)))
+            .round()
+            .max(0.0) as usize
+    }
+
+    /// Bridge the divider mouth in the steering-only water copy (never mutates the real water mask).
+    pub fn bridge_steering_mask(&self, steering: &mut [u8], w: usize, h: usize) {
+        const FEET_Y_SMALL: usize = 112;
+        let lip_x = self.edge_at_row(FEET_Y_SMALL).min(w.saturating_sub(1));
+        let y0 = self.top.saturating_sub(6);
+        let y1 = (self.bottom + 7).min(h);
+        for y in y0..y1 {
+            let row = &mut steering[y * w..(y + 1) * w];
+            row[..=lip_x].fill(255);
+        }
+    }
+}
+
+/// Maximum vertical gap (quarter-res pixels, `352 px` at 720p) between two adjacent ponds or
+/// across a cove chord in `inner_bank` mode.
+const INNER_BANK_MAX_DIVIDER_GAP: usize = 88;
+const INNER_BANK_MIN_POOL_AREA: usize = 180;
+const INNER_BANK_MIN_TOTAL_WATER: usize = 950;
 
 /// Single-frame 2D geodesic Pure Pursuit plan shared by white-line and water-edge trackers.
 #[derive(Debug, Clone, PartialEq)]
@@ -962,13 +1005,452 @@ pub fn plan_water_edge_patrol(
         return PatrolPlan::missing(ActivePatrolMode::WaterEdge, 0, 0);
     };
 
+    plan_shoreline_ribbon_patrol(
+        ActivePatrolMode::WaterEdge,
+        seg,
+        &ribbon,
+        player_xy,
+        preferred_side_sign,
+        locked_water_side,
+    )
+}
+
+/// Build the pure-Rust `inner_bank` smoothed steering water mask and optional [`BankDivider`]
+/// in canonical water-on-left quarter-resolution (`w × h`, typically `320×180`).
+///
+/// Mirrors MaaPetit's `inner_bank.py::_inner_envelope` + `_divider` without OpenCV:
+/// 1. Keeps significant water pools (`area >= 180`, total `>= 950`).
+/// 2. Applies vertical directional closing (`3×65`) along the travel axis.
+/// 3. Computes 2D convex hull (`convex_hull_2d` + `fill_convex_poly_u8`) and fills local cove
+///    pockets (`hypot(w, h) <= 88`) plus narrow land spurs reaching the border (`dist > 1.5 * 44`).
+/// 4. Detects narrow inter-pond land dividers (`gap ∈ [12, 88]`) between vertically overlapping
+///    pools and bridges the navigation steering copy across the divider mouth.
+pub fn build_inner_bank_envelope_small(
+    water_small_left: &[u8],
+    w: u32,
+    h: u32,
+) -> Option<(Vec<u8>, Option<BankDivider>)> {
+    let wu = w as usize;
+    let hu = h as usize;
+    if water_small_left.len() != wu.saturating_mul(hu) || wu == 0 || hu == 0 {
+        return None;
+    }
+
+    let cc0 = connected_components_8(water_small_left, w, h).ok()?;
+    let mut keep = vec![false; cc0.stats.len() + 1];
+    let mut kept_px = 0usize;
+    for st in &cc0.stats {
+        if (st.area as usize) >= INNER_BANK_MIN_POOL_AREA {
+            keep[st.label as usize] = true;
+            kept_px += st.area as usize;
+        }
+    }
+    if kept_px < INNER_BANK_MIN_TOTAL_WATER {
+        return None;
+    }
+
+    let mut steering = vec![0u8; wu * hu];
+    for (idx, &lbl) in cc0.labels.iter().enumerate() {
+        if lbl > 0 && keep[lbl as usize] {
+            steering[idx] = 255;
+        }
+    }
+
+    // 1. Separable O(W*H) vertical close (`3×65`) bridges short gaps along vertical travel axis.
+    steering = crate::vision::ops::morph_close_rect_u8(&steering, w, h, 3, 65).unwrap_or(steering);
+
+    // 2. Convex hull over perimeter pixels of `steering` -> fill local cove pockets.
+    let mut boundary_pts: Vec<(i32, i32)> = Vec::new();
+    for y in 0..hu {
+        let row = y * wu;
+        for x in 0..wu {
+            if steering[row + x] == 0 {
+                continue;
+            }
+            let on_edge = x == 0
+                || y == 0
+                || x + 1 == wu
+                || y + 1 == hu
+                || steering[row + x - 1] == 0
+                || steering[row + x + 1] == 0
+                || steering[(y - 1) * wu + x] == 0
+                || steering[(y + 1) * wu + x] == 0;
+            if on_edge {
+                boundary_pts.push((x as i32, y as i32));
+            }
+        }
+    }
+
+    let hull = convex_hull_2d(&boundary_pts);
+    let mut envelope = vec![0u8; wu * hu];
+    if hull.len() >= 3 && fill_convex_poly_u8(&mut envelope, w, h, &hull, 255).is_ok() {
+        let mut pockets = vec![0u8; wu * hu];
+        for i in 0..(wu * hu) {
+            if envelope[i] > 0 && steering[i] == 0 {
+                pockets[i] = 255;
+            }
+        }
+        if let Ok(pcc) = connected_components_8(&pockets, w, h) {
+            let mut local_fill = vec![false; pcc.stats.len() + 1];
+            let mut all_local = true;
+            for st in &pcc.stats {
+                if f64::from(st.width).hypot(f64::from(st.height))
+                    <= (INNER_BANK_MAX_DIVIDER_GAP as f64)
+                {
+                    local_fill[st.label as usize] = true;
+                } else {
+                    all_local = false;
+                }
+            }
+            for (i, &lbl) in pcc.labels.iter().enumerate() {
+                if lbl > 0 && local_fill[lbl as usize] {
+                    steering[i] = 255;
+                }
+            }
+
+            // 3. Bypass narrow land spurs reaching the border (`radius = 44`, `dist > 1.5 * radius`).
+            if !all_local {
+                let radius = (INNER_BANK_MAX_DIVIDER_GAP / 2) as f32;
+                let inv_steering: Vec<u8> = steering
+                    .iter()
+                    .map(|&v| if v == 0 { 255 } else { 0 })
+                    .collect();
+                if let Ok(dt_land) = distance_transform_l2_5x5(&inv_steering, w, h) {
+                    let mut not_core = vec![255u8; wu * hu];
+                    let mut has_core = false;
+                    for i in 0..(wu * hu) {
+                        if dt_land[i] > radius {
+                            not_core[i] = 0;
+                            has_core = true;
+                        }
+                    }
+                    if has_core {
+                        if let Ok(dist_from_core) = distance_transform_l2_5x5(&not_core, w, h) {
+                            let mut removed = vec![0u8; wu * hu];
+                            for i in 0..(wu * hu) {
+                                if dist_from_core[i] > radius
+                                    && envelope[i] > 0
+                                    && steering[i] == 0
+                                {
+                                    removed[i] = 255;
+                                }
+                            }
+                            if let Ok(rcc) = connected_components_8(&removed, w, h) {
+                                let mut spur_labels = vec![false; rcc.stats.len() + 1];
+                                for (i, &lbl) in rcc.labels.iter().enumerate() {
+                                    if lbl > 0 && dist_from_core[i] > 1.5 * radius {
+                                        spur_labels[lbl as usize] = true;
+                                    }
+                                }
+                                for (i, &lbl) in rcc.labels.iter().enumerate() {
+                                    if lbl > 0 && spur_labels[lbl as usize] {
+                                        steering[i] = 255;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Detect narrow land divider between vertically overlapping pond pools and bridge mouth.
+    let divider = detect_bank_divider(&cc0, wu, hu);
+    if let Some(div) = divider {
+        if div.bottom >= 96 || div.bottom.saturating_sub(div.top) > 64 {
+            div.bridge_steering_mask(&mut steering, wu, hu);
+        }
+    }
+
+    Some((steering, divider))
+}
+
+fn detect_bank_divider(
+    cc: &crate::vision::ops::ConnectedComponents,
+    w: usize,
+    h: usize,
+) -> Option<BankDivider> {
+    let pools: Vec<&crate::vision::ops::ComponentStats> = cc
+        .stats
+        .iter()
+        .filter(|st| {
+            let x = st.left as usize;
+            let width = st.width as usize;
+            let height = st.height as usize;
+            x <= 205
+                && x + width >= 86
+                && width >= 24
+                && height >= 8
+                && (st.area as usize) >= INNER_BANK_MIN_POOL_AREA
+        })
+        .collect();
+
+    let mut upper_row = vec![None::<usize>; w];
+    let mut lower_row = vec![None::<usize>; w];
+
+    for &top_pool in &pools {
+        if top_pool.top > 90 || top_pool.area < 900 {
+            continue;
+        }
+        upper_row.fill(None);
+        let ty0 = top_pool.top as usize;
+        let ty1 = (top_pool.top + top_pool.height) as usize;
+        let tx0 = top_pool.left as usize;
+        let tx1 = (top_pool.left + top_pool.width) as usize;
+        for x in tx0..tx1.min(w) {
+            for y in (ty0..ty1.min(h)).rev() {
+                if cc.labels[y * w + x] == top_pool.label {
+                    upper_row[x] = Some(y);
+                    break;
+                }
+            }
+        }
+
+        for &bot_pool in &pools {
+            if bot_pool.label == top_pool.label || (bot_pool.top + bot_pool.height) < 95 {
+                continue;
+            }
+            lower_row.fill(None);
+            let by0 = bot_pool.top as usize;
+            let by1 = (bot_pool.top + bot_pool.height) as usize;
+            let bx0 = bot_pool.left as usize;
+            let bx1 = (bot_pool.left + bot_pool.width) as usize;
+            for x in bx0..bx1.min(w) {
+                for y in by0..by1.min(h) {
+                    if cc.labels[y * w + x] == bot_pool.label {
+                        lower_row[x] = Some(y);
+                        break;
+                    }
+                }
+            }
+
+            let mut cols: Vec<(usize, usize, usize)> = Vec::new();
+            for x in 0..w {
+                if let (Some(u), Some(l)) = (upper_row[x], lower_row[x]) {
+                    if l > u && u >= 22 && l >= 48 {
+                        let gap = l - u;
+                        if (12..=INNER_BANK_MAX_DIVIDER_GAP).contains(&gap) {
+                            cols.push((x, u, l));
+                        }
+                    }
+                }
+            }
+            if cols.len() < 18 || cols.last().is_none_or(|c| c.0 < 85) || cols[0].0 > 205 {
+                continue;
+            }
+
+            let mut near = cols.clone();
+            near.sort_by_key(|&(x, _, _)| x.abs_diff(160));
+            near.truncate(40);
+            let mut ups: Vec<usize> = near.iter().map(|&(_, u, _)| u).collect();
+            let mut lows: Vec<usize> = near.iter().map(|&(_, _, l)| l).collect();
+            ups.sort_unstable();
+            lows.sort_unstable();
+            let top = ups[ups.len() / 2];
+            let bottom = lows[lows.len() / 2];
+            if top > 138 || bottom <= top {
+                continue;
+            }
+
+            let mut x1 = None::<usize>;
+            for y in top.saturating_sub(30)..(top + 8).min(h) {
+                for x in (0..w).rev() {
+                    if cc.labels[y * w + x] == top_pool.label {
+                        x1 = Some(x1.map_or(x, |cur| cur.max(x)));
+                        break;
+                    }
+                }
+            }
+            let mut x2 = None::<usize>;
+            for y in bottom.saturating_sub(8)..(bottom + 30).min(h) {
+                for x in (0..w).rev() {
+                    if cc.labels[y * w + x] == bot_pool.label {
+                        x2 = Some(x2.map_or(x, |cur| cur.max(x)));
+                        break;
+                    }
+                }
+            }
+            let (Some(mut lip1), Some(lip2)) = (x1, x2) else {
+                continue;
+            };
+            if lip1 >= 315 && lip2 < 200 {
+                lip1 = lip2.max(cols.last().map_or(lip2, |c| c.0));
+            }
+            if lip1.min(lip2) < 85 || lip1.abs_diff(lip2) > 80.min((bottom - top) + 20) {
+                continue;
+            }
+            return Some(BankDivider {
+                top,
+                bottom,
+                upper_lip: lip1,
+                lower_lip: lip2,
+            });
+        }
+    }
+    None
+}
+
+fn mirror_mask_horizontal(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; w * h];
+    for y in 0..h {
+        let srow = &src[y * w..(y + 1) * w];
+        let drow = &mut dst[y * w..(y + 1) * w];
+        for x in 0..w {
+            drow[w - 1 - x] = srow[x];
+        }
+    }
+    dst
+}
+
+/// Compute a 2D Pure Pursuit patrol plan along an inner-bank grass island surrounded by multiple
+/// ponds (`inner_bank` mode): smooths coves & narrow spurs via convex-hull chords and bridges
+/// narrow inter-pond land dividers in the steering mask while checking actual water safety against
+/// the unbridged `seg.water_mask`.
+pub fn plan_inner_bank_patrol(
+    seg: &InlandSegResult,
+    player_xy: (f64, f64),
+    preferred_side_sign: i32,
+    locked_water_side: i32,
+) -> PatrolPlan {
+    let expected = (seg.width as usize).saturating_mul(seg.height as usize);
+    if seg.water_mask.len() != expected
+        || seg.water_px < WATER_EDGE_MIN_WATER_PX
+        || seg.width == 0
+        || seg.height == 0
+    {
+        return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0);
+    }
+
+    let Ok(mut small) = resize_mask_nearest(&seg.water_mask, seg.width, seg.height, PLAN_W, PLAN_H)
+    else {
+        return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0);
+    };
+    let sw = PLAN_W as usize;
+    let sh = PLAN_H as usize;
+    for y in 0..14.min(sh) {
+        small[y * sw..(y + 1) * sw].fill(0);
+    }
+    for y in 0..26.min(sh) {
+        let row = &mut small[y * sw..(y + 1) * sw];
+        for x in 0..48.min(sw) {
+            row[x] = 0;
+        }
+        for x in 188.min(sw)..sw {
+            row[x] = 0;
+        }
+    }
+    for y in 149.min(sh)..sh {
+        let row = &mut small[y * sw..(y + 1) * sw];
+        for x in 0..60.min(sw) {
+            row[x] = 0;
+        }
+    }
+    for y in 134.min(sh)..sh {
+        let row = &mut small[y * sw..(y + 1) * sw];
+        for x in 276.min(sw)..sw {
+            row[x] = 0;
+        }
+    }
+
+    let side = if locked_water_side == -1 || locked_water_side == 1 {
+        locked_water_side
+    } else {
+        let mut left_cnt = 0usize;
+        let mut right_cnt = 0usize;
+        for y in 71..150.min(sh) {
+            let row = &small[y * sw..(y + 1) * sw];
+            for x in 67..156.min(sw) {
+                if row[x] > 0 {
+                    left_cnt += 1;
+                }
+            }
+            for x in 164..253.min(sw) {
+                if row[x] > 0 {
+                    right_cnt += 1;
+                }
+            }
+        }
+        let max_c = left_cnt.max(right_cnt);
+        if max_c >= 400 && (left_cnt.abs_diff(right_cnt) as f64) >= 0.15 * (max_c as f64) {
+            if left_cnt >= right_cnt { -1 } else { 1 }
+        } else {
+            let det = detect_water_side(
+                &seg.water_mask,
+                seg.width,
+                seg.height,
+                player_xy,
+                (0.0, -1.0),
+                WATER_EDGE_STANDOFF_PX,
+            );
+            if det != 0 { det } else { -1 }
+        }
+    };
+
+    let canonical = if side > 0 {
+        mirror_mask_horizontal(&small, sw, sh)
+    } else {
+        small
+    };
+    let Some((steering_canon, _divider)) =
+        build_inner_bank_envelope_small(&canonical, PLAN_W, PLAN_H)
+    else {
+        return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0);
+    };
+    let steering = if side > 0 {
+        mirror_mask_horizontal(&steering_canon, sw, sh)
+    } else {
+        steering_canon
+    };
+
+    let land: Vec<u8> = steering
+        .iter()
+        .map(|&v| if v == 0 { 255 } else { 0 })
+        .collect();
+    let Ok(dist_s) = distance_transform_l2_5x5(&land, PLAN_W, PLAN_H) else {
+        return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0);
+    };
+    let scale = f64::from(PLAN_DOWNSCALE);
+    let lo = ((WATER_EDGE_STANDOFF_PX - WATER_EDGE_BAND_HALF_PX) / scale).max(1.0) as f32;
+    let hi = ((WATER_EDGE_STANDOFF_PX + WATER_EDGE_BAND_HALF_PX) / scale) as f32;
+    let mut ribbon = vec![0u8; sw * sh];
+    for (i, &d) in dist_s.iter().enumerate() {
+        if d >= lo && d <= hi {
+            ribbon[i] = 255;
+        }
+    }
+    let k3 = match morph_ellipse_kernel(3, 3) {
+        Ok(k) => k,
+        Err(_) => return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0),
+    };
+    let ribbon = morph_close_u8(&ribbon, PLAN_W, PLAN_H, &k3).unwrap_or(ribbon);
+
+    plan_shoreline_ribbon_patrol(
+        ActivePatrolMode::InnerBank,
+        seg,
+        &ribbon,
+        player_xy,
+        preferred_side_sign,
+        locked_water_side,
+    )
+}
+
+fn plan_shoreline_ribbon_patrol(
+    mode: ActivePatrolMode,
+    seg: &InlandSegResult,
+    ribbon: &[u8],
+    player_xy: (f64, f64),
+    preferred_side_sign: i32,
+    locked_water_side: i32,
+) -> PatrolPlan {
     let sw = PLAN_W as usize;
     let sh = PLAN_H as usize;
     let scale = f64::from(PLAN_DOWNSCALE);
-    let mask_px = ribbon.iter().filter(|&&v| v > 0).count() * ((PLAN_DOWNSCALE * PLAN_DOWNSCALE) as usize);
+    let mask_px =
+        ribbon.iter().filter(|&&v| v > 0).count() * ((PLAN_DOWNSCALE * PLAN_DOWNSCALE) as usize);
     let px_s = (player_xy.0 / scale).round().clamp(0.0, (sw - 1) as f64) as usize;
     let py_s = (player_xy.1 / scale).round().clamp(0.0, (sh - 1) as f64) as usize;
-    let rear_px = count_rear_ribbon_px(&ribbon, sw, sh, px_s, py_s);
+    let rear_px = count_rear_ribbon_px(ribbon, sw, sh, px_s, py_s);
 
     let water_side = detect_water_side(
         &seg.water_mask,
@@ -980,13 +1462,13 @@ pub fn plan_water_edge_patrol(
     );
     let water_ahead = detect_water_ahead(&seg.water_mask, seg.width, seg.height, player_xy);
 
-    let mut fwd = ribbon.clone();
+    let mut fwd = ribbon.to_vec();
     let rear_y = (py_s + 6).min(sh);
     for y in rear_y..sh {
         fwd[y * sw..(y + 1) * sw].fill(0);
     }
     let Ok(cc) = connected_components_8(&fwd, PLAN_W, PLAN_H) else {
-        return PatrolPlan::missing(ActivePatrolMode::WaterEdge, rear_px, mask_px);
+        return PatrolPlan::missing(mode, rear_px, mask_px);
     };
 
     let anchor_y_s = py_s.saturating_sub(6) as f64;
@@ -1016,7 +1498,7 @@ pub fn plan_water_edge_patrol(
             continue;
         }
         let seed_full = (best_pt.0 as f64 * scale, best_pt.1 as f64 * scale);
-        // Never attach to the opposite bank across the pond surface.
+        // Never attach to the opposite bank across the real unbridged pond surface.
         if segment_crosses_water(&seg.water_mask, seg.width, seg.height, player_xy, seed_full) {
             continue;
         }
@@ -1048,7 +1530,7 @@ pub fn plan_water_edge_patrol(
         if locked_water_side == -1 || locked_water_side == 1 {
             let turn_sign = -f64::from(locked_water_side);
             return PatrolPlan {
-                mode: ActivePatrolMode::WaterEdge,
+                mode,
                 found: true,
                 at_dead_end: false,
                 bearing_deg: turn_sign * 88.0,
@@ -1066,7 +1548,7 @@ pub fn plan_water_edge_patrol(
             };
         }
         if let Some(mut arm) = check_overshot_side_arm(
-            &ribbon,
+            ribbon,
             sw,
             sh,
             px_s,
@@ -1074,14 +1556,14 @@ pub fn plan_water_edge_patrol(
             player_xy,
             rear_px,
             mask_px,
-            ActivePatrolMode::WaterEdge,
+            mode,
             preferred_side_sign,
         ) {
             arm.water_side = water_side;
             arm.water_ahead = water_ahead;
             return arm;
         }
-        let mut miss = PatrolPlan::missing(ActivePatrolMode::WaterEdge, rear_px, mask_px);
+        let mut miss = PatrolPlan::missing(mode, rear_px, mask_px);
         miss.water_side = water_side;
         miss.water_ahead = water_ahead;
         return miss;
@@ -1123,7 +1605,7 @@ pub fn plan_water_edge_patrol(
         if planned_side == -locked_water_side {
             let turn_sign = -f64::from(locked_water_side);
             return PatrolPlan {
-                mode: ActivePatrolMode::WaterEdge,
+                mode,
                 found: true,
                 at_dead_end: false,
                 bearing_deg: turn_sign * 176.0,
@@ -1143,7 +1625,7 @@ pub fn plan_water_edge_patrol(
     }
 
     PatrolPlan {
-        mode: ActivePatrolMode::WaterEdge,
+        mode,
         found: true,
         at_dead_end: false,
         bearing_deg: near.2,
@@ -1322,6 +1804,7 @@ impl PondPatrolController {
     pub fn new(cfg: PatrolControllerConfig) -> Self {
         let initial_mode = match cfg.patrol_mode {
             PondPatrolMode::WaterEdge => ActivePatrolMode::WaterEdge,
+            PondPatrolMode::InnerBank => ActivePatrolMode::InnerBank,
             PondPatrolMode::Auto | PondPatrolMode::WhiteLine => ActivePatrolMode::WhiteLine,
         };
         Self {
@@ -1447,6 +1930,19 @@ impl PondPatrolController {
             PondPatrolMode::WaterEdge => {
                 self.active_mode = ActivePatrolMode::WaterEdge;
                 let plan = plan_water_edge_patrol(
+                    seg,
+                    player_xy,
+                    self.preferred_side_sign,
+                    self.locked_water_side,
+                );
+                if self.locked_water_side == 0 && (plan.water_side == -1 || plan.water_side == 1) {
+                    self.locked_water_side = plan.water_side;
+                }
+                plan
+            }
+            PondPatrolMode::InnerBank => {
+                self.active_mode = ActivePatrolMode::InnerBank;
+                let plan = plan_inner_bank_patrol(
                     seg,
                     player_xy,
                     self.preferred_side_sign,
@@ -1620,6 +2116,9 @@ impl PondPatrolController {
             ActivePatrolMode::WaterEdge => {
                 plan_water_edge_patrol(seg, player_xy, flipped_pref, flipped_water_side)
             }
+            ActivePatrolMode::InnerBank => {
+                plan_inner_bank_patrol(seg, player_xy, flipped_pref, flipped_water_side)
+            }
         }
     }
 
@@ -1628,7 +2127,9 @@ impl PondPatrolController {
     pub fn is_turnaround_locked(&self, plan: &PatrolPlan) -> bool {
         let min_reach = match plan.mode {
             ActivePatrolMode::WhiteLine => TURNAROUND_LOCK_REACH_PX,
-            ActivePatrolMode::WaterEdge => TURNAROUND_WATER_EDGE_LOCK_REACH_PX,
+            ActivePatrolMode::WaterEdge | ActivePatrolMode::InnerBank => {
+                TURNAROUND_WATER_EDGE_LOCK_REACH_PX
+            }
         };
         plan.has_attached_route()
             && !plan.at_dead_end

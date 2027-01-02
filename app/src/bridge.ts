@@ -637,6 +637,7 @@ export function createFallbackConfig(): AppConfig {
       route_mode: "loop",
       aim_mode: "predictive_flick",
       auto_eat: true,
+      knock_sound_gate: false,
     },
     coastal: {
       intra_threads: 4,

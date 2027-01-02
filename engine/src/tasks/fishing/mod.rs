@@ -1,10 +1,13 @@
 //! Stage 2 shared fishing AI, zero-OCR vision, calibration persistence, and core control loop
 //! (`16:9` / `1280×720`).
 //!
-//! Strictly zero OpenCV, zero OCR, zero WASAPI audio, zero network reconnect,
-//! and zero `MoveAbs` during 3D pointer-lock fishing phases:
+//! Strictly zero OpenCV, zero OCR, zero network reconnect, and zero `MoveAbs` during 3D
+//! pointer-lock fishing phases (optional best-effort Windows WASAPI `knock_sound_gate` falls
+//! back transparently to pure vision whenever unavailable or muted):
 //! - `ai`: Pure-Rust pre/post-processing for the 4 ONNX models (`inland_seg`, `coastal_seg`,
 //!   `fish_det`, `reticle_cls`), with decoupled pure decoders testable without `.onnx` weights.
+//! - `audio`: Pure-Rust `rustfft` hook-knock detector (`KnockDetector`) & optional Windows
+//!   WASAPI loopback early-retract gate (`KnockAudioMonitor`, fail-open to pure vision).
 //! - `vision`: Embedded 16-template `FishingVision`, `DialogueDetector`, `StaminaVision` (with
 //!   `[Z]` quick-food HUD visibility & UI-blocked toast detection), camera-aligned
 //!   `ReelBackgroundModel`, `RoundLineLock`, and unified `FishingFrameReport`.
@@ -23,6 +26,7 @@
 //!   TTL-exempt red-line fast release), and zero-OCR `dismiss_catch_dialogue`.
 
 pub mod ai;
+pub mod audio;
 pub mod auto_eat;
 pub mod calibration;
 pub mod cast;
@@ -32,6 +36,10 @@ pub mod reel;
 pub mod rod;
 pub mod vision;
 
+pub use audio::{
+    KnockAudioMonitor, KnockDetector, KnockGate, DEFAULT_KNOCK_IGNORE_AFTER_RELEASE_SECS,
+    DEFAULT_KNOCK_SILENCE_SECS,
+};
 pub use auto_eat::{
     recover_stamina_via_auto_eat, AutoEatConfig, AutoEatOutcome, AutoEatTracker,
     DEFAULT_AUTO_EAT_POLL_INTERVAL_MS, DEFAULT_AUTO_EAT_PRE_IDLE_TIMEOUT_MS,
@@ -64,11 +72,11 @@ pub use ledger::{
 };
 pub use reel::{
     dismiss_catch_dialogue, dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite,
-    BiteOutcome, DialogueDismissConfig, DialogueDismissOutcome, InlandBobberEscapeMonitor,
-    ReelConfig, ReelOutcome, WaitBiteConfig, DEFAULT_BITE_TIMEOUT_MS,
-    DEFAULT_CATCH_EVIDENCE_WINDOW_MS, DEFAULT_CATCH_TOAST_RECENCY_MS, DEFAULT_INITIAL_LIFT_MS,
-    DEFAULT_RED_CLEAR_CONFIRM_FRAMES, DEFAULT_RED_COOLDOWN_MS, DEFAULT_RED_TRIGGER_FRAMES,
-    DEFAULT_REEL_TIMEOUT_MS,
+    wait_for_bite_with_hint, wait_for_bite_with_hint_and_audio, BiteOutcome, DialogueDismissConfig,
+    DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
+    DEFAULT_BITE_TIMEOUT_MS, DEFAULT_CATCH_EVIDENCE_WINDOW_MS, DEFAULT_CATCH_TOAST_RECENCY_MS,
+    DEFAULT_INITIAL_LIFT_MS, DEFAULT_RED_CLEAR_CONFIRM_FRAMES, DEFAULT_RED_COOLDOWN_MS,
+    DEFAULT_RED_TRIGGER_FRAMES, DEFAULT_REEL_TIMEOUT_MS,
 };
 pub use rod::{
     ensure_fishing_rod_equipped, ensure_fishing_rod_equipped_strict_with_guard,

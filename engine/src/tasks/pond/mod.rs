@@ -27,10 +27,11 @@ use crate::tasks::fishing::TargetFishQuality;
 use serde::{Deserialize, Serialize};
 
 pub use patrol::{
-    bearing_to_patrol_walk_keys, build_water_edge_ribbon_small, detect_water_ahead,
-    detect_water_side, invert_walk_keys, measure_ground_shift_px, plan_water_edge_patrol,
-    plan_white_line_patrol, walk_keys_for_vector, walk_keys_unit_vector, walk_only_held_inputs,
-    ActivePatrolMode, PatrolCommand, PatrolControllerConfig, PatrolPlan, PondPatrolController,
+    bearing_to_patrol_walk_keys, build_inner_bank_envelope_small, build_water_edge_ribbon_small,
+    detect_water_ahead, detect_water_side, invert_walk_keys, measure_ground_shift_px,
+    plan_inner_bank_patrol, plan_water_edge_patrol, plan_white_line_patrol, walk_keys_for_vector,
+    walk_keys_unit_vector, walk_only_held_inputs, ActivePatrolMode, BankDivider, PatrolCommand,
+    PatrolControllerConfig, PatrolPlan, PondPatrolController,
 };
 pub use predictive::{
     compute_safe_predicted_target, CastEscapeContext, InlandPredictiveEscapeMonitor,
@@ -117,6 +118,9 @@ pub enum PondPatrolMode {
     WhiteLine,
     /// Strictly follow the land-side shoreline strip derived from `inland_water`.
     WaterEdge,
+    /// Multi-pond inner-bank grass-island patrol: smooths short coves & spurs via 2D convex-hull
+    /// chords and bridges narrow inter-pond land dividers cleanly in the steering mask.
+    InnerBank,
 }
 
 /// Inland pond route topology mode (`loop` by default).
@@ -165,6 +169,9 @@ pub struct PondFishingConfig {
     pub aim_mode: PondAimMode,
     /// Automatically short-press `[Z]` to eat portable quick-food on low stamina (`true` by default).
     pub auto_eat: bool,
+    /// Optional Windows WASAPI hook-knock audio early-retract gate (`false` by default; best-effort
+    /// with transparent fallback to pure vision when unsupported, unavailable, or muted).
+    pub knock_sound_gate: bool,
 }
 
 impl Default for PondFishingConfig {
@@ -181,6 +188,7 @@ impl Default for PondFishingConfig {
             route_mode: PondRouteMode::Loop,
             aim_mode: PondAimMode::PredictiveFlick,
             auto_eat: true,
+            knock_sound_gate: false,
         }
     }
 }

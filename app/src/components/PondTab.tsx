@@ -37,6 +37,7 @@ export interface PondTabProps {
   onRouteModeChange: (mode: PondRouteMode) => void;
   onAimModeChange: (mode: PondAimMode) => void;
   onAutoEatChange: (enabled: boolean) => void;
+  onKnockSoundGateChange: (enabled: boolean) => void;
 }
 
 const TARGET_QUALITY_OPTIONS: ReadonlyArray<{
@@ -55,8 +56,9 @@ const PATROL_MODE_OPTIONS: ReadonlyArray<{
   testID: string;
 }> = [
   { value: "auto", label: "自动", testID: "pond-patrol-auto" },
-  { value: "white_line", label: "白线优先", testID: "pond-patrol-white_line" },
-  { value: "water_edge", label: "岸线贴边", testID: "pond-patrol-water_edge" },
+  { value: "white_line", label: "白线", testID: "pond-patrol-white_line" },
+  { value: "water_edge", label: "岸线", testID: "pond-patrol-water_edge" },
+  { value: "inner_bank", label: "内岸环岛", testID: "pond-patrol-inner_bank" },
 ];
 
 const ROUTE_MODE_OPTIONS: ReadonlyArray<{
@@ -187,13 +189,26 @@ export function PondTab(props: PondTabProps) {
         </View>
       </View>
 
-      <SwitchField
-        label="自动吃便携食物"
-        testID="pond-auto-eat"
-        checked={() => props.config().auto_eat}
-        disabled={props.disabled}
-        onChange={props.onAutoEatChange}
-      />
+      <View class="flex-row gap-4">
+        <View class="flex-1">
+          <SwitchField
+            label="自动吃便携食物"
+            testID="pond-auto-eat"
+            checked={() => props.config().auto_eat}
+            disabled={props.disabled}
+            onChange={props.onAutoEatChange}
+          />
+        </View>
+        <View class="flex-1">
+          <SwitchField
+            label="咬钩音效加速撤竿 (WASAPI)"
+            testID="pond-knock-sound-gate"
+            checked={() => props.config().knock_sound_gate}
+            disabled={props.disabled}
+            onChange={props.onKnockSoundGateChange}
+          />
+        </View>
+      </View>
 
       <FishingDailyReportCard
         report={props.dailyReport}

@@ -7561,3 +7561,86 @@ fn p1_pond_cam_px_per_deg_ema_and_same_spot_school_chaining_with_adjacent_retry(
         );
     }
 }
+
+#[test]
+fn p2_inner_bank_cove_chord_divider_bridging_and_patrol_controller() {
+    use crate::tasks::pond::patrol::{build_inner_bank_envelope_small, plan_inner_bank_patrol};
+
+    // Part A: `build_inner_bank_envelope_small` bridges a narrow inter-pond land divider
+    // (`gap = 28` in quarter-res `320×180`) AND smooths a shallow cove via 2D convex hull chord
+    // without mutating the original water mask.
+    let w = 320usize;
+    let h = 180usize;
+    let mut water_small = vec![0u8; w * h];
+    // Upper pond pool (y: 18..72, x: 40..135) with a small cove indentation at (x: 118..135, y: 36..54).
+    for y in 18..72 {
+        for x in 40..135 {
+            if !(y >= 36 && y < 54 && x >= 118) {
+                water_small[y * w + x] = 255;
+            }
+        }
+    }
+    // Lower pond pool (y: 100..162, x: 40..135) separated by a 28-row land divider (y: 72..100).
+    for y in 100..162 {
+        for x in 40..135 {
+            water_small[y * w + x] = 255;
+        }
+    }
+
+    let (steering, divider) =
+        build_inner_bank_envelope_small(&water_small, w as u32, h as u32)
+            .expect("two valid pools must produce an inner_bank steering mask");
+    assert!(
+        divider.is_some(),
+        "two vertically overlapping pools separated by 28 rows must detect BankDivider"
+    );
+    // Shallow cove pocket inside upper pond (126, 45) must be chord-filled in steering copy.
+    assert_eq!(
+        steering[45 * w + 126],
+        255,
+        "shallow cove pocket must be filled by convex-hull chord"
+    );
+    // Divider mouth (120, 86) must be bridged in steering copy while original water_small stays dry!
+    assert_eq!(
+        steering[86 * w + 120],
+        255,
+        "narrow inter-pond divider mouth must be bridged in steering copy"
+    );
+    assert_eq!(
+        water_small[86 * w + 120],
+        0,
+        "real unbridged water_small must stay untouched"
+    );
+
+    // Part B: Full 1280×720 `plan_inner_bank_patrol` & `PondPatrolController` in `InnerBank` mode
+    // plans a valid forward walk-only route smoothly crossing the inter-pond divider.
+    let mut water_full = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+    fill_mask_rect(&mut water_full, 160, 72, 540, 288); // upper pond
+    fill_mask_rect(&mut water_full, 160, 400, 540, 648); // lower pond
+    let seg = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_full);
+
+    let plan = plan_inner_bank_patrol(&seg, (640.0, 420.0), 0, -1);
+    assert_eq!(plan.mode, ActivePatrolMode::InnerBank);
+    assert!(
+        plan.has_attached_route(),
+        "inner_bank must attach smoothly across bridged divider, got {plan:?}"
+    );
+    assert!(plan.bearing_deg.abs() < 45.0, "plan must steer forward along bank, got {plan:?}");
+
+    let mut ctrl = PondPatrolController::new(PatrolControllerConfig {
+        patrol_mode: PondPatrolMode::InnerBank,
+        route_mode: PondRouteMode::Loop,
+        ..Default::default()
+    });
+    assert_eq!(ctrl.active_mode(), ActivePatrolMode::InnerBank);
+    let cplan = ctrl.plan_frame(&seg);
+    assert_eq!(cplan.mode, ActivePatrolMode::InnerBank);
+    let cmd = ctrl.decide_command(&cplan);
+    match cmd {
+        PatrolCommand::Walk { keys, .. } => {
+            assert!(!keys.is_empty());
+            assert!(!keys.contains(&LogicalKey::Sprint));
+        }
+        other => panic!("expected walk-only command in InnerBank mode, got {other:?}"),
+    }
+}

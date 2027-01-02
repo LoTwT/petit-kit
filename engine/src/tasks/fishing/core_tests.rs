@@ -9006,3 +9006,330 @@ fn p1_is_clamped_early_exit_and_six_direction_micro_probing() {
         );
     }
 }
+
+#[test]
+fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
+    use crate::tasks::fishing::audio::{KnockAudioMonitor, KnockDetector, KnockGate};
+    use crate::tasks::fishing::reel::{
+        wait_for_bite_with_hint_and_audio, BiteOutcome, WaitBiteConfig,
+    };
+
+    // Part A: Pure-Rust `KnockDetector` detects a 48 kHz 3.8 kHz double-bounce knock (chunk-size
+    // invariant), while rejecting low-frequency water splashes and ultra-short single clicks.
+    let sr = 48_000u32;
+    let total_samples = (sr as usize) * 2; // 2.0 s
+    let make_bg = || -> Vec<f32> {
+        let mut s = vec![0.0_f32; total_samples];
+        for (i, v) in s.iter_mut().enumerate() {
+            // Subtle deterministic low-level background ambience so MAD > 0.
+            let t = (i as f32) / (sr as f32);
+            *v = 0.0008 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
+                + 0.0003 * (2.0 * std::f32::consts::PI * 3_100.0 * t).sin();
+        }
+        s
+    };
+
+    // 1. Valid double-bounce hook knock at t = 1.20 s (primary pulse + bounce +8 ms, total ~15 ms).
+    let mut knock_pcm = make_bg();
+    let knock_start = (sr as usize) * 12 / 10;
+    for i in 0..((sr as usize) * 25 / 1000) {
+        let ms = (i as f32) * 1000.0 / (sr as f32);
+        let env1 = (-((ms - 2.0) / 3.2).powi(2)).exp();
+        let env2 = 0.72 * (-((ms - 10.5) / 3.5).powi(2)).exp();
+        let carrier = (2.0 * std::f32::consts::PI * 3_800.0 * (i as f32) / (sr as f32)).sin();
+        knock_pcm[knock_start + i] += 0.25 * (env1 + env2) * carrier;
+    }
+
+    let mut det_whole = KnockDetector::new(sr).unwrap();
+    let ev_whole = det_whole.feed(&knock_pcm);
+    assert!(
+        !ev_whole.is_empty(),
+        "double-bounce 3.8 kHz hook knock must be detected"
+    );
+
+    // Chunk-size invariance: feeding in 240-sample (5 ms) chunks yields identical event indices.
+    let mut det_stream = KnockDetector::new(sr).unwrap();
+    let mut ev_stream = Vec::new();
+    for chunk in knock_pcm.chunks(240) {
+        ev_stream.extend(det_stream.feed(chunk));
+    }
+    assert_eq!(
+        ev_whole, ev_stream,
+        "KnockDetector must be chunk-size invariant across lookahead windows"
+    );
+
+    // 2. Low-frequency landing splash (450 Hz) MUST be rejected (< 30% high-band fraction).
+    let mut splash_pcm = make_bg();
+    for i in 0..((sr as usize) * 30 / 1000) {
+        let carrier = (2.0 * std::f32::consts::PI * 450.0 * (i as f32) / (sr as f32)).sin();
+        splash_pcm[knock_start + i] += 0.30 * carrier;
+    }
+    let mut det_splash = KnockDetector::new(sr).unwrap();
+    assert!(
+        det_splash.feed(&splash_pcm).is_empty(),
+        "low-frequency splash must be rejected by band fraction gate"
+    );
+
+    // 3. Single ultra-short 2 ms click (no bounce, < 8 ms duration) MUST be rejected by shape check.
+    let mut click_pcm = make_bg();
+    for i in 0..((sr as usize) * 2 / 1000) {
+        let carrier = (2.0 * std::f32::consts::PI * 3_800.0 * (i as f32) / (sr as f32)).sin();
+        click_pcm[knock_start + i] += 0.30 * carrier;
+    }
+    let mut det_click = KnockDetector::new(sr).unwrap();
+    assert!(
+        det_click.feed(&click_pcm).is_empty(),
+        "single 2 ms ambient click without bounce must be rejected by shape check"
+    );
+
+    // 4. Verify cross-platform PCM stereo-to-mono downmix helper (`f32` & `i16`).
+    let mut stereo_f32_bytes = Vec::new();
+    for &(l, r) in &[(0.5_f32, -0.5_f32), (0.6_f32, 0.2_f32)] {
+        stereo_f32_bytes.extend_from_slice(&l.to_le_bytes());
+        stereo_f32_bytes.extend_from_slice(&r.to_le_bytes());
+    }
+    let mut mono_out = Vec::new();
+    let rms_f32 = crate::tasks::fishing::audio::mix_pcm_to_mono_f32(
+        &stereo_f32_bytes,
+        2,
+        32,
+        true,
+        &mut mono_out,
+    );
+    assert_eq!(mono_out.len(), 2);
+    assert!(mono_out[0].abs() < 1e-6 && (mono_out[1] - 0.4).abs() < 1e-5);
+    assert!(rms_f32 > 0.25);
+
+    let mut stereo_i16_bytes = Vec::new();
+    for &(l, r) in &[(16384_i16, 16384_i16), (-16384_i16, -16384_i16)] {
+        stereo_i16_bytes.extend_from_slice(&l.to_le_bytes());
+        stereo_i16_bytes.extend_from_slice(&r.to_le_bytes());
+    }
+    let rms_i16 = crate::tasks::fishing::audio::mix_pcm_to_mono_f32(
+        &stereo_i16_bytes,
+        2,
+        16,
+        false,
+        &mut mono_out,
+    );
+    assert!((rms_i16 - 0.5).abs() < 0.01);
+
+    // Part B: `wait_for_bite_with_hint_and_audio` early-retracts on silence when audible & 0 knocks,
+    // holds when >= 1 knock occurred, and falls back transparently to pure vision when muted/unavailable.
+    let vision = FishingVision::new().unwrap();
+    let dialogue = DialogueDetector::new().unwrap();
+    let stamina = StaminaVision::new().unwrap();
+
+    // B1: Audible signal + 0 knocks -> early retract at ~8.9 s (< 20 s timeout).
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let retracted_flag = Arc::new(Mutex::new(false));
+        let rf_obs = Arc::clone(&retracted_flag);
+        input.set_observer(Box::new(move |rec, _| {
+            if let RecordedInput::SetHeldDiff {
+                left_change: Some(true),
+                ..
+            } = rec
+            {
+                *rf_obs.lock().unwrap() = true;
+            }
+        }));
+        let rf_fr = Arc::clone(&retracted_flag);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                if *rf_fr.lock().unwrap() {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                } else {
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let gate = KnockAudioMonitor::for_testing(8.0, 0.9);
+        let t0 = clock.now();
+        gate.note_signal(t0);
+        gate.begin_cast(t0);
+        assert!(gate.available());
+
+        let out = wait_for_bite_with_hint_and_audio(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            &WaitBiteConfig {
+                timeout_ms: 20_000,
+                poll_interval_ms: 250,
+                ..Default::default()
+            },
+            Some(RefPoint::new(640, 360)),
+            Some(&gate),
+            None::<fn(&FrameView<'_>, Instant, Instant) -> bool>,
+        )
+        .unwrap();
+        let elapsed_ms = clock.now().saturating_duration_since(t0).as_millis();
+        assert!(
+            matches!(out, BiteOutcome::Escaped { retracted: true }),
+            "silence past 8.0 s must early-retract as Escaped, got {out:?}"
+        );
+        assert!(
+            elapsed_ms >= 8_900 && elapsed_ms < 14_000,
+            "audio silence gate should retract near 8.9 s instead of 20 s timeout (got {elapsed_ms} ms)"
+        );
+    }
+
+    // B2: Muted/unavailable gate (`note_signal` never called) falls back to pure-vision timeout.
+    {
+        let gate_muted = KnockAudioMonitor::for_testing(8.0, 0.9);
+        gate_muted.begin_cast(Instant::now());
+        assert!(
+            !gate_muted.available(),
+            "muted gate without observed audio signal must report available() == false"
+        );
+        // With a recorded knock after splash window, `knocks() == 1` prevents silence early retract.
+        let t0 = Instant::now();
+        let gate_knocked = KnockAudioMonitor::for_testing(8.0, 0.9);
+        gate_knocked.note_signal(t0);
+        gate_knocked.begin_cast(t0);
+        gate_knocked.note_knock(t0 + Duration::from_millis(500)); // inside 0.9 s splash -> ignored
+        assert_eq!(gate_knocked.knocks(), 0);
+        gate_knocked.note_knock(t0 + Duration::from_millis(2_000)); // valid knock
+        assert_eq!(gate_knocked.knocks(), 1);
+    }
+}
+
+#[test]
+fn p2_zero_ocr_proactive_low_stamina_digit_silhouette_matcher() {
+    let stamina = StaminaVision::new().unwrap();
+
+    // Helper: draw one or more canonical 12x16 orange digits inside `HUNGER_ZERO_ROI`.
+    let draw_orange_digit = |img: &mut BgrImage, x0: u32, y0: u32, rows: &[&str; 16]| {
+        for (dy, row) in rows.iter().enumerate() {
+            for (dx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    // Bright orange in BGR (`h ≈ 12, s ≈ 220, v ≈ 240`).
+                    img.set_pixel(x0 + dx as u32, y0 + dy as u32, [30, 125, 242]);
+                }
+            }
+        }
+    };
+
+    const DIGIT_3: [&str; 16] = [
+        "..########..",
+        ".##########.",
+        "###......###",
+        "..........##",
+        ".........###",
+        ".......####.",
+        ".....#####..",
+        ".....#####..",
+        ".......####.",
+        ".........###",
+        "..........##",
+        "..........##",
+        "###......###",
+        "###......###",
+        ".##########.",
+        "..########..",
+    ];
+    const DIGIT_8: [&str; 16] = [
+        "..########..",
+        ".##########.",
+        "###......###",
+        "##........##",
+        "###......###",
+        ".###....###.",
+        "..########..",
+        "..########..",
+        ".###....###.",
+        "###......###",
+        "##........##",
+        "##........##",
+        "###......###",
+        "###......###",
+        ".##########.",
+        "..########..",
+    ];
+    const DIGIT_1: [&str; 16] = [
+        ".....###....",
+        "....####....",
+        "...#####....",
+        "..######....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        ".....###....",
+        "..########..",
+        "..########..",
+    ];
+
+    // 1. Standalone low-stamina digit '3' -> detected as Some(3).
+    let mut img_3 = base_water_scene();
+    draw_orange_digit(
+        &mut img_3,
+        HUNGER_ZERO_ROI.x + 12,
+        HUNGER_ZERO_ROI.y + 8,
+        &DIGIT_3,
+    );
+    let f3 = frame_from_bgr(1, Instant::now(), &img_3);
+    assert_eq!(
+        stamina.detect_low_stamina_digit(&FrameView::new(&f3).unwrap()),
+        Some(3)
+    );
+
+    // 2. Standalone digit '8' (> 5) -> MUST return None.
+    let mut img_8 = base_water_scene();
+    draw_orange_digit(
+        &mut img_8,
+        HUNGER_ZERO_ROI.x + 12,
+        HUNGER_ZERO_ROI.y + 8,
+        &DIGIT_8,
+    );
+    let f8 = frame_from_bgr(2, Instant::now(), &img_8);
+    assert_eq!(
+        stamina.detect_low_stamina_digit(&FrameView::new(&f8).unwrap()),
+        None
+    );
+
+    // 3. Multi-digit "13" (two adjacent orange digits within 7 px) -> MUST return None!
+    let mut img_13 = base_water_scene();
+    draw_orange_digit(
+        &mut img_13,
+        HUNGER_ZERO_ROI.x + 4,
+        HUNGER_ZERO_ROI.y + 8,
+        &DIGIT_1,
+    );
+    draw_orange_digit(
+        &mut img_13,
+        HUNGER_ZERO_ROI.x + 18,
+        HUNGER_ZERO_ROI.y + 8,
+        &DIGIT_3,
+    );
+    let f13 = frame_from_bgr(3, Instant::now(), &img_13);
+    assert_eq!(
+        stamina.detect_low_stamina_digit(&FrameView::new(&f13).unwrap()),
+        None,
+        "multi-digit stamina '13' must be rejected by horizontal neighbor guard"
+    );
+}

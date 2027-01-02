@@ -1600,6 +1600,9 @@ pub fn run_coastal_fishing_with_policy(
     let mut consecutive_cancels = 0u32;
     let mut cancel_diag_saved = 0u32;
     let mut diag_seq = 0u64;
+    let mut proactive_low_stamina_streak = 0usize;
+    let mut proactive_eat_cooldown_until: Option<Instant> = None;
+    let mut proactive_eat_disabled = false;
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
         let step_res: Result<Option<Option<FishingStopTrigger>>, RuntimeError> = (|| {
@@ -1769,6 +1772,72 @@ pub fn run_coastal_fishing_with_policy(
                     consecutive_rod_equip_failures = 0;
                 }
             }
+        }
+
+        // Zero-OCR proactive low-stamina `[Z]` eating (digits 1..=5, 2-frame debounced, idle HUD
+        // only): tops up stamina between casts before hitting `0` without ever triggering early
+        // SafetyStop if food is empty/unavailable (true `0` hunger remains fail-closed).
+        if cfg.auto_eat
+            && !proactive_eat_disabled
+            && pending_return_trace.moved_pulses.is_empty()
+            && is_settled_idle_hud(&fishing_vision, &view)
+            && proactive_eat_cooldown_until.is_none_or(|until| ctx.now() >= until)
+        {
+            if let Some(low_digit) = stamina_arc.detect_low_stamina_digit(&view) {
+                proactive_low_stamina_streak = proactive_low_stamina_streak.saturating_add(1);
+                if proactive_low_stamina_streak >= 2
+                    && stamina_arc.has_quick_food_available(&view)
+                {
+                    proactive_low_stamina_streak = 0;
+                    tracing::info!(
+                        low_digit,
+                        "coastal proactive zero-OCR low-stamina digit detected; triggering quick-food [Z]"
+                    );
+                    match recover_stamina_via_auto_eat(
+                        ctx,
+                        &fishing_vision,
+                        &dialogue_arc,
+                        &stamina_arc,
+                        &mut stop_guard,
+                        &pre_emit_guard,
+                        &mut auto_eat_tracker,
+                        &runtime_cfg.auto_eat,
+                        &cur_frame,
+                        "stamina_low_proactive",
+                    ) {
+                        Ok(recovered) => {
+                            cur_frame = recovered.frame;
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                            execute_coastal_light_pitch_self_heal(
+                                ctx,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut prev_patrol_720,
+                                &mut last_walk_keys,
+                            )?;
+                            return Ok(None);
+                        }
+                        Err(RuntimeError::SafetyStop { code, .. }) => {
+                            tracing::info!(
+                                code = %code,
+                                "coastal proactive low-stamina eat skipped; continuing until true zero hunger"
+                            );
+                            proactive_eat_disabled = true;
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            } else {
+                proactive_low_stamina_streak = 0;
+            }
+        } else {
+            proactive_low_stamina_streak = 0;
         }
 
         // R4: If an earlier `auto_eat` recovery interrupted Approach / Aim / WaitBite / Reel or

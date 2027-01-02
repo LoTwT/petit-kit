@@ -263,6 +263,15 @@ impl TaskContext {
         &self.asset_paths
     }
 
+    /// Return the target game window's live native handle (`HWND` on Windows) when available.
+    pub fn target_hwnd(&self) -> Option<isize> {
+        self.input
+            .live_window_state()
+            .ok()
+            .map(|w| w.hwnd)
+            .filter(|&h| h != 0)
+    }
+
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }

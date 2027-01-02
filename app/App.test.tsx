@@ -2122,3 +2122,41 @@ test("PR3: SettingsTab overlay controls, DesktopTwin anti_capture hint, custom c
     calls.some((c) => c.method === "setOverlayPreview" && c.args[0] === false),
   ).toBe(true);
 });
+
+test("P2: PondTab exposes inner_bank patrol mode and knock_sound_gate toggle cleanly", async () => {
+  const app = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_DEFAULT,
+    host: { params: {} },
+  });
+  await app.wait(80);
+
+  await app.press("tab-pond");
+  await app.wait(80);
+  expect(app.shows("pond-patrol-inner_bank")).toBe(true);
+  expect(app.shows("pond-knock-sound-gate")).toBe(true);
+
+  await app.press("pond-patrol-inner_bank");
+  await app.press("pond-knock-sound-gate");
+  await app.wait(80);
+
+  await app.press("tab-settings");
+  await app.wait(80);
+  expect(app.shows("dirty-indicator")).toBe(true);
+
+  await app.press("save-config-btn");
+  await app.wait(120);
+  expect(app.shows("dirty-indicator")).toBe(false);
+
+  const callsRaw = app.storage()["mock_calls"];
+  const calls = JSON.parse(callsRaw ?? "[]") as Array<{
+    method: string;
+    args: unknown[];
+  }>;
+  const saveCall = calls.find((c) => c.method === "saveConfig");
+  expect(saveCall).toBeDefined();
+  const savedCfg = JSON.parse(String(saveCall!.args[0])) as {
+    pond: { patrol_mode: string; knock_sound_gate: boolean };
+  };
+  expect(savedCfg.pond.patrol_mode).toBe("inner_bank");
+  expect(savedCfg.pond.knock_sound_gate).toBe(true);
+});

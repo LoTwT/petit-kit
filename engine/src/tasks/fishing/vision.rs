@@ -4195,6 +4195,350 @@ impl StaminaVision {
         self.zero_hunger_score(view) >= ZERO_MASK_CC_THRESHOLD
     }
 
+    /// Pure-pixel (zero-OCR) `12×16` silhouette matcher for standalone low-stamina single digits
+    /// `1..=5` in `HUNGER_ZERO_ROI`.
+    ///
+    /// - Rejects multi-digit numbers (any horizontal neighbor orange pixels within `7 px`).
+    /// - Never returns `Some(0)` (zero hunger stays exclusively on the fail-closed `is_zero_hunger`
+    ///   path).
+    /// - Requires winning digit in `1..=5` with ZNCC `>= 0.58` and `>= 0.08` margin over all
+    ///   non-low digits `{0, 6, 7, 8, 9}` so proactive `[Z]` eating never misfires on higher values.
+    pub fn detect_low_stamina_digit(&self, view: &FrameView<'_>) -> Option<u8> {
+        if self.is_zero_hunger(view) {
+            return None;
+        }
+        let patch = crop_roi(view.frame_720(), HUNGER_ZERO_ROI).ok()?;
+        let pw = patch.width();
+        let ph = patch.height();
+        let pwu = pw as usize;
+        let phu = ph as usize;
+        let mut orange = vec![0u8; pwu * phu];
+        let mut nz = 0usize;
+        for (idx, px) in patch.data().chunks_exact(3).enumerate() {
+            let (h, s, v) = bgr_to_hsv(px[0], px[1], px[2]);
+            if (4..=22).contains(&h) && s >= 135 && v >= 135 {
+                orange[idx] = 255;
+                nz += 1;
+            }
+        }
+        if nz < 24 {
+            return None;
+        }
+        let cc = connected_components_8(&orange, pw, ph).ok()?;
+        let mut best: Option<(u8, f64)> = None;
+        for st in &cc.stats {
+            if !(24..=145).contains(&st.area)
+                || !(4..=16).contains(&st.width)
+                || !(11..=21).contains(&st.height)
+            {
+                continue;
+            }
+            let sx = st.left as usize;
+            let sy = st.top as usize;
+            let sw = st.width as usize;
+            let sh = st.height as usize;
+            let left_x0 = sx.saturating_sub(7);
+            let right_x1 = (sx + sw + 7).min(pwu);
+            let mut neighbor_px = 0usize;
+            for y in sy..(sy + sh) {
+                let row = y * pwu;
+                for x in left_x0..sx {
+                    if orange[row + x] > 0 {
+                        neighbor_px += 1;
+                    }
+                }
+                for x in (sx + sw)..right_x1 {
+                    if orange[row + x] > 0 {
+                        neighbor_px += 1;
+                    }
+                }
+            }
+            if neighbor_px > 8 {
+                continue;
+            }
+            let mut glyph = vec![0u8; sw * sh];
+            for dy in 0..sh {
+                for dx in 0..sw {
+                    if cc.labels[(sy + dy) * pwu + (sx + dx)] == st.label {
+                        glyph[dy * sw + dx] = 255;
+                    }
+                }
+            }
+            let Ok(glyph_img) = GrayImage::new(st.width, st.height, glyph) else {
+                continue;
+            };
+            let Ok(norm) = resize_gray_bilinear(&glyph_img, 12, 16) else {
+                continue;
+            };
+            if let Some((digit, score)) = Self::match_low_stamina_glyph_12x16(norm.data()) {
+                if best.is_none_or(|(_, b)| score > b) {
+                    best = Some((digit, score));
+                }
+            }
+        }
+        best.map(|(d, _)| d)
+    }
+
+    /// Match a `12×16` grayscale silhouette against canonical pure-pixel digit bitmaps `0..=9`,
+    /// returning `Some((digit, zncc))` only when `digit ∈ 1..=5`, `zncc >= 0.58`, and margin over
+    /// `{0, 6, 7, 8, 9}` is `>= 0.08`.
+    pub fn match_low_stamina_glyph_12x16(glyph_12x16: &[u8]) -> Option<(u8, f64)> {
+        if glyph_12x16.len() != 12 * 16 {
+            return None;
+        }
+        const TEMPLATES: [[&str; 16]; 10] = [
+            // 0
+            [
+                "...######...",
+                "..########..",
+                ".###....###.",
+                "###......###",
+                "##........##",
+                "##........##",
+                "##........##",
+                "##........##",
+                "##........##",
+                "##........##",
+                "##........##",
+                "##........##",
+                "###......###",
+                ".###....###.",
+                "..########..",
+                "...######...",
+            ],
+            // 1
+            [
+                ".....###....",
+                "....####....",
+                "...#####....",
+                "..######....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                ".....###....",
+                "..########..",
+                "..########..",
+            ],
+            // 2
+            [
+                "..########..",
+                ".##########.",
+                "###......###",
+                "##........##",
+                "..........##",
+                ".........###",
+                "........###.",
+                "......####..",
+                ".....####...",
+                "...####.....",
+                "..###.......",
+                ".###........",
+                "##..........",
+                "##..........",
+                "############",
+                "############",
+            ],
+            // 3
+            [
+                "..########..",
+                ".##########.",
+                "###......###",
+                "..........##",
+                ".........###",
+                ".......####.",
+                ".....#####..",
+                ".....#####..",
+                ".......####.",
+                ".........###",
+                "..........##",
+                "..........##",
+                "###......###",
+                "###......###",
+                ".##########.",
+                "..########..",
+            ],
+            // 4
+            [
+                ".......###..",
+                "......####..",
+                ".....#####..",
+                "....######..",
+                "...###.###..",
+                "..###..###..",
+                ".###...###..",
+                "###....###..",
+                "##.....###..",
+                "############",
+                "############",
+                ".......###..",
+                ".......###..",
+                ".......###..",
+                ".......###..",
+                ".......###..",
+            ],
+            // 5
+            [
+                "###########.",
+                "###########.",
+                "##..........",
+                "##..........",
+                "##..........",
+                "#########...",
+                "##########..",
+                "........###.",
+                ".........###",
+                "..........##",
+                "..........##",
+                "..........##",
+                "##.......###",
+                "###.....###.",
+                ".#########..",
+                "..#######...",
+            ],
+            // 6
+            [
+                "...#######..",
+                "..########..",
+                ".###........",
+                "###.........",
+                "##..........",
+                "##.#######..",
+                "###########.",
+                "####.....###",
+                "##........##",
+                "##........##",
+                "##........##",
+                "##........##",
+                "###......###",
+                ".###....###.",
+                "..########..",
+                "...######...",
+            ],
+            // 7
+            [
+                "############",
+                "############",
+                "..........##",
+                ".........###",
+                "........###.",
+                "........##..",
+                ".......###..",
+                "......###...",
+                "......##....",
+                ".....###....",
+                ".....##.....",
+                "....###.....",
+                "....##......",
+                "...###......",
+                "...##.......",
+                "...##.......",
+            ],
+            // 8
+            [
+                "..########..",
+                ".##########.",
+                "###......###",
+                "##........##",
+                "###......###",
+                ".###....###.",
+                "..########..",
+                "..########..",
+                ".###....###.",
+                "###......###",
+                "##........##",
+                "##........##",
+                "###......###",
+                "###......###",
+                ".##########.",
+                "..########..",
+            ],
+            // 9
+            [
+                "...######...",
+                "..########..",
+                ".###....###.",
+                "##........##",
+                "##........##",
+                "##........##",
+                "###......###",
+                ".###########",
+                "..#######.##",
+                "..........##",
+                ".........###",
+                "........###.",
+                ".......###..",
+                "..#######...",
+                "..######....",
+                "...####.....",
+            ],
+        ];
+
+        let n = 192.0_f64;
+        let g_mean: f64 = glyph_12x16.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+        let mut g_var = 0.0_f64;
+        for &v in glyph_12x16 {
+            let d = f64::from(v) - g_mean;
+            g_var += d * d;
+        }
+        if g_var < 1e-3 {
+            return None;
+        }
+        let g_std = g_var.sqrt();
+
+        let mut best_digit = 0u8;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut best_non_low = f64::NEG_INFINITY;
+
+        for (digit, rows) in TEMPLATES.iter().enumerate() {
+            let mut t_vals = [0.0_f64; 192];
+            let mut t_sum = 0.0_f64;
+            for (r, row_str) in rows.iter().enumerate() {
+                for (c, b) in row_str.bytes().enumerate() {
+                    let val = if b == b'#' { 255.0 } else { 0.0 };
+                    t_vals[r * 12 + c] = val;
+                    t_sum += val;
+                }
+            }
+            let t_mean = t_sum / n;
+            let mut num = 0.0_f64;
+            let mut t_var = 0.0_f64;
+            for i in 0..192 {
+                let gd = f64::from(glyph_12x16[i]) - g_mean;
+                let td = t_vals[i] - t_mean;
+                num += gd * td;
+                t_var += td * td;
+            }
+            let zncc = if t_var > 1e-3 {
+                num / (g_std * t_var.sqrt())
+            } else {
+                0.0
+            };
+            let d_u8 = digit as u8;
+            if zncc > best_score {
+                best_score = zncc;
+                best_digit = d_u8;
+            }
+            if !(1..=5).contains(&d_u8) && zncc > best_non_low {
+                best_non_low = zncc;
+            }
+        }
+
+        if (1..=5).contains(&best_digit)
+            && best_score >= 0.58
+            && (best_score - best_non_low) >= 0.08
+        {
+            Some((best_digit, best_score))
+        } else {
+            None
+        }
+    }
+
     fn match_tool_toast_score(f720: &BgrImage, tpls: &[GrayImage]) -> f64 {
         let Some((dark, sw, sh)) = Self::dark_toast_strip(f720) else {
             return 0.0;

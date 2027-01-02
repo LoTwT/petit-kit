@@ -286,6 +286,8 @@ enum CliPondPatrolMode {
     WhiteLine,
     #[value(alias = "water_edge")]
     WaterEdge,
+    #[value(alias = "inner_bank")]
+    InnerBank,
 }
 
 impl From<CliPondPatrolMode> for PondPatrolMode {
@@ -294,6 +296,7 @@ impl From<CliPondPatrolMode> for PondPatrolMode {
             CliPondPatrolMode::Auto => Self::Auto,
             CliPondPatrolMode::WhiteLine => Self::WhiteLine,
             CliPondPatrolMode::WaterEdge => Self::WaterEdge,
+            CliPondPatrolMode::InnerBank => Self::InnerBank,
         }
     }
 }
