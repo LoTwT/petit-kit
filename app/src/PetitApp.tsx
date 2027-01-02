@@ -1279,6 +1279,12 @@ export function PetitApp(props: PetitAppProps) {
                   return cfg;
                 });
               }}
+              onKnockSoundGateChange={(enabled: boolean) => {
+                updateDraft((cfg) => {
+                  cfg.pond.knock_sound_gate = enabled;
+                  return cfg;
+                });
+              }}
             />
           )}
 

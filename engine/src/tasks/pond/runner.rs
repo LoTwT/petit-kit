@@ -19,8 +19,12 @@ use crate::tasks::fishing::ai::{
     run_fish_det_with_lighting_norm, run_inland_seg, FishDetOptions, FishDetection,
     InlandSegOptions, InlandSegResult, WaterLighting, PLAYER_TILE_CENTER_XY,
 };
+use crate::tasks::fishing::audio::{
+    KnockAudioMonitor, KnockGate, DEFAULT_KNOCK_SILENCE_SECS,
+};
 use crate::tasks::fishing::auto_eat::{
-    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatTracker,
+    recover_stamina_via_auto_eat, try_proactive_eat_portable_food, AutoEatConfig, AutoEatTracker,
+    ProactiveEatOutcome,
 };
 use crate::tasks::fishing::calibration::{
     AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
@@ -34,8 +38,9 @@ use crate::tasks::fishing::guard::{
     FishingStopGuard, FishingStopPolicy, FishingStopTrigger, TargetFishQuality,
 };
 use crate::tasks::fishing::reel::{
-    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite_with_hint, BiteOutcome,
-    DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome, WaitBiteConfig,
+    dismiss_catch_dialogue_with_guard, run_reel_loop, wait_for_bite_with_hint_and_audio,
+    BiteOutcome, DialogueDismissOutcome, InlandBobberEscapeMonitor, ReelConfig, ReelOutcome,
+    WaitBiteConfig,
 };
 use crate::tasks::fishing::rod::{
     ensure_fishing_rod_equipped_with_guard, is_idle_hud, is_settled_idle_hud, pitch_to_top_down,
@@ -1548,6 +1553,23 @@ pub fn run_pond_fishing_with_backend(
     let mut consecutive_cancels = 0u32;
     let mut cancel_diag_saved = 0u32;
     let mut pending_return_trace = ApproachTrace::default();
+    let mut proactive_low_stamina_streak = 0usize;
+    let mut proactive_eat_cooldown_until: Option<Instant> = None;
+    let mut proactive_eats_since_catch = 0usize;
+    const MAX_PROACTIVE_EATS_PER_CATCH: usize = 2;
+
+    // Best-effort Windows WASAPI loopback audio gate (only started when explicitly enabled and
+    // backed by a live Win32 window; shares `ctx.clock()` domain, transparently falls back to
+    // pure vision when unsupported/unavailable/muted, and stops non-blockingly on Drop).
+    let knock_monitor = if cfg.knock_sound_gate {
+        Some(KnockAudioMonitor::start_best_effort(
+            ctx.target_hwnd(),
+            Arc::clone(ctx.clock()),
+            DEFAULT_KNOCK_SILENCE_SECS,
+        ))
+    } else {
+        None
+    };
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
         let step_res: Result<Option<Option<FishingStopTrigger>>, RuntimeError> = (|| {
@@ -1763,6 +1785,67 @@ pub fn run_pond_fishing_with_backend(
             }
         }
         last_step_walked = false;
+
+        // Zero-OCR proactive low-stamina `[Z]` eating (digits 1..=5, 2-frame debounced, runs AFTER
+        // walk motion & skip-zone shift settlement). Pre-press misses skip silently without writing
+        // diagnostics or touching passive `AutoEatTracker` budget; post-press popups fail closed.
+        if cfg.auto_eat
+            && proactive_eats_since_catch < MAX_PROACTIVE_EATS_PER_CATCH
+            && is_settled_idle_hud(&fishing_vision, &view)
+            && proactive_eat_cooldown_until.is_none_or(|until| ctx.now() >= until)
+        {
+            if let Some(low_digit) = stamina_arc.detect_low_stamina_digit(&view) {
+                proactive_low_stamina_streak = proactive_low_stamina_streak.saturating_add(1);
+                if proactive_low_stamina_streak >= 2
+                    && !stamina_arc.is_food_ui_blocked(&view)
+                    && stamina_arc.has_quick_food_available(&view)
+                {
+                    proactive_low_stamina_streak = 0;
+                    match try_proactive_eat_portable_food(
+                        ctx,
+                        &fishing_vision,
+                        &dialogue_arc,
+                        &stamina_arc,
+                        &mut stop_guard,
+                        &pre_emit_guard,
+                        &runtime_cfg.auto_eat,
+                        &cur_frame,
+                        low_digit,
+                    )? {
+                        ProactiveEatOutcome::Eaten { frame } => {
+                            cur_frame = frame;
+                            proactive_eats_since_catch = proactive_eats_since_catch.saturating_add(1);
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                            execute_light_pitch_self_heal(
+                                ctx,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut prev_patrol_720,
+                                &mut last_step_walked,
+                                aim_strategy,
+                            )?;
+                            casts_since_last_pitch = 0;
+                            return Ok(None);
+                        }
+                        ProactiveEatOutcome::Skipped { reason } => {
+                            tracing::debug!(
+                                low_digit,
+                                reason,
+                                "proactive low-stamina eat skipped before pressing Z"
+                            );
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                        }
+                    }
+                }
+            } else {
+                proactive_low_stamina_streak = 0;
+            }
+        } else {
+            proactive_low_stamina_streak = 0;
+        }
 
         let seg = backend
             .segment_inland(cur_720)
@@ -2241,6 +2324,11 @@ pub fn run_pond_fishing_with_backend(
                         FlickCastOutcome::CastReleased { drop_xy, .. } => {
                             consecutive_cancels = 0;
                             casts_since_last_pitch = casts_since_last_pitch.saturating_add(1);
+                            if let Some(ref km) = knock_monitor {
+                                km.begin_cast(ctx.now());
+                            }
+                            let knock_gate_ref: Option<&dyn KnockGate> =
+                                knock_monitor.as_ref().map(|m| m as &dyn KnockGate);
                             // Phase: WaitBite (PR-7b `InlandPredictiveEscapeMonitor` when escape context
                             // is synced, else PR-7a `InlandBobberEscapeMonitor`)
                             set_phase(ctx, PondPhase::WaitBite, &mut phases_visited, &mut stop_guard);
@@ -2262,7 +2350,7 @@ pub fn run_pond_fishing_with_backend(
                                     runtime_cfg.bobber_escape_missing_frames,
                                 )
                                 .with_reference_scene(aim_strategy.last_cast_release_scene().cloned());
-                                wait_for_bite_with_hint(
+                                wait_for_bite_with_hint_and_audio(
                                     ctx,
                                     &fishing_vision,
                                     &dialogue_arc,
@@ -2270,6 +2358,7 @@ pub fn run_pond_fishing_with_backend(
                                     &mut stop_guard,
                                     &runtime_cfg.wait_bite,
                                     Some(drop_xy),
+                                    knock_gate_ref,
                                     Some(|v: &FrameView<'_>, now, started| {
                                         pred_escape_mon.check_escaped(v, now, started, backend)
                                     }),
@@ -2281,7 +2370,7 @@ pub fn run_pond_fishing_with_backend(
                                     runtime_cfg.bobber_escape_grace_ms,
                                     runtime_cfg.bobber_escape_missing_frames,
                                 );
-                                wait_for_bite_with_hint(
+                                wait_for_bite_with_hint_and_audio(
                                     ctx,
                                     &fishing_vision,
                                     &dialogue_arc,
@@ -2289,6 +2378,7 @@ pub fn run_pond_fishing_with_backend(
                                     &mut stop_guard,
                                     &runtime_cfg.wait_bite,
                                     Some(drop_xy),
+                                    knock_gate_ref,
                                     if active_seg.water_px > 0 {
                                         Some(|v: &FrameView<'_>, now, started| {
                                             escape_mon.check_escaped(v, now, started)
@@ -2317,6 +2407,7 @@ pub fn run_pond_fishing_with_backend(
                                     ReelOutcome::Caught { is_new_dialogue, .. } => {
                                         caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
+                                        proactive_eats_since_catch = 0;
                                         if is_new_dialogue {
                                             need_light_pitch_recovery = true;
                                         }
@@ -2481,6 +2572,7 @@ pub fn run_pond_fishing_with_backend(
                                         );
                                         caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
+                                        proactive_eats_since_catch = 0;
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
                                         }

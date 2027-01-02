@@ -17,6 +17,7 @@
 use crate::game::{LogicalKey, RefPoint, RefRect};
 use crate::platform::{Frame, HeldInputs, PlatformError, MIN_KEY_PULSE_MS};
 use crate::runtime::{RuntimeError, StopReason, TaskContext};
+use crate::tasks::fishing::audio::KnockGate;
 use crate::tasks::fishing::guard::{
     is_recoverable_stamina_stop_code, resolve_stamina_emit_block, stamina_code_from_emit_block,
     FishingPreEmitGuard, FishingStopGuard, FishingStopTrigger,
@@ -236,6 +237,37 @@ pub fn wait_for_bite_with_hint<F>(
     guard: &mut FishingStopGuard,
     cfg: &WaitBiteConfig,
     bite_hint: Option<RefPoint>,
+    escape_check: Option<F>,
+) -> Result<BiteOutcome, RuntimeError>
+where
+    F: FnMut(&FrameView<'_>, Instant, Instant) -> bool,
+{
+    wait_for_bite_with_hint_and_audio(
+        ctx,
+        vision,
+        dialogue,
+        stamina,
+        guard,
+        cfg,
+        bite_hint,
+        None,
+        escape_check,
+    )
+}
+
+/// Full variant of [`wait_for_bite`] accepting both a local `bite_hint` and an optional
+/// best-effort [`KnockGate`] (Windows WASAPI loopback audio silence early-retract gate;
+/// transparent pure-vision fallback whenever `knock_gate` is `None` or `available() == false`).
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_bite_with_hint_and_audio<F>(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    dialogue: &DialogueDetector,
+    stamina: &StaminaVision,
+    guard: &mut FishingStopGuard,
+    cfg: &WaitBiteConfig,
+    bite_hint: Option<RefPoint>,
+    knock_gate: Option<&dyn KnockGate>,
     mut escape_check: Option<F>,
 ) -> Result<BiteOutcome, RuntimeError>
 where
@@ -375,6 +407,33 @@ where
                 }
             } else {
                 tab_return_streak = 0;
+            }
+        }
+
+        if let Some(gate) = knock_gate {
+            if gate.available(now)
+                && gate.knocks() == 0
+                && gate.silent_secs(now) >= gate.silence_timeout_secs()
+            {
+                if ctx.is_stopped() {
+                    return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
+                }
+                let retracted = retract_cast_and_wait_with_guard(
+                    ctx,
+                    vision,
+                    Some(guard),
+                    None,
+                    retract_timeout,
+                    cfg.retract_retries,
+                )?;
+                guard.note_escaped();
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    silent_secs = format!("{:.2}", gate.silent_secs(now)),
+                    retracted,
+                    "bite_result: knock_audio_silence_retract"
+                );
+                return Ok(BiteOutcome::Escaped { retracted });
             }
         }
 

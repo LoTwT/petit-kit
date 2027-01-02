@@ -45,7 +45,8 @@ use crate::tasks::fishing::ai::{
     DEFAULT_PLAYER_XY, FISH_EXCLUDE_ELLIPSE_RX, FISH_EXCLUDE_ELLIPSE_RY,
 };
 use crate::tasks::fishing::auto_eat::{
-    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatTracker,
+    recover_stamina_via_auto_eat, try_proactive_eat_portable_food, AutoEatConfig, AutoEatTracker,
+    ProactiveEatOutcome,
 };
 use crate::tasks::fishing::calibration::{
     AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
@@ -1600,6 +1601,10 @@ pub fn run_coastal_fishing_with_policy(
     let mut consecutive_cancels = 0u32;
     let mut cancel_diag_saved = 0u32;
     let mut diag_seq = 0u64;
+    let mut proactive_low_stamina_streak = 0usize;
+    let mut proactive_eat_cooldown_until: Option<Instant> = None;
+    let mut proactive_eats_since_catch = 0usize;
+    const MAX_PROACTIVE_EATS_PER_CATCH: usize = 2;
 
     let stop_trigger: Option<FishingStopTrigger> = loop {
         let step_res: Result<Option<Option<FishingStopTrigger>>, RuntimeError> = (|| {
@@ -1813,6 +1818,65 @@ pub fn run_coastal_fishing_with_policy(
             }
         }
         last_walk_keys.clear();
+
+        // Zero-OCR proactive low-stamina `[Z]` eating (digits 1..=5, 2-frame debounced, runs AFTER
+        // walk motion & skip-zone shift settlement). Pre-press misses skip silently without writing
+        // diagnostics or touching passive `AutoEatTracker` budget; post-press popups fail closed.
+        if cfg.auto_eat
+            && proactive_eats_since_catch < MAX_PROACTIVE_EATS_PER_CATCH
+            && is_settled_idle_hud(&fishing_vision, &view)
+            && proactive_eat_cooldown_until.is_none_or(|until| ctx.now() >= until)
+        {
+            if let Some(low_digit) = stamina_arc.detect_low_stamina_digit(&view) {
+                proactive_low_stamina_streak = proactive_low_stamina_streak.saturating_add(1);
+                if proactive_low_stamina_streak >= 2
+                    && !stamina_arc.is_food_ui_blocked(&view)
+                    && stamina_arc.has_quick_food_available(&view)
+                {
+                    proactive_low_stamina_streak = 0;
+                    match try_proactive_eat_portable_food(
+                        ctx,
+                        &fishing_vision,
+                        &dialogue_arc,
+                        &stamina_arc,
+                        &mut stop_guard,
+                        &pre_emit_guard,
+                        &runtime_cfg.auto_eat,
+                        &cur_frame,
+                        low_digit,
+                    )? {
+                        ProactiveEatOutcome::Eaten { frame } => {
+                            cur_frame = frame;
+                            proactive_eats_since_catch = proactive_eats_since_catch.saturating_add(1);
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                            execute_coastal_light_pitch_self_heal(
+                                ctx,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut prev_patrol_720,
+                                &mut last_walk_keys,
+                            )?;
+                            return Ok(None);
+                        }
+                        ProactiveEatOutcome::Skipped { reason } => {
+                            tracing::debug!(
+                                low_digit,
+                                reason,
+                                "coastal proactive low-stamina eat skipped before pressing Z"
+                            );
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                        }
+                    }
+                }
+            } else {
+                proactive_low_stamina_streak = 0;
+            }
+        } else {
+            proactive_low_stamina_streak = 0;
+        }
 
         let seg = backend
             .segment_coastal(cur_720)
@@ -2261,6 +2325,7 @@ pub fn run_coastal_fishing_with_policy(
                                             need_chain_pitch_heal = true;
                                         }
                                         auto_eat_tracker.note_fishing_progress();
+                                        proactive_eats_since_catch = 0;
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
                                         }
@@ -2368,6 +2433,7 @@ pub fn run_coastal_fishing_with_policy(
                                         caught_this_attempt = true;
                                         need_chain_pitch_heal = true;
                                         auto_eat_tracker.note_fishing_progress();
+                                        proactive_eats_since_catch = 0;
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
                                         }

@@ -6,7 +6,7 @@ export type CookMaxQuality = "white" | "blue" | "purple" | "gold";
 
 export type TargetFishQuality = "all" | "gold_only" | "normal_only";
 
-export type PondPatrolMode = "auto" | "white_line" | "water_edge";
+export type PondPatrolMode = "auto" | "white_line" | "water_edge" | "inner_bank";
 
 export type PondRouteMode = "loop" | "turnaround";
 
@@ -68,6 +68,7 @@ export interface PondFishingConfig {
   route_mode: PondRouteMode;
   aim_mode: PondAimMode;
   auto_eat: boolean;
+  knock_sound_gate: boolean;
 }
 
 export interface CoastalFishingConfig {
