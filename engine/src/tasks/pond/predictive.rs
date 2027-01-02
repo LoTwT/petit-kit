@@ -475,6 +475,11 @@ fn detect_aim_fishes(
         water_mask: water_opt,
         max_water_dist_px: water_opt.map(|_| 28.0),
         exclude_xy,
+        // Tight bobber-icon exclusion (`28×24 px`) instead of player-sprite `78×54 px`:
+        // masks the 20×28 px bright bobber icon itself while never erasing a real fish shadow
+        // sitting `>= 32 px` inside the aiming ring (e.g. `476_1.png` at 34 px).
+        exclude_rx: 28.0,
+        exclude_ry: 24.0,
         ..FishDetOptions::default()
     };
     match known_lighting {
@@ -963,7 +968,7 @@ impl PredictiveFlickAimStrategy {
                         last_det_ms = det_t0.elapsed().as_millis() as u64;
                         live_seg_owned = Some(decision_seg_ref.clone());
 
-                        let snap_radius = if first_poll {
+                        let snap_radius = if first_poll || !did_live_handoff {
                             cfg.target_snap_radius_px.max(AIM_FIRST_POLL_SNAP_RADIUS_PX)
                         } else {
                             cfg.target_snap_radius_px
@@ -1557,9 +1562,31 @@ impl PredictiveFlickAimStrategy {
                                 &probe,
                                 cast_cfg.min_solid_confidence,
                             );
+                            // TargetFishQuality::All solid-ring fallback (aligned with MaaPetit
+                            // `aim_and_cast.py:566-576`): after active steering (`steps > 0`, e.g.
+                            // pushing from Red land into water) where LMB camera pan shifted the
+                            // fish away from stale pre-aim coordinates and the solid white ring
+                            // itself now covers the fish, allow verified 2-frame spatially
+                            // consistent `Solid` release at `reach_ok && water_ok` provided
+                            // camera registration is unbroken (`bg_shift.is_some()`).
+                            let ordinary_post_move_solid = target_quality == TargetFishQuality::All
+                                && !target_trustworthy
+                                && steps > 0
+                                && !did_live_handoff
+                                && bg_shift.is_some()
+                                && cum_bg_since_confirmed_fish.is_some()
+                                && (f64::from(center.x) - active_fish_xy.0)
+                                    .hypot(f64::from(center.y) - active_fish_xy.1)
+                                    <= AIM_FIRST_POLL_SNAP_RADIUS_PX;
+                            let release_target_ok =
+                                (target_trustworthy && predicted_target_safe && dist_pred <= quick_tol)
+                                    || ordinary_post_move_solid;
+                            let effective_needs_two_frame =
+                                needs_two_frame_solid || ordinary_post_move_solid;
+
                             let advance_relaxed_solid =
                                 |slot: &mut Option<(usize, (f64, f64))>, c: RefPoint| -> bool {
-                                    if !needs_two_frame_solid {
+                                    if !effective_needs_two_frame {
                                         *slot = None;
                                         return true;
                                     }
@@ -1584,13 +1611,7 @@ impl PredictiveFlickAimStrategy {
                             // (`<= 18 px` bg-aligned) before releasing (on a fresh frame 1, re-poll
                             // after settle; on a 250..600 ms slow frame, the fresh `cframe`
                             // re-capture serves as frame 2).
-                            if solid_ok
-                                && target_trustworthy
-                                && predicted_target_safe
-                                && reach_ok
-                                && water_ok
-                                && dist_pred <= quick_tol
-                            {
+                            if solid_ok && reach_ok && water_ok && release_target_ok {
                                 if release_frame_fresh
                                     && !advance_relaxed_solid(&mut relaxed_solid_confirm, center)
                                 {
@@ -1607,9 +1628,14 @@ impl PredictiveFlickAimStrategy {
                                     }
                                     continue;
                                 }
+                                let drop_pred_xy = if ordinary_post_move_solid {
+                                    (f64::from(center.x), f64::from(center.y))
+                                } else {
+                                    predicted_xy
+                                };
                                 let confirmed_drop: Option<(RefPoint, (f64, f64))> =
                                     if release_frame_fresh {
-                                        Some((center, predicted_xy))
+                                        Some((center, drop_pred_xy))
                                     } else {
                                         let confirm_remain =
                                             deadline.saturating_duration_since(ctx.now());
@@ -1746,13 +1772,21 @@ impl PredictiveFlickAimStrategy {
                                         // this slow-frame (`250..=600 ms`) fresh re-capture, so
                                         // anchor `cframe`'s freshness check to `frame.captured_at`
                                         // (`<= 700 ms`) while strictly requiring unbroken `<= 25 px`
-                                        // cumulative drift and `<= 18 px` reticle spatial continuity.
+                                        // cumulative drift (or bounded `frame -> cframe` shift for
+                                        // `ordinary_post_move_solid`) and `<= 18 px` reticle
+                                        // spatial continuity.
+                                        let c_age_from_frame_ok = cframe
+                                            .captured_at
+                                            .saturating_duration_since(frame.captured_at)
+                                            <= Duration::from_millis(700);
                                         let hidden_still_valid = fish_associated_this_frame
                                             || backend_opt.is_none()
-                                            || (cframe
-                                                .captured_at
-                                                .saturating_duration_since(frame.captured_at)
-                                                <= Duration::from_millis(700)
+                                            || (ordinary_post_move_solid
+                                                && c_age_from_frame_ok
+                                                && c_bg_shift.is_some_and(|(csx, csy)| {
+                                                    csx.hypot(csy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
+                                                }))
+                                            || (c_age_from_frame_ok
                                                 && cum_bg_since_confirmed_fish.is_some_and(
                                                     |(cx, cy)| {
                                                         cx.hypot(cy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
@@ -1761,9 +1795,9 @@ impl PredictiveFlickAimStrategy {
 
                                         if let Some((csx, csy)) = c_bg_shift {
                                             let c_pred = (
-                                                (predicted_xy.0 + csx)
+                                                (drop_pred_xy.0 + csx)
                                                     .clamp(0.0, f64::from(REF_WIDTH - 1)),
-                                                (predicted_xy.1 + csy)
+                                                (drop_pred_xy.1 + csy)
                                                     .clamp(0.0, f64::from(REF_HEIGHT - 1)),
                                             );
                                             let expected_cc = (
@@ -1848,10 +1882,15 @@ impl PredictiveFlickAimStrategy {
                                         ctx.now(),
                                         &mut working_response,
                                     );
+                                    let final_fish_xy = if ordinary_post_move_solid {
+                                        (f64::from(drop_xy.x), f64::from(drop_xy.y))
+                                    } else {
+                                        active_fish_xy
+                                    };
                                     return Ok(InternalPredictiveExit::CastReleased {
                                         drop_xy,
                                         predicted_target_xy: final_pred,
-                                        last_fish_xy: active_fish_xy,
+                                        last_fish_xy: final_fish_xy,
                                         fish_velocity: motion.velocity,
                                         raw_lead_px,
                                         safe_lead_px,
@@ -1869,7 +1908,7 @@ impl PredictiveFlickAimStrategy {
                                 continue;
                             }
 
-                            if !solid_ok || !target_trustworthy || !predicted_target_safe {
+                            if !solid_ok || !release_target_ok || !reach_ok || !water_ok {
                                 relaxed_solid_confirm = None;
                                 hidden_lock_confirm_anchor = None;
                             }

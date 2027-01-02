@@ -2012,7 +2012,17 @@ impl FishingVision {
             let dst = dy * rw;
             for dx in 0..rw {
                 let off = row_off + dx * 3;
-                let (_, s, v) = bgr_to_hsv(data[off], data[off + 1], data[off + 2]);
+                let b = data[off];
+                let g = data[off + 1];
+                let r = data[off + 2];
+                // Exact integer V and S (Hue is unused here), ~5x faster than f64 `bgr_to_hsv`.
+                let v = b.max(g).max(r);
+                let min_c = b.min(g).min(r);
+                let s = if v == 0 {
+                    0u8
+                } else {
+                    (((u32::from(v - min_c) * 255) + u32::from(v) / 2) / u32::from(v)) as u8
+                };
                 let vf = f32::from(v);
                 let sf = f32::from(s);
                 v_map[dst + dx] = vf;
@@ -2032,8 +2042,8 @@ impl FishingVision {
 
         let rx_lo = ((48.0 * scale).round() as i32).max(36);
         let rx_hi = ((72.0 * scale).round() as i32).min(92);
-        // (mean_c, cov72, tr, p50, c_thr, mean_c_floor, crest_c)
-        let mut best_ring: Option<(f64, f64, usize, f64, f64, f64, [f64; ANGLES])> = None;
+        // (admitted, dashed_only, mean_c, cov72, tr, p50, c_thr, crest_c)
+        let mut best_ring: Option<(bool, bool, f64, f64, usize, f64, f64, [f64; ANGLES])> = None;
         let mut contrasts = [0.0_f64; ANGLES];
         let mut crest_c = [0.0_f64; ANGLES];
         let mut on_flags = [false; ANGLES];
@@ -2069,9 +2079,12 @@ impl FishingVision {
                 let c_thr = 32.0_f64.min((0.45 * (255.0 - bg_med)).max(16.0));
                 let val_floor = (bg_med + c_thr).max(145.0);
                 let mean_c_floor = (0.70 * c_thr).max(13.0).min(22.0);
+                let relaxed_bw = c_thr < 28.0;
 
                 let mut sum_c = 0.0_f64;
+                let mut on_sum_c = 0.0_f64;
                 let mut on_cnt = 0usize;
+                let mut quad_on = [0usize; 4];
                 for i in 0..ANGLES {
                     let mut best_val = 0.0_f32;
                     for &dr in &[-2.0_f64, -1.0, 0.0, 1.0, 2.0] {
@@ -2103,11 +2116,41 @@ impl FishingVision {
                     on_flags[i] = on;
                     if on {
                         on_cnt += 1;
+                        on_sum_c += c;
+                        quad_on[i / (ANGLES / 4)] += 1;
                     }
                 }
                 let mean_c = sum_c / (ANGLES as f64);
-                if best_ring.is_none_or(|b| mean_c > b.0) {
-                    let cov72 = (on_cnt as f64) / (ANGLES as f64);
+                let cov72 = (on_cnt as f64) / (ANGLES as f64);
+                let on_mean_c = if on_cnt > 0 {
+                    on_sum_c / (on_cnt as f64)
+                } else {
+                    0.0
+                };
+                let quads_hit = quad_on.iter().filter(|&&q| q >= 3).count();
+
+                // Standard ring admission (solid or high-contrast dashed).
+                let standard_ok = cov72 >= 0.30 && mean_c >= mean_c_floor;
+                // Bright-water dashed `Miss` admission: on pink-peach sunset water (`bg_med ~ 201`),
+                // a real dashed `Miss` ring has ~30-40% white dashes (`c ~ 35-44`) and ~60-70%
+                // empty water gaps (`c ~ 0`), pulling 72-angle `mean_c` down to `~11-15 < 16.85`.
+                // Admit as strictly `Miss` (never `Solid`) when >= 3/4 quadrants carry bright dashes
+                // with `on_mean_c >= 1.12 * c_thr` and `cov72 >= 0.25`.
+                let dashed_bw_ok = !standard_ok
+                    && relaxed_bw
+                    && cov72 >= 0.25
+                    && mean_c >= (0.35 * c_thr).max(7.5)
+                    && on_mean_c >= c_thr * 1.12
+                    && quads_hit >= 3;
+                let admitted = standard_ok || dashed_bw_ok;
+
+                let is_better = match best_ring {
+                    None => true,
+                    Some((prev_adm, _, prev_mean, _, _, _, _, _)) => {
+                        (admitted && !prev_adm) || (admitted == prev_adm && mean_c > prev_mean)
+                    }
+                };
+                if is_better {
                     let mut tr = 0usize;
                     for i in 0..ANGLES {
                         if on_flags[i] != on_flags[(i + ANGLES - 1) % ANGLES] {
@@ -2116,14 +2159,23 @@ impl FishingVision {
                     }
                     let mut c_copy = contrasts;
                     let p50 = median_f64(&mut c_copy);
-                    best_ring = Some((mean_c, cov72, tr, p50, c_thr, mean_c_floor, crest_c));
+                    best_ring = Some((
+                        admitted,
+                        dashed_bw_ok,
+                        mean_c,
+                        cov72,
+                        tr,
+                        p50,
+                        c_thr,
+                        crest_c,
+                    ));
                 }
             }
             rx_i += 2;
         }
 
-        let (mean_c, cov, tr, p50, c_thr, mean_c_floor, best_crest_c) = best_ring?;
-        if cov < 0.30 || mean_c < mean_c_floor {
+        let (admitted, dashed_only, _mean_c, cov, tr, p50, c_thr, best_crest_c) = best_ring?;
+        if !admitted {
             return None;
         }
         let ly_i = ly as usize;
@@ -2142,9 +2194,10 @@ impl FishingVision {
             }
         }
         let relaxed_bright_water = c_thr < 28.0;
-        let mut is_hit = (cov >= 0.58 && tr <= 10)
-            || (cov >= 0.50 && tr <= 6)
-            || (tr <= 10 && inner_bright >= 170 && p50 >= 65.0);
+        let mut is_hit = !dashed_only
+            && ((cov >= 0.58 && tr <= 10)
+                || (cov >= 0.50 && tr <= 6)
+                || (tr <= 10 && inner_bright >= 170 && p50 >= 65.0));
         // R2: When adaptive bright-water contrast is engaged (`c_thr < 28.0`), dashed `Miss` rings
         // can bleed a soft bright halo across inter-dash gaps. Reject any tentative `Hit` whose
         // 72-angle ring-crest modulation (`best_val - bg_med`) exceeds 42% of P80.
@@ -2865,6 +2918,35 @@ impl FishingVision {
         }
 
         primary_hits.into_iter().map(|(_, cand)| cand).collect()
+    }
+
+    /// Scan only the local `360×280` hint ROI for hollow red reticle candidates (without falling
+    /// back to a full-frame scan). Used when a bright-water confirmed white bobber was already
+    /// matched inside `hint` to avoid an unnecessary 1280×720 red top-hat cascade (~80 ms).
+    pub fn detect_red_cast_reticle_local_hint(
+        &self,
+        view: &FrameView<'_>,
+        hint: RefPoint,
+    ) -> Vec<RedReticleCandidate> {
+        if hint.x >= REF_WIDTH || hint.y >= REF_HEIGHT {
+            return Vec::new();
+        }
+        let x0 = hint.x.saturating_sub(180);
+        let y0 = hint.y.saturating_sub(140);
+        let x1 = hint.x.saturating_add(180).min(REF_WIDTH);
+        let y1 = hint.y.saturating_add(140).min(REF_HEIGHT);
+        let sub_w = x1.saturating_sub(x0);
+        let sub_h = y1.saturating_sub(y0);
+        if sub_w < 80 || sub_h < 80 {
+            return Vec::new();
+        }
+        let hud = build_cast_hud_mask(REF_WIDTH, REF_HEIGHT);
+        Self::detect_red_candidates_in_roi(
+            view.frame_720(),
+            &hud,
+            RefRect::new(x0, y0, sub_w, sub_h),
+            true,
+        )
     }
 
     /// Pure-Rust hollow red cast-reticle scan returning both candidates and whether a full-frame

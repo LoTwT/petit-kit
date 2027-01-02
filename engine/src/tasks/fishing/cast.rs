@@ -300,7 +300,7 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
                         // dark/mid-water `None >= 0.80` vetoes remain strictly authoritative.
                         if hit.relaxed_bright_water
                             && hit.score >= 0.72
-                            && hit.coverage >= 0.35
+                            && hit.coverage >= 0.25
                             && ood_fallback.as_ref().is_none_or(|(sc, _)| hit.score > *sc)
                         {
                             *ood_fallback = Some((
@@ -381,9 +381,13 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
     }
 
     // If a local hint returned only rejected/vetoed peaks (and did NOT already fall through to a
-    // full-frame scan), perform one full-frame multi-peak scan so a moved reticle outside the hint
-    // ROI is found without ever computing full-frame `whiteness_highpass` twice.
-    if hint.is_some() && !initial_scan.searched_full_frame && !tested_white.is_empty() {
+    // full-frame scan AND did not already confirm a strong bright-water white bobber at `hint`),
+    // perform one full-frame multi-peak scan so a moved reticle outside the hint ROI is found.
+    if hint.is_some()
+        && !initial_scan.searched_full_frame
+        && !tested_white.is_empty()
+        && ood_white_fallback.is_none()
+    {
         let full_scan = vision.detect_cast_reticle_template_candidates(view, None, fast_scale);
         if let Some((sc, pt)) = full_scan.best_raw {
             if sc > best_tpl_score {
@@ -403,7 +407,16 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         }
     }
 
-    let initial_red_scan = vision.detect_red_cast_reticle_scan(view, hint);
+    // Fast path under OOD bright-water tracking: when `hint` already matched a confirmed
+    // bright-water white bobber (`>= 0.72`), check only local red candidates around `hint`
+    // instead of cascading into a redundant full-frame 1280×720 red top-hat scan (~80 ms).
+    let (initial_red_cands, red_searched_full_frame) = match (hint, ood_white_fallback.is_some()) {
+        (Some(hpt), true) => (vision.detect_red_cast_reticle_local_hint(view, hpt), true),
+        _ => {
+            let scan = vision.detect_red_cast_reticle_scan(view, hint);
+            (scan.candidates, scan.searched_full_frame)
+        }
+    };
     let mut tested_cands: Vec<RefPoint> = Vec::new();
     let mut ood_red_fallback: Option<ReticleProbeResult> = None;
 
@@ -451,7 +464,7 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
         Ok(None)
     };
 
-    for cand in initial_red_scan.candidates.iter().copied().take(4) {
+    for cand in initial_red_cands.iter().copied().take(4) {
         if let Some(found) = eval_red_cand(cand, &mut tested_cands, &mut ood_red_fallback, classifier)? {
             return Ok(found);
         }
@@ -460,10 +473,7 @@ fn probe_cast_reticle_with_options<C: ReticleClassifier + ?Sized>(
     // R3: If `hint` returned non-empty local geometric candidates (without already scanning the
     // full frame) that were not AI-confirmed, perform one full-frame fallback scan so a real red
     // reticle outside the local hint window is never masked by local shore clutter.
-    if hint.is_some()
-        && !initial_red_scan.searched_full_frame
-        && !initial_red_scan.candidates.is_empty()
-    {
+    if hint.is_some() && !red_searched_full_frame && !initial_red_cands.is_empty() {
         let full_cands = vision.detect_red_cast_reticle_scan(view, None).candidates;
         let mut full_tested = 0usize;
         for cand in full_cands {
