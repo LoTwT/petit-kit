@@ -10425,3 +10425,37 @@ fn batch2_r1_r2_bright_water_bobber_modulation_and_two_frame_solid_confirm() {
         );
     }
 }
+
+#[test]
+fn batch3_f2_cold_start_client_width_scales_uncalibrated_prior_only() {
+    use crate::tasks::fishing::calibration::{CalibrationConfidence, DEFAULT_PX_PER_MICKEY};
+
+    // 1. Cold tracker at 1280x720 keeps DEFAULT_PX_PER_MICKEY (3.2 mickeys/px).
+    let mut t720 = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    t720.set_cold_start_client_width(1280);
+    assert!((t720.working().x.px_per_mickey - DEFAULT_PX_PER_MICKEY).abs() < 1e-4);
+    assert!((t720.working().y.px_per_mickey - DEFAULT_PX_PER_MICKEY).abs() < 1e-4);
+
+    // 2. Cold tracker at 2560x1440 (2.0x) halves px_per_mickey -> ~6.4 mickeys/720p_px.
+    let mut t1440 = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    t1440.set_cold_start_client_width(2560);
+    assert!((t1440.working().x.working_mickeys_per_px() - 6.4).abs() < 0.05);
+    assert!((t1440.working().y.working_mickeys_per_px() - 6.4).abs() < 0.05);
+    assert_eq!(t1440.working().x.confidence, CalibrationConfidence::Cold);
+
+    // 3. Cold tracker at 3840x2160 caps scale at 2.5x -> ~8.0 mickeys/720p_px.
+    let mut t4k = AdaptiveFlickTracker::new(CalibrationStore::memory_only());
+    t4k.set_cold_start_client_width(3840);
+    assert!((t4k.working().x.working_mickeys_per_px() - 8.0).abs() < 0.05);
+
+    // 4. Confirmed / Probing axis is NEVER overwritten by `set_cold_start_client_width`.
+    let mut cal = FlickCalibration::default();
+    cal.x.px_per_mickey = 0.25;
+    cal.x.ema_px_per_mickey = 0.25;
+    cal.x.sample_count = 4;
+    cal.x.confidence = CalibrationConfidence::Confirmed;
+    let mut t_mixed = AdaptiveFlickTracker::with_calibration(cal, CalibrationStore::memory_only());
+    t_mixed.set_cold_start_client_width(2560);
+    assert!((t_mixed.working().x.px_per_mickey - 0.25).abs() < 1e-6);
+    assert!((t_mixed.working().y.working_mickeys_per_px() - 6.4).abs() < 0.05);
+}

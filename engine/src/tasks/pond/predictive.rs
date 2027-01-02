@@ -627,6 +627,7 @@ impl PredictiveFlickAimStrategy {
             POND_QUICK_RELEASE_TOLERANCE_PX
         };
 
+        tracker.set_cold_start_client_width(start_frame.width);
         tracker.begin_attempt();
         // Work on an isolated copy of session PondResponseModel so cancelled/Red attempts never
         // pollute latency or stepped mouse gain curves.
@@ -1596,7 +1597,8 @@ impl PredictiveFlickAimStrategy {
                                     prev_center = None;
                                     hint = Some(center);
                                     if !fish_associated_this_frame && backend_opt.is_some() {
-                                        hidden_lock_confirm_anchor = Some(frame.captured_at);
+                                        hidden_lock_confirm_anchor
+                                            .get_or_insert(frame.captured_at);
                                     }
                                     if cast_cfg.step_settle_ms > 0 {
                                         let settle = Duration::from_millis(cast_cfg.step_settle_ms);
@@ -2006,7 +2008,8 @@ impl PredictiveFlickAimStrategy {
                                         prev_center = None;
                                         hint = Some(center);
                                         if !fish_associated_this_frame && backend_opt.is_some() {
-                                            hidden_lock_confirm_anchor = Some(frame.captured_at);
+                                            hidden_lock_confirm_anchor
+                                                .get_or_insert(frame.captured_at);
                                         }
                                         if cast_cfg.step_settle_ms > 0 {
                                             let settle =
