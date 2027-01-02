@@ -1425,6 +1425,208 @@ pub fn match_template_gray_ncc(
     })
 }
 
+/// Find up to `max_peaks` spatially separated (`max(|dx|, |dy|) >= min_sep_px`) grayscale ZNCC
+/// peaks with `score >= min_score` in a single integral-image scan over `roi`, sorted descending
+/// by score. Prevents a single bright distractor (e.g. water glare or character ornament) from
+/// shadowing the true target peak across all scales.
+pub fn match_template_gray_ncc_top_k(
+    haystack: &GrayImage,
+    roi: RefRect,
+    template: &GrayImage,
+    min_score: f64,
+    max_peaks: usize,
+    min_sep_px: u32,
+) -> Result<Vec<TemplateMatch>, VisionError> {
+    let Some((rx, ry, rw, rh)) = clamp_roi(haystack.width, haystack.height, roi) else {
+        return Err(VisionError::InvalidRoi(format!(
+            "rect ({}, {}, {}x{}) yields empty ROI inside {}x{}",
+            roi.x, roi.y, roi.w, roi.h, haystack.width, haystack.height
+        )));
+    };
+
+    let tw = template.width;
+    let th = template.height;
+    if tw > rw || th > rh {
+        return Err(VisionError::TemplateTooLarge {
+            template_w: tw,
+            template_h: th,
+            roi_w: rw,
+            roi_h: rh,
+        });
+    }
+    let cap = max_peaks.clamp(1, 16);
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let rw_u = rw as usize;
+    let rh_u = rh as usize;
+    let n_u64 = (tw_u * th_u) as u64;
+
+    let mut t_sum = 0u64;
+    let mut t_sq = 0u64;
+    for &v in &template.data {
+        let u = u64::from(v);
+        t_sum += u;
+        t_sq += u * u;
+    }
+    let t_nvar = exact_scaled_var_u128(n_u64, t_sum, t_sq);
+    if t_nvar == 0 {
+        return Ok(Vec::new());
+    }
+    let t_nvar_f = t_nvar as f64;
+
+    let sat_w = rw_u + 1;
+    let sat_len = sat_w * (rh_u + 1);
+    let mut roi_buf = Vec::with_capacity(rw_u * rh_u);
+    let mut sat = vec![(0u64, 0u64); sat_len];
+    let h_stride = haystack.width as usize;
+    let rx_u = rx as usize;
+    let ry_u = ry as usize;
+
+    for y in 0..rh_u {
+        let h_row = &haystack.data[(ry_u + y) * h_stride + rx_u..][..rw_u];
+        roi_buf.extend_from_slice(h_row);
+        let prev_row = y * sat_w;
+        let cur_row = (y + 1) * sat_w;
+        let mut row_s = 0u64;
+        let mut row_sq = 0u64;
+        for (x, &px) in h_row.iter().enumerate() {
+            let v = u64::from(px);
+            row_s += v;
+            row_sq += v * v;
+            let (ps, psq) = sat[prev_row + x + 1];
+            sat[cur_row + x + 1] = (ps + row_s, psq + row_sq);
+        }
+    }
+
+    let max_ox = rw_u - tw_u;
+    let max_oy = rh_u - th_u;
+    let fast_u32_patch = n_u64 <= 65_535;
+    let fast_u64 = n_u64 <= MAX_FAST_U64_PIXELS_1CH;
+    let mut peaks: Vec<TemplateMatch> = Vec::with_capacity(cap + 1);
+
+    for oy in 0..=max_oy {
+        let y0 = oy * sat_w;
+        let y1 = (oy + th_u) * sat_w;
+        for ox in 0..=max_ox {
+            let x0 = ox;
+            let x1 = ox + tw_u;
+            let (s11, q11) = sat[y1 + x1];
+            let (s00, q00) = sat[y0 + x0];
+            let (s01, q01) = sat[y0 + x1];
+            let (s10, q10) = sat[y1 + x0];
+            let p_sum = s11 + s00 - s01 - s10;
+            let p_sq = q11 + q00 - q01 - q10;
+
+            let score = if fast_u64 {
+                let p_nvar = exact_scaled_var_u64(n_u64, p_sum, p_sq);
+                if p_nvar == 0 {
+                    0.0
+                } else {
+                    let sum_ti = if fast_u32_patch {
+                        let mut acc = [0u32; 8];
+                        let mut rem = 0u32;
+                        for ty in 0..th_u {
+                            let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
+                            let t_slice = &template.data[ty * tw_u..][..tw_u];
+                            dot_u8_accum_u32(t_slice, h_slice, &mut acc, &mut rem);
+                        }
+                        u64::from(
+                            acc[0]
+                                + acc[1]
+                                + acc[2]
+                                + acc[3]
+                                + acc[4]
+                                + acc[5]
+                                + acc[6]
+                                + acc[7]
+                                + rem,
+                        )
+                    } else {
+                        let mut total = 0u64;
+                        for ty in 0..th_u {
+                            let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
+                            let t_slice = &template.data[ty * tw_u..][..tw_u];
+                            total += dot_u8_slice_u64(t_slice, h_slice);
+                        }
+                        total
+                    };
+                    let num_scaled = (n_u64 * sum_ti) as i64 - (t_sum * p_sum) as i64;
+                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
+                }
+            } else {
+                let p_nvar = exact_scaled_var_u128(n_u64, p_sum, p_sq);
+                if p_nvar == 0 {
+                    0.0
+                } else {
+                    let mut sum_ti = 0u64;
+                    for ty in 0..th_u {
+                        let h_slice = &roi_buf[(oy + ty) * rw_u + ox..][..tw_u];
+                        let t_slice = &template.data[ty * tw_u..][..tw_u];
+                        sum_ti += dot_u8_slice_u64(t_slice, h_slice);
+                    }
+                    let num_scaled = i128::from(n_u64) * i128::from(sum_ti)
+                        - i128::from(t_sum) * i128::from(p_sum);
+                    let denom = (t_nvar_f * (p_nvar as f64)).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        ((num_scaled as f64) / denom).clamp(-1.0, 1.0)
+                    }
+                }
+            };
+
+            if !score.is_finite() || score < min_score {
+                continue;
+            }
+            let cx = rx + ox as u32;
+            let cy = ry + oy as u32;
+            if peaks.iter().any(|p| {
+                p.x.abs_diff(cx) < min_sep_px
+                    && p.y.abs_diff(cy) < min_sep_px
+                    && p.score >= score
+            }) {
+                continue;
+            }
+            peaks.retain(|p| {
+                !(p.x.abs_diff(cx) < min_sep_px
+                    && p.y.abs_diff(cy) < min_sep_px
+                    && p.score < score)
+            });
+            let cand = TemplateMatch {
+                x: cx,
+                y: cy,
+                width: tw,
+                height: th,
+                score,
+            };
+            if peaks.len() < cap {
+                peaks.push(cand);
+            } else if let Some((min_idx, min_p)) = peaks
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
+            {
+                if score > min_p.score {
+                    peaks[min_idx] = cand;
+                }
+            }
+        }
+    }
+
+    peaks.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.x.cmp(&b.x))
+    });
+    Ok(peaks)
+}
+
 /// 3-channel `BGR24` binary-masked Zero-mean Normalized Cross-Correlation matching OpenCV 4.10
 /// `cv::matchTemplate(crop_bgr, tmpl_bgr, TM_CCOEFF_NORMED, mask=mask3)`.
 ///
