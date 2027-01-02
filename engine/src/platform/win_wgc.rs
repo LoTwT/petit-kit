@@ -271,6 +271,15 @@ impl WgcSdrCapturer {
             .StartCapture()
             .map_err(|e| PlatformError::Capture(format!("StartCapture: {e}")))?;
 
+        tracing::info!(
+            is_hdr = hdr_status.is_hdr,
+            is_acm_only = hdr_status.is_acm_only,
+            white_nits = format!("{:.1}", hdr_status.white_nits),
+            pool_w = item_size.Width,
+            pool_h = item_size.Height,
+            "wgc capture initialized"
+        );
+
         Ok(Self {
             hwnd,
             hwnd_raw,

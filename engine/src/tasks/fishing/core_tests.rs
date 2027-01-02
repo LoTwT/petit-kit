@@ -9776,3 +9776,72 @@ fn reticle_multi_peak_probe_recovers_past_vetoed_distractor_and_fast_warm_tophat
     assert!(probe.best_tpl_score >= 0.56);
     assert!(probe.best_tpl_xy.is_some());
 }
+
+#[test]
+fn batch1_reticle_template_scan_avoids_duplicate_full_frame_and_stays_fast() {
+    use crate::tasks::fishing::vision::ReticleTemplateMatch;
+
+    let vision = FishingVision::new().unwrap();
+    let mut img = base_water_scene();
+    draw_cast_reticle(&mut img, RefPoint::new(720, 340), false);
+    let frame = frame_from_bgr(1, Instant::now(), &img);
+    let view = FrameView::new(&frame).unwrap();
+
+    // 1. When hint is far from the real reticle, local ROI scan misses and internally runs
+    //    the full-frame fallback, setting `searched_full_frame = true` so callers do NOT repeat
+    //    a second full-frame `whiteness_highpass` + template scan.
+    let scan_far_hint = vision.detect_cast_reticle_template_candidates(
+        &view,
+        Some(RefPoint::new(200, 200)),
+        None,
+    );
+    assert!(scan_far_hint.searched_full_frame);
+    assert!(
+        scan_far_hint.matches.iter().any(|m| {
+            let c = match m {
+                ReticleTemplateMatch::Confirmed(h) => h.center,
+                ReticleTemplateMatch::BrightWaterPeak(peak) => peak.center,
+            };
+            c.x.abs_diff(720) <= 24 && c.y.abs_diff(340) <= 24
+        }),
+        "far-hint fallback must locate real reticle near (720, 340), got {:?}",
+        scan_far_hint.matches
+    );
+
+    // 2. When hint directly hits the reticle, local scan succeeds without full-frame fallback.
+    let scan_near_hint = vision.detect_cast_reticle_template_candidates(
+        &view,
+        Some(RefPoint::new(720, 340)),
+        None,
+    );
+    assert!(
+        !scan_near_hint.searched_full_frame,
+        "local hint hit must not trigger full-frame scan"
+    );
+    assert!(!scan_near_hint.matches.is_empty());
+
+    // 3. Full-frame scan without hint sets `searched_full_frame = true` and stays well within
+    //    the R5 release latency budget (only measure & assert under release optimizations so
+    //    Debug `cargo test --workspace` emits zero unused-variable warnings).
+    #[cfg(debug_assertions)]
+    {
+        let scan_full = vision.detect_cast_reticle_template_candidates(&view, None, None);
+        assert!(scan_full.searched_full_frame);
+        assert!(!scan_full.matches.is_empty());
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let mut best_ms = u128::MAX;
+        for _ in 0..2 {
+            let t0 = Instant::now();
+            let scan_full = vision.detect_cast_reticle_template_candidates(&view, None, None);
+            best_ms = best_ms.min(t0.elapsed().as_millis());
+            assert!(scan_full.searched_full_frame);
+            assert!(!scan_full.matches.is_empty());
+        }
+        assert!(
+            best_ms <= 100,
+            "full-frame reticle template scan best of 2 took {best_ms} ms in release (expected <= 100 ms)"
+        );
+    }
+}

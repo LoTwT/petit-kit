@@ -740,6 +740,11 @@ impl PredictiveFlickAimStrategy {
                 let mut last_tpl_xy: Option<RefPoint> = None;
                 let mut last_red_cands: usize = 0;
                 let mut reticle_lost_detail: &'static str = "none";
+                // F3: Compact per-attempt trajectory summary (`probe_0` + up to 4 move/shift steps)
+                // so real-machine logs immediately distinguish vision miss vs zero mouse response.
+                let mut first_probe_xy: Option<RefPoint> = None;
+                let mut last_bg_shift_px: Option<(f64, f64)> = None;
+                let mut move_trace: Vec<String> = Vec::with_capacity(4);
 
                 let max_polls = cast_cfg.max_steps.saturating_mul(4).saturating_add(16);
                 let mut polls = 0usize;
@@ -786,6 +791,9 @@ impl PredictiveFlickAimStrategy {
                     let bg_shift = prev_aim_scene.as_ref().and_then(|prev_s| {
                         estimate_scene_translation_px(prev_s, &cur_scene, excl_slice, false)
                     });
+                    if bg_shift.is_some() {
+                        last_bg_shift_px = bg_shift;
+                    }
                     // R5: Accumulate background translation across any missed-fish frames since
                     // the last valid fish detection; drop accumulator on registration failure.
                     if prev_fish_xy.is_some() {
@@ -860,6 +868,9 @@ impl PredictiveFlickAimStrategy {
                     // Always preserve detected reticle center as next local-window `hint` even if
                     // this poll later skips steering due to a slow-inference frame_age spike.
                     if let Some(c) = probe.detected_center {
+                        if first_probe_xy.is_none() {
+                            first_probe_xy = Some(c);
+                        }
                         hint = Some(c);
                     }
                     let cls = probe.cls;
@@ -1210,7 +1221,11 @@ impl PredictiveFlickAimStrategy {
                     match effective_label {
                         ReticleClass::Red => {
                             prev_center = None;
-                            last_sent = None;
+                            if let Some((sdx, sdy)) = last_sent.take() {
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("({sdx},{sdy})->red"));
+                                }
+                            }
                             last_sent_packet = None;
                             if matches!(
                                 first_latency,
@@ -1286,6 +1301,9 @@ impl PredictiveFlickAimStrategy {
                                 let _ = emit_split_move_rel(
                                     ctx, &frame, cmd_dx, cmd_dy, max_dx, max_dy,
                                 )?;
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("red({cmd_dx},{cmd_dy})"));
+                                }
                                 let after_move_at = ctx.now();
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);
                                 min_fresh_after = after_move_at + settle;
@@ -1346,7 +1364,11 @@ impl PredictiveFlickAimStrategy {
                                 probe.detected_center.filter(|_| probe.from_white_template)
                             else {
                                 prev_center = None;
-                                last_sent = None;
+                                if let Some((sdx, sdy)) = last_sent.take() {
+                                    if move_trace.len() < 4 {
+                                        move_trace.push(format!("({sdx},{sdy})->no_tpl"));
+                                    }
+                                }
                                 last_sent_packet = None;
                                 if matches!(
                                     first_latency,
@@ -1383,6 +1405,12 @@ impl PredictiveFlickAimStrategy {
                                     f64::from(center.x) - f64::from(prev.x) - shift.0;
                                 let travel_y =
                                     f64::from(center.y) - f64::from(prev.y) - shift.1;
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!(
+                                        "({sdx},{sdy})->({:.1},{:.1})bg({:.1},{:.1})",
+                                        travel_x, travel_y, shift.0, shift.1
+                                    ));
+                                }
                                 if allow_calibration_update {
                                     let _ = tracker
                                         .observe_move_at(sdx, sdy, travel_x, travel_y, prev);
@@ -1950,7 +1978,11 @@ impl PredictiveFlickAimStrategy {
                             prev_center = None;
                             prev_red_center = None;
                             moved_since_red_center = false;
-                            last_sent = None;
+                            if let Some((sdx, sdy)) = last_sent.take() {
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("({sdx},{sdy})->lost"));
+                                }
+                            }
                             last_sent_packet = None;
                             if matches!(
                                 first_latency,
@@ -1976,6 +2008,9 @@ impl PredictiveFlickAimStrategy {
                                 let gy = tracker.working().y.working_mickeys_per_px();
                                 let nudge_dy = -((reveal_px * gy).round() as i32).clamp(20, max_dy);
                                 ctx.move_rel(0, nudge_dy, &frame)?;
+                                if move_trace.len() < 4 {
+                                    move_trace.push(format!("rev(0,{nudge_dy})"));
+                                }
                                 hint = None;
                                 let after_nudge = ctx.now();
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);
@@ -2002,6 +2037,7 @@ impl PredictiveFlickAimStrategy {
                         "mode": "pond",
                         "reason": "reticle_lost",
                         "detail": reticle_lost_detail,
+                        "frame_size": [last_frame.width, last_frame.height],
                         "steps": steps,
                         "polls": polls,
                         "missing_streak": missing_streak,
@@ -2010,6 +2046,9 @@ impl PredictiveFlickAimStrategy {
                         "last_cls_conf": last_cls_conf,
                         "last_tpl_score": last_tpl_score,
                         "last_tpl_xy": last_tpl_xy.map(|p| [p.x, p.y]),
+                        "first_probe_xy": first_probe_xy.map(|p| [p.x, p.y]),
+                        "last_bg_shift_px": last_bg_shift_px.map(|(x, y)| [x, y]),
+                        "move_trace": move_trace,
                         "last_red_cands": last_red_cands,
                         "target_xy": [active_fish_xy.0, active_fish_xy.1],
                         "probe_ms": last_probe_ms,
@@ -2092,6 +2131,11 @@ impl PredictiveFlickAimStrategy {
                     tpl_score = format!("{:.3}", last_tpl_score),
                     tpl_x = last_tpl_xy.map_or(-1, |p| p.x as i32),
                     tpl_y = last_tpl_xy.map_or(-1, |p| p.y as i32),
+                    probe0_x = first_probe_xy.map_or(-1, |p| p.x as i32),
+                    probe0_y = first_probe_xy.map_or(-1, |p| p.y as i32),
+                    bg_dx = format!("{:.1}", last_bg_shift_px.map_or(0.0, |(x, _)| x)),
+                    bg_dy = format!("{:.1}", last_bg_shift_px.map_or(0.0, |(_, y)| y)),
+                    trace = move_trace.join(";"),
                     red_cands = last_red_cands,
                     hidden_lock = used_hidden_lock,
                     seg_ms = last_seg_ms,

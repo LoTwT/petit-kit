@@ -5830,8 +5830,13 @@ fn pr2_r3_locked_water_edge_recovery_turn_and_pivot_loop_converge_to_safety_stop
         ));
     }
 
-    // Subcase C (Controller unit check, Loop mode): persistent `water_ahead` on an attached route
-    // causing continuous in-place `Pivot` converges to `SafetyStop("pond_loop_stalled")`.
+    // Subcase C (Controller unit check, Loop mode, R4):
+    // 1) Attached route with `water_ahead = true` and moderate `bearing_deg` (< 54°) MUST keep
+    //    walking (never ping-pong `Pivot` into `pond_loop_stalled`), stripping water-side strafe
+    //    and applying a gentle away-from-water yaw trim.
+    // 2) Persistent sharp bearing (`|bearing_deg| >= 54°`) on an attached route still emits
+    //    bounded in-place `Pivot` and converges to `SafetyStop("pond_loop_stalled")`.
+    // 3) Alternating-sign in-place `Pivot` commands dampen exponentially (`0.5^flip_streak`).
     {
         let mut ctrl = PondPatrolController::new(PatrolControllerConfig {
             patrol_mode: PondPatrolMode::WaterEdge,
@@ -5839,36 +5844,119 @@ fn pr2_r3_locked_water_edge_recovery_turn_and_pivot_loop_converge_to_safety_stop
             max_consecutive_no_walk_ticks: 3,
             ..Default::default()
         });
-        let blocked_attached = PatrolPlan {
+        let water_ahead_attached = PatrolPlan {
             mode: ActivePatrolMode::WaterEdge,
             found: true,
             at_dead_end: false,
-            bearing_deg: 10.0,
-            preview_bearing_deg: 10.0,
-            signed_lateral_px: 0.0,
+            bearing_deg: -24.0,
+            preview_bearing_deg: -24.0,
+            signed_lateral_px: -48.0,
             dist_to_line_px: 12.0,
             reach_px: 180.0,
-            target_xy: (650.0, 300.0),
-            preview_xy: (660.0, 220.0),
+            target_xy: (630.0, 300.0),
+            preview_xy: (620.0, 220.0),
             rear_px: 400,
             mask_px: 4000,
             water_side: -1,
             water_ahead: true,
             is_recovery_turn: false,
         };
+        for _ in 0..5 {
+            match ctrl.decide_command(&water_ahead_attached) {
+                PatrolCommand::Walk { keys, yaw_dx, .. } => {
+                    assert!(
+                        keys.contains(&LogicalKey::MoveForward),
+                        "attached water_ahead walk must still step forward: {keys:?}"
+                    );
+                    assert!(
+                        !keys.contains(&LogicalKey::MoveLeft),
+                        "water_side=-1 + water_ahead must strip MoveLeft strafe toward water: {keys:?}"
+                    );
+                    assert!(
+                        yaw_dx > 0,
+                        "water_side=-1 + water_ahead must trim yaw away from water (>0), got {yaw_dx}"
+                    );
+                }
+                other => panic!("expected Walk on attached water_ahead plan, got {other:?}"),
+            }
+        }
+        assert_eq!(ctrl.no_walk_recovery_ticks(), 0);
+
+        // Exiting `water_ahead` keeps 1-tick hysteresis suppressing snap-back toward water
+        // (water_side=-1 -> no MoveLeft and no negative yaw), then releases on tick 2.
+        let just_cleared = PatrolPlan {
+            water_ahead: false,
+            ..water_ahead_attached
+        };
+        match ctrl.decide_command(&just_cleared) {
+            PatrolCommand::Walk { keys, yaw_dx, .. } => {
+                assert!(!keys.contains(&LogicalKey::MoveLeft));
+                assert!(yaw_dx >= 0, "hysteresis tick must suppress toward-water yaw, got {yaw_dx}");
+            }
+            other => panic!("expected Walk on hysteresis tick, got {other:?}"),
+        }
+        match ctrl.decide_command(&just_cleared) {
+            PatrolCommand::Walk { keys, yaw_dx, .. } => {
+                assert!(keys.contains(&LogicalKey::MoveLeft));
+                assert!(yaw_dx < 0, "after hysteresis expires, normal bearing trim resumes, got {yaw_dx}");
+            }
+            other => panic!("expected normal Walk after hysteresis, got {other:?}"),
+        }
+
+        let sharp_attached = PatrolPlan {
+            bearing_deg: 70.0,
+            preview_bearing_deg: 70.0,
+            water_ahead: false,
+            ..water_ahead_attached
+        };
         for _ in 0..3 {
             assert!(matches!(
-                ctrl.decide_command(&blocked_attached),
+                ctrl.decide_command(&sharp_attached),
                 PatrolCommand::Pivot { .. }
             ));
         }
         assert!(matches!(
-            ctrl.decide_command(&blocked_attached),
+            ctrl.decide_command(&sharp_attached),
             PatrolCommand::SafetyStop {
                 code: "pond_loop_stalled",
                 ..
             }
         ));
+
+        // Alternating-sign pivots dampen exponentially by 0.5^flip_streak (min 12 mickeys).
+        let mut damp_ctrl = PondPatrolController::new(PatrolControllerConfig {
+            patrol_mode: PondPatrolMode::WaterEdge,
+            route_mode: PondRouteMode::Loop,
+            max_consecutive_no_walk_ticks: 10,
+            ..Default::default()
+        });
+        let right_sharp = PatrolPlan {
+            bearing_deg: 70.0,
+            ..sharp_attached
+        };
+        let left_sharp = PatrolPlan {
+            bearing_deg: -70.0,
+            ..sharp_attached
+        };
+        let mut mags = Vec::new();
+        for i in 0..4 {
+            let plan = if i % 2 == 0 { &right_sharp } else { &left_sharp };
+            match damp_ctrl.decide_command(plan) {
+                PatrolCommand::Pivot { yaw_dx, .. } => {
+                    if i % 2 == 0 {
+                        assert!(yaw_dx > 0);
+                    } else {
+                        assert!(yaw_dx < 0);
+                    }
+                    mags.push(yaw_dx.abs());
+                }
+                other => panic!("expected damped Pivot, got {other:?}"),
+            }
+        }
+        assert!(
+            mags[0] > mags[1] && mags[1] > mags[2] && mags[2] >= mags[3] && mags[3] >= 12,
+            "alternating-sign pivots must dampen monotonically down to >= 12, got {mags:?}"
+        );
     }
 }
 
