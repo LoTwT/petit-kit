@@ -4106,6 +4106,8 @@ fn pr14_r1_dual_fish_school_never_ping_pongs_in_transition_zone_or_vetoes_solid_
             target_quality: TargetFishQuality::All,
             target_is_gold: false,
             first_snap: true,
+            known_lighting: None,
+            last_tracked_xy: None,
         };
         let mut guard = FishingStopGuard::new(
             FishingStopPolicy {
@@ -4227,6 +4229,8 @@ fn pr14_r1_dual_fish_school_never_ping_pongs_in_transition_zone_or_vetoes_solid_
             target_quality: TargetFishQuality::All,
             target_is_gold: false,
             first_snap: true,
+            known_lighting: None,
+            last_tracked_xy: None,
         };
         let mut guard = FishingStopGuard::new(
             FishingStopPolicy {
@@ -4608,4 +4612,175 @@ fn pr3_r4_coastal_auto_eat_mid_return_completes_remaining_return_steps() {
     );
     assert!(input.held_inputs().is_empty());
     assert_walk_only_no_right_sprint_and_zero_move_abs(&recs);
+}
+
+#[test]
+fn p0_r6_coastal_patrol_hud_occluded_and_rod_missing_guardrails_write_json_sidecar() {
+    let make_left_seg = || {
+        let mut ocean = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut ocean, 0, 120, 520, 660);
+        make_coastal_seg(ocean, vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize])
+    };
+
+    // Part A: Persistent non-dialogue HUD occlusion converges to `SafetyStop("hud_occluded")`
+    // with UID-masked PNG + sibling `.json` sidecar (ZERO MoveAbs, ZERO Esc).
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_mock_input();
+        input.arm(1).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let tmp = make_temp_dir("p0_r6_coastal_hud");
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(20),
+            move |seq| {
+                let mut img = textured_coastal_scene(0, 0);
+                // Startup frame 1..=2 has equipped rod so equip + pitch succeed; patrol frames
+                // omit idle HUD completely (simulating non-dialogue modal/menu occlusion).
+                if seq <= 2 {
+                    draw_tool_tab(&mut img);
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                img
+            },
+        );
+        let (ctx, diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            stop,
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+        let seg_left = make_left_seg();
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| seg_left.clone()),
+            fish_fn: Box::new(|_, _| Vec::new()),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            }),
+        };
+        let cfg = CoastalFishingConfig::default();
+        let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+        rt_cfg.pitch.steps = 1;
+        rt_cfg.pitch.step_delay_ms = 0;
+        rt_cfg.pitch.settle_ms = 0;
+        rt_cfg.hud_occlusion_timeout_ms = 120;
+        rt_cfg.hud_occlusion_poll_ms = 30;
+        rt_cfg.save_safety_diagnostics = true;
+
+        let err = run_coastal_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            CalibrationStore::memory_only(),
+            &rt_cfg,
+        )
+        .expect_err("persistent non-dialogue HUD occlusion during coastal patrol must SafetyStop");
+        diag.flush_and_shutdown();
+        match err {
+            RuntimeError::SafetyStop { code, .. } => assert_eq!(code, "hud_occluded"),
+            other => panic!("expected SafetyStop(hud_occluded), got {other:?}"),
+        }
+        let entries: Vec<String> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let png = entries
+            .iter()
+            .find(|n| n.starts_with("petit_diag_fishing_hud_occluded_") && n.ends_with(".png"))
+            .expect("coastal hud_occluded must save UID-masked PNG");
+        let sidecar = png.replace(".png", ".json");
+        assert!(
+            entries.contains(&sidecar),
+            "coastal hud_occluded must also save sibling JSON sidecar {sidecar}, got {entries:?}"
+        );
+        assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+    }
+
+    // Part B: Tool wheel visible without equipped rod for `>= rod_missing_confirm_frames` triggers
+    // re-equip and converges to `SafetyStop("rod_equip_failed")` with JSON sidecar on repeated failure.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = make_mock_input();
+        input.arm(1).unwrap();
+        let stop = Arc::new(StopSignal::new());
+        let tmp = make_temp_dir("p0_r6_coastal_rod");
+        let frames = ReactiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&stop),
+            Duration::from_millis(20),
+            move |seq| {
+                let mut img = textured_coastal_scene(0, 0);
+                draw_tool_tab(&mut img);
+                if seq <= 2 {
+                    // Startup has rod equipped so initial startup succeeds.
+                    draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                }
+                // Patrol frames keep tool tab visible without rod equipped/wheel rod -> fails re-equip.
+                img
+            },
+        );
+        let (ctx, diag) = make_ctx(
+            frames,
+            Arc::clone(&input),
+            stop,
+            Arc::clone(&clock),
+            tmp.0.clone(),
+        );
+        let seg_left = make_left_seg();
+        let mut backend = MockCoastalBackend {
+            seg_fn: Box::new(move |_| seg_left.clone()),
+            fish_fn: Box::new(|_, _| Vec::new()),
+            reticle_fn: Box::new(|_, _, _| ReticleClassification {
+                label: ReticleClass::None,
+                confidence: 0.9,
+                probs: [0.9, 0.04, 0.03, 0.03],
+            }),
+        };
+        let cfg = CoastalFishingConfig::default();
+        let mut rt_cfg = CoastalRuntimeConfig::from_coastal_config(&cfg);
+        rt_cfg.pitch.steps = 1;
+        rt_cfg.pitch.step_delay_ms = 0;
+        rt_cfg.pitch.settle_ms = 0;
+        rt_cfg.rod.wheel_open_wait_ms = 10;
+        rt_cfg.rod.wheel_retry_wait_ms = 10;
+        rt_cfg.rod.wheel_nudge_settle_ms = 10;
+        rt_cfg.rod.max_attempts = 1;
+        rt_cfg.rod_missing_confirm_frames = 2;
+        rt_cfg.max_consecutive_rod_equip_failures = 1;
+        rt_cfg.max_patrol_ticks = Some(8);
+        rt_cfg.save_safety_diagnostics = true;
+
+        let err = run_coastal_fishing_with_backend(
+            &cfg,
+            &ctx,
+            &mut backend,
+            CalibrationStore::memory_only(),
+            &rt_cfg,
+        )
+        .expect_err("repeated coastal rod re-equip failure must converge to SafetyStop");
+        diag.flush_and_shutdown();
+        match err {
+            RuntimeError::SafetyStop { code, .. } => assert_eq!(code, "rod_equip_failed"),
+            other => panic!("expected SafetyStop(rod_equip_failed), got {other:?}"),
+        }
+        let entries: Vec<String> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let png = entries
+            .iter()
+            .find(|n| n.starts_with("petit_diag_fishing_rod_equip_failed_") && n.ends_with(".png"))
+            .expect("coastal rod_equip_failed must save UID-masked PNG");
+        assert!(
+            entries.contains(&png.replace(".png", ".json")),
+            "coastal rod_equip_failed must also save sibling JSON sidecar"
+        );
+        assert_walk_only_no_right_sprint_and_zero_move_abs(&input.recorded());
+    }
 }

@@ -5598,6 +5598,7 @@ fn pr14_reticle_solid_lock_combines_threshold_072_and_ring_continuity() {
             detected_center: tpl_hit.map(|h| h.center),
             from_white_template: tpl_hit.is_some(),
             tpl_hit,
+            detected_scale: tpl_hit.map(|h| h.scale),
         }
     };
 
@@ -8377,4 +8378,171 @@ fn pr3_f3_stamina_guard_logs_info_on_auto_eat_routing_and_warn_on_true_stop() {
             .message
             .contains("fishing stamina safety stop triggered"));
     });
+}
+
+#[test]
+fn p0_bright_water_reticle_peak_recovers_via_reticle_cls_and_scaled_cancel_pull_moves_bankward() {
+    use crate::tasks::fishing::cast::{
+        execute_scaled_cancel_pull, probe_cast_reticle_with_scale, FlickCancelReason,
+    };
+    use crate::tasks::fishing::guard::FishingSessionStats;
+    use crate::tasks::fishing::vision::ReticleTemplateMatch;
+
+    let vision = FishingVision::new().unwrap();
+
+    // Part A: Bright shallow water (V=215, S=20) washes out elliptical white ring contrast so
+    // `classify_bobber_ring` returns None, while the high-pass bobber silhouette still matches
+    // `score >= 0.72`. Verify `BrightWaterPeak` is surfaced and `probe_cast_reticle_with_scale`
+    // recovers `Solid` when `reticle_cls >= 0.85` and rejects when `< 0.85`.
+    let mut bright = BgrImage::filled(REF_WIDTH, REF_HEIGHT, [215, 210, 198]).unwrap();
+    let tpl = &FishingTestAssets::shared().bobber_hit;
+    let cx = 640u32;
+    let cy = 360u32;
+    let ox = cx.saturating_sub(tpl.width() / 2);
+    let oy = cy.saturating_sub(tpl.height() / 2);
+    for y in 0..tpl.height() {
+        for x in 0..tpl.width() {
+            let v = tpl.pixel(x, y).unwrap_or(0);
+            if v > 40 {
+                let p = (210u32 + (u32::from(v) * 45) / 255).min(255) as u8;
+                bright.set_pixel(ox + x, oy + y, [p, p, p]);
+            }
+        }
+    }
+    let frame = frame_from_bgr(1, Instant::now(), &bright);
+    let view = FrameView::new(&frame).unwrap();
+
+    let detailed = vision.detect_cast_reticle_template_detailed(&view, Some(RefPoint::new(cx, cy)), None);
+    assert!(
+        matches!(detailed, Some(ReticleTemplateMatch::BrightWaterPeak(_))),
+        "bright water bobber peak must surface as BrightWaterPeak, got {detailed:?}"
+    );
+    assert!(
+        vision
+            .detect_cast_reticle_template_with_hint(&view, Some(RefPoint::new(cx, cy)))
+            .is_none(),
+        "strict ring-continuity API should remain None when ring contrast is washed out"
+    );
+
+    let mut high_conf_solid = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::Solid,
+            confidence: 0.91,
+            probs: [0.02, 0.03, 0.91, 0.04],
+        })
+    };
+    let recovered = probe_cast_reticle_with_scale(
+        &vision,
+        &view,
+        Some(RefPoint::new(cx, cy)),
+        RefPoint::new(cx, cy),
+        &mut high_conf_solid,
+        None,
+    )
+    .unwrap();
+    assert!(recovered.from_white_template);
+    assert!(recovered.detected_center.is_some());
+    assert!(recovered.detected_scale.is_some());
+
+    let mut low_conf_solid = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::Solid,
+            confidence: 0.72,
+            probs: [0.10, 0.10, 0.72, 0.08],
+        })
+    };
+    let rejected = probe_cast_reticle_with_scale(
+        &vision,
+        &view,
+        Some(RefPoint::new(cx, cy)),
+        RefPoint::new(cx, cy),
+        &mut low_conf_solid,
+        None,
+    )
+    .unwrap();
+    assert!(!rejected.from_white_template);
+
+    // Part B: Side-facing pond (`water_side_x = 340.0 < 560.0`, `explicit_pull_dx = 0`) pulls
+    // right toward dry right bank (dx > 0) and stops immediately on confirmed Red (>= 0.55).
+    let clock = Arc::new(MockClock::new());
+    let input = TimedMockInput::new(Arc::clone(&clock));
+    let pull_moves = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
+    let pm_obs = Arc::clone(&pull_moves);
+    input.set_observer(Box::new(move |rec, _| {
+        if let RecordedInput::Action(InputAction::MoveRel3d { dx, dy }) = rec {
+            pm_obs.lock().unwrap().push((*dx, *dy));
+        }
+    }));
+    let pm_cb = Arc::clone(&pull_moves);
+    let frames = ResponsiveFrameSource::new(
+        Arc::clone(&clock),
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Box::new(move |seq, now, _| {
+            let n_moves = pm_cb.lock().unwrap().len();
+            let mut img = base_water_scene();
+            draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+            if n_moves >= 2 {
+                // Draw a hollow red ring on dry right bank after 2 bank-ward pull steps.
+                draw_hollow_red_cast_reticle(&mut img, RefPoint::new(920, 520));
+            }
+            frame_from_bgr(seq, now, &img)
+        }),
+    );
+    let ctx = TaskContext::new(
+        1,
+        frames,
+        Arc::clone(&input) as Arc<dyn InputController>,
+        Arc::new(StopSignal::new()),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+        None,
+    );
+    let mut last_frame = ctx.latest_frame().unwrap();
+    let mut red_cls = |_: &BgrImage, _: i32, _: i32| {
+        Ok(ReticleClassification {
+            label: ReticleClass::Red,
+            confidence: 0.62, // >= 0.55 cancel pull threshold
+            probs: [0.10, 0.14, 0.14, 0.62],
+        })
+    };
+    let on_red = execute_scaled_cancel_pull(
+        &ctx,
+        &vision,
+        &mut red_cls,
+        &mut last_frame,
+        Some(RefPoint::new(360, 340)),
+        RefPoint::new(340, 340),
+        340.0,
+        0,
+        240,
+        2.2,
+        2.2,
+        5,
+        20,
+        0.72,
+        Duration::from_millis(500),
+        None,
+    )
+    .unwrap();
+    assert!(on_red, "scaled bank-aware cancel pull must stop early upon Red confirmation");
+    let moves = pull_moves.lock().unwrap();
+    assert_eq!(moves.len(), 2, "must stop immediately after Red confirmed on step 2");
+    assert!(
+        moves[0].0 > 0,
+        "left-water side pond must pull RIGHT (dx > 0) toward right bank, got {:?}",
+        moves[0]
+    );
+
+    // Part C: `FishingSessionStats` cancel_reasons & approach_blocked delta/merge round-trip.
+    let mut g = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+    g.note_cancelled_reason(FlickCancelReason::OutOfRangeRed.as_str());
+    g.note_cancelled_reason(FlickCancelReason::ReticleLost.as_str());
+    g.note_approach_blocked();
+    let snap1 = g.stats().clone();
+    assert_eq!(snap1.cancelled, 2);
+    assert_eq!(snap1.approach_blocked, 1);
+    assert_eq!(snap1.cancel_reasons.get("out_of_range_red"), Some(&1));
+    let mut acc = FishingSessionStats::default();
+    acc.add_assign_delta(&snap1.delta_since(&FishingSessionStats::default()));
+    assert_eq!(acc, snap1);
 }

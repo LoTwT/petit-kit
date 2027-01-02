@@ -16,6 +16,7 @@ use crate::tasks::fishing::vision::{
 use crate::tasks::pond::PondFishingConfig;
 use crate::vision::cv::FrameView;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -338,6 +339,10 @@ pub enum FishingStopTrigger {
     NoCatchTimeoutMin(u32),
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Cumulative counters for a fishing session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FishingSessionStats {
@@ -353,11 +358,23 @@ pub struct FishingSessionStats {
     pub dialogues_dismissed: u32,
     #[serde(default)]
     pub auto_eats: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cancel_reasons: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub approach_blocked: u32,
 }
 
 impl FishingSessionStats {
     /// Compute monotonic per-field increments since `prev` (for incremental ledger accounting).
     pub fn delta_since(&self, prev: &Self) -> Self {
+        let mut cancel_reasons = BTreeMap::new();
+        for (k, &v) in &self.cancel_reasons {
+            let prev_v = prev.cancel_reasons.get(k).copied().unwrap_or(0);
+            let diff = v.saturating_sub(prev_v);
+            if diff > 0 {
+                cancel_reasons.insert(k.clone(), diff);
+            }
+        }
         Self {
             casts: self.casts.saturating_sub(prev.casts),
             catches: self.catches.saturating_sub(prev.catches),
@@ -375,6 +392,8 @@ impl FishingSessionStats {
                 .dialogues_dismissed
                 .saturating_sub(prev.dialogues_dismissed),
             auto_eats: self.auto_eats.saturating_sub(prev.auto_eats),
+            cancel_reasons,
+            approach_blocked: self.approach_blocked.saturating_sub(prev.approach_blocked),
         }
     }
 
@@ -396,10 +415,17 @@ impl FishingSessionStats {
             .dialogues_dismissed
             .saturating_add(delta.dialogues_dismissed);
         self.auto_eats = self.auto_eats.saturating_add(delta.auto_eats);
+        for (k, &v) in &delta.cancel_reasons {
+            if v > 0 {
+                let entry = self.cancel_reasons.entry(k.clone()).or_insert(0);
+                *entry = entry.saturating_add(v);
+            }
+        }
+        self.approach_blocked = self.approach_blocked.saturating_add(delta.approach_blocked);
     }
 
     /// Returns `true` when every counter is zero.
-    pub const fn is_zero(&self) -> bool {
+    pub fn is_zero(&self) -> bool {
         self.casts == 0
             && self.catches == 0
             && self.new_catches == 0
@@ -410,6 +436,8 @@ impl FishingSessionStats {
             && self.red_line_releases == 0
             && self.dialogues_dismissed == 0
             && self.auto_eats == 0
+            && self.cancel_reasons.values().all(|&v| v == 0)
+            && self.approach_blocked == 0
     }
 }
 
@@ -664,6 +692,21 @@ impl FishingStopGuard {
         self.stats.cancelled = self.stats.cancelled.saturating_add(1);
     }
 
+    pub fn note_cancelled_reason(&mut self, reason: &str) {
+        self.active_cast_is_gold = None;
+        self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+        let entry = self
+            .stats
+            .cancel_reasons
+            .entry(reason.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub fn note_approach_blocked(&mut self) {
+        self.stats.approach_blocked = self.stats.approach_blocked.saturating_add(1);
+    }
+
     pub fn note_timed_out(&mut self) {
         self.active_cast_is_gold = None;
         self.stats.timed_out = self.stats.timed_out.saturating_add(1);
@@ -681,12 +724,24 @@ impl FishingStopGuard {
         self.stats.auto_eats = self.stats.auto_eats.saturating_add(1);
     }
 
-    /// Save a UID-masked diagnostic screenshot for a fishing safety event if enabled in policy.
+    /// Save a UID-masked diagnostic screenshot + atomic JSON sidecar for a fishing safety event if enabled in policy.
     pub fn save_safety_diagnostic_png(&self, ctx: &TaskContext, code: &str, frame: &Arc<Frame>) {
         if self.policy.save_safety_diagnostics {
             let seq = self.diag_counter.fetch_add(1, Ordering::Relaxed) + 1;
             let filename = format!("fishing_{code}_{}_{}.png", frame.seq, seq);
-            let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+            let meta = serde_json::json!({
+                "code": code,
+                "frame_seq": frame.seq,
+                "stats": self.stats,
+            });
+            let json_str = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
+            let _ = ctx.save_diagnostic_with_metadata(
+                filename,
+                Arc::clone(frame),
+                Vec::new(),
+                None,
+                json_str,
+            );
         }
     }
 
@@ -1300,7 +1355,22 @@ fn trigger_standalone_stamina_safety_stop(
     let _ = ctx.set_held_inputs(&HeldInputs::empty(), frame);
     let seq = STANDALONE_STAMINA_DIAG_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let filename = format!("fishing_{}_{}_{}.png", alert.code(), frame.seq, seq);
-    let _ = ctx.save_diagnostic(filename, Arc::clone(frame), Vec::new(), None);
+    let meta = serde_json::json!({
+        "code": alert.code(),
+        "frame_seq": frame.seq,
+        "zero_hunger": snap.zero_hunger,
+        "no_stamina_icon": snap.no_stamina_icon,
+        "center_toast_pill": snap.center_toast_pill,
+        "food_slot_empty": snap.food_slot_empty,
+    });
+    let json_str = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
+    let _ = ctx.save_diagnostic_with_metadata(
+        filename,
+        Arc::clone(frame),
+        Vec::new(),
+        None,
+        json_str,
+    );
     tracing::warn!(
         code = alert.code(),
         frame_seq = frame.seq,

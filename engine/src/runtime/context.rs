@@ -950,6 +950,25 @@ impl TaskContext {
             frame,
             boxes,
             draw,
+            metadata_json: None,
+        })
+    }
+
+    /// Non-blocking enqueue of a diagnostic PNG paired with an atomic sibling `.json` sidecar.
+    pub fn save_diagnostic_with_metadata(
+        &self,
+        filename: impl Into<String>,
+        frame: Arc<Frame>,
+        boxes: Vec<DiagBox>,
+        draw: Option<DiagDrawFn>,
+        metadata_json: String,
+    ) -> bool {
+        self.diagnostics.enqueue(DiagnosticRequest {
+            filename: filename.into(),
+            frame,
+            boxes,
+            draw,
+            metadata_json: Some(metadata_json),
         })
     }
 

@@ -277,6 +277,10 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    "bite_result: early_dialogue"
+                );
                 return Ok(BiteOutcome::EarlyDialogue { hit, frame });
             }
             guard.check_stamina(ctx, stamina, &frame, &view)?;
@@ -284,6 +288,10 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    "bite_result: bitten"
+                );
                 return Ok(BiteOutcome::Bitten { hit, frame });
             }
         } else {
@@ -293,6 +301,10 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    "bite_result: bitten"
+                );
                 return Ok(BiteOutcome::Bitten { hit, frame });
             }
 
@@ -300,6 +312,10 @@ where
                 if ctx.is_stopped() {
                     return Ok(BiteOutcome::Stopped(ctx.stop_reason()));
                 }
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    "bite_result: early_dialogue"
+                );
                 return Ok(BiteOutcome::EarlyDialogue { hit, frame });
             }
         }
@@ -308,7 +324,11 @@ where
             if vision.is_tool_visible(&view) {
                 tab_return_streak += 1;
                 if tab_return_streak >= tab_confirm {
-                    guard.note_cancelled();
+                    guard.note_cancelled_reason("cast_cancelled_idle");
+                    tracing::info!(
+                        wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                        "bite_result: cast_cancelled"
+                    );
                     return Ok(BiteOutcome::CastCancelled);
                 }
             } else {
@@ -330,6 +350,11 @@ where
                     cfg.retract_retries,
                 )?;
                 guard.note_escaped();
+                tracing::info!(
+                    wait_ms = now.saturating_duration_since(started_at).as_millis() as u64,
+                    retracted,
+                    "bite_result: escaped"
+                );
                 return Ok(BiteOutcome::Escaped { retracted });
             }
         }
@@ -353,6 +378,11 @@ where
         cfg.retract_retries,
     )?;
     guard.note_timed_out();
+    tracing::info!(
+        wait_ms = ctx.now().saturating_duration_since(started_at).as_millis() as u64,
+        retracted,
+        "bite_result: timed_out"
+    );
     Ok(BiteOutcome::TimedOut { retracted })
 }
 
@@ -753,6 +783,13 @@ fn settle_reel_dialogue(
             }
             guard.note_catch(ctx.now(), true);
             guard.publish_telemetry(ctx, "reel", false, "钓获新鱼种", true);
+            tracing::info!(
+                is_new_dialogue = true,
+                red_releases,
+                dialogue_steps = steps,
+                catches = guard.stats().catches,
+                "reel_result: caught"
+            );
             Ok(ReelOutcome::Caught {
                 is_new_dialogue: true,
                 red_releases,
@@ -1245,6 +1282,12 @@ pub fn run_reel_loop(
             guard.note_red_line_releases(red_releases);
             guard.note_catch(ctx.now(), false);
             guard.publish_telemetry(ctx, "reel", false, "钓获成功", true);
+            tracing::info!(
+                is_new_dialogue = false,
+                red_releases,
+                catches = guard.stats().catches,
+                "reel_result: caught"
+            );
             Ok(ReelOutcome::Caught {
                 is_new_dialogue: false,
                 red_releases,
@@ -1255,6 +1298,7 @@ pub fn run_reel_loop(
             guard.note_red_line_releases(red_releases);
             guard.note_escaped();
             guard.publish_telemetry(ctx, "reel", false, "脱钩/断线", true);
+            tracing::info!(red_releases, "reel_result: line_snapped");
             Ok(ReelOutcome::LineSnapped { red_releases })
         }
         InternalReelExit::NewCatchDialogue {
@@ -1274,6 +1318,7 @@ pub fn run_reel_loop(
             guard.note_red_line_releases(red_releases);
             guard.note_timed_out();
             guard.publish_telemetry(ctx, "reel", false, "收线超时", true);
+            tracing::info!(red_releases, "reel_result: timed_out");
             Ok(ReelOutcome::TimedOut { red_releases })
         }
         InternalReelExit::Stopped {

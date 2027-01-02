@@ -132,6 +132,8 @@ export interface FishingSessionStats {
   red_line_releases: number;
   dialogues_dismissed: number;
   auto_eats: number;
+  cancel_reasons?: Record<string, number>;
+  approach_blocked?: number;
 }
 
 export interface FishingLiveTelemetry {

@@ -2229,6 +2229,7 @@ mod tests {
                 frame: Arc::clone(&frame),
                 boxes: vec![],
                 draw: None,
+                metadata_json: None,
             }),
             "parent-dir traversal filename must be rejected"
         );
@@ -2238,6 +2239,7 @@ mod tests {
                 frame: Arc::clone(&frame),
                 boxes: vec![],
                 draw: None,
+                metadata_json: None,
             }),
             "absolute path filename must be rejected"
         );
@@ -2261,6 +2263,7 @@ mod tests {
                     // Attempt to paint bright white everywhere including the bottom-right UID area.
                     buf.fill(255);
                 })),
+                metadata_json: None,
             });
             assert!(queued);
         }
@@ -2315,6 +2318,7 @@ mod tests {
                 gs.wait();
                 gr.wait();
             })),
+            metadata_json: None,
         }));
         gate_started.wait();
         // Queue capacity=1: 1 item fits in buffer, next must immediately return false (drop, never block).
@@ -2323,12 +2327,14 @@ mod tests {
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         });
         let dropped = !small_writer.enqueue(DiagnosticRequest {
             filename: "buf2.png".into(),
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         });
         assert!(dropped, "full diagnostic queue must drop without blocking");
         assert!(small_writer.dropped_count() >= 1);
@@ -2365,6 +2371,7 @@ mod tests {
             frame,
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         }));
         writer.flush_and_shutdown();
 
@@ -2403,6 +2410,7 @@ mod tests {
             frame: Arc::clone(&frame),
             boxes: vec![],
             draw: None,
+            metadata_json: None,
         }));
         let deadline = Instant::now() + Duration::from_secs(2);
         while writer.written_count() < 1 && Instant::now() < deadline {
@@ -2422,6 +2430,7 @@ mod tests {
                 frame: Arc::clone(&frame),
                 boxes: vec![],
                 draw: None,
+                metadata_json: None,
             }));
             // Wait for the worker to process the rejected write before exiting subscriber scope.
             let wait_dl = Instant::now() + Duration::from_secs(2);
@@ -2441,6 +2450,90 @@ mod tests {
             outside_entries.is_empty(),
             "no diagnostic PNG may be written into symlink target outside_dir: {outside_entries:?}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diagnostic_writer_writes_and_prunes_json_sidecars_and_rejects_sidecar_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "petit_kit_json_sidecar_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let diag_dir = base.join("diags");
+        fs::create_dir_all(&diag_dir).unwrap();
+
+        let frame = Arc::new(make_frame(1, Instant::now(), 1280, 720, 128));
+        let writer = DiagnosticWriter::new(diag_dir.clone(), 8, 2);
+
+        for i in 1..=4 {
+            assert!(writer.enqueue(DiagnosticRequest {
+                filename: format!("meta_{i:02}.png"),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+                metadata_json: Some(format!("{{\"seq\":{i}}}")),
+            }));
+            // Space out writes slightly so mtime/lexicographic prune order is deterministic.
+            thread::sleep(Duration::from_millis(15));
+        }
+        writer.flush_and_shutdown();
+        assert_eq!(writer.written_count(), 4);
+
+        let mut pngs: Vec<String> = Vec::new();
+        let mut jsons: Vec<String> = Vec::new();
+        for entry in fs::read_dir(&diag_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".png") {
+                pngs.push(name);
+            } else if name.ends_with(".json") {
+                jsons.push(name);
+            }
+        }
+        pngs.sort();
+        jsons.sort();
+        assert_eq!(pngs.len(), 2, "must retain at most 2 PNGs, got {pngs:?}");
+        assert_eq!(
+            jsons.len(),
+            2,
+            "sibling JSON sidecars must be pruned alongside oldest PNGs, got {jsons:?}"
+        );
+        for png in &pngs {
+            let expected_json = png.replace(".png", ".json");
+            assert!(
+                jsons.contains(&expected_json),
+                "surviving PNG {png} must keep matching JSON sidecar {expected_json}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_secret = base.join("outside_sidecar_victim.json");
+            fs::write(&outside_secret, b"untouched-sidecar").unwrap();
+            let planted_json = diag_dir.join(format!("{DIAGNOSTIC_FILE_PREFIX}sym_sidecar.json"));
+            symlink(&outside_secret, &planted_json).unwrap();
+
+            let writer2 = DiagnosticWriter::new(diag_dir.clone(), 4, 2);
+            assert!(writer2.enqueue(DiagnosticRequest {
+                filename: "sym_sidecar.png".into(),
+                frame: Arc::clone(&frame),
+                boxes: vec![],
+                draw: None,
+                metadata_json: Some("{\"overwrite\":true}".into()),
+            }));
+            writer2.flush_and_shutdown();
+            assert_eq!(
+                fs::read(&outside_secret).unwrap(),
+                b"untouched-sidecar",
+                "create_new(true) must never follow or overwrite a pre-planted .json symlink"
+            );
+            assert!(
+                fs::symlink_metadata(&planted_json).is_ok(),
+                "symlink .json must remain un-followed and never unlinked through target"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2567,6 +2660,20 @@ mod tests {
             });
         assert_eq!(defaults.templates_dir, PathBuf::from("/base/assets/templates"));
         assert_eq!(defaults.models_dir, PathBuf::from("/base/assets/models"));
+        #[cfg(all(
+            target_os = "windows",
+            target_arch = "x86_64",
+            not(feature = "ort-download")
+        ))]
+        assert_eq!(
+            defaults.ort_dylib,
+            Some(PathBuf::from("/base").join("assets/runtime/win-x64/onnxruntime.dll"))
+        );
+        #[cfg(not(all(
+            target_os = "windows",
+            target_arch = "x86_64",
+            not(feature = "ort-download")
+        )))]
         assert_eq!(defaults.ort_dylib, None);
     }
 

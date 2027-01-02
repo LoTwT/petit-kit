@@ -17,12 +17,15 @@ use crate::platform::PlatformError;
 use crate::runtime::{
     RuntimeError, TaskContext, DEFAULT_INTENT_TTL, MAX_MOVE_REL_DX, MAX_MOVE_REL_DY,
 };
-use crate::tasks::fishing::ai::{FishDetOptions, FishDetection, InlandSegResult, ReticleClass};
+use crate::tasks::fishing::ai::{
+    classify_water_lighting, FishDetOptions, FishDetection, InlandSegResult, ReticleClass,
+    WaterLighting,
+};
 use crate::tasks::fishing::calibration::AdaptiveFlickTracker;
 use crate::tasks::fishing::cast::{
-    effective_reticle_label, is_reticle_solid_lock, probe_cast_reticle, red_push_stalled,
-    FlickCancelReason, FlickCastConfig, FlickCastOutcome, ReticleClassifier,
-    RED_RETICLE_MIN_CONFIDENCE,
+    effective_reticle_label, execute_scaled_cancel_pull, is_reticle_solid_lock,
+    predict_reticle_hint, probe_cast_reticle_with_scale, red_push_stalled, FlickCancelReason,
+    FlickCastConfig, FlickCastOutcome, ReticleClassifier, RED_RETICLE_MIN_CONFIDENCE,
 };
 use crate::tasks::fishing::guard::{
     resolve_stamina_emit_block, FishingStopGuard, TargetFishQuality,
@@ -62,6 +65,21 @@ pub const POND_MAX_SPLIT_PACKETS: usize = 3;
 /// Maximum observation frame age permitted when deciding to release a cast (`250 ms`, aligned
 /// with `DEFAULT_INTENT_TTL`). Prevents stale `Solid` decisions after slow inference spikes.
 pub const MAX_RELEASE_DECISION_FRAME_AGE: Duration = DEFAULT_INTENT_TTL;
+/// Maximum observation frame age permitted for intermediate relative steering steps (`600 ms`,
+/// well inside `MOVE_REL_CONTINUATION_TTL = 1500 ms`); steering frames older than `250 ms` skip
+/// calibration updates and require a fast local-hint fresh re-capture before cast release.
+const MAX_STEERING_DECISION_FRAME_AGE: Duration = Duration::from_millis(600);
+/// Widened snap radius on Aim poll 1 to absorb the 70–190 px LMB-hold camera pan.
+const AIM_FIRST_POLL_SNAP_RADIUS_PX: f64 = 230.0;
+/// Maximum distance between a `Solid` white reticle and the background-aligned fish anchor to
+/// grant `HiddenLock` exemption when the bright white bobber glow occludes the dark fish shadow.
+const HIDDEN_LOCK_ANCHOR_RADIUS_PX: f64 = 32.0;
+/// Maximum camera drift allowed under `HiddenLock` (prevents false locks during large camera pans).
+const HIDDEN_LOCK_MAX_BG_DRIFT_PX: f64 = 25.0;
+/// Aim water-mask cache bounds (refreshes once on Aim poll 1, then reuses while camera is locked).
+const AIM_SEG_CACHE_MAX_AGE: Duration = Duration::from_millis(450);
+const AIM_SEG_CACHE_MAX_SHIFT_PX: f64 = 6.0;
+const AIM_SEG_CACHE_MIN_CLEARANCE_PX: f64 = 28.0;
 
 /// Required continuous water margin (`10.0 px` in 720p space) for predictive lead rays and any
 /// predicted landing point carrying a non-zero lead vector.
@@ -430,6 +448,8 @@ fn detect_aim_fishes(
     backend: &mut dyn PondAiBackend,
     bgr_720: &BgrImage,
     seg: &InlandSegResult,
+    exclude_xy: Option<(f64, f64)>,
+    known_lighting: Option<WaterLighting>,
 ) -> Result<Vec<FishDetection>, RuntimeError> {
     let hud = build_pond_fish_hud_mask(bgr_720);
     let water_opt = if seg.water_px > 0 {
@@ -443,11 +463,14 @@ fn detect_aim_fishes(
         hud_mask: Some(&hud),
         water_mask: water_opt,
         max_water_dist_px: water_opt.map(|_| 28.0),
+        exclude_xy,
         ..FishDetOptions::default()
     };
-    backend
-        .detect_fish(bgr_720, &opts)
-        .map_err(|e| RuntimeError::Internal(format!("aim fish_det failed: {e}")))
+    match known_lighting {
+        Some(lighting) => backend.detect_fish_with_lighting(bgr_720, &opts, lighting),
+        None => backend.detect_fish(bgr_720, &opts),
+    }
+    .map_err(|e| RuntimeError::Internal(format!("aim fish_det failed: {e}")))
 }
 
 fn emit_split_move_rel(
@@ -523,7 +546,7 @@ impl PredictiveFlickAimStrategy {
         // malformed, or all-land segmentation mask.
         if self.cfg.require_water_safe_lead && !seg_has_valid_water_mask(seg) {
             tracker.discard_attempt();
-            guard.note_cancelled();
+            guard.note_cancelled_reason(FlickCancelReason::OutOfRangeRed.as_str());
             self.last_escape_ctx = None;
             self.last_release_seg = None;
             self.last_release_scene = None;
@@ -534,12 +557,28 @@ impl PredictiveFlickAimStrategy {
                 safe_lead_px: (0.0, 0.0),
                 quick_released: false,
             });
+            tracing::info!(
+                reason = FlickCancelReason::OutOfRangeRed.as_str(),
+                on_red = false,
+                steps = 0usize,
+                hidden_lock = false,
+                "aim_cancelled (predictive_flick: invalid pre-aim water mask)"
+            );
             return Ok(FlickCastOutcome::Cancelled {
                 reason: FlickCancelReason::OutOfRangeRed,
                 on_red: false,
                 steps: 0,
             });
         }
+
+        let pre_aim_lighting = classify_water_lighting(
+            start_view.frame_720(),
+            if seg.water_px > 0 {
+                Some(seg.water_mask.as_slice())
+            } else {
+                None
+            },
+        );
 
         let max_dx = cast_cfg.max_dx_per_step.abs().clamp(1, MAX_MOVE_REL_DX);
         let max_dy = cast_cfg.max_dy_per_step.abs().clamp(1, MAX_MOVE_REL_DY);
@@ -592,6 +631,18 @@ impl PredictiveFlickAimStrategy {
                 let mut prev_red_center: Option<(f64, f64)> = None;
                 let mut moved_since_red_center = false;
                 let mut first_latency = FirstMoveLatencyState::Idle;
+                let mut last_bobber_scale: Option<f64> = None;
+                let mut first_poll = true;
+
+                // Aim water-mask cache: refreshed once on Aim poll 1 (catching LMB-hold zoom /
+                // shoreline shift, preserving RR1), then reused while camera stays locked.
+                struct AimSegCache {
+                    seg: InlandSegResult,
+                    captured_at: Instant,
+                    cum_shift: (f64, f64),
+                    shift_valid: bool,
+                }
+                let mut aim_seg_cache: Option<AimSegCache> = None;
 
                 let mut motion = PondMotionPredictor::with_default_delay(cfg.default_response_delay_s);
                 let mut handoff_record = Some(patrol_snapshot.handoff_for_target(
@@ -602,10 +653,19 @@ impl PredictiveFlickAimStrategy {
                 ));
                 let mut did_live_handoff = false;
                 let mut active_fish_xy = (target.cx, target.cy);
-                let mut prev_aim_scene: Option<HalfGrayScene> = None;
+                // Initialize with pre-LMB `start_scene` so Aim poll 1 compensates the 70-190 px
+                // LMB-hold camera pan instead of dropping `bg_shift == None`.
+                let mut prev_aim_scene: Option<HalfGrayScene> = Some(start_scene.clone());
                 let mut prev_fish_at: Option<Instant> = None;
                 let mut prev_fish_xy: Option<(f64, f64)> = None;
                 let mut cum_bg_since_fish: Option<(f64, f64)> = None;
+                // R1: Monotonic anchors since the last genuinely confirmed fish detection
+                // (initialized from pre-LMB `start_frame` and updated unconditionally on every
+                // poll). `HiddenLock` requires `cum_bg_since_confirmed_fish` to be `Some` (never
+                // broken) and within drift & age limits so broken registration chains or large
+                // initial pans can NEVER vacuum-pass `HiddenLock`.
+                let mut last_confirmed_fish_at: Instant = start_frame.captured_at;
+                let mut cum_bg_since_confirmed_fish: Option<(f64, f64)> = Some((0.0, 0.0));
                 let mut fish_missed_streak = 0usize;
 
                 let (mut predicted_xy, mut safe_lead_px) =
@@ -628,6 +688,11 @@ impl PredictiveFlickAimStrategy {
                 let mut stale_frame_streak = 0usize;
                 let mut unsafe_target_streak = 0usize;
                 let mut already_on_red = false;
+                let mut used_hidden_lock = false;
+                let mut last_seg_ms = 0u64;
+                let mut last_det_ms = 0u64;
+                let mut last_probe_ms = 0u64;
+                let mut last_frame_age_ms = 0u64;
 
                 let max_polls = cast_cfg.max_steps.saturating_mul(4).saturating_add(16);
                 let mut polls = 0usize;
@@ -664,45 +729,185 @@ impl PredictiveFlickAimStrategy {
                     guard.check_stamina(ctx, stamina, &frame, &view)?;
 
                     let cur_scene = HalfGrayScene::from_bgr_720(view.frame_720());
+                    let mut excl_buf = [active_fish_xy; 2];
+                    let excl_slice: &[(f64, f64)] = if let Some(h) = hint {
+                        excl_buf[1] = (f64::from(h.x), f64::from(h.y));
+                        &excl_buf[..]
+                    } else {
+                        &excl_buf[..1]
+                    };
                     let bg_shift = prev_aim_scene.as_ref().and_then(|prev_s| {
-                        estimate_scene_translation_px(prev_s, &cur_scene, &[active_fish_xy], false)
+                        estimate_scene_translation_px(prev_s, &cur_scene, excl_slice, false)
                     });
                     // R5: Accumulate background translation across any missed-fish frames since
                     // the last valid fish detection; drop accumulator on registration failure.
-                    if prev_aim_scene.is_some() {
+                    if prev_fish_xy.is_some() {
                         cum_bg_since_fish = match (cum_bg_since_fish, bg_shift) {
                             (Some((cx, cy)), Some((sx, sy))) => Some((cx + sx, cy + sy)),
                             _ => None,
                         };
                     }
+                    cum_bg_since_confirmed_fish = match (cum_bg_since_confirmed_fish, bg_shift) {
+                        (Some((cx, cy)), Some((sx, sy))) => Some((cx + sx, cy + sy)),
+                        _ => None,
+                    };
+
+                    let expected_anchor = match (prev_fish_xy, cum_bg_since_fish, bg_shift) {
+                        (Some(pf), Some((cx, cy)), _) => (
+                            (pf.0 + cx).clamp(0.0, f64::from(REF_WIDTH - 1)),
+                            (pf.1 + cy).clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                        ),
+                        (_, _, Some((sx, sy))) => (
+                            (active_fish_xy.0 + sx).clamp(0.0, f64::from(REF_WIDTH - 1)),
+                            (active_fish_xy.1 + sy).clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                        ),
+                        _ => active_fish_xy,
+                    };
+
+                    // Probe the cast reticle FIRST so its bright white bobber center can be masked
+                    // out of `detect_aim_fishes` (`exclude_xy`) and used for `HiddenLock` exemption
+                    // when the white ring directly covers the dark fish shadow.
+                    let probe_fallback = RefPoint::new(
+                        expected_anchor
+                            .0
+                            .round()
+                            .clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                        expected_anchor
+                            .1
+                            .round()
+                            .clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                    );
+                    let probe_t0 = Instant::now();
+                    let probe = match (&mut backend_opt, &mut classifier_opt) {
+                        (Some(b), _) => probe_cast_reticle_with_scale(
+                            vision,
+                            &view,
+                            hint,
+                            probe_fallback,
+                            b.reticle_classifier(),
+                            last_bobber_scale,
+                        ),
+                        (None, Some(c)) => probe_cast_reticle_with_scale(
+                            vision,
+                            &view,
+                            hint,
+                            probe_fallback,
+                            *c,
+                            last_bobber_scale,
+                        ),
+                        (None, None) => {
+                            return Err(RuntimeError::Internal(
+                                "predictive aim missing reticle classifier".into(),
+                            ));
+                        }
+                    }?;
+                    last_probe_ms = probe_t0.elapsed().as_millis() as u64;
+                    if let Some(sc) = probe.detected_scale {
+                        last_bobber_scale = Some(sc);
+                    }
+                    // Always preserve detected reticle center as next local-window `hint` even if
+                    // this poll later skips steering due to a slow-inference frame_age spike.
+                    if let Some(c) = probe.detected_center {
+                        hint = Some(c);
+                    }
+                    let cls = probe.cls;
+                    let solid_ok =
+                        is_reticle_solid_lock(&probe, cast_cfg.min_solid_confidence);
+                    let effective_label =
+                        effective_reticle_label(&probe, cast_cfg.min_solid_confidence);
 
                     // RR1: Align water mask evidence strictly to the current decision frame.
-                    // With a full backend attached, re-segment the live Aim frame directly (handles
-                    // zoom + camera shift + shoreline movement); in standalone classifier-only mode,
-                    // require verified pure-Rust translation registration against `start_scene`.
+                    // With a full backend attached, segment the live Aim view on poll 1 (water-only,
+                    // skipping `refine_white_line_cv`), then reuse the cached Aim water mask while
+                    // camera shift <= 6 px, age < 450 ms, and target clearance >= 28 px.
                     let mut live_seg_owned: Option<InlandSegResult> = None;
+                    let mut live_seg_shift: (f64, f64) = (0.0, 0.0);
                     let mut standalone_water_shift: Option<(f64, f64)> = None;
                     let mut fish_associated_this_frame = false;
                     let mut target_trustworthy = backend_opt.is_none();
 
                     if let Some(backend) = backend_opt.as_deref_mut() {
-                        let decision_seg = backend
-                            .segment_inland(view.frame_720())
-                            .map_err(|e| RuntimeError::Internal(format!("aim inland_seg failed: {e}")))?;
-                        let aim_fishes = detect_aim_fishes(backend, view.frame_720(), &decision_seg)?;
-                        live_seg_owned = Some(decision_seg);
-
-                        let expected_anchor = match (prev_fish_xy, cum_bg_since_fish, bg_shift) {
-                            (Some(pf), Some((cx, cy)), _) => (pf.0 + cx, pf.1 + cy),
-                            (_, _, Some((sx, sy))) => (active_fish_xy.0 + sx, active_fish_xy.1 + sy),
-                            _ => active_fish_xy,
+                        // Update cached Aim segmentation shift tracker.
+                        let can_reuse_cached = if let Some(ref mut cache) = aim_seg_cache {
+                            match bg_shift {
+                                Some((sx, sy)) if cache.shift_valid => {
+                                    cache.cum_shift.0 += sx;
+                                    cache.cum_shift.1 += sy;
+                                }
+                                _ => {
+                                    cache.shift_valid = false;
+                                }
+                            }
+                            let age = frame
+                                .captured_at
+                                .saturating_duration_since(cache.captured_at);
+                            let drift = cache.cum_shift.0.hypot(cache.cum_shift.1);
+                            cache.shift_valid
+                                && drift <= AIM_SEG_CACHE_MAX_SHIFT_PX
+                                && age < AIM_SEG_CACHE_MAX_AGE
+                                && point_is_safe_water_with_margin(
+                                    &cache.seg,
+                                    expected_anchor.0 - cache.cum_shift.0,
+                                    expected_anchor.1 - cache.cum_shift.1,
+                                    AIM_SEG_CACHE_MIN_CLEARANCE_PX,
+                                )
+                        } else {
+                            false
                         };
+
+                        if can_reuse_cached {
+                            last_seg_ms = 0;
+                            if let Some(ref cache) = aim_seg_cache {
+                                live_seg_shift = cache.cum_shift;
+                            }
+                        } else {
+                            let seg_t0 = Instant::now();
+                            let fresh_seg = backend
+                                .segment_inland_water_only(view.frame_720())
+                                .map_err(|e| {
+                                    RuntimeError::Internal(format!("aim inland_seg failed: {e}"))
+                                })?;
+                            last_seg_ms = seg_t0.elapsed().as_millis() as u64;
+                            aim_seg_cache = Some(AimSegCache {
+                                seg: fresh_seg,
+                                captured_at: frame.captured_at,
+                                cum_shift: (0.0, 0.0),
+                                shift_valid: true,
+                            });
+                            live_seg_shift = (0.0, 0.0);
+                        }
+                        let decision_seg_ref = &aim_seg_cache
+                            .as_ref()
+                            .expect("aim_seg_cache populated")
+                            .seg;
+
+                        let det_exclude = probe
+                            .detected_center
+                            .filter(|_| probe.from_white_template)
+                            .map(|c| (f64::from(c.x), f64::from(c.y)));
+                        let det_t0 = Instant::now();
+                        let aim_fishes = detect_aim_fishes(
+                            backend,
+                            view.frame_720(),
+                            decision_seg_ref,
+                            det_exclude,
+                            Some(pre_aim_lighting),
+                        )?;
+                        last_det_ms = det_t0.elapsed().as_millis() as u64;
+                        live_seg_owned = Some(decision_seg_ref.clone());
+
+                        let snap_radius = if first_poll {
+                            cfg.target_snap_radius_px.max(AIM_FIRST_POLL_SNAP_RADIUS_PX)
+                        } else {
+                            cfg.target_snap_radius_px
+                        };
+
                         if let Some(live_fish) = match_aim_fish(
                             &aim_fishes,
                             expected_anchor,
                             target.is_gold,
                             target_quality,
-                            cfg.target_snap_radius_px,
+                            snap_radius,
                         ) {
                             fish_associated_this_frame = true;
                             fish_missed_streak = 0;
@@ -715,7 +920,7 @@ impl PredictiveFlickAimStrategy {
                                     &live_fish,
                                     frame.captured_at,
                                     cfg.max_lead_px,
-                                    Some(cfg.target_snap_radius_px),
+                                    Some(snap_radius),
                                     &mut motion,
                                 );
                                 if live_handoff.matched {
@@ -759,35 +964,76 @@ impl PredictiveFlickAimStrategy {
                             prev_fish_xy = Some(active_fish_xy);
                             prev_fish_at = Some(frame.captured_at);
                             cum_bg_since_fish = Some((0.0, 0.0));
+                            last_confirmed_fish_at = frame.captured_at;
+                            cum_bg_since_confirmed_fish = Some((0.0, 0.0));
                         } else {
-                            // RR2: Fish missed on this frame. Shift anchor by verified camera
-                            // motion when available; immediately invalidate stale velocity/lead
-                            // on registration failure, excessive drift, or expired miss window,
-                            // and disallow quick-release / lock-radius recording without live match.
-                            fish_missed_streak += 1;
-                            target_trustworthy = false;
                             let miss_age_exceeded = prev_fish_at.is_some_and(|at| {
                                 frame.captured_at.saturating_duration_since(at)
                                     > MAX_MISSED_FISH_LEAD_AGE
                             });
+                            let confirmed_age_exceeded = frame
+                                .captured_at
+                                .saturating_duration_since(last_confirmed_fish_at)
+                                > MAX_MISSED_FISH_LEAD_AGE;
                             let drift_exceeded = cum_bg_since_fish.is_some_and(|(cx, cy)| {
                                 cx.hypot(cy) > MAX_MISSED_FISH_BG_DRIFT_PX
                             });
-                            if prev_aim_scene.is_some()
-                                && (bg_shift.is_none() || cum_bg_since_fish.is_none())
-                            {
+                            let step_shift_ok = bg_shift.is_some_and(|(sx, sy)| {
+                                sx.hypot(sy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
+                            });
+                            // R1: Never allow `None` (broken registration chain) to vacuum-pass.
+                            let cum_shift_ok = cum_bg_since_confirmed_fish.is_some_and(|(cx, cy)| {
+                                cx.hypot(cy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
+                            });
+                            // HiddenLock exemption: when the white bobber reticle is already
+                            // `Solid` directly on top of the background-aligned fish anchor
+                            // (`<= 32 px`) with unbroken, stable camera registration (`<= 25 px`
+                            // cumulative drift since last confirmed fish and `<= 250 ms` age),
+                            // the bright white ring itself occludes the dark fish shadow from
+                            // `fish_det`; allow release instead of self-deadlocking `ReticleLost`.
+                            let hidden_lock = probe.from_white_template
+                                && solid_ok
+                                && step_shift_ok
+                                && cum_shift_ok
+                                && !confirmed_age_exceeded
+                                && probe.detected_center.is_some_and(|c| {
+                                    (f64::from(c.x) - expected_anchor.0)
+                                        .hypot(f64::from(c.y) - expected_anchor.1)
+                                        <= HIDDEN_LOCK_ANCHOR_RADIUS_PX
+                                });
+
+                            if hidden_lock {
+                                used_hidden_lock = true;
+                                target_trustworthy = true;
+                                active_fish_xy = expected_anchor;
                                 motion.clear();
                             } else {
-                                if let Some((sx, sy)) = bg_shift {
-                                    active_fish_xy = (
-                                        (active_fish_xy.0 + sx)
-                                            .clamp(0.0, f64::from(REF_WIDTH - 1)),
-                                        (active_fish_xy.1 + sy)
-                                            .clamp(0.0, f64::from(REF_HEIGHT - 1)),
-                                    );
-                                }
-                                if fish_missed_streak > 1 || miss_age_exceeded || drift_exceeded {
+                                // RR2: Fish missed on this frame. Shift anchor by verified camera
+                                // motion when available; immediately invalidate stale velocity/lead
+                                // on registration failure, excessive drift, or expired miss window,
+                                // and disallow quick-release / lock-radius recording without live match.
+                                fish_missed_streak += 1;
+                                target_trustworthy = false;
+                                if prev_aim_scene.is_some()
+                                    && (bg_shift.is_none()
+                                        || (prev_fish_xy.is_some() && cum_bg_since_fish.is_none()))
+                                {
                                     motion.clear();
+                                } else {
+                                    if let Some((sx, sy)) = bg_shift {
+                                        active_fish_xy = (
+                                            (active_fish_xy.0 + sx)
+                                                .clamp(0.0, f64::from(REF_WIDTH - 1)),
+                                            (active_fish_xy.1 + sy)
+                                                .clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                                        );
+                                    }
+                                    if fish_missed_streak > 1
+                                        || miss_age_exceeded
+                                        || drift_exceeded
+                                    {
+                                        motion.clear();
+                                    }
                                 }
                             }
                         }
@@ -801,6 +1047,7 @@ impl PredictiveFlickAimStrategy {
                             false,
                         );
                     }
+                    first_poll = false;
                     prev_aim_scene = Some(cur_scene);
 
                     let active_seg_ref = live_seg_owned.as_ref().unwrap_or(seg);
@@ -809,12 +1056,24 @@ impl PredictiveFlickAimStrategy {
 
                     raw_lead_px = motion.ahead_px;
                     let safe_pred = if live_seg_owned.is_some() {
-                        compute_safe_predicted_target(
-                            active_fish_xy,
-                            raw_lead_px,
-                            active_seg_ref,
-                            cfg.require_water_safe_lead,
-                        )
+                        if live_seg_shift.0.abs() > 1e-6 || live_seg_shift.1.abs() > 1e-6 {
+                            let (lsx, lsy) = live_seg_shift;
+                            compute_safe_predicted_target(
+                                (active_fish_xy.0 - lsx, active_fish_xy.1 - lsy),
+                                raw_lead_px,
+                                active_seg_ref,
+                                cfg.require_water_safe_lead,
+                            )
+                            .map(|((px, py), sl)| ((px + lsx, py + lsy), sl))
+                            .filter(|((px, py), _)| within_pond_cast_reach(*px, *py))
+                        } else {
+                            compute_safe_predicted_target(
+                                active_fish_xy,
+                                raw_lead_px,
+                                active_seg_ref,
+                                cfg.require_water_safe_lead,
+                            )
+                        }
                     } else if let Some((wsx, wsy)) = standalone_water_shift {
                         compute_safe_predicted_target(
                             (active_fish_xy.0 - wsx, active_fish_xy.1 - wsy),
@@ -844,31 +1103,6 @@ impl PredictiveFlickAimStrategy {
                         }
                     }
 
-                    let fallback_target = RefPoint::new(
-                        predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
-                        predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
-                    );
-                    let probe = match (&mut backend_opt, &mut classifier_opt) {
-                        (Some(b), _) => probe_cast_reticle(
-                            vision,
-                            &view,
-                            hint,
-                            fallback_target,
-                            b.reticle_classifier(),
-                        ),
-                        (None, Some(c)) => {
-                            probe_cast_reticle(vision, &view, hint, fallback_target, *c)
-                        }
-                        (None, None) => {
-                            return Err(RuntimeError::Internal(
-                                "predictive aim missing reticle classifier".into(),
-                            ));
-                        }
-                    }?;
-                    let cls = probe.cls;
-                    let effective_label =
-                        effective_reticle_label(&probe, cast_cfg.min_solid_confidence);
-
                     // R2: Keep `prev_red_center` aligned to the current frame's screen coordinates
                     // across camera background translations (including occluded intermediate frames).
                     if let (Some(prev_red), Some((sx, sy))) =
@@ -892,10 +1126,14 @@ impl PredictiveFlickAimStrategy {
                         }
                         break FlickCancelReason::Timeout;
                     }
-                    // R2: Never release a cast (or steer/calibrate) from a stale frame whose
-                    // observation age exceeded MAX_RELEASE_DECISION_FRAME_AGE during slow inference.
+                    // Decoupled frame-age gate:
+                    // - `> 600 ms`: drop poll (preserving `hint`!) and break Timeout after 3 streak.
+                    // - `250..=600 ms`: allow intermediate steering (`move_rel` has 1500 ms TTL)
+                    //   with calibration updates skipped; NEVER release directly — trigger fast
+                    //   local-hint fresh re-capture before `CastReleased`.
                     let frame_age = decision_now.saturating_duration_since(frame.captured_at);
-                    if frame_age > MAX_RELEASE_DECISION_FRAME_AGE
+                    last_frame_age_ms = frame_age.as_millis() as u64;
+                    if frame_age > MAX_STEERING_DECISION_FRAME_AGE
                         && effective_label != ReticleClass::Red
                     {
                         prev_center = None;
@@ -914,6 +1152,8 @@ impl PredictiveFlickAimStrategy {
                         continue;
                     }
                     stale_frame_streak = 0;
+                    let allow_calibration_update = frame_age <= MAX_RELEASE_DECISION_FRAME_AGE;
+                    let release_frame_fresh = frame_age <= MAX_RELEASE_DECISION_FRAME_AGE;
 
                     match effective_label {
                         ReticleClass::Red => {
@@ -1000,7 +1240,13 @@ impl PredictiveFlickAimStrategy {
                                 prev_red_center =
                                     Some((f64::from(center.x), f64::from(center.y)));
                                 moved_since_red_center = true;
-                                hint = Some(center);
+                                hint = Some(predict_reticle_hint(
+                                    center,
+                                    cmd_dx,
+                                    cmd_dy,
+                                    default_gx,
+                                    default_gy,
+                                ));
                                 steps += 1;
                                 if !settle.is_zero() {
                                     ctx.sleep_interruptible(settle)?;
@@ -1069,47 +1315,56 @@ impl PredictiveFlickAimStrategy {
 
                             missing_streak = 0;
 
-                            // Consume each emitted steering move AT MOST ONCE.
+                            // Consume each emitted steering move AT MOST ONCE (skip calibration
+                            // updates when frame_age exceeded 250 ms during a CPU inference spike).
                             if let (Some(prev), Some((sdx, sdy))) =
                                 (prev_center.take(), last_sent.take())
                             {
-                                let shift = bg_shift.unwrap_or((0.0, 0.0));
-                                let travel_x =
-                                    f64::from(center.x) - f64::from(prev.x) - shift.0;
-                                let travel_y =
-                                    f64::from(center.y) - f64::from(prev.y) - shift.1;
-                                let _ = tracker.observe_move(sdx, sdy, travel_x, travel_y);
+                                let pkt_opt = last_sent_packet.take();
+                                if allow_calibration_update {
+                                    let shift = bg_shift.unwrap_or((0.0, 0.0));
+                                    let travel_x =
+                                        f64::from(center.x) - f64::from(prev.x) - shift.0;
+                                    let travel_y =
+                                        f64::from(center.y) - f64::from(prev.y) - shift.1;
+                                    let _ = tracker.observe_move(sdx, sdy, travel_x, travel_y);
 
-                                if let Some(pkt) = last_sent_packet.take() {
-                                    let _ = working_response.observe_axis(0, pkt, sdx, travel_x);
-                                    let _ = working_response.observe_axis(1, pkt, sdy, travel_y);
-                                }
-                                // RR3: Bind first feedback strictly to Move #1's direct return.
-                                if let FirstMoveLatencyState::AwaitingFeedback {
-                                    source_captured_at,
-                                } = first_latency
-                                {
-                                    if let Some(elapsed) =
-                                        frame.captured_at.checked_duration_since(source_captured_at)
-                                    {
-                                        first_latency = FirstMoveLatencyState::Captured {
-                                            source_captured_at,
-                                            feedback_delay_s: elapsed.as_secs_f64(),
-                                        };
-                                    } else {
-                                        first_latency = FirstMoveLatencyState::Invalidated;
+                                    if let Some(pkt) = pkt_opt {
+                                        let _ = working_response.observe_axis(0, pkt, sdx, travel_x);
+                                        let _ = working_response.observe_axis(1, pkt, sdy, travel_y);
                                     }
+                                    // RR3: Bind first feedback strictly to Move #1's direct return.
+                                    if let FirstMoveLatencyState::AwaitingFeedback {
+                                        source_captured_at,
+                                    } = first_latency
+                                    {
+                                        if let Some(elapsed) = frame
+                                            .captured_at
+                                            .checked_duration_since(source_captured_at)
+                                        {
+                                            first_latency = FirstMoveLatencyState::Captured {
+                                                source_captured_at,
+                                                feedback_delay_s: elapsed.as_secs_f64(),
+                                            };
+                                        } else {
+                                            first_latency = FirstMoveLatencyState::Invalidated;
+                                        }
+                                    }
+                                } else if matches!(
+                                    first_latency,
+                                    FirstMoveLatencyState::AwaitingFeedback { .. }
+                                ) {
+                                    first_latency = FirstMoveLatencyState::Invalidated;
                                 }
                             } else {
                                 last_sent_packet = None;
                             }
 
-                            let solid_ok =
-                                is_reticle_solid_lock(&probe, cast_cfg.min_solid_confidence);
-
                             // RR2: Only record lock-radius evidence when a real target fish was
                             // associated on this decision frame (or in standalone mode).
-                            if fish_associated_this_frame || backend_opt.is_none() {
+                            if allow_calibration_update
+                                && (fish_associated_this_frame || backend_opt.is_none())
+                            {
                                 let _ = working_response.record_lock(
                                     f64::from(center.x) - active_fish_xy.0,
                                     f64::from(center.y) - active_fish_xy.1,
@@ -1134,8 +1389,8 @@ impl PredictiveFlickAimStrategy {
                             } else if live_seg_owned.is_some() {
                                 point_is_safe_water_with_margin(
                                     active_seg_ref,
-                                    f64::from(center.x),
-                                    f64::from(center.y),
+                                    f64::from(center.x) - live_seg_shift.0,
+                                    f64::from(center.y) - live_seg_shift.1,
                                     RELEASE_WATER_MARGIN_PX,
                                 )
                             } else if let Some((wsx, wsy)) = standalone_water_shift {
@@ -1174,7 +1429,9 @@ impl PredictiveFlickAimStrategy {
 
                             // 40 px Quick-Release: immediately drop LMB once reticle is `Solid`
                             // inside the 40 px tolerance radius around a trustworthy,
-                            // decision-frame-verified safe water target (on a fresh frame).
+                            // decision-frame-verified safe water target (on a fresh <= 250 ms frame).
+                            // If frame_age was 250..=600 ms, perform one fast local-hint re-capture
+                            // to verify fresh `Solid` before releasing.
                             if solid_ok
                                 && target_trustworthy
                                 && predicted_target_safe
@@ -1182,25 +1439,245 @@ impl PredictiveFlickAimStrategy {
                                 && water_ok
                                 && dist_pred <= quick_tol
                             {
-                                record_first_latency(
-                                    first_latency,
-                                    steps,
-                                    ctx.now(),
-                                    &mut working_response,
-                                );
-                                return Ok(InternalPredictiveExit::CastReleased {
-                                    drop_xy: center,
-                                    predicted_target_xy: predicted_xy,
-                                    last_fish_xy: active_fish_xy,
-                                    fish_velocity: motion.velocity,
-                                    raw_lead_px,
-                                    safe_lead_px,
-                                    handoff: handoff_record,
-                                    release_seg: live_seg_owned,
-                                    release_scene: prev_aim_scene.clone(),
-                                    steps,
-                                    quick_released: true,
-                                });
+                                let confirmed_drop: Option<(RefPoint, (f64, f64))> =
+                                    if release_frame_fresh {
+                                        Some((center, predicted_xy))
+                                    } else {
+                                        let confirm_remain =
+                                            deadline.saturating_duration_since(ctx.now());
+                                        if confirm_remain.is_zero() {
+                                            break FlickCancelReason::Timeout;
+                                        }
+                                        // R2: Treat deadline-bounded FrozenFrame as Timeout cancel
+                                        // rather than bubbling a fatal TaskError.
+                                        let cframe = match ctx.capture_fresh_after(
+                                            decision_now,
+                                            confirm_remain.min(frame_timeout),
+                                        ) {
+                                            Ok(f) => f,
+                                            Err(RuntimeError::Stopped(r)) => {
+                                                return Err(RuntimeError::Stopped(r));
+                                            }
+                                            Err(RuntimeError::Platform(
+                                                PlatformError::FrozenFrame(_),
+                                            )) if ctx.now() >= deadline => {
+                                                break FlickCancelReason::Timeout;
+                                            }
+                                            Err(err) => return Err(err),
+                                        };
+                                        min_fresh_after = cframe.captured_at;
+                                        last_frame = cframe.clone();
+                                        let cview = FrameView::new(&cframe).map_err(|e| {
+                                            RuntimeError::Other(format!("frame view: {e}"))
+                                        })?;
+                                        guard.check_stamina(ctx, stamina, &cframe, &cview)?;
+
+                                        // R2: Register `frame -> cframe` camera shift and keep
+                                        // `prev_aim_scene`, `cum_bg_*`, and `aim_seg_cache` in
+                                        // strict sync for both CastReleased (`release_scene`) and
+                                        // retry-continue paths.
+                                        let c_scene = HalfGrayScene::from_bgr_720(cview.frame_720());
+                                        let c_excl = [
+                                            active_fish_xy,
+                                            (f64::from(center.x), f64::from(center.y)),
+                                        ];
+                                        let c_bg_shift = prev_aim_scene.as_ref().and_then(|ps| {
+                                            estimate_scene_translation_px(
+                                                ps, &c_scene, &c_excl, false,
+                                            )
+                                        });
+                                        prev_aim_scene = Some(c_scene);
+                                        if prev_fish_xy.is_some() {
+                                            cum_bg_since_fish = match (cum_bg_since_fish, c_bg_shift)
+                                            {
+                                                (Some((cx, cy)), Some((sx, sy))) => {
+                                                    Some((cx + sx, cy + sy))
+                                                }
+                                                _ => None,
+                                            };
+                                        }
+                                        cum_bg_since_confirmed_fish =
+                                            match (cum_bg_since_confirmed_fish, c_bg_shift) {
+                                                (Some((cx, cy)), Some((sx, sy))) => {
+                                                    Some((cx + sx, cy + sy))
+                                                }
+                                                _ => None,
+                                            };
+                                        if let Some(ref mut cache) = aim_seg_cache {
+                                            match c_bg_shift {
+                                                Some((sx, sy)) if cache.shift_valid => {
+                                                    cache.cum_shift.0 += sx;
+                                                    cache.cum_shift.1 += sy;
+                                                }
+                                                _ => {
+                                                    cache.shift_valid = false;
+                                                }
+                                            }
+                                        }
+                                        if let Some((csx, csy)) = c_bg_shift {
+                                            active_fish_xy = (
+                                                (active_fish_xy.0 + csx)
+                                                    .clamp(0.0, f64::from(REF_WIDTH - 1)),
+                                                (active_fish_xy.1 + csy)
+                                                    .clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                                            );
+                                        }
+
+                                        let c_hint = c_bg_shift.map_or(center, |(csx, csy)| {
+                                            RefPoint::new(
+                                                (f64::from(center.x) + csx)
+                                                    .round()
+                                                    .clamp(0.0, f64::from(REF_WIDTH - 1))
+                                                    as u32,
+                                                (f64::from(center.y) + csy)
+                                                    .round()
+                                                    .clamp(0.0, f64::from(REF_HEIGHT - 1))
+                                                    as u32,
+                                            )
+                                        });
+                                        let cprobe = match (&mut backend_opt, &mut classifier_opt) {
+                                            (Some(b), _) => probe_cast_reticle_with_scale(
+                                                vision,
+                                                &cview,
+                                                Some(c_hint),
+                                                c_hint,
+                                                b.reticle_classifier(),
+                                                last_bobber_scale,
+                                            ),
+                                            (None, Some(c)) => probe_cast_reticle_with_scale(
+                                                vision,
+                                                &cview,
+                                                Some(c_hint),
+                                                c_hint,
+                                                *c,
+                                                last_bobber_scale,
+                                            ),
+                                            (None, None) => {
+                                                return Err(RuntimeError::Internal(
+                                                    "predictive aim missing reticle classifier"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }?;
+                                        let c_now = ctx.now();
+                                        let c_age =
+                                            c_now.saturating_duration_since(cframe.captured_at);
+                                        last_frame_age_ms = c_age.as_millis() as u64;
+                                        if let Some(cc) = cprobe.detected_center {
+                                            hint = Some(cc);
+                                        }
+                                        if ctx.is_stopped() {
+                                            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+                                        }
+                                        if c_now >= deadline {
+                                            break FlickCancelReason::Timeout;
+                                        }
+
+                                        let hidden_still_valid = fish_associated_this_frame
+                                            || backend_opt.is_none()
+                                            || (cframe
+                                                .captured_at
+                                                .saturating_duration_since(last_confirmed_fish_at)
+                                                <= MAX_MISSED_FISH_LEAD_AGE
+                                                && cum_bg_since_confirmed_fish.is_some_and(
+                                                    |(cx, cy)| {
+                                                        cx.hypot(cy) <= HIDDEN_LOCK_MAX_BG_DRIFT_PX
+                                                    },
+                                                ));
+
+                                        if let Some((csx, csy)) = c_bg_shift {
+                                            let c_pred = (
+                                                (predicted_xy.0 + csx)
+                                                    .clamp(0.0, f64::from(REF_WIDTH - 1)),
+                                                (predicted_xy.1 + csy)
+                                                    .clamp(0.0, f64::from(REF_HEIGHT - 1)),
+                                            );
+                                            if hidden_still_valid
+                                                && c_age <= MAX_RELEASE_DECISION_FRAME_AGE
+                                                && cprobe.from_white_template
+                                                && is_reticle_solid_lock(
+                                                    &cprobe,
+                                                    cast_cfg.min_solid_confidence,
+                                                )
+                                            {
+                                                cprobe.detected_center.and_then(|cc| {
+                                                    let cd = (c_pred.0 - f64::from(cc.x))
+                                                        .hypot(c_pred.1 - f64::from(cc.y));
+                                                    let c_reach = !cfg.require_reach_on_release
+                                                        || within_pond_cast_reach(
+                                                            f64::from(cc.x),
+                                                            f64::from(cc.y),
+                                                        );
+                                                    let c_water = if !cfg.require_water_safe_lead {
+                                                        true
+                                                    } else if let Some(ref cache) = aim_seg_cache {
+                                                        let cache_age = cframe
+                                                            .captured_at
+                                                            .saturating_duration_since(
+                                                                cache.captured_at,
+                                                            );
+                                                        let cache_drift = cache
+                                                            .cum_shift
+                                                            .0
+                                                            .hypot(cache.cum_shift.1);
+                                                        cache.shift_valid
+                                                            && cache_drift
+                                                                <= AIM_SEG_CACHE_MAX_SHIFT_PX
+                                                            && cache_age < AIM_SEG_CACHE_MAX_AGE
+                                                            && point_is_safe_water_with_margin(
+                                                                &cache.seg,
+                                                                f64::from(cc.x) - cache.cum_shift.0,
+                                                                f64::from(cc.y) - cache.cum_shift.1,
+                                                                RELEASE_WATER_MARGIN_PX,
+                                                            )
+                                                    } else if let Some((wsx, wsy)) =
+                                                        standalone_water_shift
+                                                    {
+                                                        point_is_safe_water_with_margin(
+                                                            seg,
+                                                            f64::from(cc.x) - (wsx + csx),
+                                                            f64::from(cc.y) - (wsy + csy),
+                                                            RELEASE_WATER_MARGIN_PX,
+                                                        )
+                                                    } else {
+                                                        false
+                                                    };
+                                                    if cd <= quick_tol && c_reach && c_water {
+                                                        Some((cc, c_pred))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    };
+
+                                if let Some((drop_xy, final_pred)) = confirmed_drop {
+                                    record_first_latency(
+                                        first_latency,
+                                        steps,
+                                        ctx.now(),
+                                        &mut working_response,
+                                    );
+                                    return Ok(InternalPredictiveExit::CastReleased {
+                                        drop_xy,
+                                        predicted_target_xy: final_pred,
+                                        last_fish_xy: active_fish_xy,
+                                        fish_velocity: motion.velocity,
+                                        raw_lead_px,
+                                        safe_lead_px,
+                                        handoff: handoff_record,
+                                        release_seg: live_seg_owned,
+                                        release_scene: prev_aim_scene.clone(),
+                                        steps,
+                                        quick_released: true,
+                                    });
+                                }
+                                continue;
                             }
 
                             // RR2: When fish is missed on this frame, wait for re-association
@@ -1248,6 +1725,7 @@ impl PredictiveFlickAimStrategy {
 
                             if cmd_dx == 0 && cmd_dy == 0 {
                                 if solid_ok
+                                    && release_frame_fresh
                                     && target_trustworthy
                                     && predicted_target_safe
                                     && reach_ok
@@ -1272,6 +1750,10 @@ impl PredictiveFlickAimStrategy {
                                         steps,
                                         quick_released: dist_pred <= quick_tol,
                                     });
+                                }
+                                if solid_ok && !release_frame_fresh {
+                                    min_fresh_after = decision_now;
+                                    continue;
                                 }
                                 on_target_miss_streak += 1;
                                 if on_target_miss_streak >= 2 {
@@ -1302,7 +1784,13 @@ impl PredictiveFlickAimStrategy {
                             last_sent_packet = Some(PondResponseModel::packet_size(
                                 cmd_dx, cmd_dy, max_dx, max_dy,
                             ));
-                            hint = Some(center);
+                            hint = Some(predict_reticle_hint(
+                                center,
+                                cmd_dx,
+                                cmd_dy,
+                                default_gx,
+                                default_gy,
+                            ));
                             steps += 1;
                             if !settle.is_zero() {
                                 ctx.sleep_interruptible(settle)?;
@@ -1326,6 +1814,19 @@ impl PredictiveFlickAimStrategy {
                             if missing_streak >= missing_limit {
                                 break FlickCancelReason::ReticleLost;
                             }
+                            if steps == 0 && (missing_streak == 2 || missing_streak == 3) {
+                                let gy = tracker.working().y.working_mickeys_per_px();
+                                let nudge_dy = -((40.0 * gy).round() as i32).clamp(20, max_dy);
+                                ctx.move_rel(0, nudge_dy, &frame)?;
+                                hint = None;
+                                let after_nudge = ctx.now();
+                                let settle = Duration::from_millis(cast_cfg.step_settle_ms);
+                                min_fresh_after = after_nudge + settle;
+                                if !settle.is_zero() {
+                                    ctx.sleep_interruptible(settle)?;
+                                }
+                                continue;
+                            }
                             if cast_cfg.step_settle_ms > 0 {
                                 let settle = Duration::from_millis(cast_cfg.step_settle_ms);
                                 min_fresh_after = ctx.now() + settle;
@@ -1337,58 +1838,68 @@ impl PredictiveFlickAimStrategy {
 
                 let mut on_red = already_on_red;
                 if !on_red && cast_cfg.cancel_pull_steps > 0 {
-                    let pull_dx = cast_cfg
-                        .cancel_pull_dx
-                        .clamp(-MAX_MOVE_REL_DX, MAX_MOVE_REL_DX);
-                    let pull_dy = cast_cfg.cancel_pull_dy.clamp(1, MAX_MOVE_REL_DY);
-                    let mut pull_hint = hint;
-                    for _ in 0..cast_cfg.cancel_pull_steps {
-                        if ctx.is_stopped() {
-                            return Err(RuntimeError::Stopped(ctx.stop_reason()));
-                        }
-                        ctx.move_rel(pull_dx, pull_dy, &last_frame)?;
-                        let pull_at = ctx.now();
-                        let chk = sleep_and_capture_settled_after(
+                    let pull_fallback = RefPoint::new(
+                        predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
+                        predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
+                    );
+                    let gx = tracker.working().x.working_mickeys_per_px();
+                    let gy = tracker.working().y.working_mickeys_per_px();
+                    on_red = match (&mut backend_opt, &mut classifier_opt) {
+                        (Some(b), _) => execute_scaled_cancel_pull(
                             ctx,
-                            pull_at,
-                            Duration::from_millis(cast_cfg.step_settle_ms),
+                            vision,
+                            b.reticle_classifier(),
+                            &mut last_frame,
+                            hint,
+                            pull_fallback,
+                            active_fish_xy.0,
+                            cast_cfg.cancel_pull_dx,
+                            cast_cfg.cancel_pull_dy,
+                            gx,
+                            gy,
+                            cast_cfg.cancel_pull_steps,
+                            cast_cfg.step_settle_ms,
+                            cast_cfg.min_solid_confidence,
                             frame_timeout,
-                        )?;
-                        last_frame = chk.clone();
-                        let chk_view = FrameView::new(&chk)
-                            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
-                        let pull_fallback = RefPoint::new(
-                            predicted_xy.0.round().clamp(0.0, f64::from(REF_WIDTH - 1)) as u32,
-                            predicted_xy.1.round().clamp(0.0, f64::from(REF_HEIGHT - 1)) as u32,
-                        );
-                        let pull_probe = match (&mut backend_opt, &mut classifier_opt) {
-                            (Some(b), _) => probe_cast_reticle(
-                                vision,
-                                &chk_view,
-                                pull_hint,
-                                pull_fallback,
-                                b.reticle_classifier(),
-                            ),
-                            (None, Some(c)) => {
-                                probe_cast_reticle(vision, &chk_view, pull_hint, pull_fallback, *c)
-                            }
-                            (None, None) => {
-                                return Err(RuntimeError::Internal(
-                                    "predictive aim missing reticle classifier".into(),
-                                ));
-                            }
-                        }?;
-                        pull_hint = pull_probe.detected_center;
-                        if pull_probe.detected_center.is_some()
-                            && effective_reticle_label(&pull_probe, cast_cfg.min_solid_confidence)
-                                == ReticleClass::Red
-                            && pull_probe.cls.confidence >= RED_RETICLE_MIN_CONFIDENCE
-                        {
-                            on_red = true;
-                            break;
+                            last_bobber_scale,
+                        ),
+                        (None, Some(c)) => execute_scaled_cancel_pull(
+                            ctx,
+                            vision,
+                            *c,
+                            &mut last_frame,
+                            hint,
+                            pull_fallback,
+                            active_fish_xy.0,
+                            cast_cfg.cancel_pull_dx,
+                            cast_cfg.cancel_pull_dy,
+                            gx,
+                            gy,
+                            cast_cfg.cancel_pull_steps,
+                            cast_cfg.step_settle_ms,
+                            cast_cfg.min_solid_confidence,
+                            frame_timeout,
+                            last_bobber_scale,
+                        ),
+                        (None, None) => {
+                            return Err(RuntimeError::Internal(
+                                "predictive aim missing reticle classifier".into(),
+                            ));
                         }
-                    }
+                    }?;
                 }
+
+                tracing::info!(
+                    reason = reason.as_str(),
+                    on_red,
+                    steps,
+                    hidden_lock = used_hidden_lock,
+                    seg_ms = last_seg_ms,
+                    det_ms = last_det_ms,
+                    probe_ms = last_probe_ms,
+                    frame_age_ms = last_frame_age_ms,
+                    "aim_cancelled (predictive_flick)"
+                );
 
                 Ok(InternalPredictiveExit::Cancelled {
                     reason,
@@ -1425,6 +1936,16 @@ impl PredictiveFlickAimStrategy {
                 let calibration_saved = tracker.commit()?;
                 *self.patrol_tracker.response_mut() = working_response;
                 guard.note_cast();
+                tracing::info!(
+                    drop_x = drop_xy.x,
+                    drop_y = drop_xy.y,
+                    fish_x = last_fish_xy.0.round() as i32,
+                    fish_y = last_fish_xy.1.round() as i32,
+                    steps,
+                    quick_released,
+                    calibration_saved,
+                    "aim_cast_released (predictive_flick)"
+                );
                 self.last_escape_ctx = Some(CastEscapeContext {
                     drop_xy,
                     predicted_target_xy,
@@ -1458,7 +1979,7 @@ impl PredictiveFlickAimStrategy {
                 handoff,
             }) => {
                 tracker.discard_attempt();
-                guard.note_cancelled();
+                guard.note_cancelled_reason(reason.as_str());
                 self.last_escape_ctx = None;
                 self.last_release_seg = None;
                 self.last_release_scene = None;
@@ -1636,6 +2157,10 @@ impl PondAimStrategy for PredictiveFlickAimStrategy {
 
     fn last_cast_release_scene(&self) -> Option<&HalfGrayScene> {
         self.last_release_scene.as_ref()
+    }
+
+    fn last_aim_target_xy(&self) -> Option<(f64, f64)> {
+        self.last_summary.as_ref().map(|s| s.predicted_target_xy)
     }
 }
 
@@ -2054,7 +2579,7 @@ impl<'a> InlandPredictiveEscapeMonitor<'a> {
         });
         if due_for_fish_check {
             self.last_fish_check_at = Some(now);
-            if let Ok(fishes) = detect_aim_fishes(backend, view.frame_720(), &self.active_seg) {
+            if let Ok(fishes) = detect_aim_fishes(backend, view.frame_720(), &self.active_seg, None, None) {
                 let nearest_dist = fishes
                     .iter()
                     .filter(|f| {

@@ -1490,6 +1490,23 @@ pub fn run_fish_det(
     decode_fish_det_output(&output, lb, opts)
 }
 
+/// Run single-pass `fish_det` using a pre-classified [`WaterLighting`] snapshot (e.g., cached
+/// immediately before holding LMB to aim), avoiding redundant sunset/night dual-pass YOLOv8n
+/// inference on latency-sensitive Aim frames.
+pub fn run_fish_det_with_known_lighting(
+    model: &mut LoadedModel,
+    bgr_720: &BgrImage,
+    opts: &FishDetOptions<'_>,
+    lighting: WaterLighting,
+) -> Result<Vec<FishDetection>, VisionError> {
+    if opts.water_mask.is_some() && lighting.needs_normalization() {
+        let norm_bgr = normalize_water_for_fish_det(bgr_720, lighting.is_warm_sunset);
+        run_fish_det(model, &norm_bgr, opts)
+    } else {
+        run_fish_det(model, bgr_720, opts)
+    }
+}
+
 /// Run `fish_det` with automatic sunset/night water lighting normalization and 38 px dual-pass merge.
 pub fn run_fish_det_with_lighting_norm(
     model: &mut LoadedModel,
