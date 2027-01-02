@@ -509,7 +509,7 @@ enum Commands {
         #[arg(long, value_enum)]
         target_quality: Option<CliTargetFishQuality>,
 
-        /// Override pond patrol tracking mode (`auto|white-line|water-edge`; only valid for `pond`).
+        /// Override pond patrol tracking mode (`auto|white-line|water-edge|inner-bank`; only valid for `pond`).
         #[arg(long, value_enum)]
         patrol_mode: Option<CliPondPatrolMode>,
 

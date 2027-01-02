@@ -411,7 +411,7 @@ where
         }
 
         if let Some(gate) = knock_gate {
-            if gate.available()
+            if gate.available(now)
                 && gate.knocks() == 0
                 && gate.silent_secs(now) >= gate.silence_timeout_secs()
             {

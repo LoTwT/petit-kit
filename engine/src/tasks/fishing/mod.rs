@@ -41,11 +41,11 @@ pub use audio::{
     DEFAULT_KNOCK_SILENCE_SECS,
 };
 pub use auto_eat::{
-    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatOutcome, AutoEatTracker,
-    DEFAULT_AUTO_EAT_POLL_INTERVAL_MS, DEFAULT_AUTO_EAT_PRE_IDLE_TIMEOUT_MS,
-    DEFAULT_AUTO_EAT_PRE_SETTLE_MS, DEFAULT_AUTO_EAT_RECOVERY_CONFIRM_FRAMES,
-    DEFAULT_AUTO_EAT_SETTLE_TIMEOUT_MS, DEFAULT_AUTO_EAT_TOAST_FADE_GUARD_MS,
-    DEFAULT_MAX_CONSECUTIVE_INEFFECTIVE_EATS,
+    recover_stamina_via_auto_eat, try_proactive_eat_portable_food, AutoEatConfig, AutoEatOutcome,
+    AutoEatTracker, ProactiveEatOutcome, DEFAULT_AUTO_EAT_POLL_INTERVAL_MS,
+    DEFAULT_AUTO_EAT_PRE_IDLE_TIMEOUT_MS, DEFAULT_AUTO_EAT_PRE_SETTLE_MS,
+    DEFAULT_AUTO_EAT_RECOVERY_CONFIRM_FRAMES, DEFAULT_AUTO_EAT_SETTLE_TIMEOUT_MS,
+    DEFAULT_AUTO_EAT_TOAST_FADE_GUARD_MS, DEFAULT_MAX_CONSECUTIVE_INEFFECTIVE_EATS,
 };
 pub use calibration::{
     calibration_path_beside, AdaptiveFlickTracker, AxisCalibration, CalibrationConfidence,

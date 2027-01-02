@@ -9082,7 +9082,18 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
         "single 2 ms ambient click without bounce must be rejected by shape check"
     );
 
-    // 4. Verify cross-platform PCM stereo-to-mono downmix helper (`f32` & `i16`).
+    // 3b. R2/F1: Non-finite / extreme PCM samples (`NaN`, `INFINITY`, `1e9`) must be sanitized
+    // and never poison the rolling MAD baseline or suppress a subsequent real hook knock.
+    let mut poisoned_pcm = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9, -1e9];
+    poisoned_pcm.extend_from_slice(&knock_pcm);
+    let mut det_poison = KnockDetector::new(sr).unwrap();
+    let ev_poison = det_poison.feed(&poisoned_pcm);
+    assert!(
+        !ev_poison.is_empty(),
+        "NaN/Inf/extreme samples must be sanitized without poisoning MAD baseline"
+    );
+
+    // 4. Verify cross-platform PCM stereo-to-mono downmix helper (`f32`, `i16`, `i24`, `i32`).
     let mut stereo_f32_bytes = Vec::new();
     for &(l, r) in &[(0.5_f32, -0.5_f32), (0.6_f32, 0.2_f32)] {
         stereo_f32_bytes.extend_from_slice(&l.to_le_bytes());
@@ -9114,13 +9125,50 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
     );
     assert!((rms_i16 - 0.5).abs() < 0.01);
 
+    // R3: 24-bit signed integer PCM (3 bytes/sample, little-endian) -> ±0.5 mono.
+    let mut stereo_i24_bytes = Vec::new();
+    for &(l, r) in &[(4_194_304_i32, 4_194_304_i32), (-4_194_304_i32, -4_194_304_i32)] {
+        stereo_i24_bytes.extend_from_slice(&l.to_le_bytes()[..3]);
+        stereo_i24_bytes.extend_from_slice(&r.to_le_bytes()[..3]);
+    }
+    let rms_i24 = crate::tasks::fishing::audio::mix_pcm_to_mono_f32(
+        &stereo_i24_bytes,
+        2,
+        24,
+        false,
+        &mut mono_out,
+    );
+    assert_eq!(mono_out.len(), 2);
+    assert!((mono_out[0] - 0.5).abs() < 1e-4 && (mono_out[1] + 0.5).abs() < 1e-4);
+    assert!((rms_i24 - 0.5).abs() < 1e-3);
+
+    // R3: 32-bit signed integer PCM -> ±0.5 mono.
+    let mut stereo_i32_bytes = Vec::new();
+    for &(l, r) in &[
+        (1_073_741_824_i32, 1_073_741_824_i32),
+        (-1_073_741_824_i32, -1_073_741_824_i32),
+    ] {
+        stereo_i32_bytes.extend_from_slice(&l.to_le_bytes());
+        stereo_i32_bytes.extend_from_slice(&r.to_le_bytes());
+    }
+    let rms_i32 = crate::tasks::fishing::audio::mix_pcm_to_mono_f32(
+        &stereo_i32_bytes,
+        2,
+        32,
+        false,
+        &mut mono_out,
+    );
+    assert_eq!(mono_out.len(), 2);
+    assert!((mono_out[0] - 0.5).abs() < 1e-4 && (mono_out[1] + 0.5).abs() < 1e-4);
+    assert!((rms_i32 - 0.5).abs() < 1e-3);
+
     // Part B: `wait_for_bite_with_hint_and_audio` early-retracts on silence when audible & 0 knocks,
     // holds when >= 1 knock occurred, and falls back transparently to pure vision when muted/unavailable.
     let vision = FishingVision::new().unwrap();
     let dialogue = DialogueDetector::new().unwrap();
     let stamina = StaminaVision::new().unwrap();
 
-    // B1: Audible signal + 0 knocks -> early retract at ~8.9 s (< 20 s timeout).
+    // B1: Live audible background audio + 0 knocks -> early retract at ~8.9 s (< 20 s timeout).
     {
         let clock = Arc::new(MockClock::new());
         let input = TimedMockInput::new(Arc::clone(&clock));
@@ -9135,11 +9183,15 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
                 *rf_obs.lock().unwrap() = true;
             }
         }));
+        let gate = Arc::new(KnockAudioMonitor::for_testing(8.0, 0.9));
+        let gate_fr = Arc::clone(&gate);
         let rf_fr = Arc::clone(&retracted_flag);
         let frames = ResponsiveFrameSource::new(
             Arc::clone(&clock),
             Arc::clone(&input) as Arc<dyn InputController>,
             Box::new(move |seq, now, _| {
+                // Continuous live ambient audio keeps signal fresh throughout the cast.
+                gate_fr.note_signal(now);
                 let mut img = base_water_scene();
                 if *rf_fr.lock().unwrap() {
                     draw_tool_tab(&mut img);
@@ -9160,11 +9212,10 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
             None,
         );
         let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
-        let gate = KnockAudioMonitor::for_testing(8.0, 0.9);
         let t0 = clock.now();
         gate.note_signal(t0);
         gate.begin_cast(t0);
-        assert!(gate.available());
+        assert!(gate.available(t0));
 
         let out = wait_for_bite_with_hint_and_audio(
             &ctx,
@@ -9178,7 +9229,7 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
                 ..Default::default()
             },
             Some(RefPoint::new(640, 360)),
-            Some(&gate),
+            Some(gate.as_ref()),
             None::<fn(&FrameView<'_>, Instant, Instant) -> bool>,
         )
         .unwrap();
@@ -9193,16 +9244,27 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
         );
     }
 
-    // B2: Muted/unavailable gate (`note_signal` never called) falls back to pure-vision timeout.
+    // B2: Muted before cast OR muted mid-cast (> 3.0 s without live signal) reports
+    // `available(now) == false` and falls back to full pure-vision wait without false early-retract.
     {
-        let gate_muted = KnockAudioMonitor::for_testing(8.0, 0.9);
-        gate_muted.begin_cast(Instant::now());
-        assert!(
-            !gate_muted.available(),
-            "muted gate without observed audio signal must report available() == false"
-        );
-        // With a recorded knock after splash window, `knocks() == 1` prevents silence early retract.
         let t0 = Instant::now();
+        let gate_muted = KnockAudioMonitor::for_testing(8.0, 0.9);
+        gate_muted.begin_cast(t0);
+        assert!(
+            !gate_muted.available(t0),
+            "muted gate without observed audio signal must report available(now) == false"
+        );
+
+        let gate_mid_mute = KnockAudioMonitor::for_testing(8.0, 0.9);
+        gate_mid_mute.note_signal(t0);
+        gate_mid_mute.begin_cast(t0);
+        assert!(gate_mid_mute.available(t0 + Duration::from_secs(2)));
+        assert!(
+            !gate_mid_mute.available(t0 + Duration::from_secs(4)),
+            "R2: muting audio mid-cast (> 3.0 s stale signal) must fall back to pure vision"
+        );
+
+        // With a recorded knock after splash window, `knocks() == 1` prevents silence early retract.
         let gate_knocked = KnockAudioMonitor::for_testing(8.0, 0.9);
         gate_knocked.note_signal(t0);
         gate_knocked.begin_cast(t0);
@@ -9210,6 +9272,302 @@ fn p2_knock_sound_detector_and_audio_silence_early_retract_gate() {
         assert_eq!(gate_knocked.knocks(), 0);
         gate_knocked.note_knock(t0 + Duration::from_millis(2_000)); // valid knock
         assert_eq!(gate_knocked.knocks(), 1);
+
+        // Live wait_for_bite_with_hint_and_audio with mid-cast mute (signal stops at t0) must NOT
+        // early-retract at 8.9 s; it must wait until the full 11.5 s vision timeout.
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_white_rod_icon(&mut img, ROD_ACTION_ACTIVE_ROI);
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let mut guard = FishingStopGuard::new(FishingStopPolicy::default(), clock.now());
+        let gate_stale = KnockAudioMonitor::for_testing(8.0, 0.9);
+        let start = clock.now();
+        gate_stale.note_signal(start);
+        gate_stale.begin_cast(start);
+
+        let out = wait_for_bite_with_hint_and_audio(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut guard,
+            &WaitBiteConfig {
+                timeout_ms: 11_500,
+                poll_interval_ms: 250,
+                ..Default::default()
+            },
+            Some(RefPoint::new(640, 360)),
+            Some(&gate_stale),
+            None::<fn(&FrameView<'_>, Instant, Instant) -> bool>,
+        )
+        .unwrap();
+        let elapsed_ms = clock.now().saturating_duration_since(start).as_millis();
+        assert!(
+            matches!(out, BiteOutcome::TimedOut { .. }),
+            "mid-cast mute must fall back to pure-vision TimedOut instead of early Escaped, got {out:?}"
+        );
+        assert!(
+            elapsed_ms >= 11_500,
+            "mid-cast mute must wait full pure-vision timeout (got {elapsed_ms} ms)"
+        );
+    }
+}
+
+#[test]
+fn p2_r1_proactive_eat_skips_silently_pre_press_and_fails_closed_on_post_press_dialogue() {
+    use crate::tasks::fishing::auto_eat::{try_proactive_eat_portable_food, ProactiveEatOutcome};
+
+    let vision = FishingVision::new().unwrap();
+    let dialogue = Arc::new(DialogueDetector::new().unwrap());
+    let stamina = Arc::new(StaminaVision::new().unwrap());
+
+    // Subcase A: Pre-press precondition miss (no `[Z]` keycap visible on idle HUD) -> silent
+    // `Ok(ProactiveEatOutcome::Skipped)`, ZERO `[Z]` presses, ZERO `[F]` presses, ZERO diag PNGs.
+    {
+        let tmp = make_temp_dir("p2_r1_proactive_skip");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut stop_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: true,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let f0 = ctx.latest_frame().unwrap();
+        let out = try_proactive_eat_portable_food(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut stop_guard,
+            &pre_emit,
+            &AutoEatConfig::default(),
+            &f0,
+            3,
+        )
+        .expect("pre-press precondition miss must return Ok(Skipped), never SafetyStop");
+        assert!(matches!(
+            out,
+            ProactiveEatOutcome::Skipped {
+                reason: "z_key_not_visible"
+            }
+        ));
+        let recs = input.inner.recorded();
+        assert!(!recs.iter().any(|r| matches!(
+            r,
+            RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood | LogicalKey::Interact))
+        )));
+        assert_eq!(stop_guard.stats().auto_eats, 0);
+        drop(ctx);
+        drop(diag);
+        let pngs = std::fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+            .count();
+        assert_eq!(pngs, 0, "silent pre-press skip must write 0 diagnostic PNGs");
+    }
+
+    // Subcase B: Post-press unexpected dialogue after `[Z]` -> strictly fail-closed
+    // `Err(SafetyStop("stamina_eat_blocked"))`, ZERO blind `[F]` presses!
+    {
+        let tmp = make_temp_dir("p2_r1_proactive_post_press_dialogue");
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let z_pressed = Arc::new(AtomicBool::new(false));
+        let z_obs = Arc::clone(&z_pressed);
+        input.set_observer(Box::new(move |rec, _| {
+            if matches!(
+                rec,
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))
+            ) {
+                z_obs.store(true, Ordering::SeqCst);
+            }
+        }));
+        let z_fr = Arc::clone(&z_pressed);
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_food_equipped(&mut img);
+                if z_fr.load(Ordering::SeqCst) {
+                    draw_dialogue(&mut img, SynthDialogue::Teardrop);
+                }
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let diag = Arc::new(DiagnosticWriter::with_defaults(tmp.0.clone()));
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&diag),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut stop_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: true,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let f0 = ctx.latest_frame().unwrap();
+        let err = try_proactive_eat_portable_food(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut stop_guard,
+            &pre_emit,
+            &AutoEatConfig {
+                poll_interval_ms: 40,
+                settle_timeout_ms: 800,
+                ..Default::default()
+            },
+            &f0,
+            2,
+        )
+        .expect_err("post-press unexpected dialogue must fail closed as SafetyStop");
+        assert!(
+            matches!(err, RuntimeError::SafetyStop { ref code, .. } if code == "stamina_eat_blocked"),
+            "expected SafetyStop(stamina_eat_blocked), got {err:?}"
+        );
+        let recs = input.inner.recorded();
+        assert_eq!(
+            recs.iter()
+                .filter(|r| matches!(
+                    r,
+                    RecordedInput::Action(InputAction::KeyDown(LogicalKey::QuickFood))
+                ))
+                .count(),
+            1
+        );
+        assert!(
+            !recs.iter().any(|r| matches!(
+                r,
+                RecordedInput::Action(InputAction::KeyDown(LogicalKey::Interact))
+            )),
+            "post-press dialogue must NEVER emit blind F"
+        );
+    }
+
+    // Subcase C: Clean proactive eat (`[Z]` pressed, HUD settles cleanly) -> `Ok(Eaten)` and
+    // increments `stop_guard.stats().auto_eats` without touching passive `AutoEatTracker`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let input = TimedMockInput::new(Arc::clone(&clock));
+        let frames = ResponsiveFrameSource::new(
+            Arc::clone(&clock),
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Box::new(move |seq, now, _| {
+                let mut img = base_water_scene();
+                draw_tool_tab(&mut img);
+                draw_white_rod_icon(&mut img, ROD_ACTION_ROI);
+                draw_food_equipped(&mut img);
+                frame_from_bgr(seq, now, &img)
+            }),
+        );
+        let ctx = TaskContext::new(
+            1,
+            frames,
+            Arc::clone(&input) as Arc<dyn InputController>,
+            Arc::new(StopSignal::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(DiagnosticWriter::with_defaults(std::env::temp_dir())),
+            None,
+        );
+        let pre_emit = FishingPreEmitGuard::new(
+            Arc::clone(&dialogue),
+            Arc::clone(&stamina),
+            StaminaGuardPolicy::default(),
+        );
+        pre_emit.register_on(&ctx);
+        let mut stop_guard = FishingStopGuard::new(
+            FishingStopPolicy {
+                auto_eat: true,
+                save_safety_diagnostics: false,
+                ..Default::default()
+            },
+            clock.now(),
+        )
+        .with_pre_emit_guard(Arc::clone(&pre_emit));
+        let f0 = ctx.latest_frame().unwrap();
+        let out = try_proactive_eat_portable_food(
+            &ctx,
+            &vision,
+            &dialogue,
+            &stamina,
+            &mut stop_guard,
+            &pre_emit,
+            &AutoEatConfig {
+                poll_interval_ms: 40,
+                settle_timeout_ms: 800,
+                ..Default::default()
+            },
+            &f0,
+            4,
+        )
+        .expect("clean proactive eat must succeed");
+        assert!(matches!(out, ProactiveEatOutcome::Eaten { .. }));
+        assert_eq!(stop_guard.stats().auto_eats, 1);
     }
 }
 

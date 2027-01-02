@@ -7643,4 +7643,68 @@ fn p2_inner_bank_cove_chord_divider_bridging_and_patrol_controller() {
         }
         other => panic!("expected walk-only command in InnerBank mode, got {other:?}"),
     }
+
+    // Part C (R5): Narrow grass island with an opposite-side pond visible (`x_s >= 215`) MUST NOT
+    // pull the convex hull across the player's walkable grass island (`x_s = 120..215`).
+    {
+        let mut dual_side = vec![0u8; w * h];
+        // Left-bank pools with a 28-row inter-pond divider.
+        for y in 18..72 {
+            for x in 20..120 {
+                dual_side[y * w + x] = 255;
+            }
+        }
+        for y in 100..162 {
+            for x in 20..120 {
+                dual_side[y * w + x] = 255;
+            }
+        }
+        // Opposite-side pond across the walkable grass island (`x: 215..300`).
+        for y in 20..160 {
+            for x in 215..300 {
+                dual_side[y * w + x] = 255;
+            }
+        }
+        let (steering_dual, divider_dual) =
+            build_inner_bank_envelope_small(&dual_side, w as u32, h as u32)
+                .expect("dual-side island scene must still build left-bank steering envelope");
+        assert!(divider_dual.is_some());
+        assert_eq!(
+            steering_dual[86 * w + 110],
+            255,
+            "left-bank divider mouth must still be bridged"
+        );
+        assert_eq!(
+            steering_dual[90 * w + 165],
+            0,
+            "walkable grass island center must NOT be flooded by opposite-side pond hull"
+        );
+    }
+
+    // Part D (R5): Right-side (`side == +1`) inter-pond divider crossing (player standing beside
+    // dry divider so `y: 71..150` has low water) detects `water_side == +1` in BOTH unlocked (`0`)
+    // and locked (`+1`) modes and plans a smooth forward route without false 176-deg U-turn.
+    {
+        let mut water_right = vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize];
+        fill_mask_rect(&mut water_right, 740, 72, 1120, 280); // upper right pond
+        fill_mask_rect(&mut water_right, 740, 420, 1120, 648); // lower right pond
+        let seg_right = make_seg(vec![0u8; (REF_WIDTH * REF_HEIGHT) as usize], water_right);
+
+        for locked_side in [0, 1] {
+            let plan_r = plan_inner_bank_patrol(&seg_right, (640.0, 420.0), 0, locked_side);
+            assert_eq!(plan_r.mode, ActivePatrolMode::InnerBank);
+            assert_eq!(
+                plan_r.water_side, 1,
+                "right-side divider crossing (locked_side={locked_side}) must detect water_side=+1, got {plan_r:?}"
+            );
+            assert!(
+                plan_r.has_attached_route(),
+                "right-side divider crossing (locked_side={locked_side}) must attach smoothly, got {plan_r:?}"
+            );
+            assert!(
+                plan_r.bearing_deg.abs() < 45.0,
+                "right-side divider crossing must steer forward without false 176-deg U-turn, got {plan_r:?}"
+            );
+        }
+    }
 }

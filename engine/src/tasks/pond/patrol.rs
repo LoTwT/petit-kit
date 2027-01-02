@@ -1009,6 +1009,7 @@ pub fn plan_water_edge_patrol(
         ActivePatrolMode::WaterEdge,
         seg,
         &ribbon,
+        None,
         player_xy,
         preferred_side_sign,
         locked_water_side,
@@ -1040,7 +1041,11 @@ pub fn build_inner_bank_envelope_small(
     let mut keep = vec![false; cc0.stats.len() + 1];
     let mut kept_px = 0usize;
     for st in &cc0.stats {
-        if (st.area as usize) >= INNER_BANK_MIN_POOL_AREA {
+        // In canonical water-on-left coordinates (player centered at x_s = 160), only keep pools
+        // touching the active left bank (`st.left < 175`) so a separate pond visible across a
+        // narrow grass island on the far right (`x >= 175`) never pulls the 2D convex hull across
+        // the player's walkable grass island.
+        if (st.area as usize) >= INNER_BANK_MIN_POOL_AREA && (st.left as usize) < 175 {
             keep[st.label as usize] = true;
             kept_px += st.area as usize;
         }
@@ -1375,15 +1380,46 @@ pub fn plan_inner_bank_patrol(
         if max_c >= 400 && (left_cnt.abs_diff(right_cnt) as f64) >= 0.15 * (max_c as f64) {
             if left_cnt >= right_cnt { -1 } else { 1 }
         } else {
-            let det = detect_water_side(
-                &seg.water_mask,
-                seg.width,
-                seg.height,
-                player_xy,
-                (0.0, -1.0),
-                WATER_EDGE_STANDOFF_PX,
-            );
-            if det != 0 { det } else { -1 }
+            // When standing right beside a dry inter-pond divider (`y_s ∈ 71..150` has little
+            // water), fall back to full-height left/right water balance so right-side (`+1`)
+            // dividers are never mis-classified as left-side (`-1`).
+            let mut full_left = 0usize;
+            let mut full_right = 0usize;
+            for y in 14..170.min(sh) {
+                let row = &small[y * sw..(y + 1) * sw];
+                for x in 0..156.min(sw) {
+                    if row[x] > 0 {
+                        full_left += 1;
+                    }
+                }
+                for x in 164..sw {
+                    if row[x] > 0 {
+                        full_right += 1;
+                    }
+                }
+            }
+            let full_max = full_left.max(full_right);
+            if full_max >= 400
+                && (full_left.abs_diff(full_right) as f64) >= 0.10 * (full_max as f64)
+            {
+                if full_left >= full_right { -1 } else { 1 }
+            } else {
+                let det = detect_water_side(
+                    &seg.water_mask,
+                    seg.width,
+                    seg.height,
+                    player_xy,
+                    (0.0, -1.0),
+                    WATER_EDGE_STANDOFF_PX,
+                );
+                if det != 0 {
+                    det
+                } else if full_max > 0 {
+                    if full_left >= full_right { -1 } else { 1 }
+                } else {
+                    return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0);
+                }
+            }
         }
     };
 
@@ -1423,12 +1459,14 @@ pub fn plan_inner_bank_patrol(
         Ok(k) => k,
         Err(_) => return PatrolPlan::missing(ActivePatrolMode::InnerBank, 0, 0),
     };
-    let ribbon = morph_close_u8(&ribbon, PLAN_W, PLAN_H, &k3).unwrap_or(ribbon);
+    let mut ribbon = morph_close_u8(&ribbon, PLAN_W, PLAN_H, &k3).unwrap_or(ribbon);
+    mask_hud_corners_inplace(&mut ribbon, sw, sh);
 
     plan_shoreline_ribbon_patrol(
         ActivePatrolMode::InnerBank,
         seg,
         &ribbon,
+        Some(&steering),
         player_xy,
         preferred_side_sign,
         locked_water_side,
@@ -1439,6 +1477,7 @@ fn plan_shoreline_ribbon_patrol(
     mode: ActivePatrolMode,
     seg: &InlandSegResult,
     ribbon: &[u8],
+    side_mask_small: Option<&[u8]>,
     player_xy: (f64, f64),
     preferred_side_sign: i32,
     locked_water_side: i32,
@@ -1452,14 +1491,29 @@ fn plan_shoreline_ribbon_patrol(
     let py_s = (player_xy.1 / scale).round().clamp(0.0, (sh - 1) as f64) as usize;
     let rear_px = count_rear_ribbon_px(ribbon, sw, sh, px_s, py_s);
 
-    let water_side = detect_water_side(
-        &seg.water_mask,
-        seg.width,
-        seg.height,
-        player_xy,
-        (0.0, -1.0),
-        WATER_EDGE_STANDOFF_PX,
-    );
+    let detect_side_for_heading = |heading: (f64, f64)| -> i32 {
+        if let Some(sm) = side_mask_small {
+            detect_water_side(
+                sm,
+                PLAN_W,
+                PLAN_H,
+                player_xy,
+                heading,
+                WATER_EDGE_STANDOFF_PX,
+            )
+        } else {
+            detect_water_side(
+                &seg.water_mask,
+                seg.width,
+                seg.height,
+                player_xy,
+                heading,
+                WATER_EDGE_STANDOFF_PX,
+            )
+        }
+    };
+
+    let water_side = detect_side_for_heading((0.0, -1.0));
     let water_ahead = detect_water_ahead(&seg.water_mask, seg.width, seg.height, player_xy);
 
     let mut fwd = ribbon.to_vec();
@@ -1594,14 +1648,7 @@ fn plan_shoreline_ribbon_patrol(
     .unwrap_or(near);
 
     if locked_water_side == -1 || locked_water_side == 1 {
-        let planned_side = detect_water_side(
-            &seg.water_mask,
-            seg.width,
-            seg.height,
-            player_xy,
-            (far.0 - player_xy.0, far.1 - player_xy.1),
-            WATER_EDGE_STANDOFF_PX,
-        );
+        let planned_side = detect_side_for_heading((far.0 - player_xy.0, far.1 - player_xy.1));
         if planned_side == -locked_water_side {
             let turn_sign = -f64::from(locked_water_side);
             return PatrolPlan {

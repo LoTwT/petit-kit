@@ -2758,11 +2758,11 @@ pub fn convex_hull_2d(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     }
 
     #[inline]
-    fn cross(o: (i32, i32), a: (i32, i32), b: (i32, i32)) -> i64 {
-        let ax = i64::from(a.0) - i64::from(o.0);
-        let ay = i64::from(a.1) - i64::from(o.1);
-        let bx = i64::from(b.0) - i64::from(o.0);
-        let by = i64::from(b.1) - i64::from(o.1);
+    fn cross(o: (i32, i32), a: (i32, i32), b: (i32, i32)) -> i128 {
+        let ax = i128::from(a.0) - i128::from(o.0);
+        let ay = i128::from(a.1) - i128::from(o.1);
+        let bx = i128::from(b.0) - i128::from(o.0);
+        let by = i128::from(b.1) - i128::from(o.1);
         ax * by - ay * bx
     }
 
@@ -2821,19 +2821,15 @@ pub fn fill_convex_poly_u8(
         return Ok(());
     }
 
-    let min_y = hull
-        .iter()
-        .map(|&(_, y)| y)
-        .min()
-        .unwrap_or(0)
-        .clamp(0, h_i.saturating_sub(1));
-    let max_y = hull
-        .iter()
-        .map(|&(_, y)| y)
-        .max()
-        .unwrap_or(0)
-        .clamp(0, h_i.saturating_sub(1));
+    let raw_min_y = hull.iter().map(|&(_, y)| y).min().unwrap_or(0);
+    let raw_max_y = hull.iter().map(|&(_, y)| y).max().unwrap_or(0);
+    if raw_max_y < 0 || raw_min_y >= h_i {
+        return Ok(());
+    }
+    let min_y = raw_min_y.max(0);
+    let max_y = raw_max_y.min(h_i.saturating_sub(1));
     let n = hull.len();
+    let max_x_f = f64::from(w_i.saturating_sub(1));
 
     for y in min_y..=max_y {
         let mut x_lo = f64::INFINITY;
@@ -2851,20 +2847,26 @@ pub fn fill_convex_poly_u8(
             }
             let (ya, yb) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
             if y >= ya && y <= yb {
-                let t = (yf - f64::from(y0)) / f64::from(y1 - y0);
-                let x_int = f64::from(x0) + t * f64::from(x1 - x0);
+                let dy = f64::from(y1) - f64::from(y0);
+                let dx = f64::from(x1) - f64::from(x0);
+                let t = (yf - f64::from(y0)) / dy;
+                let x_int = f64::from(x0) + t * dx;
                 x_lo = x_lo.min(x_int);
                 x_hi = x_hi.max(x_int);
             }
         }
-        if x_lo <= x_hi {
-            let ix0 = (x_lo.ceil() as i32).clamp(0, w_i.saturating_sub(1));
-            let ix1 = (x_hi.floor() as i32).clamp(0, w_i.saturating_sub(1));
-            // Also include nearest pixel when sub-pixel span sits inside a single column.
+        // Clip scanline interval against `[0, width - 1]` BEFORE clamping so off-canvas segments
+        // never paint bogus pixels on column `0` or `width - 1`.
+        if x_lo <= x_hi && x_hi >= 0.0 && x_lo <= max_x_f {
+            let clipped_lo = x_lo.max(0.0);
+            let clipped_hi = x_hi.min(max_x_f);
+            let ix0 = (clipped_lo.ceil() as i32).clamp(0, w_i.saturating_sub(1));
+            let ix1 = (clipped_hi.floor() as i32).clamp(0, w_i.saturating_sub(1));
             let (sx0, sx1) = if ix0 <= ix1 {
                 (ix0, ix1)
             } else {
-                let mid = ((0.5 * (x_lo + x_hi)).round() as i32).clamp(0, w_i.saturating_sub(1));
+                let mid = ((0.5 * (clipped_lo + clipped_hi)).round() as i32)
+                    .clamp(0, w_i.saturating_sub(1));
                 (mid, mid)
             };
             let row_off = (y as usize) * w_u;
@@ -4102,5 +4104,47 @@ mod tests {
         assert_eq!(mask[50 * 64 + 50], 255);
         assert_eq!(mask[5 * 64 + 5], 0);
         assert_eq!(mask[55 * 64 + 30], 0);
+
+        // R4: Extreme i32 coordinates must not overflow `cross()` in `convex_hull_2d`.
+        let extreme = vec![
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MIN),
+            (i32::MAX, i32::MAX),
+            (i32::MIN, i32::MAX),
+            (0, 0),
+        ];
+        let extreme_hull = convex_hull_2d(&extreme);
+        assert_eq!(extreme_hull.len(), 4);
+
+        // R4: Completely off-canvas convex polygons (left, right, top, bottom) must paint ZERO
+        // pixels instead of clamping onto column `0` or `width - 1`.
+        for off_poly in [
+            vec![(-20, 10), (-5, 10), (-5, 40), (-20, 40)],   // completely left
+            vec![(70, 10), (95, 10), (95, 40), (70, 40)],     // completely right
+            vec![(10, -20), (40, -20), (40, -5), (10, -5)],   // completely above
+            vec![(10, 70), (40, 70), (40, 95), (10, 95)],     // completely below
+        ] {
+            let mut off_mask = vec![0u8; 64 * 64];
+            fill_convex_poly_u8(&mut off_mask, 64, 64, &off_poly, 255).unwrap();
+            assert!(
+                off_mask.iter().all(|&v| v == 0),
+                "completely off-canvas polygon {off_poly:?} must not paint any pixel"
+            );
+        }
+
+        // Partially off-canvas polygon clips cleanly to `[0, width - 1]`.
+        let mut partial_mask = vec![0u8; 64 * 64];
+        fill_convex_poly_u8(
+            &mut partial_mask,
+            64,
+            64,
+            &[(-10, 10), (10, 10), (10, 30), (-10, 30)],
+            255,
+        )
+        .unwrap();
+        assert_eq!(partial_mask[20 * 64], 255);
+        assert_eq!(partial_mask[20 * 64 + 10], 255);
+        assert_eq!(partial_mask[20 * 64 + 11], 0);
+        assert_eq!(partial_mask[20 * 64 + 63], 0);
     }
 }

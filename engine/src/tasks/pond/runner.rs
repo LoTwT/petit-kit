@@ -23,7 +23,8 @@ use crate::tasks::fishing::audio::{
     KnockAudioMonitor, KnockGate, DEFAULT_KNOCK_SILENCE_SECS,
 };
 use crate::tasks::fishing::auto_eat::{
-    recover_stamina_via_auto_eat, AutoEatConfig, AutoEatTracker,
+    recover_stamina_via_auto_eat, try_proactive_eat_portable_food, AutoEatConfig, AutoEatTracker,
+    ProactiveEatOutcome,
 };
 use crate::tasks::fishing::calibration::{
     AdaptiveFlickTracker, CalibrationStore, CalibrationStoreMode,
@@ -1554,14 +1555,16 @@ pub fn run_pond_fishing_with_backend(
     let mut pending_return_trace = ApproachTrace::default();
     let mut proactive_low_stamina_streak = 0usize;
     let mut proactive_eat_cooldown_until: Option<Instant> = None;
-    let mut proactive_eat_disabled = false;
+    let mut proactive_eats_since_catch = 0usize;
+    const MAX_PROACTIVE_EATS_PER_CATCH: usize = 2;
 
-    // Best-effort Windows WASAPI loopback audio gate (only started when explicitly enabled;
-    // transparently falls back to pure vision when unsupported, unavailable, or muted, and
-    // stops non-blockingly on Drop so `stopSync <= 100 ms` is never delayed).
+    // Best-effort Windows WASAPI loopback audio gate (only started when explicitly enabled and
+    // backed by a live Win32 window; shares `ctx.clock()` domain, transparently falls back to
+    // pure vision when unsupported/unavailable/muted, and stops non-blockingly on Drop).
     let knock_monitor = if cfg.knock_sound_gate {
         Some(KnockAudioMonitor::start_best_effort(
             ctx.target_hwnd(),
+            Arc::clone(ctx.clock()),
             DEFAULT_KNOCK_SILENCE_SECS,
         ))
     } else {
@@ -1742,74 +1745,6 @@ pub fn run_pond_fishing_with_backend(
             }
         }
 
-        // Zero-OCR proactive low-stamina `[Z]` eating (digits 1..=5, 2-frame debounced, idle HUD
-        // only): tops up stamina between casts before hitting `0` without ever triggering early
-        // SafetyStop if food is empty/unavailable (true `0` hunger remains fail-closed).
-        if cfg.auto_eat
-            && !proactive_eat_disabled
-            && pending_return_trace.moved_pulses.is_empty()
-            && is_settled_idle_hud(&fishing_vision, &view)
-            && proactive_eat_cooldown_until.is_none_or(|until| ctx.now() >= until)
-        {
-            if let Some(low_digit) = stamina_arc.detect_low_stamina_digit(&view) {
-                proactive_low_stamina_streak = proactive_low_stamina_streak.saturating_add(1);
-                if proactive_low_stamina_streak >= 2
-                    && stamina_arc.has_quick_food_available(&view)
-                {
-                    proactive_low_stamina_streak = 0;
-                    tracing::info!(
-                        low_digit,
-                        "proactive zero-OCR low-stamina digit detected; triggering quick-food [Z]"
-                    );
-                    match recover_stamina_via_auto_eat(
-                        ctx,
-                        &fishing_vision,
-                        &dialogue_arc,
-                        &stamina_arc,
-                        &mut stop_guard,
-                        &pre_emit_guard,
-                        &mut auto_eat_tracker,
-                        &runtime_cfg.auto_eat,
-                        &cur_frame,
-                        "stamina_low_proactive",
-                    ) {
-                        Ok(recovered) => {
-                            cur_frame = recovered.frame;
-                            proactive_eat_cooldown_until =
-                                Some(ctx.now() + Duration::from_secs(12));
-                            execute_light_pitch_self_heal(
-                                ctx,
-                                runtime_cfg,
-                                frame_timeout,
-                                &mut cur_frame,
-                                &mut prev_patrol_720,
-                                &mut last_step_walked,
-                                aim_strategy,
-                            )?;
-                            casts_since_last_pitch = 0;
-                            return Ok(None);
-                        }
-                        Err(RuntimeError::SafetyStop { code, .. }) => {
-                            tracing::info!(
-                                code = %code,
-                                "proactive low-stamina eat skipped; continuing until true zero hunger"
-                            );
-                            proactive_eat_disabled = true;
-                            proactive_eat_cooldown_until =
-                                Some(ctx.now() + Duration::from_secs(12));
-                            cur_frame = capture_next_or_fresh(ctx, cur_frame.seq, frame_timeout)?;
-                            return Ok(None);
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            } else {
-                proactive_low_stamina_streak = 0;
-            }
-        } else {
-            proactive_low_stamina_streak = 0;
-        }
-
         // R4: If an earlier `auto_eat` recovery interrupted Approach / Aim / WaitBite / Reel or
         // return-to-route while displaced off the patrol strip, finish reversing the remaining
         // approach pulses BEFORE resuming regular patrol / fish scanning.
@@ -1850,6 +1785,67 @@ pub fn run_pond_fishing_with_backend(
             }
         }
         last_step_walked = false;
+
+        // Zero-OCR proactive low-stamina `[Z]` eating (digits 1..=5, 2-frame debounced, runs AFTER
+        // walk motion & skip-zone shift settlement). Pre-press misses skip silently without writing
+        // diagnostics or touching passive `AutoEatTracker` budget; post-press popups fail closed.
+        if cfg.auto_eat
+            && proactive_eats_since_catch < MAX_PROACTIVE_EATS_PER_CATCH
+            && is_settled_idle_hud(&fishing_vision, &view)
+            && proactive_eat_cooldown_until.is_none_or(|until| ctx.now() >= until)
+        {
+            if let Some(low_digit) = stamina_arc.detect_low_stamina_digit(&view) {
+                proactive_low_stamina_streak = proactive_low_stamina_streak.saturating_add(1);
+                if proactive_low_stamina_streak >= 2
+                    && !stamina_arc.is_food_ui_blocked(&view)
+                    && stamina_arc.has_quick_food_available(&view)
+                {
+                    proactive_low_stamina_streak = 0;
+                    match try_proactive_eat_portable_food(
+                        ctx,
+                        &fishing_vision,
+                        &dialogue_arc,
+                        &stamina_arc,
+                        &mut stop_guard,
+                        &pre_emit_guard,
+                        &runtime_cfg.auto_eat,
+                        &cur_frame,
+                        low_digit,
+                    )? {
+                        ProactiveEatOutcome::Eaten { frame } => {
+                            cur_frame = frame;
+                            proactive_eats_since_catch = proactive_eats_since_catch.saturating_add(1);
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                            execute_light_pitch_self_heal(
+                                ctx,
+                                runtime_cfg,
+                                frame_timeout,
+                                &mut cur_frame,
+                                &mut prev_patrol_720,
+                                &mut last_step_walked,
+                                aim_strategy,
+                            )?;
+                            casts_since_last_pitch = 0;
+                            return Ok(None);
+                        }
+                        ProactiveEatOutcome::Skipped { reason } => {
+                            tracing::debug!(
+                                low_digit,
+                                reason,
+                                "proactive low-stamina eat skipped before pressing Z"
+                            );
+                            proactive_eat_cooldown_until =
+                                Some(ctx.now() + Duration::from_secs(12));
+                        }
+                    }
+                }
+            } else {
+                proactive_low_stamina_streak = 0;
+            }
+        } else {
+            proactive_low_stamina_streak = 0;
+        }
 
         let seg = backend
             .segment_inland(cur_720)
@@ -2411,6 +2407,7 @@ pub fn run_pond_fishing_with_backend(
                                     ReelOutcome::Caught { is_new_dialogue, .. } => {
                                         caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
+                                        proactive_eats_since_catch = 0;
                                         if is_new_dialogue {
                                             need_light_pitch_recovery = true;
                                         }
@@ -2575,6 +2572,7 @@ pub fn run_pond_fishing_with_backend(
                                         );
                                         caught_this_attempt = true;
                                         auto_eat_tracker.note_fishing_progress();
+                                        proactive_eats_since_catch = 0;
                                         if let Some(trigger) = stop_guard.check_limits(ctx.now()) {
                                             return Ok(Some(Some(trigger)));
                                         }

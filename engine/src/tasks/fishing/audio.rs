@@ -10,6 +10,7 @@
 //!   missing audio endpoint, muted audio, replay/mock mode, or capture errors simply report
 //!   `available() == false` without failing startup or blocking `stopSync <= 100 ms`.
 
+use crate::platform::Clock;
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -38,10 +39,11 @@ const RING_SECS: f64 = 0.30;
 const SIGNAL_RMS_MIN: f32 = 1e-5;
 const SIGNAL_FRESHNESS_SECS: f64 = 3.0;
 
-/// Read-only interface consumed by `wait_for_bite_with_hint`.
+/// Read-only interface consumed by `wait_for_bite_with_hint_and_audio`.
 pub trait KnockGate: Send + Sync {
-    /// True only when audio capture is active AND audible game audio has been observed.
-    fn available(&self) -> bool;
+    /// True only when audio capture is active AND audible game audio has been observed within
+    /// the live freshness window relative to `now`.
+    fn available(&self, now: Instant) -> bool;
 
     /// Silence duration threshold (seconds) after post-release splash window.
     fn silence_timeout_secs(&self) -> f64;
@@ -137,8 +139,13 @@ impl KnockDetector {
         self.sample_rate
     }
 
+    pub const fn total_samples(&self) -> u64 {
+        self.total_samples
+    }
+
     /// Feed a slice of mono `f32` PCM samples and return absolute sample indices of newly
-    /// accepted hook-knock events.
+    /// accepted hook-knock events. Non-finite or extreme samples are sanitized (`clamp ±16.0`)
+    /// so adversarial/corrupt audio packets can never poison the rolling MAD baseline.
     pub fn feed(&mut self, samples: &[f32]) -> Vec<u64> {
         if samples.is_empty() {
             return Vec::new();
@@ -153,14 +160,18 @@ impl KnockDetector {
             return out;
         }
 
-        self.push_ring(samples);
-        self.total_samples = self.total_samples.saturating_add(samples.len() as u64);
+        let sanitized: Vec<f32> = samples
+            .iter()
+            .map(|&s| if s.is_finite() { s.clamp(-16.0, 16.0) } else { 0.0 })
+            .collect();
+        self.push_ring(&sanitized);
+        self.total_samples = self.total_samples.saturating_add(sanitized.len() as u64);
 
         if self.pending_head > 0 && self.pending_head >= self.pending.len() / 2 {
             self.pending.drain(..self.pending_head);
             self.pending_head = 0;
         }
-        self.pending.extend_from_slice(samples);
+        self.pending.extend_from_slice(&sanitized);
 
         let mut events = Vec::new();
         while self.pending.len().saturating_sub(self.pending_head) >= self.win {
@@ -175,12 +186,14 @@ impl KnockDetector {
             self.pending_head += self.hop;
             self.pending_start = self.pending_start.saturating_add(self.hop as u64);
 
-            if self.is_knock(energy, high_frac, centre) {
-                events.push(centre);
-            }
-            self.history.push_back(energy);
-            while self.history.len() > BASELINE_FRAMES {
-                self.history.pop_front();
+            if energy.is_finite() && high_frac.is_finite() {
+                if self.is_knock(energy, high_frac, centre) {
+                    events.push(centre);
+                }
+                self.history.push_back(energy);
+                while self.history.len() > BASELINE_FRAMES {
+                    self.history.pop_front();
+                }
             }
         }
         events
@@ -398,10 +411,15 @@ pub struct KnockAudioMonitor {
 
 impl KnockAudioMonitor {
     /// Start a best-effort background capture monitor for `target_hwnd` (Windows WASAPI process
-    /// loopback -> default render loopback fallback). On non-Windows or when audio capture cannot
-    /// initialize, returns an inactive monitor whose `available()` is always `false`.
+    /// loopback -> default render loopback fallback), stamping audio events on `clock` so the
+    /// monitor always shares the exact clock domain with `TaskContext`.
+    ///
+    /// On non-Windows, when `target_hwnd` is not a real live Win32 window (e.g. replay/mock
+    /// runs), or when audio capture cannot initialize, returns an inactive monitor whose
+    /// `available()` is always `false`.
     pub fn start_best_effort(
         target_hwnd: Option<isize>,
+        clock: Arc<dyn Clock>,
         silence_timeout_secs: f64,
     ) -> Self {
         let state = Arc::new(Mutex::new(SharedAudioState {
@@ -412,20 +430,27 @@ impl KnockAudioMonitor {
             source_label: "none",
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let ignore_after_release_secs = DEFAULT_KNOCK_IGNORE_AFTER_RELEASE_SECS;
         let monitor = Self {
             state: Arc::clone(&state),
             stop_flag: Arc::clone(&stop_flag),
             silence_timeout_secs: silence_timeout_secs.clamp(3.0, 20.0),
-            ignore_after_release_secs: DEFAULT_KNOCK_IGNORE_AFTER_RELEASE_SECS,
+            ignore_after_release_secs,
         };
 
         #[cfg(target_os = "windows")]
         {
-            win_wasapi::spawn_loopback_thread(target_hwnd, state, stop_flag);
+            win_wasapi::spawn_loopback_thread(
+                target_hwnd,
+                clock,
+                state,
+                stop_flag,
+                ignore_after_release_secs,
+            );
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = target_hwnd;
+            let _ = (target_hwnd, clock);
             tracing::debug!("knock_sound_gate requested on non-Windows host; using pure-vision wait");
         }
 
@@ -487,7 +512,7 @@ impl KnockAudioMonitor {
 }
 
 impl KnockGate for KnockAudioMonitor {
-    fn available(&self) -> bool {
+    fn available(&self, now: Instant) -> bool {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if !st.capture_active {
             return false;
@@ -495,11 +520,10 @@ impl KnockGate for KnockAudioMonitor {
         let Some(last_sig) = st.last_signal_at else {
             return false;
         };
-        // Require audible game audio either recently or during this cast (guards muted audio).
-        let ref_t = st.cast_started_at.unwrap_or(last_sig);
-        let gap = ref_t.saturating_duration_since(last_sig).as_secs_f64();
-        let max_gap = self.silence_timeout_secs + self.ignore_after_release_secs + SIGNAL_FRESHNESS_SECS;
-        gap <= max_gap
+        // Require live audible game audio (`RMS >= 1e-5`) within `SIGNAL_FRESHNESS_SECS` (3.0 s)
+        // of `now` so muting the game or unplugging headphones before or mid-cast immediately
+        // falls back to pure-vision waiting instead of false-retracting a live cast.
+        now.saturating_duration_since(last_sig).as_secs_f64() <= SIGNAL_FRESHNESS_SECS
     }
 
     fn silence_timeout_secs(&self) -> f64 {
@@ -536,7 +560,15 @@ impl Drop for KnockAudioMonitor {
     }
 }
 
-/// Convert interleaved PCM buffer (`f32` or `i16`) into mono `f32` samples and compute RMS.
+/// Check whether `(is_float, bits_per_sample)` is supported by [`mix_pcm_to_mono_f32`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const fn is_supported_pcm_format(is_float: bool, bits_per_sample: u16) -> bool {
+    (is_float && bits_per_sample == 32)
+        || (!is_float && matches!(bits_per_sample, 16 | 24 | 32))
+}
+
+/// Convert interleaved PCM buffer (`f32` 32-bit, or signed integer `16`/`24`/`32`-bit) into
+/// sanitized mono `f32` samples and compute RMS.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn mix_pcm_to_mono_f32(
     raw: &[u8],
@@ -546,7 +578,7 @@ pub(crate) fn mix_pcm_to_mono_f32(
     out: &mut Vec<f32>,
 ) -> f32 {
     out.clear();
-    if channels == 0 || raw.is_empty() {
+    if channels == 0 || raw.is_empty() || !is_supported_pcm_format(is_float, bits_per_sample) {
         return 0.0;
     }
     let bytes_per_sample = usize::from(bits_per_sample / 8);
@@ -567,19 +599,34 @@ pub(crate) fn mix_pcm_to_mono_f32(
                 let off = base + c * 4;
                 let s = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                 if s.is_finite() {
-                    acc += s;
+                    acc += s.clamp(-16.0, 16.0);
                 }
             }
         } else if !is_float && bits_per_sample == 16 {
             for c in 0..channels {
                 let off = base + c * 2;
-                let s = i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 / 32768.0;
+                let s = i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 / 32_768.0;
                 acc += s;
             }
-        } else {
-            return 0.0;
+        } else if !is_float && bits_per_sample == 24 {
+            for c in 0..channels {
+                let off = base + c * 3;
+                // Sign-extend 24-bit little-endian integer into i32 via top byte.
+                let raw_i32 =
+                    i32::from_le_bytes([0, raw[off], raw[off + 1], raw[off + 2]]) >> 8;
+                let s = (raw_i32 as f32) / 8_388_608.0;
+                acc += s;
+            }
+        } else if !is_float && bits_per_sample == 32 {
+            for c in 0..channels {
+                let off = base + c * 4;
+                let raw_i32 =
+                    i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                let s = (raw_i32 as f64 / 2_147_483_648.0) as f32;
+                acc += s;
+            }
         }
-        let mono = acc * inv_ch;
+        let mono = (acc * inv_ch).clamp(-16.0, 16.0);
         out.push(mono);
         sum_sq += f64::from(mono) * f64::from(mono);
     }
@@ -615,7 +662,7 @@ mod win_wasapi {
     };
     use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows::Win32::System::Variant::VT_BLOB;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -673,13 +720,36 @@ mod win_wasapi {
 
     pub(super) fn spawn_loopback_thread(
         target_hwnd: Option<isize>,
+        clock: Arc<dyn Clock>,
         state: Arc<Mutex<SharedAudioState>>,
         stop_flag: Arc<AtomicBool>,
+        ignore_after_release_secs: f64,
     ) {
+        // Guard offline replay / MockInputController tests on Windows: only spawn real OS WASAPI
+        // loopback when `target_hwnd` refers to a genuine live Win32 window.
+        let Some(raw_hwnd) = target_hwnd else {
+            return;
+        };
+        if raw_hwnd == 0
+            || !unsafe { IsWindow(Some(HWND(raw_hwnd as *mut c_void))) }.as_bool()
+        {
+            tracing::debug!(
+                hwnd = raw_hwnd,
+                "knock_sound_gate target_hwnd is not a live Win32 window; skipping OS WASAPI capture"
+            );
+            return;
+        }
+
         let _ = std::thread::Builder::new()
             .name("petit-knock-audio".to_string())
             .spawn(move || {
-                if let Err(err) = run_wasapi_loop(target_hwnd, &state, &stop_flag) {
+                if let Err(err) = run_wasapi_loop(
+                    Some(raw_hwnd),
+                    &clock,
+                    &state,
+                    &stop_flag,
+                    ignore_after_release_secs,
+                ) {
                     tracing::info!(
                         error = %err,
                         "knock_sound_gate WASAPI loopback unavailable; falling back to pure vision"
@@ -785,8 +855,10 @@ mod win_wasapi {
 
     fn run_wasapi_loop(
         target_hwnd: Option<isize>,
+        clock: &Arc<dyn Clock>,
         state: &Arc<Mutex<SharedAudioState>>,
         stop_flag: &Arc<AtomicBool>,
+        ignore_after_release_secs: f64,
     ) -> Result<(), String> {
         let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let _co_guard = CoUninitGuard(co_ok);
@@ -796,6 +868,9 @@ mod win_wasapi {
             match unsafe { try_activate_process_loopback(pid, stop_flag) } {
                 Ok(c) => (c, "wasapi_process_loopback", true),
                 Err(err) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     tracing::debug!(
                         pid,
                         error = %err,
@@ -809,6 +884,9 @@ mod win_wasapi {
                 }
             }
         } else {
+            if stop_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
             (
                 unsafe { open_default_render_loopback() }?,
                 "wasapi_default_loopback",
@@ -852,11 +930,20 @@ mod win_wasapi {
                 let ch = usize::from(fmt.nChannels);
                 let bps = fmt.wBitsPerSample;
                 let fmt_tag = fmt.wFormatTag;
+                let cb_size = usize::from(fmt.cbSize);
                 let is_flt = if fmt_tag == WAVE_FORMAT_IEEE_FLOAT {
                     true
                 } else if fmt_tag == WAVE_FORMAT_PCM {
                     false
                 } else if fmt_tag == WAVE_FORMAT_EXTENSIBLE {
+                    let min_ext_cb = std::mem::size_of::<WAVEFORMATEXTENSIBLE>()
+                        .saturating_sub(std::mem::size_of::<WAVEFORMATEX>());
+                    if cb_size < min_ext_cb {
+                        unsafe { CoTaskMemFree(Some(fmt_ptr.cast())) };
+                        return Err(format!(
+                            "WAVEFORMATEXTENSIBLE cbSize ({cb_size}) < {min_ext_cb}"
+                        ));
+                    }
                     let ext = unsafe { &*(fmt_ptr as *const WAVEFORMATEXTENSIBLE) };
                     let sub = ext.SubFormat;
                     if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
@@ -871,6 +958,12 @@ mod win_wasapi {
                     unsafe { CoTaskMemFree(Some(fmt_ptr.cast())) };
                     return Err(format!("unsupported WAVEFORMATEX tag {fmt_tag}"));
                 };
+                if ch == 0 || !is_supported_pcm_format(is_flt, bps) {
+                    unsafe { CoTaskMemFree(Some(fmt_ptr.cast())) };
+                    return Err(format!(
+                        "unsupported WASAPI mix format (channels={ch}, is_float={is_flt}, bps={bps})"
+                    ));
+                }
                 let init_res = unsafe {
                     client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
@@ -915,6 +1008,7 @@ mod win_wasapi {
 
         let mut mono_buf: Vec<f32> = Vec::with_capacity(4096);
         let bytes_per_frame = usize::from(bits_per_sample / 8) * channels;
+        let ignore_dur = Duration::from_secs_f64(ignore_after_release_secs);
         while !stop_flag.load(Ordering::Acquire) {
             let mut packet_len = match unsafe { capture.GetNextPacketSize() } {
                 Ok(n) => n,
@@ -941,7 +1035,7 @@ mod win_wasapi {
                 {
                     break;
                 }
-                let now = Instant::now();
+                let now = clock.now();
                 let n_frames = num_frames as usize;
                 let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                 if n_frames > 0 {
@@ -956,15 +1050,22 @@ mod win_wasapi {
                     };
                     let events = detector.feed(&mono_buf);
                     if rms >= SIGNAL_RMS_MIN || !events.is_empty() {
+                        let total_after = detector.total_samples();
                         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
                         st.last_signal_at = Some(now);
                         if !events.is_empty() {
                             if let Some(started) = st.cast_started_at {
-                                let ignore =
-                                    Duration::from_secs_f64(DEFAULT_KNOCK_IGNORE_AFTER_RELEASE_SECS);
-                                if now >= started + ignore {
-                                    for _ in 0..events.len() {
-                                        st.cast_knocks.push(now);
+                                for ev_sample in events {
+                                    // Back-project exact knock center time across the 80 ms DSP
+                                    // lookahead window so landing splashes in [0.82, 0.90) s are
+                                    // never pushed past the 0.90 s ignore window.
+                                    let lag_samples = total_after.saturating_sub(ev_sample);
+                                    let lag = Duration::from_secs_f64(
+                                        (lag_samples as f64) / f64::from(sample_rate),
+                                    );
+                                    let ev_time = now.checked_sub(lag).unwrap_or(now);
+                                    if ev_time >= started + ignore_dur {
+                                        st.cast_knocks.push(ev_time);
                                     }
                                 }
                             }

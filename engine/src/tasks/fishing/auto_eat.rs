@@ -687,3 +687,200 @@ pub fn recover_stamina_via_auto_eat(
         ),
     ))
 }
+
+/// Outcome of a zero-OCR proactive low-stamina (`1..=5`) quick-food attempt.
+#[derive(Debug, Clone)]
+pub enum ProactiveEatOutcome {
+    /// Pre-press check found food unavailable/blocked/not settled; NO `[Z]` key was emitted,
+    /// NO diagnostic PNG was written, and the passive `0`-hunger budget was untouched.
+    Skipped { reason: &'static str },
+    /// `[Z]` was emitted and idle HUD settled cleanly without popups or zero-hunger; does NOT
+    /// consume `AutoEatTracker::consecutive_ineffective_eats`.
+    Eaten { frame: Arc<Frame> },
+}
+
+/// Proactive low-stamina (`1..=5`) quick-food helper:
+/// - **Pre-press**: strictly silent skip (`Ok(ProactiveEatOutcome::Skipped)`) if HUD is unsettled,
+///   dialogue/UI-block is visible, `[Z]` is hidden, or food slot is empty — writes ZERO diagnostics
+///   and NEVER touches `AutoEatTracker::consecutive_ineffective_eats`.
+/// - **Post-press**: once `[Z]` is emitted under a frame-bound `QuickFoodEatPermit`, any unexpected
+///   dialogue/confirmation popup or UI-blocked toast remains **strictly fail-closed**
+///   (`Err(RuntimeError::SafetyStop { code: "stamina_eat_blocked", .. })`) so the runner NEVER
+///   blind-presses `F` on an unknown popup!
+#[allow(clippy::too_many_arguments)]
+pub fn try_proactive_eat_portable_food(
+    ctx: &TaskContext,
+    vision: &FishingVision,
+    dialogue: &DialogueDetector,
+    stamina: &StaminaVision,
+    stop_guard: &mut FishingStopGuard,
+    pre_emit_guard: &Arc<FishingPreEmitGuard>,
+    cfg: &AutoEatConfig,
+    initial_frame: &Arc<Frame>,
+    low_digit: u8,
+) -> Result<ProactiveEatOutcome, RuntimeError> {
+    if ctx.is_stopped() {
+        return Err(RuntimeError::Stopped(ctx.stop_reason()));
+    }
+    let frame_timeout = Duration::from_millis(cfg.frame_timeout_ms.max(100));
+    let poll_step = Duration::from_millis(cfg.poll_interval_ms.max(25));
+    let mut cur_frame = Arc::clone(initial_frame);
+
+    let _recovery_scope = pre_emit_guard.enter_auto_eat_recovery();
+    let _ = ctx.set_held_inputs(&HeldInputs::empty(), &cur_frame);
+
+    // Pre-press verification & permit acquisition (strictly silent skip on any precondition miss).
+    const MAX_PERMIT_FRAME_RETRIES: usize = 3;
+    let mut pressed = false;
+    for _ in 0..MAX_PERMIT_FRAME_RETRIES {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let eat_frame = current_or_fresh_frame(ctx, frame_timeout)?;
+        cur_frame = Arc::clone(&eat_frame);
+        let eat_view = FrameView::new(&eat_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+
+        if !is_settled_idle_hud(vision, &eat_view) {
+            return Ok(ProactiveEatOutcome::Skipped {
+                reason: "hud_not_settled",
+            });
+        }
+        if dialogue.detect_dialogue(&eat_view).is_some() || stamina.is_food_ui_blocked(&eat_view) {
+            return Ok(ProactiveEatOutcome::Skipped {
+                reason: "dialogue_or_ui_blocked",
+            });
+        }
+        let Some(z_xy) = stamina.locate_z_keycap(&eat_view) else {
+            return Ok(ProactiveEatOutcome::Skipped {
+                reason: "z_key_not_visible",
+            });
+        };
+        if stamina.empty_slot_score_above(&eat_view, z_xy) >= EMPTY_SLOT_GRAY_CC_THRESHOLD {
+            return Ok(ProactiveEatOutcome::Skipped {
+                reason: "food_slot_empty",
+            });
+        }
+
+        let eat_permit = pre_emit_guard.allow_quick_food_eat_for_frame(eat_frame.seq);
+        let tap_res = ctx.key_tap(LogicalKey::QuickFood, MIN_KEY_PULSE_MS, &eat_frame);
+        drop(eat_permit);
+
+        match tap_res {
+            Ok(()) => {
+                pressed = true;
+                break;
+            }
+            Err(RuntimeError::EmitBlocked(EmitBlockReason::Other(ref msg)))
+                if msg == "fishing_quick_food_permit_required" =>
+            {
+                continue;
+            }
+            Err(RuntimeError::Stopped(reason)) => return Err(RuntimeError::Stopped(reason)),
+            Err(_) => {
+                return Ok(ProactiveEatOutcome::Skipped {
+                    reason: "emit_blocked_pre_press",
+                });
+            }
+        }
+    }
+
+    if !pressed {
+        return Ok(ProactiveEatOutcome::Skipped {
+            reason: "permit_frame_mismatch",
+        });
+    }
+
+    // Post-press settle verification: once `[Z]` was emitted, unexpected dialogue/UI block MUST
+    // fail closed (NEVER swallowed or dismissed with blind `F`).
+    let press_done_at = ctx.now();
+    let settle_deadline = press_done_at + Duration::from_millis(cfg.settle_timeout_ms.max(200));
+    let confirm_needed = cfg.recovery_confirm_frames.max(1);
+    let mut clean_streak = 0usize;
+    let mut poll_anchor = press_done_at;
+
+    while ctx.now() < settle_deadline {
+        if ctx.is_stopped() {
+            return Err(RuntimeError::Stopped(ctx.stop_reason()));
+        }
+        let remain = settle_deadline.saturating_duration_since(ctx.now());
+        if remain.is_zero() {
+            break;
+        }
+        let step = poll_step.min(remain);
+        let next_frame = match sleep_and_capture_settled_after(
+            ctx,
+            poll_anchor,
+            step,
+            remain.min(frame_timeout).max(Duration::from_millis(50)),
+        ) {
+            Ok(f) => f,
+            Err(RuntimeError::Stopped(r)) => return Err(RuntimeError::Stopped(r)),
+            Err(RuntimeError::Platform(PlatformError::FrozenFrame(_)))
+                if ctx.now() >= settle_deadline =>
+            {
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        poll_anchor = next_frame.captured_at;
+        cur_frame = next_frame;
+
+        let view = FrameView::new(&cur_frame)
+            .map_err(|e| RuntimeError::Other(format!("frame view: {e}")))?;
+
+        if stamina.is_food_ui_blocked(&view) {
+            return Err(fail_with_safety_stop(
+                ctx,
+                stop_guard,
+                pre_emit_guard,
+                &cur_frame,
+                "stamina_eat_blocked",
+                "game rejected proactive portable food press (UI blocked toast); stopping safely",
+            ));
+        }
+        if dialogue.detect_dialogue(&view).is_some() {
+            return Err(fail_with_safety_stop(
+                ctx,
+                stop_guard,
+                pre_emit_guard,
+                &cur_frame,
+                "stamina_eat_blocked",
+                "unexpected dialogue/confirmation prompt appeared after proactive Z press; refusing to press F blindly",
+            ));
+        }
+
+        if !is_settled_idle_hud(vision, &view) {
+            clean_streak = 0;
+            continue;
+        }
+        if !stamina.is_zero_hunger(&view) && !stamina.has_no_stamina_icon(&view) {
+            clean_streak += 1;
+            if clean_streak >= confirm_needed {
+                stop_guard.note_auto_eat();
+                stop_guard.publish_telemetry(ctx, "auto_eat", false, "提前补充体力", true);
+                let _ = pre_emit_guard.take_latched_stamina_alert();
+                tracing::info!(
+                    low_digit,
+                    elapsed_ms = ctx.now().saturating_duration_since(press_done_at).as_millis() as u64,
+                    "proactive low-stamina portable food eat completed cleanly"
+                );
+                return Ok(ProactiveEatOutcome::Eaten { frame: cur_frame });
+            }
+        } else {
+            clean_streak = 0;
+        }
+    }
+
+    Err(fail_with_safety_stop(
+        ctx,
+        stop_guard,
+        pre_emit_guard,
+        &cur_frame,
+        "stamina_eat_failed",
+        format!(
+            "proactive portable food eat did not confirm settled idle HUD within {} ms; stopping safely",
+            cfg.settle_timeout_ms
+        ),
+    ))
+}

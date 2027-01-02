@@ -2159,4 +2159,23 @@ test("P2: PondTab exposes inner_bank patrol mode and knock_sound_gate toggle cle
   };
   expect(savedCfg.pond.patrol_mode).toBe("inner_bank");
   expect(savedCfg.pond.knock_sound_gate).toBe(true);
+
+  // Verify `WIN_MIN` (640x520) keeps both new PondTab controls within viewport width.
+  const minApp = await open("./src/testing/MockBridgeHarness.tsx", {
+    ...WIN_MIN,
+    host: { params: {} },
+  });
+  await minApp.wait(80);
+  await minApp.press("tab-pond");
+  await minApp.wait(80);
+  expect(minApp.shows("pond-patrol-inner_bank")).toBe(true);
+  expect(minApp.shows("pond-knock-sound-gate")).toBe(true);
+  const innerBox = minApp.layout("pond-patrol-inner_bank");
+  const knockBox = minApp.layout("pond-knock-sound-gate");
+  expect(innerBox).not.toBeNull();
+  expect(knockBox).not.toBeNull();
+  if (innerBox && knockBox) {
+    expect(innerBox.x + innerBox.width).toBeLessThanOrEqual(640);
+    expect(knockBox.x + knockBox.width).toBeLessThanOrEqual(640);
+  }
 });
